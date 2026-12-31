@@ -1,0 +1,16 @@
+[package]
+root = "main.zil"
+tests = ["test_inspector_win32.zil"]
+
+[dependencies]
+zui_abi = { path = "../../packages/zui_abi" }
+zui_core = { path = "../../packages/zui_core" }
+zui_style = { path = "../../packages/zui_style" }
+zui_text = { path = "../../packages/zui_text" }
+zui_2d = { path = "../../packages/zui_2d" }
+zui_gfx = { path = "../../packages/zui_gfx" }
+zui_host = { path = "../../packages/zui_host" }
+zui_data = { path = "../../packages/zui_data" }
+zui_controls = { path = "../../packages/zui_controls" }
+zui_timeline = { path = "../../packages/zui_timeline" }
+zui_platform_win32 = { path = "../../packages/zui_platform_win32" }
