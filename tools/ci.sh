@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ZIL="${ZIL:-/home/antigravity/zil-lang/zil/target/release/zil}"
+
+if [[ ! -x "$ZIL" ]]; then
+  echo "error: ZIL compiler not found at $ZIL" >&2
+  exit 1
+fi
+
+echo "=== ZUI Continuous Integration ($("$ZIL" version)) ==="
+
+run_pkg() {
+  local dir="$1"
+  if [[ -f "$ROOT/$dir/Zil.toml" ]]; then
+    echo "--- Testing $dir ---"
+    "$ZIL" lock "$ROOT/$dir" >/dev/null
+    "$ZIL" test "$ROOT/$dir"
+  fi
+}
+
+for pkg in \
+  packages/zui_abi \
+  packages/zui_core \
+  packages/zui_text \
+  packages/zui_2d \
+  packages/zui_gfx \
+  packages/zui_style \
+  packages/zui_host \
+  packages/zui_data \
+  packages/zui_controls \
+  packages/zui_platform_linux \
+  packages/zui_platform_win32 \
+  packages/zui_timeline \
+  packages/zui_ts_bridge \
+  apps/replay_inspector
+do
+  run_pkg "$pkg"
+done
+
+echo "--- Architectural Boundary Check: no shared/linux/app dependency on zui_platform_win32 ---"
+if rg -n "zui_platform_win32" "$ROOT/packages" "$ROOT/apps/replay_inspector" --glob '!packages/zui_platform_win32/**'; then
+  echo "FAIL: Forbidden dependency on zui_platform_win32 found outside win32 entry!" >&2
+  exit 1
+fi
+echo "PASS: Shared, Linux, and Inspector packages are 100% independent of zui_platform_win32."
+echo "=== ALL ZUI CHECKS PASSED ==="
