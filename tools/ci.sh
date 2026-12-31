@@ -34,6 +34,7 @@ for pkg in \
   packages/zui_platform_win32 \
   packages/zui_timeline \
   packages/zui_ts_bridge \
+  packages/zui_web_mobile \
   apps/replay_inspector
 do
   run_pkg "$pkg"
