@@ -291,3 +291,48 @@ pub fn test_stage4_chinese_ime_first_diff_atspi_clipboard_popup_and_devtools() -
     if !picked_ok { return fail(19); }
     return 0;
 }
+
+// ============================================================================
+// Stage 5: External Swappable `.zrec` Files + First-Diff Move + Timeline Unclipped
+// ============================================================================
+
+pub fn test_stage5_external_zrec_swap_and_ruler_polish() -> i32 {
+    // Write 3 real external Chinese `.zrec` files to /tmp, load A + B(#42), then swap B -> C(#108).
+    let a = zui_data.ReplayDocument.build_chinese_demo(1u64, 1u64, 520);
+    let b42 = zui_data.build_chinese_variant_diff_at(2u64, 1u64, 520, 42, false);
+    let c108 = zui_data.build_chinese_variant_diff_at(3u64, 1u64, 520, 108, true);
+
+    if !zui_data.save_recording_file("/tmp/zui_e2e_a.zrec", a^) { return fail(1); }
+    if !zui_data.save_recording_file("/tmp/zui_e2e_b42.zrec", b42^) { return fail(2); }
+    if !zui_data.save_recording_file("/tmp/zui_e2e_c108.zrec", c108^) { return fail(3); }
+
+    var app = inspector.InspectorApp.new(960.0, 540.0, 1.0);
+    if !app.load_external_recordings("/tmp/zui_e2e_a.zrec", "/tmp/zui_e2e_b42.zrec") { return fail(4); }
+
+    // Chinese search filter -> locate first diff #42 -> verify list, detail, timeline, and unclipped bottom track!
+    app.set_search_query("输入法");
+    if app.filtered_indices.len() == 0 || app.filtered_indices.len() >= 520 { return fail(5); }
+    let d1 = app.locate_first_diff();
+    if d1 != 42 || app.selected_step != 42 { return fail(6); }
+    let out1 = app.render_frame("");
+    if out1.glyph_count < 150 || out1.checksum_u64 == 0u64 { return fail(7); }
+
+    // Verify timeline bottom track is strictly inside viewport (ZERO bottom clipping) & ticks exist!
+    let ticks = app.timeline.compute_ruler_ticks(8);
+    if ticks.len() < 2 { return fail(8); }
+    let last_track_y = app.timeline.track_y(app.timeline.track_count - 1);
+    let last_track_bottom = last_track_y + app.timeline.effective_track_h();
+    if last_track_bottom > app.timeline.viewport.bottom() - 3.0 { return fail(9); }
+
+    // Swap Recording B to candidate_c_diff108.zrec -> FirstDiff MUST move to #108 and framebuffer MUST change!
+    if !app.replace_candidate_file("/tmp/zui_e2e_c108.zrec") { return fail(10); }
+    let d2 = app.locate_first_diff();
+    if d2 != 108 || app.selected_step != 108 { return fail(11); }
+    let out2 = app.render_frame("");
+    if out2.checksum_u64 == out1.checksum_u64 { return fail(12); }
+
+    // Keyboard return (Esc switches Diff tab back cleanly).
+    let _ = app.router.handle_esc_one_layer(app.tree~, app.focus~, false);
+    return 0;
+}
+

@@ -5,6 +5,7 @@
 //   zui_abi, zui_core, zui_style, zui_text, zui_2d, zui_gfx, zui_host,
 //   zui_data, zui_controls, zui_timeline, zui_devtools, zui_platform_linux.
 
+import std.env;
 import std.io;
 import std.string;
 import zui_abi;
@@ -356,6 +357,54 @@ impl InspectorApp {
         return app;
     }
 
+    // Load two external UTF-8 `.zrec` files from disk and recompute offline read-only diff + timeline.
+    pub fn load_external_recordings(self~, path_a: [u8]^, path_b: [u8]^) -> bool {
+        let a = zui_data.load_recording_file(path_a, 1u64, self.doc_a.source_gen + 1u64);
+        let b = zui_data.load_recording_file(path_b, 2u64, self.doc_b.source_gen + 1u64);
+        let a_ok = a.is_present();
+        let b_ok = b.is_present();
+        self.doc_a = a;
+        self.doc_b = b;
+        self.diff_report = zui_data.compare_recordings(self.doc_a^, self.doc_b^);
+        let tl_rect = self.timeline.viewport;
+        if self.doc_a.len() > 0 {
+            self.timeline = zui_timeline.TimelineView.from_replay_document(self.doc_a^, tl_rect);
+            self.selected_step = 0;
+            self.selected_key = self.doc_a.events.at(0).item_key;
+            let _ = self.selection.select_single(self.selected_key);
+        }
+        self.run_filter_sync();
+        self.rebuild_and_layout();
+        return a_ok && b_ok;
+    }
+
+    // Replace only Candidate Recording B from disk and recompute offline FirstDiff immediately.
+    pub fn replace_candidate_file(self~, path_b: [u8]^) -> bool {
+        let b = zui_data.load_recording_file(path_b, 2u64, self.doc_b.source_gen + 1u64);
+        let ok = b.is_present();
+        self.doc_b = b;
+        self.diff_report = zui_data.compare_recordings(self.doc_a^, self.doc_b^);
+        self.host.driver.dirty_layout = true;
+        self.host.driver.dirty_paint = true;
+        self.rebuild_and_layout();
+        return ok;
+    }
+
+    // Apply a direct UTF-8 query string to the shared search editor and re-filter.
+    pub fn set_search_query(self~, query_utf8: [u8]^) {
+        let cur_len = self.search_editor.committed_bytes().len();
+        let _ = self.search_editor.session.replace_range(
+            self.search_editor.session.session,
+            self.search_editor.session.doc_rev,
+            0u64,
+            zui_host.TextIndexUnit.Utf8Byte,
+            0,
+            cur_len,
+            query_utf8,
+        );
+        self.run_filter_sync();
+    }
+
     pub fn save_prefs(self^) -> InspectorPrefs {
         return InspectorPrefs {
             split_ratio: self.split_ratio,
@@ -696,17 +745,17 @@ impl InspectorApp {
         let vp = self.host.driver.env.viewport;
         let disp_search = self.search_editor.display_text_bytes();
 
-        // 1. Top Toolbar
+        // 1. Top Toolbar (Visual hierarchy: only primary CTA "定位首差" uses bright `Act`; secondary actions use `Sec`)
         let search_raw = u.inp("Ctl w-220 h-32", disp_search.as_slice(), "搜索事件（中文/编号）", act_search_submit());
         let search_el = u.name(search_raw, "搜索事件");
-        let filter_raw = u.btn("Act w-72 h-32", "筛选", act_toggle_filter_bar());
+        let filter_raw = u.btn("Sec w-72 h-32", "筛选", act_toggle_filter_bar());
         let filter_exp = u.expanded(filter_raw, self.filter_panel_open);
         let filter_el = u.name(filter_exp, "筛选开关");
         let locate_el = u.btn("Act w-92 h-32", "定位首差", act_locate_first_diff());
-        let copy_el = u.btn("Act w-92 h-32", "复制位置", act_copy_location());
+        let copy_el = u.btn("Sec w-92 h-32", "复制位置", act_copy_location());
         let theme_label = if self.dark_theme { "切换浅色" } else { "切换深色" };
-        let theme_el = u.btn("Act w-92 h-32", theme_label, act_toggle_theme());
-        let pop_btn_el = u.btn("Act w-92 h-32", "详情弹窗", act_toggle_detail_popup());
+        let theme_el = u.btn("Sec w-92 h-32", theme_label, act_toggle_theme());
+        let pop_btn_el = u.btn("Sec w-92 h-32", "详情弹窗", act_toggle_detail_popup());
 
         // Summary badge text
         var badge_buf: Vec<u8> = Vec.new();
@@ -723,7 +772,7 @@ impl InspectorApp {
         // 2. Conditional Filter Bar via `u.when(self.filter_panel_open, ...)`
         let chk_diff_el = u.check("w-116 h-26", "仅看差异", self.only_diff, act_toggle_only_diff());
         let chk_fail_el = u.check("w-116 h-26", "仅看失败", self.only_failed, act_toggle_only_failed());
-        let filter_hint = u.txt("tx-mut w-340 h-24", "支持鼠标 / 键盘 / 触控 / AT-SPI 同路径过滤");
+        let filter_hint = u.txt("tx-mut w-440 h-24", "Linux 实窗/无窗共享动作路径 · 鼠键 / 触控 / AT-SPI 协议");
         let filter_bar_inner = u.row3("px-6 py-4 gap-12 items-center", chk_diff_el, chk_fail_el, filter_hint);
         let filter_slot = u.when(self.filter_panel_open, filter_bar_inner);
 
@@ -750,9 +799,9 @@ impl InspectorApp {
         }
         let left_pane = u.col("Panel p-8 gap-4", row_els.as_slice());
 
-        // 4. Right Pane: Tabs ("概览" & "差异") + offline read-only two-recording diff summary
-        let tab_ov_btn = u.btn("Act w-92 h-28", "概览页签", act_tab_overview());
-        let tab_df_btn = u.btn("Act w-92 h-28", "差异页签", act_tab_diff());
+        // 4. Right Pane: Distinct Tab controls (`TabAct` with 3px accent underline vs `TabIdle`)
+        let tab_ov_btn = u.tab_btn("w-96 h-30", "概览页签", self.active_tab == tab_key_overview(), act_tab_overview());
+        let tab_df_btn = u.tab_btn("w-96 h-30", "差异页签", self.active_tab == tab_key_diff(), act_tab_diff());
         let tab_bar = u.row2("gap-8", tab_ov_btn, tab_df_btn);
 
         // Overview tab content
@@ -885,6 +934,79 @@ impl InspectorApp {
         // Paint synchronized bottom TimelineView directly into the same DrawList (ZERO widget nodes!).
         let tl_stats = self.timeline.record_draw_list(dl~);
 
+        // Paint crisp FreeType/HarfBuzz time-ruler ticks (`0ms`, `2ms`, ...) and Chinese track lane labels!
+        let mut_col = active_theme.muted.default_shade();
+        var lbl_style = zui_abi.TextStyle.default_body();
+        lbl_style.font_size = 11.0;
+        lbl_style.line_height = 14.0;
+        lbl_style.color = mut_col;
+        let ticks = self.timeline.compute_ruler_ticks(8);
+        var ti: i64 = 0;
+        while ti < ticks.len() {
+            let tk = ticks.as_slice()[ti];
+            var tbuf: Vec<u8> = Vec.new();
+            let ms = tk.time_us / 1000;
+            push_i64(tbuf~, ms);
+            push_bytes(tbuf~, "ms");
+            let t_lay = zui_text.layout_paragraph(
+                tbuf.as_slice(), 1u64, lbl_style, 64.0,
+                zui_abi.TextDirection.Ltr, self.fonts~, self.unicode^,
+            );
+            let t_start = dl.glyph_count();
+            var gi: i64 = 0;
+            let gs = t_lay.glyphs.as_slice();
+            while gi < gs.len() {
+                let g = gs[gi];
+                let mask = self.raster_cache.get_or_rasterize(self.fonts~, g.font, g.glyph_id, g.codepoint, f64(g.font_size_px));
+                dl.push_mask(mask);
+                dl.push_glyph(g);
+                gi += 1;
+            }
+            if gs.len() > 0 && tk.x + 38.0 <= self.timeline.content_right() {
+                dl.glyph_run(
+                    zui_abi.PointF.new(tk.x + 3.0, self.timeline.viewport.y + 4.0),
+                    t_start, gs.len(), mut_col,
+                );
+            }
+            ti += 1;
+        }
+        var trk: i64 = 0;
+        let tc = i64(self.timeline.track_count);
+        while trk < tc && trk < 6 {
+            let tname = if trk == 0 {
+                "输入"
+            } else if trk == 1 {
+                "布局"
+            } else if trk == 2 {
+                "渲染"
+            } else if trk == 3 {
+                "网络"
+            } else if trk == 4 {
+                "音频"
+            } else {
+                "状态"
+            };
+            let lp = self.timeline.track_label_pos(trk);
+            let l_lay = zui_text.layout_paragraph(
+                tname, 1u64, lbl_style, 48.0,
+                zui_abi.TextDirection.Ltr, self.fonts~, self.unicode^,
+            );
+            let l_start = dl.glyph_count();
+            var lgi: i64 = 0;
+            let lgs = l_lay.glyphs.as_slice();
+            while lgi < lgs.len() {
+                let g = lgs[lgi];
+                let mask = self.raster_cache.get_or_rasterize(self.fonts~, g.font, g.glyph_id, g.codepoint, f64(g.font_size_px));
+                dl.push_mask(mask);
+                dl.push_glyph(g);
+                lgi += 1;
+            }
+            if lgs.len() > 0 {
+                dl.glyph_run(lp, l_start, lgs.len(), mut_col);
+            }
+            trk += 1;
+        }
+
         // Prepare GPU frame & lower to Vulkan RenderPass plan!
         var opts = zui_gfx.PrepareOptions.standalone_window(
             self.host.driver.root,
@@ -968,11 +1090,217 @@ impl InspectorApp {
             ppm_bytes: ppm_len,
         };
     }
+
+    // Render and return the live SoftwareSurface directly (for X11LiveWindow XPutImage presentation).
+    pub fn render_to_surface(self~, write_ppm_path: [u8]^) -> (zui_2d.SoftwareSurface, RenderFrameOutcome) {
+        self.rebuild_and_layout();
+        self.last_output_seq += 1u64;
+        let vp = self.host.driver.env.viewport;
+        let scale = self.host.driver.env.scale;
+        let active_theme = self.themes.effective_theme(self.host.driver.env.high_contrast);
+        let bg_col = active_theme.back.default_shade();
+
+        var dl = zui_2d.DrawList.new();
+        dl.fill_rect(vp, zui_abi.CornerRadiiF.zero(), bg_col);
+        zui_controls.paint_controls(self.tree^, self.styles^, active_theme^, self.fonts~, self.raster_cache~, dl~);
+        let tl_stats = self.timeline.record_draw_list(dl~);
+
+        let phys_w = zui_abi.snap_edge(vp.w, scale);
+        let phys_h = zui_abi.snap_edge(vp.h, scale);
+        var surf = zui_2d.SoftwareSurface.new(phys_w, phys_h, scale, self.host.driver.surface);
+        surf.clear(bg_col);
+        surf.rasterize(dl^);
+
+        let checksum = surf.checksum_u64();
+        let _ = self.host.present_software(surf^, zui_abi.RectI.new(0, 0, phys_w, phys_h));
+        self.host.driver.mark_frame_presented();
+
+        var ppm_ok = false;
+        var ppm_len: i64 = 0;
+        if write_ppm_path.len() > 0 {
+            let encoded = surf.encode_ppm();
+            ppm_len = encoded.len();
+            surf.write_ppm(write_ppm_path) match {
+                .ok(_) => { ppm_ok = true; },
+                .err(_) => { ppm_ok = false; },
+            };
+        }
+        let outcome = RenderFrameOutcome {
+            width_px: phys_w,
+            height_px: phys_h,
+            scale: scale,
+            draw_ops: dl.op_count(),
+            glyph_count: dl.glyph_count(),
+            mask_count: dl.mask_count(),
+            timeline_drawn_items: tl_stats.drawn_items,
+            timeline_culled_items: tl_stats.culled_items,
+            vulkan_passes: 1,
+            a11y_nodes: self.a11y_tree.nodes.len(),
+            atspi_nodes: self.atspi.node_count(),
+            checksum_u64: checksum,
+            ppm_written: ppm_ok,
+            ppm_bytes: ppm_len,
+        };
+        return (surf, outcome);
+    }
+
+    // Real interactive Linux X11 desktop window loop (presents via XPutImage, processes real OS mouse/key/resize).
+    pub fn run_live_x11_window(self~, max_events: i64, write_ppm_path: [u8]^) -> i32 {
+        let vp = self.host.driver.env.viewport;
+        let w_px = zui_abi.snap_edge(vp.w, 1.0);
+        let h_px = zui_abi.snap_edge(vp.h, 1.0);
+        var win = zui_platform_linux.X11LiveWindow.open("ZUI 中文回放检查器 v0.6.2", w_px, h_px) match {
+            Option.Some(w) => w,
+            Option.None() => {
+                let _ = io.println("提示: 未检测到可用 X11 DISPLAY，跳过实窗并退回无窗渲染。");
+                let _ = self.render_frame(write_ppm_path);
+                return 0;
+            },
+        };
+
+        let (surf0, _) = self.render_to_surface(write_ppm_path);
+        let _ = win.present_surface(surf0^);
+        let _ = io.println("X11_LIVE_WINDOW_READY");
+
+        var running = true;
+        var handled: i64 = 0;
+        var seq: u64 = 1u64;
+        var idle_polls: i64 = 0;
+        while running {
+            let ev = win.poll_event(self.host.driver.env.rev, seq);
+            seq += 1u64;
+            var need_redraw = false;
+            ev match {
+                zui_platform_linux.X11OsEvent.None => {
+                    idle_polls += 1;
+                    if max_events > 0 && idle_polls > 250000 {
+                        running = false;
+                    }
+                },
+                zui_platform_linux.X11OsEvent.Expose => {
+                    handled += 1;
+                    idle_polls = 0;
+                    need_redraw = true;
+                },
+                zui_platform_linux.X11OsEvent.Resized(nw, nh) => {
+                    handled += 1;
+                    idle_polls = 0;
+                    if nw >= 320 && nh >= 240 {
+                        self.host.driver.env.viewport = zui_abi.RectF.new(0.0, 0.0, f64(nw), f64(nh));
+                        self.host.driver.env.rev += 1u64;
+                        need_redraw = true;
+                    }
+                },
+                zui_platform_linux.X11OsEvent.Pointer(pe) => {
+                    handled += 1;
+                    idle_polls = 0;
+                    let pout = self.arena.process_pointer_event(self.tree~, self.focus~, self.router~, pe);
+                    if pout.activated {
+                        if self.apply_dispatched_action(pout.action, pe.timestamp_ns) {
+                            need_redraw = true;
+                        }
+                    } else if self.timeline.viewport.contains(pe.pos) {
+                        let is_down = pe.phase match { zui_abi.PointerPhase.Down => true, _ => false };
+                        if is_down {
+                            let idx = self.timeline.pick_index_at(pe.pos.x, pe.pos.y);
+                            if idx >= 0 && idx < self.doc_a.len() {
+                                let _ = self.select_step(idx);
+                                need_redraw = true;
+                            }
+                        }
+                    }
+                },
+                zui_platform_linux.X11OsEvent.Key(ke) => {
+                    handled += 1;
+                    idle_polls = 0;
+                    if ke.pressed {
+                        ke.intent match {
+                            zui_abi.KeyIntent.ArrowDown => {
+                                if self.selected_step + 1 < self.doc_a.len() {
+                                    let _ = self.select_step(self.selected_step + 1);
+                                    need_redraw = true;
+                                }
+                            },
+                            zui_abi.KeyIntent.ArrowUp => {
+                                if self.selected_step > 0 {
+                                    let _ = self.select_step(self.selected_step - 1);
+                                    need_redraw = true;
+                                }
+                            },
+                            zui_abi.KeyIntent.Confirm => {
+                                let _ = self.locate_first_diff();
+                                need_redraw = true;
+                            },
+                            zui_abi.KeyIntent.TabNext => {
+                                let _ = self.focus.move_focus(self.tree~, true);
+                                need_redraw = true;
+                            },
+                            zui_abi.KeyIntent.Cancel => {
+                                let _ = self.router.handle_esc_one_layer(self.tree~, self.focus~, self.search_editor.has_preedit());
+                                if self.popup_open {
+                                    self.popup_open = false;
+                                } else if self.active_tab == tab_key_diff() {
+                                    self.active_tab = tab_key_overview();
+                                }
+                                need_redraw = true;
+                            },
+                            _ => {
+                                let act = self.router.dispatch_key_event(self.tree~, self.focus~, ke, self.search_editor.has_preedit());
+                                if self.apply_dispatched_action(act, ke.timestamp_ns) {
+                                    need_redraw = true;
+                                }
+                            },
+                        };
+                    }
+                },
+                zui_platform_linux.X11OsEvent.CloseRequested => {
+                    handled += 1;
+                    running = false;
+                },
+            };
+
+            if need_redraw {
+                let (s_next, _) = self.render_to_surface(write_ppm_path);
+                let _ = win.present_surface(s_next^);
+            }
+            if max_events > 0 && handled >= max_events {
+                running = false;
+            }
+        }
+
+        win.close();
+        print_kv_i64("X11 实窗处理 OS 事件数: ", handled);
+        print_kv_i64("X11 实窗结束时选中步骤: #", self.selected_step);
+        return 0;
+    }
 }
 
 // ============================================================================
-// Standalone Flagship Binary Entrypoint (`main`)
+// Standalone Flagship Binary Entrypoint (`main`) with External `.zrec` CLI
 // ============================================================================
+
+fn bytes_eq(a: [u8]^, b: [u8]^) -> bool {
+    if a.len() != b.len() { return false; }
+    var i: i64 = 0;
+    while i < a.len() {
+        if a[i] != b[i] { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn parse_i64_ascii(s: [u8]^) -> i64 {
+    var acc: i64 = 0;
+    var i: i64 = 0;
+    while i < s.len() {
+        let ch = s[i];
+        if ch >= 48u8 && ch <= 57u8 {
+            acc = acc * 10 + i64(ch - 48u8);
+        }
+        i += 1;
+    }
+    return acc;
+}
 
 fn print_kv_i64(label: [u8]^, value: i64) {
     var line: Vec<u8> = Vec.new();
@@ -988,16 +1316,86 @@ fn print_kv_u64(label: [u8]^, value: u64) {
     let _ = io.println(line.as_slice());
 }
 
-pub fn main() -> i32 {
-    var app = InspectorApp.new(960.0, 540.0, 1.0);
-    // Locate first divergence (#42) so the flagship screenshot displays the live Chinese first-diff report & playhead!
-    let first_diff = app.locate_first_diff();
-    let out = app.render_frame("/tmp/zui_replay_inspector.ppm");
+fn generate_sample_recordings() -> i32 {
+    let a = zui_data.ReplayDocument.build_chinese_demo(1u64, 1u64, 520);
+    let b42 = zui_data.build_chinese_variant_diff_at(2u64, 1u64, 520, 42, false);
+    let c108 = zui_data.build_chinese_variant_diff_at(3u64, 1u64, 520, 108, true);
+    if !zui_data.save_recording_file("examples/recordings/baseline_a.zrec", a^) { return 1; }
+    if !zui_data.save_recording_file("examples/recordings/candidate_b_diff42.zrec", b42^) { return 2; }
+    if !zui_data.save_recording_file("examples/recordings/candidate_c_diff108.zrec", c108^) { return 3; }
+    let _ = io.println("已生成 3 份外部中文录制样例到 examples/recordings/");
+    return 0;
+}
 
+pub fn main() -> i32 {
+    let argc = env.arg_count();
+    var path_a: Vec<u8> = Vec.new();
+    var path_b: Vec<u8> = Vec.new();
+    var query_arg: Vec<u8> = Vec.new();
+    var ppm_arg: Vec<u8> = Vec.new();
+    push_bytes(ppm_arg~, "/tmp/zui_replay_inspector.ppm");
+    var do_locate_diff = true;
+    var live_window = false;
+    var max_events: i64 = 0;
+
+    var i: i64 = 1;
+    while i < argc {
+        env.arg(i) match {
+            Option.Some(a) => {
+                let s = a.as_slice();
+                if bytes_eq(s, "--generate-samples") {
+                    return generate_sample_recordings();
+                } else if bytes_eq(s, "--a") && i + 1 < argc {
+                    i += 1;
+                    env.arg(i) match { Option.Some(v) => { path_a = v; }, Option.None() => {} };
+                } else if bytes_eq(s, "--b") && i + 1 < argc {
+                    i += 1;
+                    env.arg(i) match { Option.Some(v) => { path_b = v; }, Option.None() => {} };
+                } else if bytes_eq(s, "--query") && i + 1 < argc {
+                    i += 1;
+                    env.arg(i) match { Option.Some(v) => { query_arg = v; }, Option.None() => {} };
+                } else if bytes_eq(s, "--ppm") && i + 1 < argc {
+                    i += 1;
+                    env.arg(i) match { Option.Some(v) => { ppm_arg = v; }, Option.None() => {} };
+                } else if bytes_eq(s, "--locate-first-diff") {
+                    do_locate_diff = true;
+                } else if bytes_eq(s, "--live-window") {
+                    live_window = true;
+                } else if bytes_eq(s, "--max-events") && i + 1 < argc {
+                    i += 1;
+                    env.arg(i) match { Option.Some(v) => { max_events = parse_i64_ascii(v.as_slice()); }, Option.None() => {} };
+                }
+            },
+            Option.None() => {},
+        };
+        i += 1;
+    }
+
+    var app = InspectorApp.new(960.0, 540.0, 1.0);
+    if path_a.len() > 0 && path_b.len() > 0 {
+        let _ = app.load_external_recordings(path_a.as_slice(), path_b.as_slice());
+    } else if path_b.len() > 0 {
+        let _ = app.replace_candidate_file(path_b.as_slice());
+    }
+    if query_arg.len() > 0 {
+        app.set_search_query(query_arg.as_slice());
+    }
+    var first_diff: i64 = app.diff_report.first_diff_step();
+    if do_locate_diff {
+        first_diff = app.locate_first_diff();
+    }
+
+    if live_window {
+        return app.run_live_x11_window(max_events, ppm_arg.as_slice());
+    }
+
+    let out = app.render_frame(ppm_arg.as_slice());
     let _ = io.println("=== ZUI v0.6.2 中文回放检查器与离线首差分析器 ===");
     print_kv_i64("基准录制 A 事件数: ", app.doc_a.len());
     print_kv_i64("候选录制 B 事件数: ", app.doc_b.len());
+    print_kv_i64("过滤后匹配事件数: ", app.filtered_indices.len());
     print_kv_i64("离线首差定位步骤: #", first_diff);
+    print_kv_i64("当前选中步骤: #", app.selected_step);
     print_kv_i64("差异总步数: ", app.diff_report.total_diff_steps);
     print_kv_i64("渲染分辨率宽(px): ", out.width_px);
     print_kv_i64("渲染分辨率高(px): ", out.height_px);
@@ -1011,9 +1409,12 @@ pub fn main() -> i32 {
     print_kv_u64("线性光栅化校验和: ", out.checksum_u64);
     print_kv_i64("PPM 截图字节数: ", out.ppm_bytes);
     if out.ppm_written {
-        let _ = io.println("PPM 截图输出路径: /tmp/zui_replay_inspector.ppm");
+        var pline: Vec<u8> = Vec.new();
+        push_bytes(pline~, "PPM 截图输出路径: ");
+        push_bytes(pline~, ppm_arg.as_slice());
+        let _ = io.println(pline.as_slice());
         return 0;
     }
-    let _ = io.println("错误: 无法写出 /tmp/zui_replay_inspector.ppm");
+    let _ = io.println("错误: 无法写出 PPM 截图");
     return 1;
 }
