@@ -1,0 +1,9 @@
+out/
+*.o
+*.ll
+*.ppm
+*.bmp
+*.bin
+target/
+.zil/
+Zil.lock

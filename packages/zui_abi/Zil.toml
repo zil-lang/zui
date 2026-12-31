@@ -1,0 +1,3 @@
+[package]
+root = "lib.zil"
+tests = ["test_abi.zil"]
