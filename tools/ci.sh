@@ -36,7 +36,8 @@ for pkg in \
   packages/zui_ts_bridge \
   packages/zui_web_mobile \
   packages/zui_devtools \
-  apps/replay_inspector
+  apps/replay_inspector \
+  apps/inspector_win32
 do
   run_pkg "$pkg"
 done

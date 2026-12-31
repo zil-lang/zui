@@ -697,16 +697,16 @@ impl InspectorApp {
         let disp_search = self.search_editor.display_text_bytes();
 
         // 1. Top Toolbar
-        let search_raw = u.inp("w:210 h:32", disp_search.as_slice(), "搜索事件（中文/编号）", act_search_submit());
+        let search_raw = u.inp("Ctl w-220 h-32", disp_search.as_slice(), "搜索事件（中文/编号）", act_search_submit());
         let search_el = u.name(search_raw, "搜索事件");
-        let filter_raw = u.btn("w:74 h:32", "筛选", act_toggle_filter_bar());
+        let filter_raw = u.btn("Act w-72 h-32", "筛选", act_toggle_filter_bar());
         let filter_exp = u.expanded(filter_raw, self.filter_panel_open);
         let filter_el = u.name(filter_exp, "筛选开关");
-        let locate_el = u.btn("w:92 h:32", "定位首差", act_locate_first_diff());
-        let copy_el = u.btn("w:92 h:32", "复制位置", act_copy_location());
+        let locate_el = u.btn("Act w-92 h-32", "定位首差", act_locate_first_diff());
+        let copy_el = u.btn("Act w-92 h-32", "复制位置", act_copy_location());
         let theme_label = if self.dark_theme { "切换浅色" } else { "切换深色" };
-        let theme_el = u.btn("w:92 h:32", theme_label, act_toggle_theme());
-        let pop_btn_el = u.btn("w:92 h:32", "详情弹窗", act_toggle_detail_popup());
+        let theme_el = u.btn("Act w-92 h-32", theme_label, act_toggle_theme());
+        let pop_btn_el = u.btn("Act w-92 h-32", "详情弹窗", act_toggle_detail_popup());
 
         // Summary badge text
         var badge_buf: Vec<u8> = Vec.new();
@@ -715,16 +715,16 @@ impl InspectorApp {
         push_bytes(badge_buf~, "/");
         push_i64(badge_buf~, self.doc_a.len());
         push_bytes(badge_buf~, " 条");
-        let badge_el = u.txt("w:110 h:28", badge_buf.as_slice());
+        let badge_el = u.txt("w-120 h-28", badge_buf.as_slice());
 
         let tb_items: [zui_controls.El; 7] = [search_el, filter_el, locate_el, copy_el, theme_el, pop_btn_el, badge_el];
-        let toolbar = u.row("p:6 gap:8", tb_items[0..7]^);
+        let toolbar = u.row("p-6 gap-8 items-center", tb_items[0..7]^);
 
         // 2. Conditional Filter Bar via `u.when(self.filter_panel_open, ...)`
-        let chk_diff_el = u.check("w:128 h:26", "仅看差异", self.only_diff, act_toggle_only_diff());
-        let chk_fail_el = u.check("w:128 h:26", "仅看失败", self.only_failed, act_toggle_only_failed());
-        let filter_hint = u.txt("w:260 h:24", "支持鼠标 / 键盘 / 触控 / AT-SPI 同路径过滤");
-        let filter_bar_inner = u.row3("p:4 gap:12", chk_diff_el, chk_fail_el, filter_hint);
+        let chk_diff_el = u.check("w-116 h-26", "仅看差异", self.only_diff, act_toggle_only_diff());
+        let chk_fail_el = u.check("w-116 h-26", "仅看失败", self.only_failed, act_toggle_only_failed());
+        let filter_hint = u.txt("tx-mut w-340 h-24", "支持鼠标 / 键盘 / 触控 / AT-SPI 同路径过滤");
+        let filter_bar_inner = u.row3("px-6 py-4 gap-12 items-center", chk_diff_el, chk_fail_el, filter_hint);
         let filter_slot = u.when(self.filter_panel_open, filter_bar_inner);
 
         // 3. Left Pane: Virtualized visible Chinese event list synced from `self.vlist`!
@@ -738,22 +738,22 @@ impl InspectorApp {
             let step = self.filtered_indices.as_slice()[r];
             let ev = self.doc_a.events.at(step);
             let is_sel = self.selection.is_selected(ev.item_key);
-            let row_el = u.list_item("w:420 h:26", ev.item_key, is_sel, string.as_bytes(ev.title^), act_select_event());
+            let row_el = u.list_item("Event w-430 h-26", ev.item_key, is_sel, string.as_bytes(ev.title^), act_select_event());
             row_els.push(row_el);
             self.visible_row_els.push(row_el);
             self.visible_row_steps.push(step);
             r += 1;
         }
         if row_els.len() == 0 {
-            let empty_lbl = u.txt("w:360 h:28", "无匹配回放事件（请调整中文搜索词或过滤条件）");
+            let empty_lbl = u.txt("tx-mut w-360 h-28", "无匹配回放事件（请调整中文搜索词或过滤条件）");
             row_els.push(empty_lbl);
         }
-        let left_pane = u.col("p:6 gap:4", row_els.as_slice());
+        let left_pane = u.col("Panel p-8 gap-4", row_els.as_slice());
 
         // 4. Right Pane: Tabs ("概览" & "差异") + offline read-only two-recording diff summary
-        let tab_ov_btn = u.btn("w:88 h:26", "概览页签", act_tab_overview());
-        let tab_df_btn = u.btn("w:88 h:26", "差异页签", act_tab_diff());
-        let tab_bar = u.row2("gap:8", tab_ov_btn, tab_df_btn);
+        let tab_ov_btn = u.btn("Act w-92 h-28", "概览页签", act_tab_overview());
+        let tab_df_btn = u.btn("Act w-92 h-28", "差异页签", act_tab_diff());
+        let tab_bar = u.row2("gap-8", tab_ov_btn, tab_df_btn);
 
         // Overview tab content
         let sel_ev = self.doc_a.events.at(zui_abi.i64_clamp(self.selected_step, 0, self.doc_a.len() - 1));
@@ -768,11 +768,11 @@ impl InspectorApp {
         push_bytes(ov_tgt_buf~, "命中目标: ");
         push_bytes(ov_tgt_buf~, string.as_bytes(sel_ev.hit_target^));
 
-        let ov_t1 = u.txt("w:420 h:24", string.as_bytes(sel_ev.title^));
-        let ov_t2 = u.txt("w:420 h:24", string.as_bytes(sel_ev.detail^));
-        let ov_t3 = u.txt("w:420 h:24", ov_tgt_buf.as_slice());
-        let ov_t4 = u.txt("w:420 h:24", ov_hash_buf.as_slice());
-        let ov_content = u.col4("p:6 gap:6", ov_t1, ov_t2, ov_t3, ov_t4);
+        let ov_t1 = u.txt("w-420 h-26", string.as_bytes(sel_ev.title^));
+        let ov_t2 = u.txt("w-420 h-26", string.as_bytes(sel_ev.detail^));
+        let ov_t3 = u.txt("tx-mut w-420 h-24", ov_tgt_buf.as_slice());
+        let ov_t4 = u.txt("tx-mut w-420 h-24", ov_hash_buf.as_slice());
+        let ov_content = u.col4("p-8 gap-6", ov_t1, ov_t2, ov_t3, ov_t4);
 
         // Diff tab content (strictly read-only offline comparison of Baseline A vs Candidate B!)
         var diff_line1: Vec<u8> = Vec.new();
@@ -807,26 +807,26 @@ impl InspectorApp {
                 push_u64(diff_line1~, u64(fm.ver_b));
             },
         };
-        let df_t1 = u.txt("w:420 h:24", diff_line1.as_slice());
-        let df_t2 = u.txt("w:420 h:24", diff_line2.as_slice());
-        let df_t3 = u.txt("w:420 h:24", diff_line3.as_slice());
-        let df_content = u.col3("p:6 gap:6", df_t1, df_t2, df_t3);
+        let df_t1 = u.txt("w-420 h-26", diff_line1.as_slice());
+        let df_t2 = u.txt("w-420 h-26", diff_line2.as_slice());
+        let df_t3 = u.txt("tx-mut w-420 h-24", diff_line3.as_slice());
+        let df_content = u.col3("p-8 gap-6", df_t1, df_t2, df_t3);
 
         var tdefs: Vec<zui_controls.TabDef> = Vec.new();
         tdefs.push(zui_controls.TabDef.new(tab_key_overview(), "概览", ov_content));
         tdefs.push(zui_controls.TabDef.new(tab_key_diff(), "差异", df_content));
-        let tabs_el = u.tabs("gap:4", self.active_tab, tdefs.as_slice());
-        let right_pane = u.col2("p:6 gap:6", tab_bar, tabs_el);
+        let tabs_el = u.tabs("gap-4", self.active_tab, tdefs.as_slice());
+        let right_pane = u.col2("Panel p-8 gap-8", tab_bar, tabs_el);
 
-        let split_body = u.split("w:944 h:290", self.split_ratio, 220.0, 220.0, left_pane, right_pane);
-        let main_col = u.col3("p:8 gap:6", toolbar, filter_slot, split_body);
+        let split_body = u.split("w-944 h-284", self.split_ratio, 220.0, 220.0, left_pane, right_pane);
+        let main_col = u.col3("p-8 gap-6", toolbar, filter_slot, split_body);
 
         // 5. GM #1 Parent-Relative PopupAnchor (zero global screen coordinates!)
-        let pop_txt = u.txt("w:210 h:24", "事件详情弹窗（父表面相对锚点）");
-        let pop_close = u.btn("w:88 h:28", "关闭弹窗", act_close_popup());
-        let pop_body = u.col2("p:8 gap:6", pop_txt, pop_close);
+        let pop_txt = u.txt("w-210 h-24", "事件详情弹窗（父表面相对锚点）");
+        let pop_close = u.btn("Act w-88 h-28", "关闭弹窗", act_close_popup());
+        let pop_body = u.col2("Panel p-8 gap-6", pop_txt, pop_close);
         let pop_anchor = zui_abi.PopupAnchor.below(zui_abi.RectF.new(690.0, 44.0, 96.0, 32.0));
-        let pop_el = u.popup("w:240 h:90", pop_btn_el.node_id, pop_anchor, false, pop_body);
+        let pop_el = u.popup("w-240 h-90", pop_btn_el.node_id, pop_anchor, false, pop_body);
 
         let root_el = u.stack2("", main_col, pop_el);
         var built = u.finish_build(root_el) match {
@@ -875,7 +875,7 @@ impl InspectorApp {
         let vp = self.host.driver.env.viewport;
         let scale = self.host.driver.env.scale;
         let active_theme = self.themes.effective_theme(self.host.driver.env.high_contrast);
-        let bg_col = active_theme.back.shades[0];
+        let bg_col = active_theme.back.default_shade();
 
         var dl = zui_2d.DrawList.new();
         // Paint full background + controls + real FreeType/HarfBuzz Chinese glyph runs!
