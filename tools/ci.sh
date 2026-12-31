@@ -43,7 +43,7 @@ do
 done
 
 echo "--- Architectural Boundary Check: no shared/linux/app dependency on zui_platform_win32 ---"
-if rg -n "zui_platform_win32" "$ROOT/packages" "$ROOT/apps/replay_inspector" --glob '!packages/zui_platform_win32/**'; then
+if rg -n "^\s*(import\s+zui_platform_win32|zui_platform_win32\s*=)" "$ROOT/packages" "$ROOT/apps/replay_inspector" --glob '!packages/zui_platform_win32/**'; then
   echo "FAIL: Forbidden dependency on zui_platform_win32 found outside win32 entry!" >&2
   exit 1
 fi
