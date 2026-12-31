@@ -1,0 +1,539 @@
+// Comprehensive test suite for `zui_text` (v0.6.2 Shared Text Engine + GM Rule #3).
+
+import zui_abi;
+import lib as zui_text;
+
+// Helper to build byte slices with explicit UTF-8 codepoints when needed.
+fn push_bytes(dst: Vec<u8>~, s: [u8]^) {
+    var i: i64 = 0;
+    while i < s.len() {
+        dst.push(s[i]);
+        i += 1;
+    }
+}
+
+// Test 1: Exact v0.6.2 §5.6 test vector `"A😀中"` + mid-UTF-8 / mid-surrogate rejection.
+pub fn test_offset_map_v062_vector_and_boundaries() -> i32 {
+    let provider = zui_text.UnicodeProvider.builtin();
+    let text = "A😀中"; // 'A'(1B,1u16), '😀'(4B,2u16), '中'(3B,1u16) => total 8B, 4u16, 3 scalars, 3 graphemes
+    let om = zui_text.OffsetMap.build(text, 7u64, provider^) match {
+        .ok(m) => m,
+        .err(_) => { return 1; }
+    };
+
+    if om.doc_rev != 7u64 { return 2; }
+    if om.byte_len != 8 || om.utf16_len != 4 || om.scalar_len != 3 || om.grapheme_len != 3 { return 3; }
+
+    // Exact v0.6.2 §5.6 check: after emoji -> UTF-8 byte = 5, UTF-16 = 3, Unicode scalar = 2!
+    let after_emoji = om.from_utf8_byte(5) match {
+        .ok(c) => c,
+        .err(_) => { return 4; }
+    };
+    if after_emoji.utf8_byte != 5 || after_emoji.utf16_unit != 3 || after_emoji.scalar_index != 2 || after_emoji.grapheme_index != 2 {
+        return 5;
+    }
+
+    // Round-trip via UTF-16 and scalar and grapheme
+    let b_from_u16 = om.utf16_to_utf8(3) match { .ok(v) => v, .err(_) => { return 6; } };
+    let u16_from_b = om.utf8_to_utf16(5) match { .ok(v) => v, .err(_) => { return 7; } };
+    let b_from_sc = om.scalar_to_utf8(2) match { .ok(v) => v, .err(_) => { return 8; } };
+    let b_from_gr = om.grapheme_to_utf8(2) match { .ok(v) => v, .err(_) => { return 9; } };
+    if b_from_u16 != 5 || u16_from_b != 3 || b_from_sc != 5 || b_from_gr != 5 { return 10; }
+
+    // Reject slicing mid-codepoint (inside 4-byte emoji at bytes 2,3,4 and inside 3-byte '中' at bytes 6,7)
+    let bad_bytes = [2, 3, 4, 6, 7];
+    var i: i64 = 0;
+    while i < 5 {
+        let bb = bad_bytes[i];
+        if om.is_utf8_boundary(bb) { return 11; }
+        let res = om.from_utf8_byte(bb);
+        let rejected = res match {
+            .ok(_) => false,
+            .err(e) => e match { zui_text.OffsetError.NotUtf8Boundary => true, _ => false },
+        };
+        if !rejected { return 12; }
+        i += 1;
+    }
+
+    // Reject mid-surrogate UTF-16 offset (2 is middle of '😀' surrogate pair [1..3))
+    let bad_u16 = om.from_utf16(2) match {
+        .ok(_) => false,
+        .err(e) => e match { zui_text.OffsetError.InvalidIndex => true, _ => false },
+    };
+    if !bad_u16 { return 13; }
+
+    // Reject out-of-bounds
+    let oob = om.from_utf8_byte(9) match {
+        .ok(_) => false,
+        .err(e) => e match { zui_text.OffsetError.OutOfBounds => true, _ => false },
+    };
+    if !oob { return 14; }
+
+    return 0;
+}
+
+// Test 2: UAX #29 Grapheme Cluster Segmentation (ASCII, CJK, CRLF, combining mark, Emoji ZWJ, RI pair, Hangul) + caret motion.
+pub fn test_uax29_grapheme_clusters_and_caret_motion() -> i32 {
+    let p = zui_text.UnicodeProvider.builtin();
+
+    // 1. ASCII "abc" -> 3 clusters [0, 1, 2, 3]
+    let g_ascii = p.grapheme_boundaries("abc");
+    if g_ascii.len() != 4 || g_ascii.as_slice()[1] != 1 || g_ascii.as_slice()[2] != 2 || g_ascii.as_slice()[3] != 3 {
+        return 1;
+    }
+
+    // 2. CJK "中文" -> 2 clusters [0, 3, 6]
+    let g_cjk = p.grapheme_boundaries("中文");
+    if g_cjk.len() != 3 || g_cjk.as_slice()[1] != 3 || g_cjk.as_slice()[2] != 6 {
+        return 2;
+    }
+
+    // 3. CRLF "a\r\nb" -> 3 clusters [0, 1, 3, 4] (CR+LF never split!)
+    var crlf: Vec<u8> = Vec.new();
+    crlf.push(97u8); // 'a'
+    crlf.push(13u8); // '\r'
+    crlf.push(10u8); // '\n'
+    crlf.push(98u8); // 'b'
+    let g_crlf = p.grapheme_boundaries(crlf.as_slice());
+    if g_crlf.len() != 4 || g_crlf.as_slice()[1] != 1 || g_crlf.as_slice()[2] != 3 || g_crlf.as_slice()[3] != 4 {
+        return 3;
+    }
+
+    // 4. Combining acute accent "e\u{0301}x" (e = 0x65, U+0301 = 0xCC 0x81, x = 0x78) -> 2 clusters [0, 3, 4]
+    var comb: Vec<u8> = Vec.new();
+    comb.push(0x65u8);
+    comb.push(0xCCu8);
+    comb.push(0x81u8);
+    comb.push(0x78u8);
+    let g_comb = p.grapheme_boundaries(comb.as_slice());
+    if g_comb.len() != 3 || g_comb.as_slice()[1] != 3 || g_comb.as_slice()[2] != 4 {
+        return 4;
+    }
+
+    // 5. Emoji ZWJ family "👨‍👩‍👧" (18 UTF-8 bytes) -> 1 single grapheme cluster [0, 18]!
+    let family = "👨‍👩‍👧";
+    let g_fam = p.grapheme_boundaries(family);
+    if family.len() != 18 { return 5; }
+    if g_fam.len() != 2 || g_fam.as_slice()[0] != 0 || g_fam.as_slice()[1] != 18 {
+        return 6;
+    }
+
+    // 6. Regional Indicator pair "🇯🇵" (8 bytes) -> 1 cluster [0, 8]
+    let flag = "🇯🇵";
+    let g_flag = p.grapheme_boundaries(flag);
+    if g_flag.len() != 2 || g_flag.as_slice()[1] != 8 {
+        return 7;
+    }
+
+    // 7. Caret grapheme movement over "e\u{0301}👨‍👩‍👧中" (3 clusters: [0..3], [3..21], [21..24])
+    var seq: Vec<u8> = Vec.new();
+    seq.push(0x65u8); seq.push(0xCCu8); seq.push(0x81u8); // e + combining acute (3B)
+    push_bytes(seq~, family);                              // 👨‍👩‍👧 (18B)
+    push_bytes(seq~, "中");                                // 中 (3B)
+    let sl = seq.as_slice();
+    if zui_text.move_caret_grapheme(sl, 0, 1, p^) != 3 { return 8; }
+    if zui_text.move_caret_grapheme(sl, 3, 1, p^) != 21 { return 9; }
+    if zui_text.move_caret_grapheme(sl, 21, 1, p^) != 24 { return 10; }
+    if zui_text.move_caret_grapheme(sl, 24, -1, p^) != 21 { return 11; }
+    if zui_text.move_caret_grapheme(sl, 21, -1, p^) != 3 { return 12; }
+    if zui_text.move_caret_grapheme(sl, 3, -1, p^) != 0 { return 13; }
+
+    return 0;
+}
+
+// Test 3: UAX #24 Script runs (Inherited/Common context resolution) & GM Rule #3 UnicodeProvider seam.
+pub fn test_uax24_script_runs_and_provider_seam() -> i32 {
+    let builtin = zui_text.UnicodeProvider.builtin();
+    if builtin.is_external_icu() { return 1; }
+    let icu_seam = zui_text.UnicodeProvider.external_icu(12345u64);
+    if !icu_seam.is_external_icu() { return 2; }
+
+    // "Hi 世界\u{0301} שלום" -> Latin("Hi "), Han("世界\u{0301} "), Hebrew("שלום")
+    var buf: Vec<u8> = Vec.new();
+    push_bytes(buf~, "Hi 世界");
+    buf.push(0xCCu8); buf.push(0x81u8); // combining acute (Inherited) attaches to Han!
+    push_bytes(buf~, " שלום");
+
+    let runs = builtin.script_runs(buf.as_slice());
+    if runs.len() != 3 { return 3; }
+    if !zui_text.script_eq(runs.as_slice()[0].script, zui_text.Script.Latin) { return 4; }
+    if !zui_text.script_eq(runs.as_slice()[1].script, zui_text.Script.Han) { return 5; }
+    if !zui_text.script_eq(runs.as_slice()[2].script, zui_text.Script.Hebrew) { return 6; }
+    // Verify the combining mark (bytes 9..11) stayed inside the Han run [3..12)
+    if runs.as_slice()[1].byte_start != 3 || runs.as_slice()[1].byte_end != 12 { return 7; }
+
+    return 0;
+}
+
+// Test 4: UAX #14 CJK + Latin line wrapping & CJK kinsoku rules (`。`, `，`, `（`).
+pub fn test_uax14_cjk_wrapping_and_kinsoku() -> i32 {
+    let provider = zui_text.UnicodeProvider.builtin();
+    var fonts = zui_text.FontRegistry.new(true);
+    let pf = fonts.register_procedural_font("Deterministic", 400u16, false);
+    fonts.add_fallback(pf);
+
+    var style = zui_abi.TextStyle.default_body();
+    style.font_size = 16.0; // Each CJK char = 16.0 px in procedural metrics
+    style.line_height = 22.0;
+    style.wrap = zui_abi.TextWrap.WordWrap;
+
+    // Case A: "测试文本。下一句" at max_width = 68.0 (fits 4 CJK chars = 64px, 5th char '。' = 80px overflows!)
+    // Kinsoku rule: '。' MUST NOT start Line 2, so Line 1 must break BEFORE '本' -> Line 1="测试文", Line 2="本。下一", Line 3="句"!
+    let text_kinsoku = "测试文本。下一句";
+    let lay = zui_text.layout_paragraph(text_kinsoku, 1u64, style, 68.0, zui_abi.TextDirection.Ltr, fonts~, provider^);
+    if lay.lines.len() < 2 { return 1; }
+    // Check first codepoint of Line 2 is NOT '。' (U+3002)
+    let line2_bs = lay.lines.as_slice()[1].byte_start;
+    let line2_first_cp = zui_text.decode_utf8(text_kinsoku, line2_bs).cp;
+    if line2_first_cp == 0x3002u32 { return 2; } // Kinsoku violation!
+    // Line 1 should end at byte 9 ("测试文"), pulling "本。" onto Line 2!
+    if lay.lines.as_slice()[0].byte_end != 9 { return 3; }
+
+    // Case B: Opening bracket kinsoku: "测试（内容）" at max_width = 50.0 (fits 3 chars = 48px: "测试（")
+    // Because breaking after '（' is forbidden, Line 1 MUST break before '（' -> Line 1="测试", Line 2="（内容）"!
+    let text_open = "测试（内容）";
+    let lay2 = zui_text.layout_paragraph(text_open, 2u64, style, 50.0, zui_abi.TextDirection.Ltr, fonts~, provider^);
+    if lay2.lines.len() < 2 { return 4; }
+    let line2_open_cp = zui_text.decode_utf8(text_open, lay2.lines.as_slice()[1].byte_start).cp;
+    if line2_open_cp != 0xFF08u32 { return 5; } // '（' must move to start of Line 2, never stranded at end of Line 1!
+
+    // Case C: Latin word cohesion: "hello world" wraps cleanly at space
+    let text_latin = "hello world";
+    let lay3 = zui_text.layout_paragraph(text_latin, 3u64, style, 65.0, zui_abi.TextDirection.Ltr, fonts~, provider^);
+    if lay3.lines.len() != 2 { return 6; }
+    if lay3.lines.as_slice()[1].byte_start != 6 { return 7; } // "world" starts at byte 6
+
+    return 0;
+}
+
+// Test 5: UAX #9 BiDi visual reordering (mixed English + Hebrew + Arabic + digits).
+pub fn test_uax9_bidi_visual_reordering() -> i32 {
+    let provider = zui_text.UnicodeProvider.builtin();
+    var fonts = zui_text.FontRegistry.new(true);
+    let pf = fonts.register_procedural_font("BiDiMono", 400u16, false);
+    fonts.add_fallback(pf);
+
+    var style = zui_abi.TextStyle.default_body();
+    style.font_size = 16.0;
+    style.wrap = zui_abi.TextWrap.NoWrap;
+
+    // Mixed LTR paragraph with Hebrew RTL + embedded digits: "Hi שלום 42!"
+    // Visual left-to-right order MUST be: "Hi " -> "42" -> " םולש" (RTL reversed!) -> "!"
+    let mixed = "Hi שלום 42!";
+    let lay = zui_text.layout_paragraph(mixed, 1u64, style, 400.0, zui_abi.TextDirection.Ltr, fonts~, provider^);
+    if lay.lines.len() != 1 { return 1; }
+
+    var x_h: f64 = -1.0;
+    var x_4: f64 = -1.0;
+    var x_2: f64 = -1.0;
+    var x_shin: f64 = -1.0; // 'ש' (U+05E9, first logical Hebrew char -> rightmost visually!)
+    var x_mem: f64 = -1.0;  // 'ם' (U+05DD, last logical Hebrew char -> leftmost visually!)
+    var x_bang: f64 = -1.0;
+
+    let gs = lay.glyphs.as_slice();
+    var i: i64 = 0;
+    while i < gs.len() {
+        let g = gs[i];
+        if g.codepoint == 0x0048u32 { x_h = g.x; }
+        else if g.codepoint == 0x0034u32 { x_4 = g.x; }
+        else if g.codepoint == 0x0032u32 { x_2 = g.x; }
+        else if g.codepoint == 0x05E9u32 { x_shin = g.x; }
+        else if g.codepoint == 0x05DDu32 { x_mem = g.x; }
+        else if g.codepoint == 0x0021u32 { x_bang = g.x; }
+        i += 1;
+    }
+
+    if x_h < 0.0 || x_4 < 0.0 || x_2 < 0.0 || x_shin < 0.0 || x_mem < 0.0 || x_bang < 0.0 { return 2; }
+    // Digits remain LTR: x('4') < x('2')
+    if !(x_4 < x_2) { return 3; }
+    // Hebrew letters are visually reversed (RTL): x('ם') < x('ש')!
+    if !(x_mem < x_shin) { return 4; }
+    // Visual run order: "Hi" < "42" < "שלום" < "!"
+    if !(x_h < x_4 && x_2 < x_mem && x_shin < x_bang) { return 5; }
+
+    // RTL Arabic paragraph with embedded digits: "مرحبا 123"
+    let ar = "مرحبا 123";
+    let dir = provider.detect_paragraph_direction(ar);
+    let is_rtl = dir match { zui_abi.TextDirection.Rtl => true, zui_abi.TextDirection.Ltr => false };
+    if !is_rtl { return 6; }
+
+    let lay_ar = zui_text.layout_paragraph(ar, 2u64, style, 400.0, dir, fonts~, provider^);
+    var x_1: f64 = -1.0;
+    var x_3: f64 = -1.0;
+    var x_meem: f64 = -1.0; // 'م' (U+0645, first Arabic letter -> rightmost!)
+    var x_alef: f64 = -1.0; // 'ا' (U+0627, last Arabic letter -> left of 'م'!)
+    i = 0;
+    while i < lay_ar.glyphs.len() {
+        let g = lay_ar.glyphs.as_slice()[i];
+        if g.codepoint == 0x0031u32 { x_1 = g.x; }
+        else if g.codepoint == 0x0033u32 { x_3 = g.x; }
+        else if g.codepoint == 0x0645u32 { x_meem = g.x; }
+        else if g.codepoint == 0x0627u32 { x_alef = g.x; }
+        i += 1;
+    }
+    if x_1 < 0.0 || x_3 < 0.0 || x_meem < 0.0 || x_alef < 0.0 { return 7; }
+    // In RTL base: "123" appears to the LEFT of Arabic, and '1' is left of '3', while 'ا' is left of 'م'!
+    if !(x_1 < x_3 && x_3 < x_alef && x_alef < x_meem) { return 8; }
+
+    return 0;
+}
+
+// Test 6: Real FreeType + HarfBuzz loading wqy-zenhei.ttc & DejaVuSans.ttf, shaping & rasterizing "搜索事件 42".
+pub fn test_freetype_harfbuzz_cjk_shaping_and_rasterization() -> i32 {
+    let provider = zui_text.UnicodeProvider.builtin();
+    var fonts = zui_text.FontRegistry.new(true);
+    if !fonts.has_freetype() { return 1; }
+    if !fonts.has_harfbuzz() { return 2; }
+
+    let dejavu = fonts.register_font_file("DejaVu Sans", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 400u16, false) match {
+        .ok(id) => id,
+        .err(_) => { return 3; }
+    };
+    let wqy = fonts.register_font_file("WenQuanYi Zen Hei", "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 400u16, false) match {
+        .ok(id) => id,
+        .err(_) => { return 4; }
+    };
+    fonts.add_fallback(dejavu);
+    fonts.add_fallback(wqy);
+
+    var style = zui_abi.TextStyle.default_body();
+    style.font_size = 16.0;
+    style.line_height = 24.0;
+    style.wrap = zui_abi.TextWrap.NoWrap;
+
+    let sample = "搜索事件 42";
+    let lay = zui_text.layout_paragraph(sample, 10u64, style, 400.0, zui_abi.TextDirection.Ltr, fonts~, provider^);
+    if lay.missing_glyph_count != 0 { return 5; }
+    if lay.glyphs.len() != 7 { return 6; }
+    if lay.metrics.width <= 40.0 { return 7; }
+
+    // Verify CJK glyphs resolved to wqy-zenhei and ASCII digits resolved to DejaVuSans!
+    if !lay.glyphs.as_slice()[0].font.eq(wqy) { return 8; }
+    if !lay.glyphs.as_slice()[5].font.eq(dejavu) { return 9; }
+
+    // Rasterize every non-space glyph and verify real non-zero anti-aliased grayscale bitmaps!
+    var i: i64 = 0;
+    while i < lay.glyphs.len() {
+        let g = lay.glyphs.as_slice()[i];
+        if g.codepoint != 0x0020u32 {
+            if g.glyph_id == 0u32 { return 10; }
+            if g.advance <= 0.0 { return 11; }
+            let mask = fonts.rasterize_glyph(g.font, g.glyph_id, g.codepoint, 16.0);
+            if mask.width <= 0 || mask.height <= 0 { return 12; }
+            if mask.pixels.len() != mask.width * mask.height { return 13; }
+            var nz: i64 = 0;
+            var p: i64 = 0;
+            while p < mask.pixels.len() {
+                if mask.pixels.as_slice()[p] > 0u8 { nz += 1; }
+                p += 1;
+            }
+            if nz < 10 { return 14; }
+        }
+        i += 1;
+    }
+
+    return 0;
+}
+
+// Test 7: Strict v0.6.2 §4.6 fixed-replay mode NEVER silently substitutes missing fonts.
+pub fn test_fixed_replay_no_silent_font_fallback() -> i32 {
+    let provider = zui_text.UnicodeProvider.builtin();
+    var fonts = zui_text.FontRegistry.fixed_replay();
+    let dejavu = fonts.register_font_file("DejaVu Sans", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 400u16, false) match {
+        .ok(id) => id,
+        .err(_) => { return 1; }
+    };
+    fonts.add_fallback(dejavu);
+
+    var style = zui_abi.TextStyle.default_body();
+    style.font_size = 16.0;
+    // 'A' exists in DejaVuSans, '搜' does NOT exist in DejaVuSans -> MUST report missing glyph, never substitute!
+    let lay = zui_text.layout_paragraph("A搜", 1u64, style, 200.0, zui_abi.TextDirection.Ltr, fonts~, provider^);
+    if lay.missing_glyph_count != 1 { return 2; }
+    if fonts.missing_font_count() < 1 { return 3; }
+    if !lay.glyphs.as_slice()[0].font.eq(dejavu) { return 4; }
+    if lay.glyphs.as_slice()[1].font.is_valid() { return 5; }
+    return 0;
+}
+
+// Test 8: ParagraphLayout hit-test round-trip, caret_rect affinity, and multi-line + BiDi selection_rects.
+pub fn test_hittest_caret_and_selection_geometry() -> i32 {
+    let provider = zui_text.UnicodeProvider.builtin();
+    var fonts = zui_text.FontRegistry.with_default_linux_fonts();
+
+    var style = zui_abi.TextStyle.default_body();
+    style.font_size = 16.0;
+    style.line_height = 24.0;
+    style.wrap = zui_abi.TextWrap.WordWrap;
+
+    let text = "Hello world\n搜索事件\nLine three";
+    let lay = zui_text.layout_paragraph(text, 42u64, style, 500.0, zui_abi.TextDirection.Ltr, fonts~, provider^);
+    if lay.doc_rev != 42u64 { return 1; }
+    if lay.font_rev != fonts.revision() { return 2; }
+    if lay.metrics.line_count != 3 { return 3; }
+
+    // Round-trip caret_rect -> hit_test across all 3 lines
+    let probe_offsets = [0, 2, 5, 12, 15, 18, 25, 29];
+    var i: i64 = 0;
+    while i < 8 {
+        let off = probe_offsets[i];
+        let cr = zui_text.caret_rect(lay^, off, false);
+        if cr.h < 16.0 { return 4; }
+        let hit = zui_text.hit_test(lay^, cr.x + 0.25, cr.y + cr.h * 0.5);
+        if hit.byte_offset != off { return 5; }
+        i += 1;
+    }
+
+    // Soft-wrap affinity check (upstream vs downstream at soft wrap boundary)
+    let soft_text = "alpha beta";
+    let soft_lay = zui_text.layout_paragraph(soft_text, 43u64, style, 52.0, zui_abi.TextDirection.Ltr, fonts~, provider^);
+    if soft_lay.lines.len() != 2 { return 6; }
+    let wrap_off = soft_lay.lines.as_slice()[1].byte_start;
+    let r_up = zui_text.caret_rect(soft_lay^, wrap_off, true);
+    let r_dn = zui_text.caret_rect(soft_lay^, wrap_off, false);
+    if !(r_up.y < r_dn.y && r_up.x > r_dn.x) { return 7; }
+
+    // Multi-line selection spanning line 0 ("world"), all of line 1 ("搜索事件"), and line 2 ("Line")
+    let sel = zui_text.selection_rects(lay^, 6, 29);
+    if sel.len() != 3 { return 8; }
+    if !(sel.as_slice()[0].y < sel.as_slice()[1].y && sel.as_slice()[1].y < sel.as_slice()[2].y) { return 9; }
+    if sel.as_slice()[0].w <= 0.0 || sel.as_slice()[1].w <= 0.0 || sel.as_slice()[2].w <= 0.0 { return 10; }
+
+    // Empty selection -> 0 rects
+    let empty_sel = zui_text.selection_rects(lay^, 5, 5);
+    if empty_sel.len() != 0 { return 11; }
+
+    // Discontinuous BiDi selection: in "Hi שלום 42!", visual order is "Hi " | "42" | " םולש" | "!"
+    // Selecting logical bytes [0..7) ("Hi של") covers "Hi " (leftmost) and "לש" (rightmost inside Hebrew),
+    // skipping "42" and "םו" in the middle -> MUST produce 2 distinct visual rects on the same line!
+    var proc_fonts = zui_text.FontRegistry.new(true);
+    let pf = proc_fonts.register_procedural_font("BiDiSel", 400u16, false);
+    proc_fonts.add_fallback(pf);
+    let bidi_lay = zui_text.layout_paragraph("Hi שלום 42!", 44u64, style, 400.0, zui_abi.TextDirection.Ltr, proc_fonts~, provider^);
+    let bidi_sel = zui_text.selection_rects(bidi_lay^, 0, 7);
+    if bidi_sel.len() != 2 { return 12; }
+    if !(bidi_sel.as_slice()[0].x + bidi_sel.as_slice()[0].w < bidi_sel.as_slice()[1].x) { return 13; }
+
+    return 0;
+}
+
+// Test 9: Bounded LRU GlyphRasterCache hit/miss/eviction & budget invariant.
+pub fn test_bounded_glyph_raster_cache_eviction() -> i32 {
+    let provider = zui_text.UnicodeProvider.builtin();
+    var fonts = zui_text.FontRegistry.with_default_linux_fonts();
+
+    var style = zui_abi.TextStyle.default_body();
+    style.font_size = 16.0;
+    let lay = zui_text.layout_paragraph("搜索事件 42", 1u64, style, 400.0, zui_abi.TextDirection.Ltr, fonts~, provider^);
+
+    // Budget of 900 bytes fits ~2-3 rasterized 16px CJK glyphs (~300B each), forcing LRU evictions across 6 glyphs!
+    var cache = zui_text.GlyphRasterCache.new(900);
+    var i: i64 = 0;
+    while i < lay.glyphs.len() {
+        let g = lay.glyphs.as_slice()[i];
+        if g.codepoint != 0x0020u32 {
+            let m = cache.get_or_rasterize(fonts~, g.font, g.glyph_id, g.codepoint, 16.0);
+            if m.width <= 0 || m.height <= 0 { return 1; }
+            if cache.used() > cache.budget() { return 2; }
+        }
+        i += 1;
+    }
+
+    if cache.miss_count() != 6u64 { return 3; }
+    if cache.eviction_count() == 0u64 { return 4; }
+    if cache.used() > cache.budget() { return 5; }
+
+    // Re-fetching the last glyph MUST hit the cache!
+    let last_g = lay.glyphs.as_slice()[lay.glyphs.len() - 1];
+    let hit_mask = cache.get_or_rasterize(fonts~, last_g.font, last_g.glyph_id, last_g.codepoint, 16.0);
+    if hit_mask.width <= 0 { return 6; }
+    if cache.hit_count() != 1u64 { return 7; }
+
+    // Invalidate font evicts remaining entries for that face
+    cache.invalidate_font(last_g.font);
+    if cache.used() > cache.budget() { return 8; }
+
+    // Clear resets used_bytes and live_count to 0
+    cache.clear();
+    if cache.len() != 0 || cache.used() != 0 { return 9; }
+
+    return 0;
+}
+
+// Test 10: Empty text, trailing newline caret placement, and Center/End alignment.
+pub fn test_empty_trailing_newline_and_alignment() -> i32 {
+    let provider = zui_text.UnicodeProvider.builtin();
+    var fonts = zui_text.FontRegistry.with_default_linux_fonts();
+
+    var style = zui_abi.TextStyle.default_body();
+    style.font_size = 16.0;
+    style.line_height = 24.0;
+
+    // Empty text
+    let empty_lay = zui_text.layout_paragraph("", 1u64, style, 200.0, zui_abi.TextDirection.Ltr, fonts~, provider^);
+    if empty_lay.metrics.line_count != 1 { return 1; }
+    let eh = zui_text.hit_test(empty_lay^, 10.0, 5.0);
+    if eh.byte_offset != 0 || eh.line_index != 0 { return 2; }
+    let ec = zui_text.caret_rect(empty_lay^, 0, false);
+    if ec.h < 16.0 { return 3; }
+
+    // Trailing newline "abc\n" -> 2 lines, caret at byte 4 sits on line 1
+    let nl_lay = zui_text.layout_paragraph("abc\n", 2u64, style, 200.0, zui_abi.TextDirection.Ltr, fonts~, provider^);
+    if nl_lay.metrics.line_count != 2 { return 4; }
+    let c0 = zui_text.caret_rect(nl_lay^, 0, false);
+    let c4 = zui_text.caret_rect(nl_lay^, 4, false);
+    if !(c4.y > c0.y) { return 5; }
+
+    // Center vs End alignment
+    var style_center = style;
+    style_center.align = zui_abi.TextAlign.Center;
+    let lay_c = zui_text.layout_paragraph("Hi", 3u64, style_center, 300.0, zui_abi.TextDirection.Ltr, fonts~, provider^);
+
+    var style_end = style;
+    style_end.align = zui_abi.TextAlign.End;
+    let lay_e = zui_text.layout_paragraph("Hi", 4u64, style_end, 300.0, zui_abi.TextDirection.Ltr, fonts~, provider^);
+
+    let cx = lay_c.lines.as_slice()[0].x;
+    let ex = lay_e.lines.as_slice()[0].x;
+    if !(cx > 50.0 && ex > cx + 50.0) { return 6; }
+
+    return 0;
+}
+
+// Test 11: Real FreeType + HarfBuzz OpenType/CFF (NotoSansCJK-Bold.ttc) + DejaVuSansMono.ttf.
+pub fn test_noto_cjk_otf_and_dejavu_mono_real_rasterization() -> i32 {
+    let provider = zui_text.UnicodeProvider.builtin();
+    var fonts = zui_text.FontRegistry.new(true);
+    let mono = fonts.register_font_file("DejaVu Sans Mono", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", 400u16, false) match {
+        .ok(id) => id,
+        .err(_) => { return 1; }
+    };
+    let noto = fonts.register_font_file("Noto Sans CJK", "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc", 700u16, false) match {
+        .ok(id) => id,
+        .err(_) => { return 2; }
+    };
+    fonts.add_fallback(mono);
+    fonts.add_fallback(noto);
+
+    var style = zui_abi.TextStyle.default_body();
+    style.font_size = 18.0;
+    let lay = zui_text.layout_paragraph("测试 123", 1u64, style, 400.0, zui_abi.TextDirection.Ltr, fonts~, provider^);
+    if lay.missing_glyph_count != 0 { return 3; }
+    if lay.glyphs.len() != 6 { return 4; }
+    // Verify '测' came from Noto CJK (OTF/CFF) and '1' came from DejaVuSansMono (TTF)
+    if !lay.glyphs.as_slice()[0].font.eq(noto) { return 5; }
+    if !lay.glyphs.as_slice()[3].font.eq(mono) { return 6; }
+
+    let m_cjk = fonts.rasterize_glyph(noto, lay.glyphs.as_slice()[0].glyph_id, 0x6D4Bu32, 18.0);
+    let m_num = fonts.rasterize_glyph(mono, lay.glyphs.as_slice()[3].glyph_id, 0x0031u32, 18.0);
+    if m_cjk.width <= 0 || m_cjk.height <= 0 || m_num.width <= 0 || m_num.height <= 0 { return 7; }
+
+    var nz_cjk: i64 = 0;
+    var i: i64 = 0;
+    while i < m_cjk.pixels.len() {
+        if m_cjk.pixels.as_slice()[i] > 0u8 { nz_cjk += 1; }
+        i += 1;
+    }
+    if nz_cjk < 20 { return 8; }
+    return 0;
+}
