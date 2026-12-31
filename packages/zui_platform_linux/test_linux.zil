@@ -404,3 +404,139 @@ pub fn test_vulkan_rejects_invalid_plan_and_ime_surface_detach_resilience() -> i
     return 0;
 }
 
+fn intent_eq(a: zui_abi.KeyIntent, b: zui_abi.KeyIntent) -> bool {
+    let ta: u32 = a match {
+        zui_abi.KeyIntent.None => { 0u32 }
+        zui_abi.KeyIntent.Find => { 1u32 }
+        zui_abi.KeyIntent.Copy => { 2u32 }
+        zui_abi.KeyIntent.Cut => { 3u32 }
+        zui_abi.KeyIntent.Paste => { 4u32 }
+        zui_abi.KeyIntent.SelectAll => { 5u32 }
+        zui_abi.KeyIntent.Undo => { 6u32 }
+        zui_abi.KeyIntent.Redo => { 7u32 }
+        zui_abi.KeyIntent.Confirm => { 8u32 }
+        zui_abi.KeyIntent.Cancel => { 9u32 }
+        zui_abi.KeyIntent.TabNext => { 10u32 }
+        zui_abi.KeyIntent.TabPrev => { 11u32 }
+        zui_abi.KeyIntent.ArrowUp => { 12u32 }
+        zui_abi.KeyIntent.ArrowDown => { 13u32 }
+        zui_abi.KeyIntent.ArrowLeft => { 14u32 }
+        zui_abi.KeyIntent.ArrowRight => { 15u32 }
+        zui_abi.KeyIntent.PageUp => { 16u32 }
+        zui_abi.KeyIntent.PageDown => { 17u32 }
+        zui_abi.KeyIntent.Home => { 18u32 }
+        zui_abi.KeyIntent.End => { 19u32 }
+        zui_abi.KeyIntent.Backspace => { 20u32 }
+        zui_abi.KeyIntent.Delete => { 21u32 }
+        zui_abi.KeyIntent.Space => { 22u32 }
+    };
+    let tb: u32 = b match {
+        zui_abi.KeyIntent.None => { 0u32 }
+        zui_abi.KeyIntent.Find => { 1u32 }
+        zui_abi.KeyIntent.Copy => { 2u32 }
+        zui_abi.KeyIntent.Cut => { 3u32 }
+        zui_abi.KeyIntent.Paste => { 4u32 }
+        zui_abi.KeyIntent.SelectAll => { 5u32 }
+        zui_abi.KeyIntent.Undo => { 6u32 }
+        zui_abi.KeyIntent.Redo => { 7u32 }
+        zui_abi.KeyIntent.Confirm => { 8u32 }
+        zui_abi.KeyIntent.Cancel => { 9u32 }
+        zui_abi.KeyIntent.TabNext => { 10u32 }
+        zui_abi.KeyIntent.TabPrev => { 11u32 }
+        zui_abi.KeyIntent.ArrowUp => { 12u32 }
+        zui_abi.KeyIntent.ArrowDown => { 13u32 }
+        zui_abi.KeyIntent.ArrowLeft => { 14u32 }
+        zui_abi.KeyIntent.ArrowRight => { 15u32 }
+        zui_abi.KeyIntent.PageUp => { 16u32 }
+        zui_abi.KeyIntent.PageDown => { 17u32 }
+        zui_abi.KeyIntent.Home => { 18u32 }
+        zui_abi.KeyIntent.End => { 19u32 }
+        zui_abi.KeyIntent.Backspace => { 20u32 }
+        zui_abi.KeyIntent.Delete => { 21u32 }
+        zui_abi.KeyIntent.Space => { 22u32 }
+    };
+    return ta == tb;
+}
+
+pub fn test_x11_runtime_probe_and_live_window_if_display_present() -> i32 {
+    // 1. Verify libX11.so.6 loads cleanly on this Linux host (both standalone and aggregated probes).
+    let probe = zlinux.probe_x11_runtime();
+    if !probe.x11_lib_loaded { return 1; }
+    let linux_probe = zlinux.probe_linux_runtime();
+    if !linux_probe.x11_lib_loaded { return 2; }
+    if linux_probe.x11_display_available != probe.x11_display_available { return 3; }
+
+    // 2. Verify X11 KeySym -> zui_abi.KeyIntent translation (navigation, editing, Ctrl+F).
+    let no_mod = zui_abi.Modifiers.none();
+    let shift_mod = zui_abi.Modifiers.new(true, false, false, false);
+    let ctrl_mod = zui_abi.Modifiers.new(false, true, false, false);
+    if !intent_eq(zlinux.x11_keysym_to_intent(65293u64, no_mod), zui_abi.KeyIntent.Confirm) { return 4; }
+    if !intent_eq(zlinux.x11_keysym_to_intent(65307u64, no_mod), zui_abi.KeyIntent.Cancel) { return 5; }
+    if !intent_eq(zlinux.x11_keysym_to_intent(65289u64, no_mod), zui_abi.KeyIntent.TabNext) { return 6; }
+    if !intent_eq(zlinux.x11_keysym_to_intent(65289u64, shift_mod), zui_abi.KeyIntent.TabPrev) { return 7; }
+    if !intent_eq(zlinux.x11_keysym_to_intent(65288u64, no_mod), zui_abi.KeyIntent.Backspace) { return 8; }
+    if !intent_eq(zlinux.x11_keysym_to_intent(65362u64, no_mod), zui_abi.KeyIntent.ArrowUp) { return 9; }
+    if !intent_eq(zlinux.x11_keysym_to_intent(65364u64, no_mod), zui_abi.KeyIntent.ArrowDown) { return 10; }
+    if !intent_eq(zlinux.x11_keysym_to_intent(65361u64, no_mod), zui_abi.KeyIntent.ArrowLeft) { return 11; }
+    if !intent_eq(zlinux.x11_keysym_to_intent(65363u64, no_mod), zui_abi.KeyIntent.ArrowRight) { return 12; }
+    if !intent_eq(zlinux.x11_keysym_to_intent(32u64, no_mod), zui_abi.KeyIntent.Space) { return 13; }
+    if !intent_eq(zlinux.x11_keysym_to_intent(102u64, ctrl_mod), zui_abi.KeyIntent.Find) { return 14; }
+
+    // 3. Headless path: when DISPLAY is unset/unavailable, open() MUST return None cleanly without crashing.
+    if !probe.x11_display_available {
+        zlinux.X11LiveWindow.open("ZUI Headless Check", 320, 240) match {
+            Option.None() => { return 0; }
+            Option.Some(_) => { return 15; }
+        };
+    }
+
+    // 4. Live X11 path (e.g. under Xvfb :99 or desktop X11): open real OS window,
+    //    present real zui_2d SoftwareSurface via XPutImage, pump poll_event, and close cleanly!
+    var win = zlinux.X11LiveWindow.open("ZUI Live X11 Window — 真实窗口", 320, 240) match {
+        Option.Some(w) => { w }
+        Option.None() => { return 16; }
+    };
+    if !win.is_open || win.window_id() == 0u64 { return 17; }
+    if win.width != 320 || win.height != 240 { return 18; }
+
+    var surf = zui_2d.SoftwareSurface.new(320, 240, 1.0, zui_abi.SurfaceId.new(1u64, 1u64));
+    surf.clear(zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(18u8, 22u8, 30u8)));
+    var dl = zui_2d.DrawList.new();
+    let accent = zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(72u8, 160u8, 255u8));
+    dl.fill_rect(zui_abi.RectF.new(16.0, 16.0, 288.0, 48.0), zui_abi.CornerRadiiF.all(6.0), accent);
+    surf.rasterize(dl^);
+
+    if !win.present_surface(surf^) { return 19; }
+    if !win.present_surface(surf^) { return 20; }
+    if win.presented_frames != 2 { return 21; }
+
+    win.sync();
+    var drained: i64 = 0;
+    var saw_expose = false;
+    while drained < 32 {
+        let ev = win.poll_event(1u64, u64(drained + 1));
+        let done = ev match {
+            zlinux.X11OsEvent.None => { true }
+            zlinux.X11OsEvent.Expose => { saw_expose = true; false }
+            _ => { false }
+        };
+        if done { break; }
+        drained += 1;
+    }
+    // Under Xvfb/X11, mapping the window should deliver at least one Expose event.
+    if !saw_expose { return 22; }
+
+    // Explicit close + idempotent second close + Drop safety.
+    win.close();
+    if win.is_open { return 23; }
+    if win.present_surface(surf^) { return 24; }
+    let after_close = win.poll_event(1u64, 99u64) match {
+        zlinux.X11OsEvent.None => { true }
+        _ => { false }
+    };
+    if !after_close { return 25; }
+    win.close();
+    return 0;
+}
+
+

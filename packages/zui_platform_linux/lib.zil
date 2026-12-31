@@ -21,13 +21,16 @@ import std.string as string;
 extern "C" fn dlopen(filename: u8^&, flags: i32) -> c_handle;
 extern "C" fn dlsym(handle: c_handle, symbol: u8^&) -> c_handle;
 extern "C" fn dlclose(handle: c_handle) -> i32;
+extern "C" fn malloc(size: usize) -> c_handle;
+extern "C" fn free(ptr: c_handle);
+extern "C" fn memcpy(dst: c_handle, src: u8^&, n: usize) -> c_handle;
 
 pub fn package_version() -> u32 {
     return 602u32;
 }
 
 // ============================================================================
-// Part 1: Dynamic Linux System Probing (libwayland-client, libvulkan, Fonts)
+// Part 1: Dynamic Linux System Probing (libwayland-client, libX11, libvulkan, Fonts)
 // ============================================================================
 
 fn call_vk_enum_instance_version(sym: c_handle, out_ver: u32~) -> i32 {
@@ -115,6 +118,69 @@ fn probe_wayland_mask(try_connect: bool) -> u32 {
     return mask;
 }
 
+pub struct X11RuntimeProbe {
+    pub x11_lib_loaded: bool,
+    pub x11_display_env_set: bool,
+    pub x11_display_available: bool,
+    pub default_depth: i32,
+}
+
+pub fn probe_x11_runtime() -> X11RuntimeProbe {
+    let disp_env_set = env.get("DISPLAY") match {
+        Option.Some(v) => { v.len() > 0 }
+        Option.None() => { false }
+    };
+
+    let lib_name = "libX11.so.6\0";
+    var handle = c_null();
+    trust { handle = dlopen(lib_name[0].^&, 1); }
+    if handle == c_null() {
+        return X11RuntimeProbe {
+            x11_lib_loaded: false,
+            x11_display_env_set: disp_env_set,
+            x11_display_available: false,
+            default_depth: 0,
+        };
+    }
+
+    let sym_open_name = "XOpenDisplay\0";
+    let sym_close_name = "XCloseDisplay\0";
+    let sym_screen_name = "XDefaultScreen\0";
+    let sym_depth_name = "XDefaultDepth\0";
+    var p_open = c_null();
+    var p_close = c_null();
+    var p_screen = c_null();
+    var p_depth = c_null();
+    trust {
+        p_open = dlsym(handle, sym_open_name[0].^&);
+        p_close = dlsym(handle, sym_close_name[0].^&);
+        p_screen = dlsym(handle, sym_screen_name[0].^&);
+        p_depth = dlsym(handle, sym_depth_name[0].^&);
+    }
+
+    var available = false;
+    var depth: i32 = 0;
+    if disp_env_set && p_open != c_null() && p_close != c_null() {
+        let dpy = call_x_open_display(p_open, c_null());
+        if dpy != c_null() {
+            available = true;
+            if p_screen != c_null() && p_depth != c_null() {
+                let scr = call_x_default_screen(p_screen, dpy);
+                depth = call_x_default_depth(p_depth, dpy, scr);
+            }
+            let _ = call_x_close_display(p_close, dpy);
+        }
+    }
+
+    trust { let _ = dlclose(handle); }
+    return X11RuntimeProbe {
+        x11_lib_loaded: true,
+        x11_display_env_set: disp_env_set,
+        x11_display_available: available,
+        default_depth: depth,
+    };
+}
+
 pub fn vk_version_major(ver: u32) -> u32 {
     return (ver >> 22u32) & 127u32;
 }
@@ -140,6 +206,8 @@ pub struct LinuxRuntimeProbe {
     pub wayland_has_disconnect: bool,
     pub wayland_display_env_set: bool,
     pub wayland_connected: bool,
+    pub x11_lib_loaded: bool,
+    pub x11_display_available: bool,
     pub vulkan_lib_loaded: bool,
     pub vulkan_api_version: u32,
     pub font_count: i64,
@@ -229,6 +297,8 @@ pub fn probe_linux_runtime() -> LinuxRuntimeProbe {
     let wl_has_disc = (wl_mask & 4u32) != 0u32;
     let wl_connected = (wl_mask & 8u32) != 0u32;
 
+    let x11_probe = probe_x11_runtime();
+
     let vk_packed = probe_vulkan_packed();
     let vk_loaded = (vk_packed >> 32u64) != 0u64;
     let vk_ver = u32(vk_packed & 4294967295u64);
@@ -244,6 +314,8 @@ pub fn probe_linux_runtime() -> LinuxRuntimeProbe {
         wayland_has_disconnect: wl_has_disc,
         wayland_display_env_set: wl_env_set,
         wayland_connected: wl_connected,
+        x11_lib_loaded: x11_probe.x11_lib_loaded,
+        x11_display_available: x11_probe.x11_display_available,
         vulkan_lib_loaded: vk_loaded,
         vulkan_api_version: vk_ver,
         font_count: font_count,
@@ -1404,3 +1476,789 @@ impl VulkanBackend {
         return VkResultAction.Continue;
     }
 }
+
+// ============================================================================
+// Part 5: Real Linux X11 Live OS Window Host (`X11LiveWindow`, `X11OsEvent`)
+// ============================================================================
+// Verified against `/usr/include/X11/Xlib.h` & `/usr/include/X11/Xutil.h` on
+// Linux x86_64 LP64:
+//   sizeof(XEvent) = 192, sizeof(Window/Atom/Time/KeySym) = 8
+//   XEvent.type = 0 (i32)
+//   XButtonEvent: time=56 (u64), x=64 (i32), y=68 (i32), state=80 (u32), button=84 (u32)
+//   XMotionEvent: time=56 (u64), x=64 (i32), y=68 (i32), state=80 (u32)
+//   XKeyEvent:    time=56 (u64), x=64 (i32), y=68 (i32), state=80 (u32), keycode=84 (u32)
+//   XConfigureEvent: x=48 (i32), y=52 (i32), width=56 (i32), height=60 (i32)
+//   XClientMessageEvent: message_type=40 (u64), format=48 (i32), data.l[0]=56 (u64)
+
+fn x11_make_cstr(s: [u8]^) -> Vec<u8> {
+    var out: Vec<u8> = Vec.new();
+    let _ = out.reserve(s.len() + 1);
+    var i: i64 = 0;
+    while i < s.len() {
+        out.push(s[i]);
+        i += 1;
+    }
+    out.push(0u8);
+    return out;
+}
+
+fn x11_dlsym(lib: c_handle, name: [u8]^) -> c_handle {
+    if lib == c_null() { return c_null(); }
+    let cs = x11_make_cstr(name);
+    let sl = cs.as_slice();
+    trust {
+        return dlsym(lib, sl[0].^&);
+    }
+}
+
+fn x11_read_u32_le(buf: [u8]^, off: i64) -> u32 {
+    return u32(buf[off])
+        | (u32(buf[off + 1]) << 8u32)
+        | (u32(buf[off + 2]) << 16u32)
+        | (u32(buf[off + 3]) << 24u32);
+}
+
+fn x11_read_i32_le(buf: [u8]^, off: i64) -> i32 {
+    let u = u64(x11_read_u32_le(buf, off));
+    if u >= 2147483648u64 {
+        return i32(i64(u) - 4294967296);
+    }
+    return i32(u);
+}
+
+fn x11_read_u64_le(buf: [u8]^, off: i64) -> u64 {
+    let lo = u64(x11_read_u32_le(buf, off));
+    let hi = u64(x11_read_u32_le(buf, off + 4));
+    return lo | (hi << 32u64);
+}
+
+// --- Typed dynamic libX11.so.6 C ABI invocation wrappers ---
+
+fn call_x_open_display(sym: c_handle, name: c_handle) -> c_handle {
+    var h = sym;
+    trust {
+        let f = (h.^&.cast.<fn(c_handle) -> c_handle>()).*;
+        return f(name);
+    }
+}
+
+fn call_x_close_display(sym: c_handle, display: c_handle) -> i32 {
+    var h = sym;
+    trust {
+        let f = (h.^&.cast.<fn(c_handle) -> i32>()).*;
+        return f(display);
+    }
+}
+
+fn call_x_default_screen(sym: c_handle, display: c_handle) -> i32 {
+    var h = sym;
+    trust {
+        let f = (h.^&.cast.<fn(c_handle) -> i32>()).*;
+        return f(display);
+    }
+}
+
+fn call_x_root_window(sym: c_handle, display: c_handle, screen: i32) -> u64 {
+    var h = sym;
+    trust {
+        let f = (h.^&.cast.<fn(c_handle, i32) -> u64>()).*;
+        return f(display, screen);
+    }
+}
+
+fn call_x_default_visual(sym: c_handle, display: c_handle, screen: i32) -> c_handle {
+    var h = sym;
+    trust {
+        let f = (h.^&.cast.<fn(c_handle, i32) -> c_handle>()).*;
+        return f(display, screen);
+    }
+}
+
+fn call_x_default_depth(sym: c_handle, display: c_handle, screen: i32) -> i32 {
+    var h = sym;
+    trust {
+        let f = (h.^&.cast.<fn(c_handle, i32) -> i32>()).*;
+        return f(display, screen);
+    }
+}
+
+fn call_x_default_gc(sym: c_handle, display: c_handle, screen: i32) -> c_handle {
+    var h = sym;
+    trust {
+        let f = (h.^&.cast.<fn(c_handle, i32) -> c_handle>()).*;
+        return f(display, screen);
+    }
+}
+
+fn call_x_black_pixel(sym: c_handle, display: c_handle, screen: i32) -> u64 {
+    var h = sym;
+    trust {
+        let f = (h.^&.cast.<fn(c_handle, i32) -> u64>()).*;
+        return f(display, screen);
+    }
+}
+
+fn call_x_create_simple_window(
+    sym: c_handle,
+    display: c_handle,
+    parent: u64,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    border_width: u32,
+    border: u64,
+    background: u64
+) -> u64 {
+    var h = sym;
+    trust {
+        let f = (h.^&.cast.<fn(c_handle, u64, i32, i32, u32, u32, u32, u64, u64) -> u64>()).*;
+        return f(display, parent, x, y, width, height, border_width, border, background);
+    }
+}
+
+fn call_x_destroy_window(sym: c_handle, display: c_handle, w: u64) -> i32 {
+    var h = sym;
+    trust {
+        let f = (h.^&.cast.<fn(c_handle, u64) -> i32>()).*;
+        return f(display, w);
+    }
+}
+
+fn call_x_store_name(sym: c_handle, display: c_handle, w: u64, name_cstr: [u8]^) -> i32 {
+    var h = sym;
+    trust {
+        let f = (h.^&.cast.<fn(c_handle, u64, u8^&) -> i32>()).*;
+        return f(display, w, name_cstr[0].^&);
+    }
+}
+
+fn call_x_intern_atom(sym: c_handle, display: c_handle, atom_cstr: [u8]^, only_if_exists: i32) -> u64 {
+    var h = sym;
+    trust {
+        let f = (h.^&.cast.<fn(c_handle, u8^&, i32) -> u64>()).*;
+        return f(display, atom_cstr[0].^&, only_if_exists);
+    }
+}
+
+fn call_x_set_wm_protocols(sym: c_handle, display: c_handle, w: u64, proto: u64~, count: i32) -> i32 {
+    var h = sym;
+    trust {
+        let f = (h.^&.cast.<fn(c_handle, u64, u64~&, i32) -> i32>()).*;
+        return f(display, w, proto.*.~&, count);
+    }
+}
+
+fn call_x_change_property(
+    sym: c_handle,
+    display: c_handle,
+    w: u64,
+    property: u64,
+    prop_type: u64,
+    format: i32,
+    mode: i32,
+    data: [u8]^,
+    nelements: i32
+) -> i32 {
+    var h = sym;
+    trust {
+        let f = (h.^&.cast.<fn(c_handle, u64, u64, u64, i32, i32, u8^&, i32) -> i32>()).*;
+        return f(display, w, property, prop_type, format, mode, data[0].^&, nelements);
+    }
+}
+
+fn call_x_select_input(sym: c_handle, display: c_handle, w: u64, event_mask: i64) -> i32 {
+    var h = sym;
+    trust {
+        let f = (h.^&.cast.<fn(c_handle, u64, i64) -> i32>()).*;
+        return f(display, w, event_mask);
+    }
+}
+
+fn call_x_map_window(sym: c_handle, display: c_handle, w: u64) -> i32 {
+    var h = sym;
+    trust {
+        let f = (h.^&.cast.<fn(c_handle, u64) -> i32>()).*;
+        return f(display, w);
+    }
+}
+
+fn call_x_flush(sym: c_handle, display: c_handle) -> i32 {
+    var h = sym;
+    trust {
+        let f = (h.^&.cast.<fn(c_handle) -> i32>()).*;
+        return f(display);
+    }
+}
+
+fn call_x_sync(sym: c_handle, display: c_handle, discard: i32) -> i32 {
+    var h = sym;
+    trust {
+        let f = (h.^&.cast.<fn(c_handle, i32) -> i32>()).*;
+        return f(display, discard);
+    }
+}
+
+fn call_x_pending(sym: c_handle, display: c_handle) -> i32 {
+    var h = sym;
+    trust {
+        let f = (h.^&.cast.<fn(c_handle) -> i32>()).*;
+        return f(display);
+    }
+}
+
+fn call_x_next_event(sym: c_handle, display: c_handle, ev_buf: [u8]~) -> i32 {
+    var h = sym;
+    trust {
+        let f = (h.^&.cast.<fn(c_handle, u8~&) -> i32>()).*;
+        return f(display, ev_buf[0].~&);
+    }
+}
+
+fn call_x_lookup_keysym(sym: c_handle, ev_buf: [u8]~, index: i32) -> u64 {
+    var h = sym;
+    trust {
+        let f = (h.^&.cast.<fn(u8~&, i32) -> u64>()).*;
+        return f(ev_buf[0].~&, index);
+    }
+}
+
+fn call_x_create_image(
+    sym: c_handle,
+    display: c_handle,
+    visual: c_handle,
+    depth: u32,
+    format: i32,
+    offset: i32,
+    data: c_handle,
+    width: u32,
+    height: u32,
+    bitmap_pad: i32,
+    bytes_per_line: i32
+) -> c_handle {
+    var h = sym;
+    trust {
+        let f = (h.^&.cast.<fn(c_handle, c_handle, u32, i32, i32, c_handle, u32, u32, i32, i32) -> c_handle>()).*;
+        return f(display, visual, depth, format, offset, data, width, height, bitmap_pad, bytes_per_line);
+    }
+}
+
+fn call_x_put_image(
+    sym: c_handle,
+    display: c_handle,
+    drawable: u64,
+    gc: c_handle,
+    image: c_handle,
+    src_x: i32,
+    src_y: i32,
+    dest_x: i32,
+    dest_y: i32,
+    width: u32,
+    height: u32
+) -> i32 {
+    var h = sym;
+    trust {
+        let f = (h.^&.cast.<fn(c_handle, u64, c_handle, c_handle, i32, i32, i32, i32, u32, u32) -> i32>()).*;
+        return f(display, drawable, gc, image, src_x, src_y, dest_x, dest_y, width, height);
+    }
+}
+
+fn call_x_destroy_image(sym: c_handle, image: c_handle) -> i32 {
+    var h = sym;
+    trust {
+        let f = (h.^&.cast.<fn(c_handle) -> i32>()).*;
+        return f(image);
+    }
+}
+
+// --- X11 Input Translation Helpers ---
+
+fn x11_modifiers_from_state(state: u32) -> zui_abi.Modifiers {
+    return zui_abi.Modifiers.new(
+        (state & 1u32) != 0u32,   // ShiftMask = 0x1
+        (state & 4u32) != 0u32,   // ControlMask = 0x4
+        (state & 8u32) != 0u32,   // Mod1Mask = 0x8 (Alt)
+        (state & 64u32) != 0u32,  // Mod4Mask = 0x40 (Super/Meta)
+    );
+}
+
+fn x11_button_bits_from_state(state: u32) -> u32 {
+    var bits: u32 = 0u32;
+    if (state & 256u32) != 0u32 { bits = bits | 1u32; }   // Button1Mask = 0x100 -> Left
+    if (state & 1024u32) != 0u32 { bits = bits | 2u32; }  // Button3Mask = 0x400 -> Right
+    if (state & 512u32) != 0u32 { bits = bits | 4u32; }   // Button2Mask = 0x200 -> Middle
+    return bits;
+}
+
+fn x11_button_mask_for_code(button: u32) -> u32 {
+    if button == 1u32 { return 1u32; } // Left
+    if button == 3u32 { return 2u32; } // Right
+    if button == 2u32 { return 4u32; } // Middle
+    return 0u32;
+}
+
+pub fn x11_keysym_to_intent(keysym: u64, mods: zui_abi.Modifiers) -> zui_abi.KeyIntent {
+    // Ctrl / Meta editing & navigation shortcuts
+    if mods.ctrl || mods.meta {
+        if keysym == 102u64 || keysym == 70u64 { return zui_abi.KeyIntent.Find; }      // f / F
+        if keysym == 99u64 || keysym == 67u64 { return zui_abi.KeyIntent.Copy; }       // c / C
+        if keysym == 120u64 || keysym == 88u64 { return zui_abi.KeyIntent.Cut; }       // x / X
+        if keysym == 118u64 || keysym == 86u64 { return zui_abi.KeyIntent.Paste; }     // v / V
+        if keysym == 97u64 || keysym == 65u64 { return zui_abi.KeyIntent.SelectAll; }  // a / A
+        if keysym == 122u64 || keysym == 90u64 {                                       // z / Z
+            if mods.shift { return zui_abi.KeyIntent.Redo; }
+            return zui_abi.KeyIntent.Undo;
+        }
+        if keysym == 121u64 || keysym == 89u64 { return zui_abi.KeyIntent.Redo; }      // y / Y
+    }
+
+    // Standard X11 KeySym constants (verified against /usr/include/X11/keysymdef.h)
+    if keysym == 65293u64 || keysym == 65421u64 { return zui_abi.KeyIntent.Confirm; }   // XK_Return (0xff0d) / XK_KP_Enter (0xff8d)
+    if keysym == 65307u64 { return zui_abi.KeyIntent.Cancel; }                          // XK_Escape (0xff1b)
+    if keysym == 65289u64 {                                                             // XK_Tab (0xff09)
+        if mods.shift { return zui_abi.KeyIntent.TabPrev; }
+        return zui_abi.KeyIntent.TabNext;
+    }
+    if keysym == 65056u64 { return zui_abi.KeyIntent.TabPrev; }                         // XK_ISO_Left_Tab (0xfe20)
+    if keysym == 65288u64 { return zui_abi.KeyIntent.Backspace; }                       // XK_BackSpace (0xff08)
+    if keysym == 65535u64 { return zui_abi.KeyIntent.Delete; }                          // XK_Delete (0xffff)
+    if keysym == 65362u64 { return zui_abi.KeyIntent.ArrowUp; }                         // XK_Up (0xff52)
+    if keysym == 65364u64 { return zui_abi.KeyIntent.ArrowDown; }                       // XK_Down (0xff54)
+    if keysym == 65361u64 { return zui_abi.KeyIntent.ArrowLeft; }                       // XK_Left (0xff51)
+    if keysym == 65363u64 { return zui_abi.KeyIntent.ArrowRight; }                      // XK_Right (0xff53)
+    if keysym == 65360u64 { return zui_abi.KeyIntent.Home; }                            // XK_Home (0xff50)
+    if keysym == 65367u64 { return zui_abi.KeyIntent.End; }                             // XK_End (0xff57)
+    if keysym == 65365u64 { return zui_abi.KeyIntent.PageUp; }                          // XK_Page_Up (0xff55)
+    if keysym == 65366u64 { return zui_abi.KeyIntent.PageDown; }                        // XK_Page_Down (0xff56)
+    if keysym == 32u64 { return zui_abi.KeyIntent.Space; }                              // XK_space (0x0020)
+    return zui_abi.KeyIntent.None;
+}
+
+pub enum X11OsEvent {
+    None,
+    Expose,
+    Resized(i64, i64),
+    Pointer(zui_abi.PointerEvent),
+    Key(zui_abi.KeyEvent),
+    CloseRequested,
+}
+
+pub struct X11LiveWindow {
+    x11_dl: c_handle,
+    display: c_handle,
+    visual: c_handle,
+    gc: c_handle,
+    pub window: u64,
+    pub screen: i32,
+    pub depth: i32,
+    pub width: i64,
+    pub height: i64,
+    pub is_open: bool,
+    pub presented_frames: i64,
+    wm_delete_atom: u64,
+    event_buf: Vec<u8>,
+    sym_x_close_display: c_handle,
+    sym_x_destroy_window: c_handle,
+    sym_x_flush: c_handle,
+    sym_x_sync: c_handle,
+    sym_x_pending: c_handle,
+    sym_x_next_event: c_handle,
+    sym_x_lookup_keysym: c_handle,
+    sym_x_create_image: c_handle,
+    sym_x_put_image: c_handle,
+    sym_x_destroy_image: c_handle,
+}
+
+impl X11LiveWindow {
+    pub fn open(title_utf8: [u8]^, width: i64, height: i64) -> Option<X11LiveWindow> {
+        let lib_name = "libX11.so.6\0";
+        var x11_dl = c_null();
+        // RTLD_LAZY = 1
+        trust { x11_dl = dlopen(lib_name[0].^&, 1); }
+        if x11_dl == c_null() {
+            return Option.<X11LiveWindow>.None();
+        }
+
+        let sym_open = x11_dlsym(x11_dl, "XOpenDisplay");
+        let sym_close = x11_dlsym(x11_dl, "XCloseDisplay");
+        let sym_screen = x11_dlsym(x11_dl, "XDefaultScreen");
+        let sym_root = x11_dlsym(x11_dl, "XRootWindow");
+        let sym_visual = x11_dlsym(x11_dl, "XDefaultVisual");
+        let sym_depth = x11_dlsym(x11_dl, "XDefaultDepth");
+        let sym_gc = x11_dlsym(x11_dl, "XDefaultGC");
+        let sym_black = x11_dlsym(x11_dl, "XBlackPixel");
+        let sym_create_win = x11_dlsym(x11_dl, "XCreateSimpleWindow");
+        let sym_destroy_win = x11_dlsym(x11_dl, "XDestroyWindow");
+        let sym_store_name = x11_dlsym(x11_dl, "XStoreName");
+        let sym_intern_atom = x11_dlsym(x11_dl, "XInternAtom");
+        let sym_set_wm_protocols = x11_dlsym(x11_dl, "XSetWMProtocols");
+        let sym_change_prop = x11_dlsym(x11_dl, "XChangeProperty");
+        let sym_select_input = x11_dlsym(x11_dl, "XSelectInput");
+        let sym_map_win = x11_dlsym(x11_dl, "XMapWindow");
+        let sym_flush = x11_dlsym(x11_dl, "XFlush");
+        let sym_sync = x11_dlsym(x11_dl, "XSync");
+        let sym_pending = x11_dlsym(x11_dl, "XPending");
+        let sym_next_event = x11_dlsym(x11_dl, "XNextEvent");
+        let sym_lookup_keysym = x11_dlsym(x11_dl, "XLookupKeysym");
+        let sym_create_image = x11_dlsym(x11_dl, "XCreateImage");
+        let sym_put_image = x11_dlsym(x11_dl, "XPutImage");
+        let sym_destroy_image = x11_dlsym(x11_dl, "XDestroyImage");
+
+        if sym_open == c_null()
+            || sym_close == c_null()
+            || sym_screen == c_null()
+            || sym_root == c_null()
+            || sym_visual == c_null()
+            || sym_depth == c_null()
+            || sym_gc == c_null()
+            || sym_black == c_null()
+            || sym_create_win == c_null()
+            || sym_destroy_win == c_null()
+            || sym_store_name == c_null()
+            || sym_intern_atom == c_null()
+            || sym_set_wm_protocols == c_null()
+            || sym_select_input == c_null()
+            || sym_map_win == c_null()
+            || sym_flush == c_null()
+            || sym_sync == c_null()
+            || sym_pending == c_null()
+            || sym_next_event == c_null()
+            || sym_lookup_keysym == c_null()
+            || sym_create_image == c_null()
+            || sym_put_image == c_null()
+            || sym_destroy_image == c_null()
+        {
+            trust { let _ = dlclose(x11_dl); }
+            return Option.<X11LiveWindow>.None();
+        }
+
+        // Open default DISPLAY (returns NULL cleanly when DISPLAY is unset or unreachable).
+        let display = call_x_open_display(sym_open, c_null());
+        if display == c_null() {
+            trust { let _ = dlclose(x11_dl); }
+            return Option.<X11LiveWindow>.None();
+        }
+
+        let eff_w = zui_abi.i64_max(1, width);
+        let eff_h = zui_abi.i64_max(1, height);
+        let screen = call_x_default_screen(sym_screen, display);
+        let root_win = call_x_root_window(sym_root, display, screen);
+        let visual = call_x_default_visual(sym_visual, display, screen);
+        let depth = call_x_default_depth(sym_depth, display, screen);
+        let gc = call_x_default_gc(sym_gc, display, screen);
+        let bg = call_x_black_pixel(sym_black, display, screen);
+
+        let window = call_x_create_simple_window(
+            sym_create_win,
+            display,
+            root_win,
+            0,
+            0,
+            u32(eff_w),
+            u32(eff_h),
+            0u32,
+            bg,
+            bg
+        );
+        if window == 0u64 {
+            let _ = call_x_close_display(sym_close, display);
+            trust { let _ = dlclose(x11_dl); }
+            return Option.<X11LiveWindow>.None();
+        }
+
+        // Set window title via WM_NAME (XStoreName) and EWMH _NET_WM_NAME (UTF8_STRING).
+        let title_cstr = x11_make_cstr(title_utf8);
+        let _ = call_x_store_name(sym_store_name, display, window, title_cstr.as_slice());
+        if sym_change_prop != c_null() && title_utf8.len() > 0 {
+            let net_wm_name = x11_make_cstr("_NET_WM_NAME");
+            let utf8_str = x11_make_cstr("UTF8_STRING");
+            let atom_net_wm_name = call_x_intern_atom(sym_intern_atom, display, net_wm_name.as_slice(), 0);
+            let atom_utf8 = call_x_intern_atom(sym_intern_atom, display, utf8_str.as_slice(), 0);
+            if atom_net_wm_name != 0u64 && atom_utf8 != 0u64 {
+                // format = 8, PropModeReplace = 0
+                let _ = call_x_change_property(
+                    sym_change_prop,
+                    display,
+                    window,
+                    atom_net_wm_name,
+                    atom_utf8,
+                    8,
+                    0,
+                    title_utf8,
+                    i32(title_utf8.len())
+                );
+            }
+        }
+
+        // Register WM_DELETE_WINDOW protocol so window manager close requests arrive as ClientMessage.
+        let wm_del_cstr = x11_make_cstr("WM_DELETE_WINDOW");
+        var wm_delete_atom = call_x_intern_atom(sym_intern_atom, display, wm_del_cstr.as_slice(), 0);
+        if wm_delete_atom != 0u64 {
+            let _ = call_x_set_wm_protocols(sym_set_wm_protocols, display, window, wm_delete_atom~, 1);
+        }
+
+        // KeyPressMask(0x1) | KeyReleaseMask(0x2) | ButtonPressMask(0x4) | ButtonReleaseMask(0x8)
+        // | PointerMotionMask(0x40) | ExposureMask(0x8000) | StructureNotifyMask(0x20000) = 0x2804f (163919)
+        let event_mask: i64 = 163919;
+        let _ = call_x_select_input(sym_select_input, display, window, event_mask);
+        let _ = call_x_map_window(sym_map_win, display, window);
+        let _ = call_x_sync(sym_sync, display, 0);
+        let _ = call_x_flush(sym_flush, display);
+
+        // Pre-allocate reusable 192-byte XEvent buffer (sizeof(XEvent) == 192 on x86_64).
+        var ev_buf: Vec<u8> = Vec.new();
+        let _ = ev_buf.reserve(192);
+        var i: i64 = 0;
+        while i < 192 {
+            ev_buf.push(0u8);
+            i += 1;
+        }
+
+        return Option.<X11LiveWindow>.Some(X11LiveWindow {
+            x11_dl: x11_dl,
+            display: display,
+            visual: visual,
+            gc: gc,
+            window: window,
+            screen: screen,
+            depth: depth,
+            width: eff_w,
+            height: eff_h,
+            is_open: true,
+            presented_frames: 0,
+            wm_delete_atom: wm_delete_atom,
+            event_buf: ev_buf,
+            sym_x_close_display: sym_close,
+            sym_x_destroy_window: sym_destroy_win,
+            sym_x_flush: sym_flush,
+            sym_x_sync: sym_sync,
+            sym_x_pending: sym_pending,
+            sym_x_next_event: sym_next_event,
+            sym_x_lookup_keysym: sym_lookup_keysym,
+            sym_x_create_image: sym_create_image,
+            sym_x_put_image: sym_put_image,
+            sym_x_destroy_image: sym_destroy_image,
+        });
+    }
+
+    pub fn window_id(self^) -> u64 {
+        return self.window;
+    }
+
+    pub fn flush(self~) {
+        if self.is_open && self.display != c_null() && self.sym_x_flush != c_null() {
+            let _ = call_x_flush(self.sym_x_flush, self.display);
+        }
+    }
+
+    pub fn sync(self~) {
+        if self.is_open && self.display != c_null() && self.sym_x_sync != c_null() {
+            let _ = call_x_sync(self.sym_x_sync, self.display, 0);
+        }
+    }
+
+    // Present a zui_2d SoftwareSurface to the real X11 window via XCreateImage + XPutImage.
+    // Copies surface.to_bgra8() into a malloc-backed buffer so XDestroyImage frees cleanly
+    // without ever touching ZIL Vec memory (zero leaks, zero double-free).
+    pub fn present_surface(self~, surface: zui_2d.SoftwareSurface^) -> bool {
+        if !self.is_open || self.display == c_null() || self.window == 0u64 {
+            return false;
+        }
+        if surface.width <= 0 || surface.height <= 0 {
+            return false;
+        }
+        let bgra = surface.to_bgra8();
+        let expected_len = surface.width * surface.height * 4;
+        if expected_len <= 0 || bgra.len() < expected_len {
+            return false;
+        }
+
+        var buf = c_null();
+        trust {
+            buf = malloc(usize(expected_len));
+        }
+        if buf == c_null() {
+            return false;
+        }
+
+        let bgra_sl = bgra.as_slice();
+        trust {
+            let _ = memcpy(buf, bgra_sl[0].^&, usize(expected_len));
+        }
+
+        let img = call_x_create_image(
+            self.sym_x_create_image,
+            self.display,
+            self.visual,
+            u32(self.depth),
+            2, // ZPixmap
+            0, // offset
+            buf,
+            u32(surface.width),
+            u32(surface.height),
+            32, // bitmap_pad
+            i32(surface.width * 4) // bytes_per_line
+        );
+        if img == c_null() {
+            trust { free(buf); }
+            return false;
+        }
+
+        let _ = call_x_put_image(
+            self.sym_x_put_image,
+            self.display,
+            self.window,
+            self.gc,
+            img,
+            0,
+            0,
+            0,
+            0,
+            u32(surface.width),
+            u32(surface.height)
+        );
+        let _ = call_x_flush(self.sym_x_flush, self.display);
+        // XDestroyImage frees both XImage metadata and the malloc-owned pixel buffer `buf`.
+        let _ = call_x_destroy_image(self.sym_x_destroy_image, img);
+        self.presented_frames += 1;
+        return true;
+    }
+
+    // Non-blocking OS event poll using XPending + XNextEvent.
+    // Skips unrecognized internal X11 events (e.g. MapNotify/NoExpose) so returning
+    // X11OsEvent.None strictly indicates no actionable OS events remain queued.
+    pub fn poll_event(self~, env_rev: u64, seq_gen: u64) -> X11OsEvent {
+        if !self.is_open || self.display == c_null() {
+            return X11OsEvent.None;
+        }
+
+        while call_x_pending(self.sym_x_pending, self.display) > 0 {
+            let _ = call_x_next_event(self.sym_x_next_event, self.display, self.event_buf.as_mut_slice());
+            let ev = self.event_buf.as_slice();
+            let ev_type = x11_read_i32_le(ev, 0);
+
+            // Expose (12)
+            if ev_type == 12 {
+                return X11OsEvent.Expose;
+            }
+
+            // ConfigureNotify (22): width=56, height=60
+            if ev_type == 22 {
+                let w = i64(x11_read_i32_le(ev, 56));
+                let h = i64(x11_read_i32_le(ev, 60));
+                if w > 0 && h > 0 {
+                    self.width = w;
+                    self.height = h;
+                    return X11OsEvent.Resized(w, h);
+                }
+            }
+
+            // ButtonPress (4) / ButtonRelease (5): time=56, x=64, y=68, state=80, button=84
+            if ev_type == 4 || ev_type == 5 {
+                let t_ms = x11_read_u64_le(ev, 56);
+                let x = f64(x11_read_i32_le(ev, 64));
+                let y = f64(x11_read_i32_le(ev, 68));
+                let state = x11_read_u32_le(ev, 80);
+                let button = x11_read_u32_le(ev, 84);
+                let mods = x11_modifiers_from_state(state);
+                let btn_bit = x11_button_mask_for_code(button);
+                var buttons = x11_button_bits_from_state(state);
+                let phase = if ev_type == 4 {
+                    buttons = buttons | btn_bit;
+                    zui_abi.PointerPhase.Down
+                } else {
+                    buttons = buttons & (!btn_bit);
+                    zui_abi.PointerPhase.Up
+                };
+                var pe = zui_abi.PointerEvent.mouse(
+                    phase,
+                    zui_abi.PointF.new(x, y),
+                    env_rev,
+                    seq_gen,
+                    t_ms *% 1000000u64,
+                    buttons
+                );
+                pe.modifiers = mods;
+                return X11OsEvent.Pointer(pe);
+            }
+
+            // MotionNotify (6): time=56, x=64, y=68, state=80
+            if ev_type == 6 {
+                let t_ms = x11_read_u64_le(ev, 56);
+                let x = f64(x11_read_i32_le(ev, 64));
+                let y = f64(x11_read_i32_le(ev, 68));
+                let state = x11_read_u32_le(ev, 80);
+                let mods = x11_modifiers_from_state(state);
+                let buttons = x11_button_bits_from_state(state);
+                var pe = zui_abi.PointerEvent.mouse(
+                    zui_abi.PointerPhase.Move,
+                    zui_abi.PointF.new(x, y),
+                    env_rev,
+                    seq_gen,
+                    t_ms *% 1000000u64,
+                    buttons
+                );
+                pe.modifiers = mods;
+                return X11OsEvent.Pointer(pe);
+            }
+
+            // KeyPress (2) / KeyRelease (3): time=56, state=80, keycode=84
+            if ev_type == 2 || ev_type == 3 {
+                let t_ms = x11_read_u64_le(ev, 56);
+                let state = x11_read_u32_le(ev, 80);
+                let keycode = x11_read_u32_le(ev, 84);
+                let mods = x11_modifiers_from_state(state);
+                let keysym = call_x_lookup_keysym(self.sym_x_lookup_keysym, self.event_buf.as_mut_slice(), 0);
+                let intent = x11_keysym_to_intent(keysym, mods);
+                return X11OsEvent.Key(zui_abi.KeyEvent {
+                    intent: intent,
+                    physical_key: keycode,
+                    pressed: ev_type == 2,
+                    repeat: false,
+                    modifiers: mods,
+                    timestamp_ns: t_ms *% 1000000u64,
+                });
+            }
+
+            // ClientMessage (33): format=48, data.l[0]=56
+            if ev_type == 33 {
+                let fmt = x11_read_i32_le(ev, 48);
+                let l0 = x11_read_u64_le(ev, 56);
+                if fmt == 32 && self.wm_delete_atom != 0u64 && l0 == self.wm_delete_atom {
+                    return X11OsEvent.CloseRequested;
+                }
+            }
+        }
+
+        return X11OsEvent.None;
+    }
+
+    // Idempotent resource cleanup (safe to call explicitly and again from Drop).
+    pub fn close(self~) {
+        if self.display != c_null() {
+            if self.window != 0u64 && self.sym_x_destroy_window != c_null() {
+                let _ = call_x_destroy_window(self.sym_x_destroy_window, self.display, self.window);
+            }
+            self.window = 0u64;
+            if self.sym_x_flush != c_null() {
+                let _ = call_x_flush(self.sym_x_flush, self.display);
+            }
+            if self.sym_x_close_display != c_null() {
+                let _ = call_x_close_display(self.sym_x_close_display, self.display);
+            }
+            self.display = c_null();
+        }
+        if self.x11_dl != c_null() {
+            trust { let _ = dlclose(self.x11_dl); }
+            self.x11_dl = c_null();
+        }
+        self.is_open = false;
+    }
+}
+
+impl Drop for X11LiveWindow {
+    fn drop(self: Self~) {
+        self.close();
+    }
+}
+
