@@ -4,6 +4,7 @@
 // Canonical package root: all public types and functions are exported directly from `zui_data`
 // (see docs/contracts.md ZIL-MOD-DEDUP).
 
+import std.fs as fs;
 import std.string;
 import zui_abi;
 
@@ -2296,6 +2297,13 @@ impl EventSeverity {
             _ => false,
         };
     }
+
+    pub fn from_code(code: u32) -> EventSeverity {
+        if code == 1u32 { return EventSeverity.Warn; }
+        if code == 2u32 { return EventSeverity.Error; }
+        if code == 3u32 { return EventSeverity.Diff; }
+        return EventSeverity.Info;
+    }
 }
 
 pub enum EventCategory {
@@ -2339,6 +2347,15 @@ impl EventCategory {
 
     pub fn eq(self^, other: EventCategory) -> bool {
         return self.code() == other.code();
+    }
+
+    pub fn from_code(code: u32) -> EventCategory {
+        if code == 1u32 { return EventCategory.Layout; }
+        if code == 2u32 { return EventCategory.Render; }
+        if code == 3u32 { return EventCategory.Network; }
+        if code == 4u32 { return EventCategory.Audio; }
+        if code == 5u32 { return EventCategory.State; }
+        return EventCategory.Input;
     }
 }
 
@@ -2980,3 +2997,425 @@ pub fn compare_recordings(doc_a: ReplayDocument^, doc_b: ReplayDocument^) -> Dif
         diffs: diffs,
     };
 }
+
+// ============================================================================
+// 6. EXTERNAL RECORDING PERSISTENCE (.zrec v1 UTF-8 Format & Swappable Diff Fixtures)
+// ============================================================================
+
+fn push_u64_decimal(buf: Vec<u8>~, val: u64) {
+    if val == 0u64 {
+        buf.push(48u8);
+        return;
+    }
+    var n = val;
+    var digits: Vec<u8> = Vec.new();
+    while n > 0u64 {
+        let d = u8(n % 10u64);
+        digits.push(48u8 + d);
+        n = n / 10u64;
+    }
+    var k = digits.len();
+    let ds = digits.as_slice();
+    while k > 0 {
+        k -= 1;
+        buf.push(ds[k]);
+    }
+}
+
+fn push_sanitized_field(buf: Vec<u8>~, src: [u8]^) {
+    var i: i64 = 0;
+    while i < src.len() {
+        let b = src[i];
+        if b == 9u8 || b == 10u8 || b == 13u8 {
+            buf.push(32u8);
+        } else {
+            buf.push(b);
+        }
+        i += 1;
+    }
+}
+
+fn slice_starts_with(bytes: [u8]^, start: i64, end: i64, prefix: [u8]^) -> bool {
+    let plen = prefix.len();
+    if end - start < plen {
+        return false;
+    }
+    var i: i64 = 0;
+    while i < plen {
+        if bytes[start + i] != prefix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn parse_u64_range(bytes: [u8]^, start: i64, end: i64) -> Option<u64> {
+    var s = start;
+    var e = end;
+    while s < e && bytes[s] == 32u8 {
+        s += 1;
+    }
+    while e > s && bytes[e - 1] == 32u8 {
+        e -= 1;
+    }
+    if s >= e {
+        return Option.<u64>.None();
+    }
+    var acc: u64 = 0u64;
+    var i = s;
+    while i < e {
+        let b = bytes[i];
+        if b < 48u8 || b > 57u8 {
+            return Option.<u64>.None();
+        }
+        let d = u64(b - 48u8);
+        if acc > 1844674407370955161u64 || (acc == 1844674407370955161u64 && d > 5u64) {
+            return Option.<u64>.None();
+        }
+        acc = acc * 10u64 + d;
+        i += 1;
+    }
+    return Option.<u64>.Some(acc);
+}
+
+fn parse_i64_range(bytes: [u8]^, start: i64, end: i64) -> Option<i64> {
+    var s = start;
+    var e = end;
+    while s < e && bytes[s] == 32u8 {
+        s += 1;
+    }
+    while e > s && bytes[e - 1] == 32u8 {
+        e -= 1;
+    }
+    if s >= e {
+        return Option.<i64>.None();
+    }
+    var neg = false;
+    if bytes[s] == 45u8 {
+        neg = true;
+        s += 1;
+    } else if bytes[s] == 43u8 {
+        s += 1;
+    }
+    if s >= e {
+        return Option.<i64>.None();
+    }
+    return parse_u64_range(bytes, s, e) match {
+        Option.None() => Option.<i64>.None(),
+        Option.Some(mag) => {
+            if neg {
+                if mag > 9223372036854775808u64 {
+                    return Option.<i64>.None();
+                }
+                if mag == 9223372036854775808u64 {
+                    return Option.<i64>.Some(-9223372036854775807 - 1);
+                }
+                return Option.<i64>.Some(-i64(mag));
+            }
+            if mag > 9223372036854775807u64 {
+                return Option.<i64>.None();
+            }
+            return Option.<i64>.Some(i64(mag));
+        },
+    };
+}
+
+fn parse_u32_range(bytes: [u8]^, start: i64, end: i64) -> Option<u32> {
+    return parse_u64_range(bytes, start, end) match {
+        Option.None() => Option.<u32>.None(),
+        Option.Some(v) => {
+            if v > 4294967295u64 {
+                return Option.<u32>.None();
+            }
+            return Option.<u32>.Some(u32(v));
+        },
+    };
+}
+
+fn parse_bool_range(bytes: [u8]^, start: i64, end: i64) -> bool {
+    var s = start;
+    var e = end;
+    while s < e && bytes[s] == 32u8 {
+        s += 1;
+    }
+    while e > s && bytes[e - 1] == 32u8 {
+        e -= 1;
+    }
+    let len = e - s;
+    if len == 1 {
+        return bytes[s] == 49u8;
+    }
+    if len == 4 {
+        return fold_ascii_lower(bytes[s]) == 116u8
+            && fold_ascii_lower(bytes[s + 1]) == 114u8
+            && fold_ascii_lower(bytes[s + 2]) == 117u8
+            && fold_ascii_lower(bytes[s + 3]) == 101u8;
+    }
+    return false;
+}
+
+fn string_from_range_lossless(bytes: [u8]^, start: i64, end: i64) -> string.String {
+    if end <= start || start < 0 || end > bytes.len() {
+        return string.empty();
+    }
+    return string_from_bytes_lossless(bytes[start..end]^);
+}
+
+// Encode a ReplayDocument into the deterministic UTF-8 `.zrec` v1 format:
+//   Line 1: `ZUI_REPLAY_V1`
+//   Optional metadata comment: `# name=<utf8_name>`
+//   Subsequent lines: 10 tab-separated fields:
+//     step_index\titem_id\ttimestamp_us\tcategory_id\tseverity_id\tstate_hash\thas_diff\ttitle\tdetail\thit_target
+pub fn encode_recording_v1(doc: ReplayDocument^) -> Vec<u8> {
+    var out: Vec<u8> = Vec.new();
+    let n = doc.events.len();
+    let _ = out.reserve(64 + n * 160);
+
+    push_bytes(out~, "ZUI_REPLAY_V1\n");
+    let rec_name = string.as_bytes(doc.recording_name^);
+    if rec_name.len() > 0 {
+        push_bytes(out~, "# name=");
+        push_sanitized_field(out~, rec_name);
+        out.push(10u8);
+    }
+
+    var i: i64 = 0;
+    while i < n {
+        let ev = doc.events.at(i);
+        push_i64_decimal(out~, ev.step_index);
+        out.push(9u8);
+        push_u64_decimal(out~, ev.item_key.item_id);
+        out.push(9u8);
+        push_i64_decimal(out~, ev.timestamp_us);
+        out.push(9u8);
+        push_u64_decimal(out~, u64(ev.category.code()));
+        out.push(9u8);
+        push_u64_decimal(out~, u64(ev.severity.code()));
+        out.push(9u8);
+        push_u64_decimal(out~, ev.state_hash);
+        out.push(9u8);
+        out.push(if ev.has_diff { 49u8 } else { 48u8 });
+        out.push(9u8);
+        push_sanitized_field(out~, string.as_bytes(ev.title^));
+        out.push(9u8);
+        push_sanitized_field(out~, string.as_bytes(ev.detail^));
+        out.push(9u8);
+        push_sanitized_field(out~, string.as_bytes(ev.hit_target^));
+        out.push(10u8);
+        i += 1;
+    }
+    return out;
+}
+
+// Decode UTF-8 `.zrec` v1 bytes into a ReplayDocument.
+// - Recognizes `ZUI_REPLAY_V1` header (line 1).
+// - If header is `ZUI_REPLAY_V<other>` (with parsed version != 1 and != 0), returns a present
+//   ReplayDocument with `format_version = <other>` so `compare_recordings` reports
+//   `DiffStatus.IncompatibleFormat(1, <other>)`.
+// - If header is unrecognized or malformed, sets `format_version = 999u32` so `compare_recordings`
+//   cleanly reports `DiffStatus.IncompatibleFormat`.
+pub fn decode_recording_v1(bytes: [u8]^, source_id: u64, source_gen: u64) -> ReplayDocument {
+    let n = bytes.len();
+    var pos: i64 = 0;
+
+    // Skip optional UTF-8 BOM (0xEF 0xBB 0xBF).
+    if n >= 3 && bytes[0] == 239u8 && bytes[1] == 187u8 && bytes[2] == 191u8 {
+        pos = 3;
+    }
+
+    // Parse line 1 header.
+    let h_start = pos;
+    while pos < n && bytes[pos] != 10u8 {
+        pos += 1;
+    }
+    var h_end = pos;
+    if pos < n {
+        pos += 1;
+    }
+    if h_end > h_start && bytes[h_end - 1] == 13u8 {
+        h_end -= 1;
+    }
+    while h_end > h_start && bytes[h_end - 1] == 32u8 {
+        h_end -= 1;
+    }
+
+    let hdr_prefix = "ZUI_REPLAY_V";
+    if !slice_starts_with(bytes, h_start, h_end, hdr_prefix) {
+        return ReplayDocument.new(source_id, source_gen, 999u32, "unrecognized-format");
+    }
+
+    let ver_opt = parse_u32_range(bytes, h_start + hdr_prefix.len(), h_end);
+    let parsed_ver: u32 = ver_opt match {
+        Option.Some(v) => v,
+        Option.None() => 999u32,
+    };
+    if parsed_ver == 0u32 {
+        return ReplayDocument.new(source_id, source_gen, 999u32, "unrecognized-version");
+    }
+    if parsed_ver != replay_format_v1() {
+        return ReplayDocument.new(source_id, source_gen, parsed_ver, "incompatible-version");
+    }
+
+    var doc = ReplayDocument.new(source_id, source_gen, replay_format_v1(), "外部录制-v1");
+    let name_prefix = "# name=";
+
+    while pos < n {
+        let ls = pos;
+        while pos < n && bytes[pos] != 10u8 {
+            pos += 1;
+        }
+        var le = pos;
+        if pos < n {
+            pos += 1;
+        }
+        if le > ls && bytes[le - 1] == 13u8 {
+            le -= 1;
+        }
+        if le <= ls {
+            continue;
+        }
+        if bytes[ls] == 35u8 {
+            if slice_starts_with(bytes, ls, le, name_prefix) {
+                doc.recording_name = string_from_range_lossless(bytes, ls + name_prefix.len(), le);
+            }
+            continue;
+        }
+
+        // Split into 10 tab-separated fields (9 tabs).
+        var tabs = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+        var tab_count: i64 = 0;
+        var p = ls;
+        while p < le && tab_count < 9 {
+            if bytes[p] == 9u8 {
+                tabs[tab_count] = p;
+                tab_count += 1;
+            }
+            p += 1;
+        }
+        if tab_count < 9 {
+            continue;
+        }
+
+        let step_opt = parse_i64_range(bytes, ls, tabs[0]);
+        let item_opt = parse_u64_range(bytes, tabs[0] + 1, tabs[1]);
+        let ts_opt = parse_i64_range(bytes, tabs[1] + 1, tabs[2]);
+        let cat_opt = parse_u32_range(bytes, tabs[2] + 1, tabs[3]);
+        let sev_opt = parse_u32_range(bytes, tabs[3] + 1, tabs[4]);
+        let hash_opt = parse_u64_range(bytes, tabs[4] + 1, tabs[5]);
+
+        let fields_ok = (step_opt match { Option.Some(_) => true, Option.None() => false })
+            && (item_opt match { Option.Some(_) => true, Option.None() => false })
+            && (ts_opt match { Option.Some(_) => true, Option.None() => false })
+            && (cat_opt match { Option.Some(_) => true, Option.None() => false })
+            && (sev_opt match { Option.Some(_) => true, Option.None() => false })
+            && (hash_opt match { Option.Some(_) => true, Option.None() => false });
+        if !fields_ok {
+            continue;
+        }
+
+        let step_index = step_opt match { Option.Some(v) => v, Option.None() => 0 };
+        let item_id = item_opt match { Option.Some(v) => v, Option.None() => 0u64 };
+        let timestamp_us = ts_opt match { Option.Some(v) => v, Option.None() => 0 };
+        let cat_id = cat_opt match { Option.Some(v) => v, Option.None() => 0u32 };
+        let sev_id = sev_opt match { Option.Some(v) => v, Option.None() => 0u32 };
+        let state_hash = hash_opt match { Option.Some(v) => v, Option.None() => 0u64 };
+        let has_diff = parse_bool_range(bytes, tabs[5] + 1, tabs[6]);
+
+        let title_s = string_from_range_lossless(bytes, tabs[6] + 1, tabs[7]);
+        let detail_s = string_from_range_lossless(bytes, tabs[7] + 1, tabs[8]);
+        let target_s = string_from_range_lossless(bytes, tabs[8] + 1, le);
+
+        let key = zui_abi.ItemKey.new(source_id, source_gen, item_id, 1u64);
+        doc.events.push(ReplayEvent {
+            item_key: key,
+            step_index: step_index,
+            timestamp_us: timestamp_us,
+            category: EventCategory.from_code(cat_id),
+            severity: EventSeverity.from_code(sev_id),
+            title: title_s,
+            detail: detail_s,
+            hit_target: target_s,
+            state_hash: state_hash,
+            has_diff: has_diff,
+            row_rev: 1u64,
+        });
+    }
+
+    doc.doc_rev += 1u64;
+    return doc;
+}
+
+// Save a ReplayDocument to disk in UTF-8 `.zrec` v1 format.
+pub fn save_recording_file(path: [u8]^, doc: ReplayDocument^) -> bool {
+    let encoded = encode_recording_v1(doc);
+    return fs.write_bytes(path, encoded.as_slice()) match {
+        .ok(_) => true,
+        .err(_) => false,
+    };
+}
+
+// Load a ReplayDocument from disk in UTF-8 `.zrec` v1 format.
+// Returns `ReplayDocument.empty_missing()` if the file does not exist or cannot be read
+// so `compare_recordings` cleanly yields `DiffStatus.MissingRecording()`.
+pub fn load_recording_file(path: [u8]^, source_id: u64, source_gen: u64) -> ReplayDocument {
+    return fs.read_to_bytes(path) match {
+        .ok(bytes) => decode_recording_v1(bytes.as_slice(), source_id, source_gen),
+        .err(_) => ReplayDocument.empty_missing(),
+    };
+}
+
+// Build a deterministic Chinese replay variant identical to `ReplayDocument.build_chinese_demo`
+// EXCEPT diverging at `diff_step`:
+// - `mutate_title == false`: diverges state_hash -> `DiffReason.StateHashMismatch`
+// - `mutate_title == true`: diverges title while preserving state_hash -> `DiffReason.TitleMismatch`
+pub fn build_chinese_variant_diff_at(
+    source_id: u64,
+    source_gen: u64,
+    count: i64,
+    diff_step: i64,
+    mutate_title: bool,
+) -> ReplayDocument {
+    var doc = ReplayDocument.build_chinese_demo(source_id, source_gen, count);
+
+    var name_buf: Vec<u8> = Vec.new();
+    push_bytes(name_buf~, "中文回放候选录制-");
+    if mutate_title {
+        push_bytes(name_buf~, "标题偏差#");
+    } else {
+        push_bytes(name_buf~, "状态偏差#");
+    }
+    push_i64_decimal(name_buf~, diff_step);
+    doc.recording_name = string_from_bytes_lossless(name_buf.as_slice());
+
+    if diff_step >= 0 && diff_step < doc.events.len() {
+        let old_hash = doc.events.at(diff_step).state_hash;
+        let old_row_rev = doc.events.at(diff_step).row_rev;
+
+        var dbuf: Vec<u8> = Vec.new();
+        push_bytes(dbuf~, string.as_bytes(doc.events.at(diff_step).detail^));
+
+        if mutate_title {
+            var tbuf: Vec<u8> = Vec.new();
+            push_bytes(tbuf~, string.as_bytes(doc.events.at(diff_step).title^));
+            push_bytes(tbuf~, " [候选标题变更]");
+            push_bytes(dbuf~, " [候选录制偏差: 标题文本变更]");
+
+            doc.events.at_mut(diff_step).title = string_from_bytes_lossless(tbuf.as_slice());
+            doc.events.at_mut(diff_step).detail = string_from_bytes_lossless(dbuf.as_slice());
+            doc.events.at_mut(diff_step).has_diff = true;
+            doc.events.at_mut(diff_step).row_rev = old_row_rev + 1u64;
+        } else {
+            push_bytes(dbuf~, " [候选录制偏差: 状态哈希分歧]");
+
+            doc.events.at_mut(diff_step).state_hash = old_hash |^ 999983u64;
+            doc.events.at_mut(diff_step).detail = string_from_bytes_lossless(dbuf.as_slice());
+            doc.events.at_mut(diff_step).has_diff = true;
+            doc.events.at_mut(diff_step).row_rev = old_row_rev + 1u64;
+        }
+        doc.doc_rev += 1u64;
+    }
+
+    return doc;
+}
+
