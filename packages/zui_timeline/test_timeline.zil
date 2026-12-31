@@ -524,3 +524,92 @@ pub fn test_timeline_keyboard_nav_and_world_panel_edge_cases() -> i32 {
     return 0;
 }
 
+pub fn test_timeline_ruler_ticks_gutter_and_zero_bottom_clipping() -> i32 {
+    // 1. 5-track timeline inside a realistic 148px-tall dock viewport (exact replay_inspector height!)
+    let vp5 = zui_abi.RectF.new(8.0, 392.0, 944.0, 148.0);
+    var tv5 = zui_timeline.TimelineView.new(vp5, 5);
+    tv5.view_start_us = 0.0;
+    tv5.px_per_us = 0.01;
+
+    var tr: i32 = 0;
+    while tr < 5 {
+        let key = zui_abi.ItemKey.new(2u64, 1u64, u64(tr + 1), 1u64);
+        tv5.push_item(zui_timeline.TimelineItem.new(
+            key,
+            i64(tr),
+            tr,
+            i64(tr) * 5000 + 2000,
+            i64(tr) * 5000 + 12000,
+            zui_abi.LinearRgba.from_straight(0.86f32, 0.46f32, 0.72f32, 1.0f32),
+            tr == 4,
+            false,
+        ));
+        tr += 1;
+    }
+
+    // Verify ALL 5 tracks' spans lie strictly inside viewport with ZERO bottom clipping
+    // AND start at or right of `viewport.x + left_gutter_w`!
+    var i: i64 = 0;
+    var prev_label_y = 0.0;
+    while i < 5 {
+        let r = tv5.item_rect_at(i);
+        if r.is_empty() { return fail(1); }
+        if r.y < vp5.y + tv5.ruler_height { return fail(2); }
+        if r.bottom() > vp5.bottom() - 4.0 { return fail(3); }
+        if r.x < vp5.x + tv5.left_gutter_w { return fail(4); }
+
+        // Clicking inside track 4's span MUST pick it cleanly!
+        let p = tv5.pick_index_at(r.x + r.w * 0.5, r.y + r.h * 0.5);
+        if p != i { return fail(5); }
+
+        // Track label position lies inside left gutter and increases monotonically in Y.
+        let lpos = tv5.track_label_pos(i);
+        if lpos.x < vp5.x || lpos.x >= vp5.x + tv5.left_gutter_w { return fail(6); }
+        if lpos.y < vp5.y + tv5.ruler_height || lpos.y >= vp5.bottom() - 4.0 { return fail(7); }
+        if i > 0 && lpos.y <= prev_label_y { return fail(8); }
+        prev_label_y = lpos.y;
+        i += 1;
+    }
+
+    // Clicking in the left gutter MUST NOT pick any span!
+    let r0 = tv5.item_rect_at(0);
+    if tv5.pick_index_at(vp5.x + 12.0, r0.y + r0.h * 0.5) != -1 { return fail(9); }
+
+    // Ruler ticks MUST be non-empty, monotonically increasing, within [content_left, content_right],
+    // and consistent with `x_to_time`.
+    let ticks = tv5.compute_ruler_ticks(8);
+    let tks = ticks.as_slice();
+    if tks.len() < 2 { return fail(10); }
+    var ti: i64 = 0;
+    while ti < tks.len() {
+        let tk = tks[ti];
+        if tk.x < vp5.x + tv5.left_gutter_w - 0.01 || tk.x > vp5.right() - 8.0 + 0.01 { return fail(11); }
+        let roundtrip_t = tv5.x_to_time(tk.x);
+        if zui_abi.f64_abs(roundtrip_t - f64(tk.time_us)) > 2.0 { return fail(12); }
+        if ti > 0 {
+            if tk.x <= tks[ti - 1].x || tk.time_us <= tks[ti - 1].time_us { return fail(13); }
+        }
+        ti += 1;
+    }
+
+    // 2. Also verify 6-track ReplayDocument timeline inside a compact 110px-tall viewport has ZERO bottom clipping!
+    let doc = zui_data.ReplayDocument.build_chinese_demo(9u64, 1u64, 60);
+    let vp6 = zui_abi.RectF.new(8.0, 420.0, 944.0, 110.0);
+    var tv6 = zui_timeline.TimelineView.from_replay_document(doc^, vp6);
+    var j: i64 = 0;
+    while j < tv6.item_count() {
+        let rj = tv6.item_rect_at(j);
+        if rj.bottom() > vp6.bottom() - 4.0 { return fail(14); }
+        if rj.y < vp6.y + tv6.ruler_height { return fail(15); }
+        j += 1;
+    }
+
+    // Record draw list & ensure non-empty rasterization succeeds cleanly.
+    var dl = zui_2d.DrawList.new();
+    let st = tv6.record_draw_list(dl~);
+    if st.drawn_items <= 0 { return fail(16); }
+
+    return 0;
+}
+
+

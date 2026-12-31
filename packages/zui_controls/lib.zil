@@ -40,6 +40,34 @@ fn append_bytes(dst: Vec<u8>~, src: [u8]^) {
     }
 }
 
+fn tokens_contain_word(tokens: [u8]^, word: [u8]^) -> bool {
+    let wlen = word.len();
+    if wlen == 0 || tokens.len() < wlen { return false; }
+    var pos: i64 = 0;
+    while pos < tokens.len() {
+        while pos < tokens.len() && (tokens[pos] == 32u8 || tokens[pos] == 9u8 || tokens[pos] == 10u8 || tokens[pos] == 13u8) {
+            pos += 1;
+        }
+        let start = pos;
+        while pos < tokens.len() && tokens[pos] != 32u8 && tokens[pos] != 9u8 && tokens[pos] != 10u8 && tokens[pos] != 13u8 {
+            pos += 1;
+        }
+        if pos - start == wlen {
+            var k: i64 = 0;
+            var eq = true;
+            while k < wlen {
+                if tokens[start + k] != word[k] {
+                    eq = false;
+                    break;
+                }
+                k += 1;
+            }
+            if eq { return true; }
+        }
+    }
+    return false;
+}
+
 // ============================================================================
 // SECTION 1: Plain ZIL Author API (`El`, `TabDef`, `UiBuilder`, `ControlTree`)
 // ============================================================================
@@ -164,6 +192,7 @@ pub struct ControlNode {
     pub split_min_a: f64,
     pub split_min_b: f64,
     pub active_tab_key: u32,
+    pub is_active_tab: bool,
     pub tab_keys: Vec<u32>,
     pub tab_titles: Vec<Vec<u8>>,
     pub hovered: bool,
@@ -375,6 +404,7 @@ impl UiBuilder {
             split_min_a: 0.0,
             split_min_b: 0.0,
             active_tab_key: 0u32,
+            is_active_tab: false,
             tab_keys: Vec.new(),
             tab_titles: Vec.new(),
             hovered: false,
@@ -547,6 +577,27 @@ impl UiBuilder {
 
     pub fn btn(self~, style_tokens: [u8]^, label: [u8]^, action_id: u32) -> El {
         let idx = self.alloc_node(ControlKind.Button, style_tokens, label, "", action_id, true);
+        return self.el_for_index(idx);
+    }
+
+    // Tab button with distinct active (`TabAct` + 3px bottom accent underline) vs inactive (`TabIdle`) styling.
+    pub fn tab_btn(self~, style_tokens: [u8]^, label: [u8]^, active: bool, action_id: u32) -> El {
+        var full_tokens: Vec<u8> = Vec.new();
+        let has_tab_recipe = tokens_contain_word(style_tokens, "TabAct") || tokens_contain_word(style_tokens, "TabIdle");
+        if !has_tab_recipe {
+            if active {
+                append_bytes(full_tokens~, "TabAct");
+            } else {
+                append_bytes(full_tokens~, "TabIdle");
+            }
+            if style_tokens.len() > 0 {
+                full_tokens.push(32u8);
+            }
+        }
+        append_bytes(full_tokens~, style_tokens);
+        let idx = self.alloc_node(ControlKind.Button, full_tokens.as_slice(), label, "", action_id, true);
+        self.nodes.as_mut_slice()[idx].is_active_tab = active;
+        self.nodes.as_mut_slice()[idx].selected = active;
         return self.el_for_index(idx);
     }
 
@@ -2074,23 +2125,33 @@ fn apply_control_default_style(kind: ControlKind, rs: zui_style.ResolvedStyle, t
     let has_pad = out.padding.horizontal() > 0.0 || out.padding.vertical() > 0.0;
 
     if ktag == 5 {
-        // Button defaults
+        // Button defaults: honor ResolvedStyle bg/border/text from ZSS recipes (`Act`, `Sec`, `TabAct`, `TabIdle`).
+        // Fallback when no background/border is specified uses subtle secondary surface (`fore` + `line` border)
+        // rather than hardcoding bright blue on every button.
         if !has_pad { out.padding = zui_abi.EdgeInsetsF.symmetric(12.0, 6.0); }
-        if !has_bg {
+        if !has_bg && out.border_width <= 0.0 {
             if pressed && !disabled {
-                out.bg_color = theme.main.active_shade();
+                out.bg_color = theme.line.active_shade();
             } else if hovered && !disabled {
-                out.bg_color = theme.main.hover_shade();
+                out.bg_color = theme.line.default_shade();
             } else {
-                out.bg_color = theme.main.default_shade();
+                out.bg_color = theme.fore.default_shade();
             }
+            out.border_width = 1.0;
+            out.border_color = theme.line.default_shade();
         }
         if out.radius.is_zero() { out.radius = zui_abi.CornerRadiiF.all(6.0); }
-        if !out.has_min_h { out.has_min_h = true; out.min_h = 32.0; }
+        if !out.has_min_h && zui_style.size_mode_id(out.height_mode) == 0u16 {
+            out.has_min_h = true;
+            out.min_h = 32.0;
+        }
     } else if ktag == 6 {
         // Checkbox defaults
         if !has_pad { out.padding = zui_abi.EdgeInsetsF.symmetric(8.0, 6.0); }
-        if !out.has_min_h { out.has_min_h = true; out.min_h = 28.0; }
+        if !out.has_min_h && zui_style.size_mode_id(out.height_mode) == 0u16 {
+            out.has_min_h = true;
+            out.min_h = 28.0;
+        }
     } else if ktag == 7 {
         // TextInput defaults
         if !has_pad { out.padding = zui_abi.EdgeInsetsF.symmetric(10.0, 6.0); }
@@ -2100,8 +2161,14 @@ fn apply_control_default_style(kind: ControlKind, rs: zui_style.ResolvedStyle, t
             out.border_color = theme.line.default_shade();
         }
         if out.radius.is_zero() { out.radius = zui_abi.CornerRadiiF.all(4.0); }
-        if !out.has_min_h { out.has_min_h = true; out.min_h = 34.0; }
-        if !out.has_min_w { out.has_min_w = true; out.min_w = 140.0; }
+        if !out.has_min_h && zui_style.size_mode_id(out.height_mode) == 0u16 {
+            out.has_min_h = true;
+            out.min_h = 34.0;
+        }
+        if !out.has_min_w && zui_style.size_mode_id(out.width_mode) == 0u16 {
+            out.has_min_w = true;
+            out.min_w = 140.0;
+        }
     } else if ktag == 8 {
         // ListItem defaults
         if !has_pad { out.padding = zui_abi.EdgeInsetsF.symmetric(10.0, 6.0); }
@@ -2315,21 +2382,24 @@ pub fn layout_controls(
                     provider,
                 );
 
-                // Vertically center single-line controls cleanly inside their padded box
+                // Vertically center single-line controls cleanly inside their padded box,
+                // and horizontally center button/tab labels inside their inner width.
                 let inner_h = zui_abi.f64_max(0.0, res.rect.h - pad.vertical() - rs.border_width * 2.0);
                 let v_off = if ktag == 4 { 0.0 } else { zui_abi.f64_max(0.0, (inner_h - para.metrics.height) * 0.5) };
+                let h_off = if ktag == 5 { zui_abi.f64_max(0.0, (inner_w - para.metrics.width) * 0.5) } else { 0.0 };
+                let text_x = inner_x + h_off;
                 let inner_y = res.rect.y + pad.top + rs.border_width + v_off;
 
                 if ktag == 7 && tree.nodes.as_slice()[i].focused {
                     let caret_off = if has_val { tree.nodes.as_slice()[i].sel_end_byte } else { 0 };
-                    let cr = zui_text.caret_rect(para^, caret_off, false).translate(inner_x, inner_y);
+                    let cr = zui_text.caret_rect(para^, caret_off, false).translate(text_x, inner_y);
                     tree.nodes.as_mut_slice()[i].caret_rect = cr;
                     tree.nodes.as_mut_slice()[i].has_caret = true;
                 }
 
                 tree.paragraphs.push(NodeParagraph {
                     node_idx: i,
-                    origin: zui_abi.PointF.new(inner_x, inner_y),
+                    origin: zui_abi.PointF.new(text_x, inner_y),
                     is_placeholder: is_ph,
                     layout: para,
                 });
@@ -2363,14 +2433,29 @@ fn paint_node_recursive(
     let rs = n.resolved_style;
 
     if !r.is_empty() {
-        // 1. Background fill
+        // 1. Background fill (honors ResolvedStyle.bg_color from ZSS recipes: Act / Sec / TabAct / TabIdle)
         if rs.bg_color.a > 0.001f32 {
             draw_list.fill_rect(r, rs.radius, rs.bg_color);
         }
 
-        // 2. Border
+        // 2. Border (honors ResolvedStyle.border_width & border_color)
         if rs.border_width > 0.0 && rs.border_color.a > 0.001f32 {
             draw_list.stroke_rect(r, rs.radius, rs.border_width, rs.border_color);
+        }
+
+        // 2b. Active tab indicator: crisp 3px bottom accent underline in `theme.main`
+        // so active tabs (`TabAct` or `u.tab_btn(..., true, ...)`) are unmistakably distinct from action buttons.
+        if ktag == 5 {
+            let is_tab_act_style = n.is_active_tab
+                || (rs.border_width >= 1.99
+                    && zui_style.linear_rgba_approx_eq(rs.border_color, theme.main.default_shade(), 0.02));
+            if is_tab_act_style {
+                let ul_h = 3.0;
+                let ul_inset = zui_abi.f64_min(2.0, r.w * 0.05);
+                let ul_w = zui_abi.f64_max(0.0, r.w - ul_inset * 2.0);
+                let ul_rect = zui_abi.RectF.new(r.x + ul_inset, r.bottom() - ul_h, ul_w, ul_h);
+                draw_list.fill_rect(ul_rect, zui_abi.CornerRadiiF.all(1.5), theme.main.default_shade());
+            }
         }
 
         // 3. Checkbox indicator box + checked fill

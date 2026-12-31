@@ -277,7 +277,7 @@ impl Theme {
             root_font_px: 16.0,
             default_radius: 6.0,
             ink: generate_oklch_ramp(zui_abi.Oklch.new(0.95, 0.012, 250.0, 1.0), true),
-            muted: generate_oklch_ramp(zui_abi.Oklch.new(0.46, 0.018, 255.0, 1.0), true),
+            muted: generate_oklch_ramp(zui_abi.Oklch.new(0.76, 0.015, 255.0, 1.0), true),
             line: generate_oklch_ramp(zui_abi.Oklch.new(0.32, 0.020, 255.0, 1.0), true),
             back: generate_oklch_ramp(zui_abi.Oklch.new(0.16, 0.018, 260.0, 1.0), true),
             fore: generate_oklch_ramp(zui_abi.Oklch.new(0.22, 0.020, 260.0, 1.0), true),
@@ -297,7 +297,7 @@ impl Theme {
             root_font_px: 16.0,
             default_radius: 6.0,
             ink: generate_oklch_ramp(zui_abi.Oklch.new(0.20, 0.018, 255.0, 1.0), false),
-            muted: generate_oklch_ramp(zui_abi.Oklch.new(0.62, 0.016, 255.0, 1.0), false),
+            muted: generate_oklch_ramp(zui_abi.Oklch.new(0.46, 0.018, 255.0, 1.0), false),
             line: generate_oklch_ramp(zui_abi.Oklch.new(0.84, 0.012, 255.0, 1.0), false),
             back: generate_oklch_ramp(zui_abi.Oklch.new(0.98, 0.005, 255.0, 1.0), false),
             fore: generate_oklch_ramp(zui_abi.Oklch.new(0.93, 0.008, 255.0, 1.0), false),
@@ -317,7 +317,7 @@ impl Theme {
             root_font_px: 16.0,
             default_radius: 4.0,
             ink: generate_oklch_ramp(zui_abi.Oklch.new(0.99, 0.0, 0.0, 1.0), true),
-            muted: generate_oklch_ramp(zui_abi.Oklch.new(0.68, 0.0, 0.0, 1.0), true),
+            muted: generate_oklch_ramp(zui_abi.Oklch.new(0.82, 0.0, 0.0, 1.0), true),
             line: generate_oklch_ramp(zui_abi.Oklch.new(0.88, 0.0, 0.0, 1.0), true),
             back: generate_oklch_ramp(zui_abi.Oklch.new(0.05, 0.0, 0.0, 1.0), true),
             fore: generate_oklch_ramp(zui_abi.Oklch.new(0.12, 0.0, 0.0, 1.0), true),
@@ -424,9 +424,20 @@ impl Theme {
         return zui_abi.contrast_ratio(self.ink.default_shade(), self.fore.default_shade());
     }
 
-    // WCAG 2.x AA contrast check (>= 4.5 for normal primary ink on Back and Fore).
+    pub fn muted_on_back_contrast(self^) -> f64 {
+        return zui_abi.contrast_ratio(self.muted.default_shade(), self.back.default_shade());
+    }
+
+    pub fn muted_on_fore_contrast(self^) -> f64 {
+        return zui_abi.contrast_ratio(self.muted.default_shade(), self.fore.default_shade());
+    }
+
+    // WCAG 2.x AA contrast check (>= 4.5 for primary ink and secondary muted ink on Back and Fore).
     pub fn verify_wcag_aa(self^) -> bool {
-        return self.ink_on_back_contrast() >= 4.5 && self.ink_on_fore_contrast() >= 4.5;
+        return self.ink_on_back_contrast() >= 4.5
+            && self.ink_on_fore_contrast() >= 4.5
+            && self.muted_on_back_contrast() >= 4.5
+            && self.muted_on_fore_contrast() >= 4.5;
     }
 }
 
@@ -1765,7 +1776,10 @@ impl StyleRegistry {
             cache_misses: 0u64,
         };
         // Built-in v0.6.2 §4.1–§4.2 standard recipes (non-recursive).
-        let _ = reg.define_recipe("Act", "tone-main px-12 py-8 r-6 bg-tone tx-ink hov:bg-tone-600 act:bg-tone-700 dis:bg-mut dis:op-50");
+        let _ = reg.define_recipe("Act", "tone-main px-12 py-8 r-6 bg-tone tx-back dk:tx-ink hov:bg-tone-600 act:bg-tone-700 dis:bg-mut dis:op-50");
+        let _ = reg.define_recipe("Sec", "bg-fore bd-line bw-1 tx-ink hov:bg-line act:bg-line-700 dis:bg-mut dis:op-50 r-6 px-12 py-6");
+        let _ = reg.define_recipe("TabAct", "bg-fore tx-ink bd-main bw-2 hov:bg-fore-600 dis:op-50 r-6 px-12 py-6");
+        let _ = reg.define_recipe("TabIdle", "bg-back tx-mut bd-line bw-1 hov:bg-fore hov:tx-ink dis:op-50 r-6 px-12 py-6");
         let _ = reg.define_recipe("Panel", "p-16 r-8 bg-fore bd-line bw-1");
         let _ = reg.define_recipe("Ctl", "px-8 py-6 r-6 bg-back tx-ink bd-line bw-1 foc:bd-main dis:bg-mut dis:op-50");
         let _ = reg.define_recipe("Event", "px-8 py-4 row items-center gap-8 hov:bg-fore dis:op-50");
