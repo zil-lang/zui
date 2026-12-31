@@ -1,0 +1,406 @@
+// Unit tests for zui_platform_linux: real libc dlopen/dlsym runtime probing,
+// Wayland xdg_positioner, wp-fractional-scale-v1, wl_data_offer clipboard,
+// zwp_text_input_v3 Chinese IME, wl_shm BGRA8888 presentation, AT-SPI bridge, and Vulkan backend.
+
+import lib as zlinux;
+import zui_abi;
+import zui_2d;
+import zui_gfx;
+import zui_host;
+import std.string as string;
+
+fn bytes_eq(a: [u8]^, b: [u8]^) -> bool {
+    if a.len() != b.len() { return false; }
+    var i: i64 = 0;
+    while i < a.len() {
+        if a[i] != b[i] { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+pub fn test_linux_runtime_probe_wayland_vulkan_and_fonts() -> i32 {
+    let probe = zlinux.probe_linux_runtime();
+    // Both libwayland-client.so.0 and libvulkan.so.1 are installed on this Linux host.
+    if !probe.wayland_lib_loaded { return 1; }
+    if !probe.wayland_has_connect || !probe.wayland_has_disconnect { return 2; }
+    if !probe.vulkan_lib_loaded { return 3; }
+
+    // Vulkan API version from real vkEnumerateInstanceVersion must be >= 1.0.
+    let major = zlinux.vk_version_major(probe.vulkan_api_version);
+    if major < 1u32 { return 4; }
+    // System fonts under /usr/share/fonts must be discovered.
+    if probe.font_count <= 0 || probe.font_paths.len() <= 0 { return 5; }
+
+    // Headless fallback works gracefully when WAYLAND_DISPLAY is unset.
+    let wl_connected = probe.wayland_connected;
+    let host = zlinux.WaylandHost.new(1u64, 800.0, 600.0, 1.0, probe);
+    if !wl_connected && !host.headless_fallback { return 6; }
+    return 0;
+}
+
+pub fn test_xdg_positioner_lowering_and_configure_roundtrip() -> i32 {
+    let probe = zlinux.probe_linux_runtime();
+    var host = zlinux.WaylandHost.new_desktop_wayland(1u64, 800.0, 600.0, 1.0, probe);
+
+    let anchor = zui_abi.PopupAnchor {
+        anchor_rect_in_parent: zui_abi.RectF.new(640.0, 520.0, 120.0, 32.0),
+        preferred_edge: zui_abi.PopupEdge.Bottom,
+        align: zui_abi.PopupAlign.Start,
+        fallback: zui_abi.PopupFallback.FlipThenSlide,
+        offset_x: 0.0,
+        offset_y: 4.0,
+    };
+    let owner = zui_abi.BindingId.new(host.driver.root, 1u32, 1u64, 1u64);
+    let spec = host.open_xdg_popup(42u64, owner, anchor, zui_abi.SizeF.new(200.0, 160.0));
+
+    // GM Rule #1: ZERO global screen coordinates; parent-relative anchor preserved.
+    if spec.has_global_coords { return 1; }
+    if spec.anchor_rect_in_parent.x != 640.0 || spec.anchor_rect_in_parent.y != 520.0 { return 2; }
+    if zlinux.xdg_anchor_code(spec.anchor) != zlinux.xdg_anchor_code(zlinux.XdgAnchorEdge.BottomLeft) { return 3; }
+    if zlinux.xdg_gravity_code(spec.gravity) != zlinux.xdg_gravity_code(zlinux.XdgGravity.BottomRight) { return 4; }
+    let expected_mask = zlinux.xdg_constraint_flip_x() | zlinux.xdg_constraint_flip_y()
+        | zlinux.xdg_constraint_slide_x() | zlinux.xdg_constraint_slide_y();
+    if spec.constraint_adjustment != expected_mask { return 5; }
+
+    // Compositor xdg_popup.configure(x, y, w, h) flips popup above anchor at parent-relative (600, 356).
+    if !host.on_xdg_popup_configure(42u64, 600, 356, 200, 160) { return 6; }
+    host.popup_resolved_rect(42u64) match {
+        Option.None() => { return 7; }
+        Option.Some(r) => {
+            if r.x != 600.0 || r.y != 356.0 || r.w != 200.0 || r.h != 160.0 { return 8; }
+        }
+    };
+    return 0;
+}
+
+pub fn test_fractional_scale_v1_and_wl_shm_bgra_presentation() -> i32 {
+    let probe = zlinux.probe_linux_runtime();
+    var host = zlinux.WaylandHost.new_desktop_wayland(1u64, 100.0, 20.0, 1.0, probe);
+
+    // wp-fractional-scale-v1: 150/120 == 1.25x, 180/120 == 1.5x.
+    let s125 = host.on_fractional_scale_preferred(150u32);
+    if s125 < 1.249 || s125 > 1.251 { return 1; }
+    if host.driver.env.scale < 1.249 || host.driver.env.scale > 1.251 { return 2; }
+    if host.surface_reconfigure_count != 1 { return 3; }
+
+    let s150 = host.on_fractional_scale_preferred(180u32);
+    if s150 < 1.499 || s150 > 1.501 { return 4; }
+    if host.surface_reconfigure_count != 2 { return 5; }
+
+    // Render adjacent panels at 1.5x into zui_2d SoftwareSurface and present via wl_shm ARGB8888.
+    let phys_w = zui_abi.snap_edge(100.0, s150);
+    let phys_h = zui_abi.snap_edge(20.0, s150);
+    var surf = zui_2d.SoftwareSurface.new(phys_w, phys_h, s150, host.driver.surface);
+    surf.clear(zui_abi.LinearRgba.from_straight(0.0f32, 0.0f32, 0.0f32, 1.0f32));
+
+    var dl = zui_2d.DrawList.new();
+    let orange = zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(220u8, 100u8, 40u8));
+    dl.fill_rect(zui_abi.RectF.new(0.0, 0.0, 50.0, 20.0), zui_abi.CornerRadiiF.zero(), orange);
+    dl.fill_rect(zui_abi.RectF.new(50.0, 0.0, 50.0, 20.0), zui_abi.CornerRadiiF.zero(), orange);
+    surf.rasterize(dl^);
+
+    let expected_sum = surf.checksum_u64();
+    let pkt1 = host.present_software(surf^, zui_abi.RectI.new(0, 0, phys_w, phys_h)) match {
+        Option.Some(p) => { p }
+        Option.None() => { return 6; }
+    };
+    if pkt1.format != zlinux.wl_shm_format_argb8888() { return 7; }
+    if pkt1.buffer_slot != 0 { return 8; }
+    if pkt1.checksum_u64 != expected_sum { return 9; }
+    if pkt1.bgra_bytes.len() != phys_w * phys_h * 4 { return 10; }
+    // First pixel BGRA order: B=40, G=100, R=220, A=255.
+    let bs = pkt1.bgra_bytes.as_slice();
+    if bs[0] != 40u8 || bs[1] != 100u8 || bs[2] != 220u8 || bs[3] != 255u8 { return 11; }
+
+    // Second frame flips double-buffer slot to 1.
+    let pkt2 = host.present_software(surf^, zui_abi.RectI.zero()) match {
+        Option.Some(p) => { p }
+        Option.None() => { return 12; }
+    };
+    if pkt2.buffer_slot != 1 || pkt2.frame_seq != 2u64 { return 13; }
+    return 0;
+}
+
+pub fn test_zwp_text_input_v3_chinese_ime_and_host_view_revocation() -> i32 {
+    let probe = zlinux.probe_linux_runtime();
+    var host = zlinux.WaylandHost.new_desktop_wayland(1u64, 800.0, 600.0, 1.0, probe);
+
+    let sid = host.driver.mint_text_session_id(1u32);
+    let binding = zui_abi.BindingId.new(host.driver.root, 1u32, 1u64, 1u64);
+    var session = zui_host.TextSession.open(sid, binding, "你好", 1u64, false);
+    session.update_caret_geometry(zui_abi.RectF.new(40.0, 24.0, 2.0, 18.0), host.driver.env.rev);
+
+    host.text_input.enter(sid);
+    let geom = host.text_input.sync_cursor_rectangle(session^, host.driver.env.rev);
+    let geom_ok = geom.status match { zui_host.GeometryStatus.Valid => { true } _ => { false } };
+    if !geom_ok || !host.text_input.cursor_rect_valid { return 1; }
+
+    // 1. Preedit "bei'jing" buffered then applied on done(1).
+    host.text_input.on_preedit_string("bei'jing", 8);
+    let st1 = host.text_input.on_done(1u32, session~);
+    let ok1 = st1 match { zui_host.EditStatus.Accepted => { true } _ => { false } };
+    if !ok1 || !session.preedit_active { return 2; }
+    if !bytes_eq(session.preedit_bytes(), "bei'jing") { return 3; }
+    if session.doc_rev != 1u64 { return 4; } // Preedit MUST NOT mutate committed doc_rev!
+
+    // 2. Commit "北京" + empty preedit on done(2) -> single commit mutation (doc_rev == 2).
+    host.text_input.on_commit_string("北京");
+    host.text_input.on_preedit_string("", 0);
+    let st2 = host.text_input.on_done(2u32, session~);
+    let ok2 = st2 match { zui_host.EditStatus.Accepted => { true } _ => { false } };
+    if !ok2 || session.preedit_active { return 5; }
+    if session.doc_rev != 2u64 { return 6; }
+    if !bytes_eq(session.committed_bytes(), "你好北京") { return 7; }
+
+    // 3. HostView swap revokes old text_input connection; late commit MUST be rejected!
+    let _ = host.swap_host_view(session~);
+    host.text_input.on_commit_string("脏写入");
+    let st3 = host.text_input.on_done(3u32, session~);
+    let revoked = st3 match { zui_host.EditStatus.SessionRevoked => { true } _ => { false } };
+    if !revoked { return 8; }
+    if !bytes_eq(session.committed_bytes(), "你好北京") { return 9; }
+    return 0;
+}
+
+pub fn test_wl_data_offer_async_clipboard_bridge() -> i32 {
+    let probe = zlinux.probe_linux_runtime();
+    var host = zlinux.WaylandHost.new_desktop_wayland(1u64, 800.0, 600.0, 1.0, probe);
+
+    // 1. Valid user gesture -> async pipe pending -> fulfilled cleanly.
+    let g1 = host.driver.mint_gesture_token(1000u64);
+    let (r1, oid1) = host.clipboard.request_clipboard_read(host.driver~, g1, 10u64, 1u32, 1u64);
+    if oid1 == 0u64 { return 1; }
+    if !zlinux.data_offer_state_eq(host.clipboard.offer_state(oid1), zlinux.DataOfferState.PipePending) { return 2; }
+    if !host.clipboard.on_pipe_readable(host.driver~, oid1, "粘贴内容-ZUI", true) { return 3; }
+    if !zlinux.data_offer_state_eq(host.clipboard.offer_state(oid1), zlinux.DataOfferState.Fulfilled) { return 4; }
+    host.driver.services.read_fulfilled_bytes(r1.ticket) match {
+        Option.None() => { return 5; }
+        Option.Some(text) => {
+            if !bytes_eq(string.as_bytes(text^), "粘贴内容-ZUI") { return 6; }
+        }
+    };
+
+    // 2. Owner revoked before pipe becomes readable -> pipe read MUST be discarded!
+    let g2 = host.driver.mint_gesture_token(2000u64);
+    let (_, oid2) = host.clipboard.request_clipboard_read(host.driver~, g2, 20u64, 2u32, 1u64);
+    if oid2 == 0u64 { return 7; }
+    host.clipboard.revoke_owner(host.driver~, 20u64);
+    if host.clipboard.on_pipe_readable(host.driver~, oid2, "stale", true) { return 8; }
+    if !zlinux.data_offer_state_eq(host.clipboard.offer_state(oid2), zlinux.DataOfferState.Revoked) { return 9; }
+    if host.clipboard.discarded_pipe_reads != 1 { return 10; }
+    return 0;
+}
+
+pub fn test_atspi_bridge_projection_and_stale_binding_rejection() -> i32 {
+    let root = zui_abi.RootId.new(1u64, 1u64);
+    var tree = zui_host.SemanticsTree.new(root);
+
+    let b_btn = zui_abi.BindingId.new(root, 1u32, 1u64, 1u64);
+    var flags = zui_host.SemanticsFlags.default_flags();
+    flags.focusable = true;
+    flags.focused = true;
+    tree.push_node(zui_host.SemanticsNode.new(
+        7u64,
+        b_btn,
+        zui_host.SemanticsRole.Button,
+        "提交",
+        "",
+        flags,
+        zui_host.act_click() | zui_host.act_focus(),
+        0u64
+    ));
+    let summary = tree.publish_snapshot();
+
+    var atspi = zlinux.AtSpiBridge.new(root);
+    atspi.sync_from_tree(tree^, summary);
+    if atspi.node_count() != 1 { return 1; }
+    let idx = atspi.find_node_index(7u64);
+    if idx < 0 { return 2; }
+    let node = atspi.nodes.as_slice()[idx]^;
+    if node.atspi_role != zlinux.atspi_role_push_button() { return 3; }
+    if !bytes_eq(string.as_bytes(node.object_path^), "/org/a11y/atspi/accessible/7") { return 4; }
+
+    // Live BindingId DoAction -> Accepted.
+    let ok_out = atspi.dispatch_atspi_action(tree^, 7u64, b_btn, zlinux.AtSpiActionKind.DoAction);
+    let accepted = ok_out match { zui_host.SemanticsActionOutcome.Accepted => { true } _ => { false } };
+    if !accepted { return 5; }
+
+    // Stale BindingId (wrong binding_gen) -> RejectedRevokedNode!
+    let stale_binding = zui_abi.BindingId.new(root, 1u32, 1u64, 99u64);
+    let bad_out = atspi.dispatch_atspi_action(tree^, 7u64, stale_binding, zlinux.AtSpiActionKind.DoAction);
+    let rejected = bad_out match { zui_host.SemanticsActionOutcome.RejectedRevokedNode => { true } _ => { false } };
+    if !rejected { return 6; }
+
+    // Rotating tree_gen on HostView swap rejects stale AT-SPI handle with RejectedStaleTree!
+    tree.rotate_generation();
+    let stale_tree_out = atspi.dispatch_atspi_action(tree^, 7u64, b_btn, zlinux.AtSpiActionKind.DoAction);
+    let stale_tree = stale_tree_out match { zui_host.SemanticsActionOutcome.RejectedStaleTree => { true } _ => { false } };
+    if !stale_tree { return 7; }
+    return 0;
+}
+
+pub fn test_vulkan_render_plan_lowering_and_lifecycle_errors() -> i32 {
+    let probe = zlinux.probe_linux_runtime();
+    let dev = zui_abi.DeviceId.new(1u64, 1u64);
+    var host = zlinux.WaylandHost.new_desktop_wayland(1u64, 1280.0, 720.0, 1.0, probe);
+    var vk = zlinux.VulkanBackend.new(dev, host.probe^);
+    if !vk.lib_loaded || zlinux.vk_version_major(vk.api_version) < 1u32 { return 1; }
+
+    vk.device_state.attach_surface(host.driver.surface);
+
+    // 1. HUD overlay preserves VK_ATTACHMENT_LOAD_OP_LOAD (0), while transient MSAA + stencil
+    //    use VK_ATTACHMENT_STORE_OP_DONT_CARE (1) + VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT (64).
+    var plan = zui_gfx.RenderPlan.new();
+    var p0 = zui_gfx.PassDesc.new(
+        1u64,
+        zui_gfx.PassKind.MainOpaque,
+        zui_abi.RectF.new(0.0, 0.0, 1280.0, 720.0),
+        zui_abi.RectI.new(0, 0, 1280, 720)
+    );
+    p0.color_attachments.push(zui_gfx.AttachmentAccess.transient_msaa_color(
+        10u64, 11u64, zui_gfx.PixelFormat.Bgra8UnormSrgb, 4u8, zui_abi.LinearRgba.transparent()
+    ));
+    p0.depth_stencil = Option.<zui_gfx.AttachmentAccess>.Some(zui_gfx.AttachmentAccess.transient_stencil(12u64));
+    let _ = plan.add_pass(zui_gfx.RenderPassPlan {
+        desc: p0,
+        is_borrowed_host_pass: false,
+        allows_transient_memory: false,
+    });
+
+    var p1 = zui_gfx.PassDesc.new(
+        2u64,
+        zui_gfx.PassKind.HudOverlay,
+        zui_abi.RectF.new(0.0, 0.0, 1280.0, 720.0),
+        zui_abi.RectI.new(0, 0, 1280, 720)
+    );
+    p1.color_attachments.push(zui_gfx.AttachmentAccess.preserved_hud_target(11u64, zui_gfx.PixelFormat.Bgra8UnormSrgb));
+    let _ = plan.add_pass(zui_gfx.RenderPassPlan {
+        desc: p1,
+        is_borrowed_host_pass: false,
+        allows_transient_memory: false,
+    });
+    plan.add_dependency(0, 1, 11u64, 0u32);
+
+    let compiled = vk.compile_render_plan(plan^) match {
+        .ok(c) => { c }
+        .err(_) => { return 2; }
+    };
+    if compiled.passes.len() != 2 || compiled.barrier_count != 1 { return 3; }
+
+    let vk_msaa = compiled.passes.as_slice()[0].color_attachments.as_slice()[0];
+    if vk_msaa.load_op != zlinux.vk_attachment_load_op_clear() { return 4; }
+    if vk_msaa.store_op != zlinux.vk_attachment_store_op_dont_care() { return 5; }
+    if (vk_msaa.image_usage_flags & zlinux.vk_image_usage_transient_attachment_bit()) == 0u32 { return 6; }
+    vk_msaa.resolve_target_id match {
+        Option.Some(tid) => { if tid != 11u64 { return 7; } }
+        Option.None() => { return 8; }
+    };
+
+    let vk_hud = compiled.passes.as_slice()[1].color_attachments.as_slice()[0];
+    if vk_hud.load_op != zlinux.vk_attachment_load_op_load() { return 9; }
+    if vk_hud.store_op != zlinux.vk_attachment_store_op_store() { return 10; }
+
+    // 2. VK_ERROR_OUT_OF_DATE_KHR detaches old surface and attaches a new generation.
+    let old_surf = host.driver.surface;
+    let ood_act = vk.handle_vk_result(host.driver~, zlinux.vk_error_out_of_date_khr(), 1280.0, 720.0, 1.25);
+    ood_act match {
+        zlinux.VkResultAction.SurfaceRecreated(new_s) => {
+            if new_s.eq(old_surf) || !vk.device_state.is_surface_attached(new_s) { return 11; }
+        }
+        _ => { return 12; }
+    };
+
+    // 3. VK_ERROR_DEVICE_LOST retires all active leases & in-flight tickets immediately!
+    let _ = vk.device_state.acquire_lease(zui_gfx.ResourceKind.Pipeline);
+    let tid = vk.device_state.begin_frame_ticket(
+        host.driver.root, host.driver.surface, host.driver.env.rev, zui_abi.OutputSeq { seq: 1u64 }
+    ) match {
+        Option.Some(t) => { t.ticket_id }
+        Option.None() => { return 13; }
+    };
+    let _ = vk.device_state.submit_ticket(tid);
+
+    let lost_act = vk.handle_vk_result(host.driver~, zlinux.vk_error_device_lost(), 1280.0, 720.0, 1.25);
+    lost_act match {
+        zlinux.VkResultAction.DeviceLostRetired(n) => {
+            if n != 2 { return 14; }
+        }
+        _ => { return 15; }
+    };
+    if vk.device_state.alive || host.driver.device_ready { return 16; }
+    if vk.device_state.count_tickets_in_state(zui_gfx.TicketState.DeviceLost) != 1 { return 17; }
+    return 0;
+}
+
+pub fn test_vulkan_rejects_invalid_plan_and_ime_surface_detach_resilience() -> i32 {
+    let probe = zlinux.probe_linux_runtime();
+    var host = zlinux.WaylandHost.new_desktop_wayland(1u64, 800.0, 600.0, 1.0, probe);
+    let dev = zui_abi.DeviceId.new(1u64, 1u64);
+    var vk = zlinux.VulkanBackend.new(dev, host.probe^);
+
+    // 1. VulkanBackend MUST reject invalid RenderPlan (HUD overlay with DiscardPrevious) before recording.
+    var bad_plan = zui_gfx.RenderPlan.new();
+    var desc = zui_gfx.PassDesc.new(
+        1u64,
+        zui_gfx.PassKind.HudOverlay,
+        zui_abi.RectF.new(0.0, 0.0, 800.0, 600.0),
+        zui_abi.RectI.new(0, 0, 800, 600)
+    );
+    var bad_att = zui_gfx.AttachmentAccess.preserved_hud_target(1u64, zui_gfx.PixelFormat.Bgra8UnormSrgb);
+    bad_att.load_op = zui_gfx.AttachmentLoadOp.DiscardPrevious;
+    bad_att.full_coverage_proven = true;
+    desc.color_attachments.push(bad_att);
+    let _ = bad_plan.add_pass(zui_gfx.RenderPassPlan {
+        desc: desc,
+        is_borrowed_host_pass: false,
+        allows_transient_memory: false,
+    });
+    vk.compile_render_plan(bad_plan^) match {
+        .ok(_) => { return 1; }
+        .err(e) => {
+            e match {
+                zui_gfx.PlanValidationError.DiscardPreviousOnPreservedScene(_) => {}
+                _ => { return 2; }
+            };
+        }
+    };
+    if vk.compiled_pass_count != 0 { return 3; }
+
+    // 2. Wayland IME: delete_surrounding_text + commit_string in one done(serial),
+    //    plus detach_surface invalidates cursor geometry WITHOUT revoking valid TextSession (§6.5)!
+    let sid = host.driver.mint_text_session_id(2u32);
+    let binding = zui_abi.BindingId.new(host.driver.root, 2u32, 1u64, 1u64);
+    var session = zui_host.TextSession.open(sid, binding, "hello!", 1u64, false);
+    session.update_caret_geometry(zui_abi.RectF.new(60.0, 10.0, 2.0, 16.0), host.driver.env.rev);
+    host.text_input.enter(sid);
+
+    // Delete trailing '!' (1 byte before caret) and commit " world".
+    host.text_input.on_delete_surrounding_text(1, 0);
+    host.text_input.on_commit_string(" world");
+    let st = host.text_input.on_done(10u32, session~);
+    let st_ok = st match { zui_host.EditStatus.Accepted => { true } _ => { false } };
+    if !st_ok || !bytes_eq(session.committed_bytes(), "hello world") { return 4; }
+
+    // Surface detach invalidates caret geometry and blocks wl_shm present, but TextSession stays active!
+    host.driver.detach_surface();
+    session.on_surface_detached();
+    let g_after = host.text_input.sync_cursor_rectangle(session^, host.driver.env.rev);
+    let is_pending = g_after.status match { zui_host.GeometryStatus.LayoutPending => { true } _ => { false } };
+    if !is_pending || host.text_input.cursor_rect_valid || !session.active { return 5; }
+
+    var surf = zui_2d.SoftwareSurface.new(16, 16, 1.0, zui_abi.SurfaceId.new(1u64, 1u64));
+    host.present_software(surf^, zui_abi.RectI.zero()) match {
+        Option.None() => {}
+        Option.Some(_) => { return 6; }
+    };
+
+    // 3. Clipboard write without valid gesture -> DeniedNoGesture, offer_id == 0.
+    let (denied_rcpt, denied_oid) = host.clipboard.request_clipboard_write(
+        host.driver~, zui_abi.GestureToken.none(), 1u64, 1u32, 1u64, "nope"
+    );
+    let denied_ok = denied_rcpt.status match { zui_host.ServiceStatus.DeniedNoGesture => { true } _ => { false } };
+    if !denied_ok || denied_oid != 0u64 { return 7; }
+    return 0;
+}
+
