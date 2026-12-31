@@ -1,0 +1,9 @@
+[package]
+root = "lib.zil"
+tests = ["test_win32.zil"]
+
+[dependencies]
+zui_abi = { path = "../zui_abi" }
+zui_2d = { path = "../zui_2d" }
+zui_gfx = { path = "../zui_gfx" }
+zui_host = { path = "../zui_host" }

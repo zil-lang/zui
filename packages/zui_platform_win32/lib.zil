@@ -1,0 +1,592 @@
+// ZUI Windows Platform Host & D3D12 Backend (strictly isolated leaf package).
+// Architectural invariant (v0.6.2 §0.1): Deleting `packages/zui_platform_win32` leaves every
+// shared module, Linux host, and core application building and passing with zero changes.
+// Win32 / COM / TSF / UIA / D3D12 types NEVER cross out of this module.
+
+import std.string;
+import zui_abi;
+import zui_2d;
+import zui_gfx;
+import zui_host;
+
+pub fn package_version() -> u32 { return 602u32; }
+
+// ===== 1. Win32 Per-Monitor V2 DPI, DIB Presenter & Parent-Relative Popup Positioning =====
+
+pub struct Win32Dpi {
+    pub dpi_x: u32,
+    pub dpi_y: u32,
+}
+
+impl Win32Dpi {
+    pub fn from_dpi(dpi: u32) -> Win32Dpi {
+        let safe = if dpi < 48u32 { 96u32 } else { dpi };
+        return Win32Dpi { dpi_x: safe, dpi_y: safe };
+    }
+    // 96 -> 1.0, 120 -> 1.25, 144 -> 1.5, 192 -> 2.0
+    pub fn scale_factor(self^) -> f64 {
+        return f64(self.dpi_x) / 96.0;
+    }
+}
+
+// Top-down 32-bit BGRA DIB header matching Win32 BITMAPINFOHEADER for StretchDIBits.
+pub struct Win32BitmapInfoHeader {
+    pub bi_size: u32,
+    pub bi_width: i32,
+    pub bi_height: i32,
+    pub bi_planes: u16,
+    pub bi_bit_count: u16,
+    pub bi_compression: u32,
+    pub bi_size_image: u32,
+}
+
+pub struct Win32DibPacket {
+    pub surface_id: zui_abi.SurfaceId,
+    pub width: i64,
+    pub height: i64,
+    pub scale: f64,
+    pub header: Win32BitmapInfoHeader,
+    pub bgra_bytes: Vec<u8>,
+    pub checksum: u64,
+}
+
+pub fn present_software_to_dib(surface: zui_2d.SoftwareSurface^, sid: zui_abi.SurfaceId) -> Win32DibPacket {
+    let bgra = surface.to_bgra8();
+    let csum = surface.checksum_u64();
+    let hdr = Win32BitmapInfoHeader {
+        bi_size: 40u32,
+        bi_width: i32(surface.width),
+        // Negative bi_height selects top-down DIB origin (y=0 at top) matching ZUI coordinates.
+        bi_height: 0 - i32(surface.height),
+        bi_planes: 1u16,
+        bi_bit_count: 32u16,
+        bi_compression: 0u32,
+        bi_size_image: u32(bgra.len()),
+    };
+    return Win32DibPacket {
+        surface_id: sid,
+        width: surface.width,
+        height: surface.height,
+        scale: surface.scale,
+        header: hdr,
+        bgra_bytes: bgra,
+        checksum: csum,
+    };
+}
+
+// GM Rule #1: Convert parent-surface-relative PopupAnchor into Win32 monitor work-area screen rect
+// ONLY inside the Win32 platform boundary (ClientToScreen + work-area flip/slide/resize).
+pub struct Win32PopupPlacement {
+    pub screen_rect_px: zui_abi.RectI,
+    pub parent_rel_logical: zui_abi.RectF,
+    pub overflowed_parent_window: bool,
+}
+
+pub fn resolve_win32_popup(
+    anchor: zui_abi.PopupAnchor,
+    desired_logical: zui_abi.SizeF,
+    parent_client_origin_px: zui_abi.PointF,
+    monitor_work_area_px: zui_abi.RectI,
+    scale: f64,
+) -> Win32PopupPlacement {
+    let s = if scale > 0.0 { scale } else { 1.0 };
+    let anchor_px_x = parent_client_origin_px.x + anchor.anchor_rect_in_parent.x * s;
+    let anchor_px_y = parent_client_origin_px.y + anchor.anchor_rect_in_parent.y * s;
+    let anchor_px_h = anchor.anchor_rect_in_parent.h * s;
+    let pop_w = zui_abi.f64_min(desired_logical.w * s, f64(monitor_work_area_px.w));
+    let pop_h = zui_abi.f64_min(desired_logical.h * s, f64(monitor_work_area_px.h));
+
+    var sx = anchor_px_x + anchor.offset_x * s;
+    var sy = anchor_px_y + anchor_px_h + anchor.offset_y * s;
+
+    // Flip above anchor if extending past monitor bottom.
+    if sy + pop_h > f64(monitor_work_area_px.bottom()) {
+        let flipped_y = anchor_px_y - pop_h - anchor.offset_y * s;
+        if flipped_y >= f64(monitor_work_area_px.y) {
+            sy = flipped_y;
+        } else {
+            sy = f64(monitor_work_area_px.bottom()) - pop_h;
+        }
+    }
+    // Slide horizontally into monitor work area.
+    if sx + pop_w > f64(monitor_work_area_px.right()) {
+        sx = f64(monitor_work_area_px.right()) - pop_w;
+    }
+    if sx < f64(monitor_work_area_px.x) {
+        sx = f64(monitor_work_area_px.x);
+    }
+
+    let x0 = i64(zui_abi.f64_round(sx));
+    let y0 = i64(zui_abi.f64_round(sy));
+    let x1 = i64(zui_abi.f64_round(sx + pop_w));
+    let y1 = i64(zui_abi.f64_round(sy + pop_h));
+    let screen_rect = zui_abi.RectI.new(x0, y0, x1 - x0, y1 - y0);
+
+    let rel_x = (f64(x0) - parent_client_origin_px.x) / s;
+    let rel_y = (f64(y0) - parent_client_origin_px.y) / s;
+    let rel_w = f64(screen_rect.w) / s;
+    let rel_h = f64(screen_rect.h) / s;
+    let overflowed = rel_x < 0.0 || rel_y < 0.0;
+
+    return Win32PopupPlacement {
+        screen_rect_px: screen_rect,
+        parent_rel_logical: zui_abi.RectF.new(rel_x, rel_y, rel_w, rel_h),
+        overflowed_parent_window: overflowed,
+    };
+}
+
+// ===== 2. TSF (ITextStoreACP) Adapter -> Shared zui_host.TextSession (v0.6.2 §5.6) =====
+
+pub enum TsfLockKind {
+    None,
+    ReadOnly,
+    ReadWrite,
+}
+
+// HRESULT-style TSF status codes isolated inside Win32 adapter.
+pub fn ts_s_ok() -> i32 { return 0; }
+pub fn ts_e_nolock() -> i32 { return -2147220992; }     // TS_E_NOLOCK
+pub fn ts_e_nolayout() -> i32 { return -2147220990; }   // TS_E_NOLAYOUT
+pub fn ts_s_async() -> i32 { return 262912; }           // TS_S_ASYNC
+pub fn ts_e_invalidpos() -> i32 { return -2147220991; } // TS_E_INVALIDPOS
+
+pub struct TsfTextStoreAdapter {
+    pub session_id: zui_abi.SessionId,
+    pub lock_kind: TsfLockKind,
+    pub reentrant_lock_rejected: i64,
+    pub async_lock_queued: bool,
+    pub next_req_seq: u64,
+    pub client_origin_px: zui_abi.PointF,
+    pub scale: f64,
+}
+
+impl TsfTextStoreAdapter {
+    pub fn new(session_id: zui_abi.SessionId, origin_px: zui_abi.PointF, scale: f64) -> TsfTextStoreAdapter {
+        return TsfTextStoreAdapter {
+            session_id: session_id,
+            lock_kind: TsfLockKind.None,
+            reentrant_lock_rejected: 0,
+            async_lock_queued: false,
+            next_req_seq: 1u64,
+            client_origin_px: origin_px,
+            scale: if scale > 0.0 { scale } else { 1.0 },
+        };
+    }
+
+    // ITextStoreACP::RequestLock — synchronous if unlocked, never re-enters tree callbacks!
+    pub fn request_lock(self~, want_write: bool, allow_async: bool) -> i32 {
+        let already_locked = self.lock_kind match { TsfLockKind.None => false, _ => true };
+        if already_locked {
+            self.reentrant_lock_rejected += 1;
+            if allow_async {
+                self.async_lock_queued = true;
+                return ts_s_async();
+            }
+            return ts_e_nolock();
+        }
+        self.lock_kind = if want_write { TsfLockKind.ReadWrite } else { TsfLockKind.ReadOnly };
+        return ts_s_ok();
+    }
+
+    pub fn release_lock(self~) {
+        self.lock_kind = TsfLockKind.None;
+    }
+
+    // ITextStoreACP::SetSelection (ACP = UTF-16 code-unit offsets!).
+    pub fn set_selection_acp(
+        self~,
+        ts: zui_host.TextSession~,
+        acp_start: i64,
+        acp_end: i64,
+    ) -> i32 {
+        let has_write = self.lock_kind match { TsfLockKind.ReadWrite => true, _ => false };
+        if !has_write { return ts_e_nolock(); }
+        let seq = self.next_req_seq;
+        self.next_req_seq += 1u64;
+        let st = ts.set_selection(
+            self.session_id,
+            ts.doc_rev,
+            seq,
+            zui_host.TextIndexUnit.Utf16CodeUnit,
+            acp_start,
+            acp_end,
+        );
+        return st match {
+            zui_host.EditStatus.Accepted => ts_s_ok(),
+            _ => ts_e_invalidpos(),
+        };
+    }
+
+    // ITextStoreACP::SetText (UTF-16 ACP range replacement -> shared UTF-8 TextSession).
+    pub fn set_text_acp(
+        self~,
+        ts: zui_host.TextSession~,
+        acp_start: i64,
+        acp_end: i64,
+        utf8_text: [u8]^,
+    ) -> i32 {
+        let has_write = self.lock_kind match { TsfLockKind.ReadWrite => true, _ => false };
+        if !has_write { return ts_e_nolock(); }
+        let seq = self.next_req_seq;
+        self.next_req_seq += 1u64;
+        let st = ts.replace_range(
+            self.session_id,
+            ts.doc_rev,
+            seq,
+            zui_host.TextIndexUnit.Utf16CodeUnit,
+            acp_start,
+            acp_end,
+            utf8_text,
+        );
+        return st match {
+            zui_host.EditStatus.Accepted => ts_s_ok(),
+            _ => ts_e_invalidpos(),
+        };
+    }
+
+    // ITextStoreACP::GetTextExt — returns TS_E_NOLAYOUT when surface detached or layout stale (§5.6).
+    pub fn get_text_ext(
+        self^,
+        ts: zui_host.TextSession^,
+        expected_env_rev: u64,
+    ) -> (i32, zui_abi.RectI) {
+        let locked = self.lock_kind match { TsfLockKind.None => false, _ => true };
+        if !locked { return (ts_e_nolock(), zui_abi.RectI.zero()); }
+        let g = ts.query_caret_geometry(self.session_id, expected_env_rev);
+        return g.status match {
+            zui_host.GeometryStatus.Valid => {
+                let x0 = i64(zui_abi.f64_round(self.client_origin_px.x + g.rect.x * self.scale));
+                let y0 = i64(zui_abi.f64_round(self.client_origin_px.y + g.rect.y * self.scale));
+                let x1 = i64(zui_abi.f64_round(self.client_origin_px.x + g.rect.right() * self.scale));
+                let y1 = i64(zui_abi.f64_round(self.client_origin_px.y + g.rect.bottom() * self.scale));
+                (ts_s_ok(), zui_abi.RectI.new(x0, y0, x1 - x0, y1 - y0))
+            }
+            zui_host.GeometryStatus.LayoutPending => (ts_e_nolayout(), zui_abi.RectI.zero()),
+            zui_host.GeometryStatus.Offscreen => (ts_e_nolayout(), zui_abi.RectI.zero()),
+            zui_host.GeometryStatus.SessionRevoked => (ts_e_invalidpos(), zui_abi.RectI.zero()),
+        };
+    }
+}
+
+// ===== 3. UI Automation (UIA) Provider -> Shared zui_host.SemanticsTree (v0.6.2 §5.7) =====
+
+// Standard Windows UIA ControlType IDs (UIA_*ControlTypeId).
+pub fn uia_control_type_id(role: zui_host.SemanticsRole) -> i32 {
+    return role match {
+        zui_host.SemanticsRole.Root => 50032,      // UIA_WindowControlTypeId
+        zui_host.SemanticsRole.Panel => 50033,     // UIA_PaneControlTypeId
+        zui_host.SemanticsRole.Button => 50000,    // UIA_ButtonControlTypeId
+        zui_host.SemanticsRole.TextInput => 50004, // UIA_EditControlTypeId
+        zui_host.SemanticsRole.Checkbox => 50002,  // UIA_CheckBoxControlTypeId
+        zui_host.SemanticsRole.List => 50008,      // UIA_ListControlTypeId
+        zui_host.SemanticsRole.ListItem => 50007,  // UIA_ListItemControlTypeId
+        zui_host.SemanticsRole.TabList => 50018,   // UIA_TabControlTypeId
+        zui_host.SemanticsRole.Tab => 50019,       // UIA_TabItemControlTypeId
+        zui_host.SemanticsRole.SplitPane => 50026, // UIA_GroupControlTypeId
+        zui_host.SemanticsRole.Popup => 50009,     // UIA_MenuControlTypeId
+        zui_host.SemanticsRole.Status => 50020,    // UIA_TextControlTypeId
+        zui_host.SemanticsRole.Canvas => 50025,    // UIA_CustomControlTypeId
+    };
+}
+
+pub struct UiaProviderNode {
+    pub runtime_id: u64,
+    pub binding: zui_abi.BindingId,
+    pub control_type_id: i32,
+    pub has_invoke_pattern: bool,
+    pub has_toggle_pattern: bool,
+    pub has_value_pattern: bool,
+    pub is_enabled: bool,
+    pub is_focused: bool,
+}
+
+pub struct UiaBridge {
+    pub root: zui_abi.RootId,
+    pub synced_tree_gen: u64,
+    pub synced_rev: u64,
+    pub nodes: Vec<UiaProviderNode>,
+    pub focus_events_raised: i64,
+}
+
+impl UiaBridge {
+    pub fn new(root: zui_abi.RootId) -> UiaBridge {
+        return UiaBridge {
+            root: root,
+            synced_tree_gen: 0u64,
+            synced_rev: 0u64,
+            nodes: Vec.new(),
+            focus_events_raised: 0,
+        };
+    }
+
+    pub fn sync_from_semantics(self~, tree: zui_host.SemanticsTree^) {
+        let prev_focus = self.find_focused_id();
+        self.nodes.truncate(0);
+        self.synced_tree_gen = tree.tree_gen;
+        self.synced_rev = tree.rev;
+        var i: i64 = 0;
+        let s = tree.nodes.as_slice();
+        while i < s.len() {
+            let n = s[i]^;
+            self.nodes.push(UiaProviderNode {
+                runtime_id: n.node_id,
+                binding: n.binding,
+                control_type_id: uia_control_type_id(n.role),
+                has_invoke_pattern: (n.action_mask & zui_host.act_click()) != 0u32,
+                has_toggle_pattern: (n.action_mask & zui_host.act_toggle()) != 0u32,
+                has_value_pattern: (n.action_mask & zui_host.act_set_value()) != 0u32,
+                is_enabled: n.flags.enabled && !n.flags.incomplete_content,
+                is_focused: n.flags.focused,
+            });
+            i += 1;
+        }
+        let next_focus = self.find_focused_id();
+        if next_focus != 0u64 && next_focus != prev_focus {
+            self.focus_events_raised += 1;
+        }
+    }
+
+    fn find_focused_id(self^) -> u64 {
+        var i: i64 = 0;
+        let s = self.nodes.as_slice();
+        while i < s.len() {
+            if s[i].is_focused { return s[i].runtime_id; }
+            i += 1;
+        }
+        return 0u64;
+    }
+
+    // IInvokeProvider::Invoke -> dispatches liveness-checked SemanticsActionRequest.
+    pub fn invoke_node(
+        self^,
+        tree: zui_host.SemanticsTree^,
+        runtime_id: u64,
+        binding: zui_abi.BindingId,
+    ) -> zui_host.SemanticsActionOutcome {
+        let req = zui_host.SemanticsActionRequest {
+            root: self.root,
+            tree_gen: self.synced_tree_gen,
+            node_id: runtime_id,
+            binding: binding,
+            action_bit: zui_host.act_click(),
+            item_key: zui_abi.ItemKey.invalid(),
+        };
+        return tree.validate_action(req);
+    }
+}
+
+// ===== 4. Win32 Host + GM Rule #2 Immediate-Receipt Async Clipboard Adapter =====
+
+pub struct Win32Host {
+    pub driver: zui_host.HostDriver,
+    pub dpi: Win32Dpi,
+    pub os_clipboard_utf8: string.String,
+    pub last_dib_checksum: u64,
+    pub frames_presented: i64,
+}
+
+impl Win32Host {
+    pub fn new(root_id: u64, logical_w: f64, logical_h: f64, dpi_val: u32) -> Win32Host {
+        let dpi = Win32Dpi.from_dpi(dpi_val);
+        let drv = zui_host.HostDriver.new_with_caps(
+            root_id,
+            logical_w,
+            logical_h,
+            dpi.scale_factor(),
+            zui_abi.HostCapabilities.desktop_win32(),
+        );
+        return Win32Host {
+            driver: drv,
+            dpi: dpi,
+            os_clipboard_utf8: string.empty(),
+            last_dib_checksum: 0u64,
+            frames_presented: 0,
+        };
+    }
+
+    // WM_DPICHANGED: updates LayoutEnv.scale atomically with new logical client dimensions.
+    pub fn on_dpi_changed(self~, new_dpi: u32, new_logical_w: f64, new_logical_h: f64) {
+        self.dpi = Win32Dpi.from_dpi(new_dpi);
+        self.driver.env = zui_abi.LayoutEnv.desktop(
+            new_logical_w,
+            new_logical_h,
+            self.dpi.scale_factor(),
+            self.driver.env.rev + 1u64,
+        );
+        self.driver.dirty_layout = true;
+        self.driver.dirty_paint = true;
+        self.driver.pending_wake = true;
+    }
+
+    // GM Rule #2: Win32 fulfills clipboard read via the EXACT same async receipt contract
+    // (can fulfill immediately on next micro-step without exposing a blocking read in shared layers!).
+    pub fn pump_clipboard_requests(self~) -> i64 {
+        var fulfilled: i64 = 0;
+        var i: i64 = 0;
+        while i < self.driver.services.entries.len() {
+            let entry_st = self.driver.services.entries.as_slice()[i].status;
+            let entry_kind = self.driver.services.entries.as_slice()[i].kind;
+            let ticket = self.driver.services.entries.as_slice()[i].ticket;
+            let is_pending = entry_st match { zui_host.ServiceStatus.Pending => true, _ => false };
+            if is_pending {
+                entry_kind match {
+                    zui_host.ServiceKind.ClipboardReadText => {
+                        if self.driver.services.fulfill(ticket, string.as_bytes(self.os_clipboard_utf8^), true) {
+                            fulfilled += 1;
+                        }
+                    }
+                    zui_host.ServiceKind.ClipboardWriteText => {
+                        string.clear(self.os_clipboard_utf8~);
+                        string.append(
+                            self.os_clipboard_utf8~,
+                            string.as_bytes(self.driver.services.entries.as_slice()[i].payload^),
+                            1048576,
+                        ) match { .ok(_) => {} .err(_) => {} };
+                        if self.driver.services.fulfill(ticket, "", true) {
+                            fulfilled += 1;
+                        }
+                    }
+                    _ => {}
+                };
+            }
+            i += 1;
+        }
+        return fulfilled;
+    }
+
+    pub fn present_frame(self~, surface: zui_2d.SoftwareSurface^) -> Win32DibPacket {
+        let pkt = present_software_to_dib(surface, self.driver.surface);
+        self.last_dib_checksum = pkt.checksum;
+        self.frames_presented += 1;
+        self.driver.mark_frame_presented();
+        return pkt;
+    }
+}
+
+// ===== 5. D3D12 zgfx Backend (Independent Swapchain + Borrowed ID3D12GraphicsCommandList HUD) =====
+
+// D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE values.
+pub fn d3d12_begin_discard() -> u32 { return 0u32; }
+pub fn d3d12_begin_preserve() -> u32 { return 1u32; }
+pub fn d3d12_begin_clear() -> u32 { return 2u32; }
+
+// D3D12_RENDER_PASS_ENDING_ACCESS_TYPE values.
+pub fn d3d12_end_discard() -> u32 { return 0u32; }
+pub fn d3d12_end_preserve() -> u32 { return 1u32; }
+pub fn d3d12_end_resolve() -> u32 { return 2u32; }
+
+pub struct D3D12PassAttachmentDesc {
+    pub target_id: u64,
+    pub begin_access: u32,
+    pub end_access: u32,
+    pub resolve_target_id: u64,
+    pub needs_rtv_barrier_before: bool,
+    pub needs_srv_barrier_after: bool,
+}
+
+pub enum D3D12RecordMode {
+    IndependentSwapChain,
+    BorrowedCommandList,
+}
+
+pub struct D3D12Backend {
+    pub device_state: zui_gfx.DeviceState,
+    pub mode: D3D12RecordMode,
+    pub swapchain_buffer_count: u32,
+    pub root_signature_bound: bool,
+    pub recorded_passes: i64,
+    pub recorded_draws: i64,
+    pub device_removed_count: i64,
+}
+
+impl D3D12Backend {
+    pub fn new_standalone(device_id: u64, surface: zui_abi.SurfaceId) -> D3D12Backend {
+        var ds = zui_gfx.DeviceState.new(zui_abi.DeviceId.new(device_id, 1u64));
+        ds.attach_surface(surface);
+        return D3D12Backend {
+            device_state: ds,
+            mode: D3D12RecordMode.IndependentSwapChain,
+            swapchain_buffer_count: 2u32,
+            root_signature_bound: false,
+            recorded_passes: 0,
+            recorded_draws: 0,
+            device_removed_count: 0,
+        };
+    }
+
+    pub fn new_borrowed_hud(device_id: u64, surface: zui_abi.SurfaceId) -> D3D12Backend {
+        var ds = zui_gfx.DeviceState.new(zui_abi.DeviceId.new(device_id, 1u64));
+        ds.attach_surface(surface);
+        return D3D12Backend {
+            device_state: ds,
+            mode: D3D12RecordMode.BorrowedCommandList,
+            swapchain_buffer_count: 0u32,
+            root_signature_bound: false,
+            recorded_passes: 0,
+            recorded_draws: 0,
+            device_removed_count: 0,
+        };
+    }
+
+    // Lower validated zui_gfx.RenderPlan attachments to D3D12 RenderPass begin/end access types.
+    pub fn lower_attachment(att: zui_gfx.AttachmentAccess) -> D3D12PassAttachmentDesc {
+        let begin_acc: u32 = att.load_op match {
+            zui_gfx.AttachmentLoadOp.Load => d3d12_begin_preserve(),
+            zui_gfx.AttachmentLoadOp.Clear => d3d12_begin_clear(),
+            zui_gfx.AttachmentLoadOp.DiscardPrevious => d3d12_begin_discard(),
+        };
+        var resolve_id: u64 = 0u64;
+        var has_resolve = false;
+        att.resolve match {
+            zui_gfx.ResolveAction.ResolveToTarget(tid) => {
+                resolve_id = tid;
+                has_resolve = true;
+            }
+            zui_gfx.ResolveAction.None => {}
+        };
+        let end_acc: u32 = if has_resolve {
+            d3d12_end_resolve()
+        } else {
+            att.store_op match {
+                zui_gfx.AttachmentStoreOp.Store => d3d12_end_preserve(),
+                zui_gfx.AttachmentStoreOp.Discard => d3d12_end_discard(),
+            }
+        };
+        return D3D12PassAttachmentDesc {
+            target_id: att.target_id,
+            begin_access: begin_acc,
+            end_access: end_acc,
+            resolve_target_id: resolve_id,
+            needs_rtv_barrier_before: true,
+            needs_srv_barrier_after: att.has_subsequent_reader,
+        };
+    }
+
+    // Record a PreparedFrame honoring PassAuthority (BorrowedCommandList MUST NOT clear/end host pass!).
+    pub fn encode_prepared(self~, frame: zui_gfx.PreparedFrame^) -> bool {
+        let ready = frame.status match {
+            zui_gfx.PreparedStatus.Ready => true,
+            _ => false,
+        };
+        if !ready { return false; }
+        let is_borrowed = self.mode match {
+            D3D12RecordMode.BorrowedCommandList => true,
+            D3D12RecordMode.IndependentSwapChain => false,
+        };
+        if is_borrowed {
+            // In borrowed command list mode, pending uploads cannot run inside an already-open pass.
+            if frame.pending_uploads.len() > 0 { return false; }
+        }
+        self.root_signature_bound = true;
+        self.recorded_passes += frame.passes.pass_count();
+        self.recorded_draws += frame.batches.len();
+        return true;
+    }
+
+    // DXGI_ERROR_DEVICE_REMOVED / DXGI_ERROR_DEVICE_RESET -> immediate DeviceState retirement (§6.5).
+    pub fn on_dxgi_device_removed(self~) {
+        let _ = self.device_state.on_device_lost(self.device_state.device);
+        self.root_signature_bound = false;
+        self.device_removed_count += 1;
+    }
+}
