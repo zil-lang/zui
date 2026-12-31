@@ -1,0 +1,521 @@
+// Unit tests for zui_gfx: RenderPlan content rules, WebGPU lowering, PassAuthority,
+// visibility culling & order-preserving batching, Device/Surface ticket lifecycle, and WGSL reflection.
+
+import lib as zui_gfx;
+import zui_abi;
+import zui_2d;
+
+pub fn test_hud_overlay_rejects_discard_previous() -> i32 {
+    // v0.6.2 §5.4 counterexample: transparent HUD over existing 3D scene MUST NOT use DiscardPrevious!
+    var bad_plan = zui_gfx.RenderPlan.new();
+    var desc = zui_gfx.PassDesc.new(
+        1u64,
+        zui_gfx.PassKind.HudOverlay,
+        zui_abi.RectF.new(0.0, 0.0, 1280.0, 720.0),
+        zui_abi.RectI.new(0, 0, 1280, 720)
+    );
+    var bad_att = zui_gfx.AttachmentAccess.preserved_hud_target(10u64, zui_gfx.PixelFormat.Rgba8UnormSrgb);
+    bad_att.load_op = zui_gfx.AttachmentLoadOp.DiscardPrevious;
+    bad_att.full_coverage_proven = true;
+    desc.color_attachments.push(bad_att);
+    let _ = bad_plan.add_pass(zui_gfx.RenderPassPlan {
+        desc: desc,
+        is_borrowed_host_pass: false,
+        allows_transient_memory: false,
+    });
+
+    bad_plan.validate() match {
+        .ok(_) => { return 1; }
+        .err(e) => {
+            e match {
+                zui_gfx.PlanValidationError.DiscardPreviousOnPreservedScene(tid) => {
+                    if tid != 10u64 { return 2; }
+                }
+                _ => { return 3; }
+            };
+        }
+    };
+
+    // Using Load on HUD overlay preserves the 3D scene background and validates cleanly.
+    var good_plan = zui_gfx.RenderPlan.new();
+    var gdesc = zui_gfx.PassDesc.new(
+        2u64,
+        zui_gfx.PassKind.HudOverlay,
+        zui_abi.RectF.new(0.0, 0.0, 1280.0, 720.0),
+        zui_abi.RectI.new(0, 0, 1280, 720)
+    );
+    gdesc.color_attachments.push(zui_gfx.AttachmentAccess.preserved_hud_target(10u64, zui_gfx.PixelFormat.Rgba8UnormSrgb));
+    let _ = good_plan.add_pass(zui_gfx.RenderPassPlan {
+        desc: gdesc,
+        is_borrowed_host_pass: false,
+        allows_transient_memory: false,
+    });
+    good_plan.validate() match {
+        .ok(_) => {}
+        .err(_) => { return 4; }
+    };
+    return 0;
+}
+
+pub fn test_tile_gpu_store_discard_rules() -> i32 {
+    // Tile-GPU rule: MUST reject StoreOp.Discard when has_subsequent_reader == true.
+    var bad_plan = zui_gfx.RenderPlan.new();
+    var bdesc = zui_gfx.PassDesc.new(
+        1u64,
+        zui_gfx.PassKind.WorldPanel,
+        zui_abi.RectF.new(0.0, 0.0, 512.0, 512.0),
+        zui_abi.RectI.new(0, 0, 512, 512)
+    );
+    var bad_color = zui_gfx.AttachmentAccess.cleared_color_target(
+        20u64, zui_gfx.PixelFormat.Rgba8UnormSrgb, zui_abi.LinearRgba.transparent(), true
+    );
+    bad_color.store_op = zui_gfx.AttachmentStoreOp.Discard;
+    bdesc.color_attachments.push(bad_color);
+    let _ = bad_plan.add_pass(zui_gfx.RenderPassPlan {
+        desc: bdesc,
+        is_borrowed_host_pass: false,
+        allows_transient_memory: false,
+    });
+    bad_plan.validate() match {
+        .ok(_) => { return 1; }
+        .err(e) => {
+            e match {
+                zui_gfx.PlanValidationError.DiscardStoreWithSubsequentReader(tid) => {
+                    if tid != 20u64 { return 2; }
+                }
+                _ => { return 3; }
+            };
+        }
+    };
+
+    // Allowed: transient MSAA color source (resolving to target 31, no subsequent reader)
+    // paired with transient stencil (no subsequent reader).
+    var good_plan = zui_gfx.RenderPlan.new();
+    var gdesc = zui_gfx.PassDesc.new(
+        2u64,
+        zui_gfx.PassKind.MainOpaque,
+        zui_abi.RectF.new(0.0, 0.0, 800.0, 600.0),
+        zui_abi.RectI.new(0, 0, 800, 600)
+    );
+    gdesc.color_attachments.push(zui_gfx.AttachmentAccess.transient_msaa_color(
+        30u64, 31u64, zui_gfx.PixelFormat.Rgba8UnormSrgb, 4u8, zui_abi.LinearRgba.transparent()
+    ));
+    gdesc.depth_stencil = Option.<zui_gfx.AttachmentAccess>.Some(zui_gfx.AttachmentAccess.transient_stencil(32u64));
+    let _ = good_plan.add_pass(zui_gfx.RenderPassPlan {
+        desc: gdesc,
+        is_borrowed_host_pass: false,
+        allows_transient_memory: false,
+    });
+    good_plan.validate() match {
+        .ok(_) => {}
+        .err(_) => { return 4; }
+    };
+
+    // Lowering to Vulkan marks transient tile memory allowed.
+    let vk_plan = good_plan.lower_for_backend(zui_gfx.TargetBackend.Vulkan);
+    if !vk_plan.passes.as_slice()[0].allows_transient_memory { return 5; }
+
+    // Retained depth with has_subsequent_reader == true MUST reject StoreOp.Discard.
+    var bad_depth_plan = zui_gfx.RenderPlan.new();
+    var ddesc = zui_gfx.PassDesc.new(
+        3u64,
+        zui_gfx.PassKind.MainOpaque,
+        zui_abi.RectF.new(0.0, 0.0, 800.0, 600.0),
+        zui_abi.RectI.new(0, 0, 800, 600)
+    );
+    ddesc.color_attachments.push(zui_gfx.AttachmentAccess.cleared_color_target(
+        40u64, zui_gfx.PixelFormat.Rgba8UnormSrgb, zui_abi.LinearRgba.transparent(), true
+    ));
+    var depth_att = zui_gfx.AttachmentAccess.retained_depth(41u64, zui_gfx.PixelFormat.Depth32Float);
+    depth_att.store_op = zui_gfx.AttachmentStoreOp.Discard;
+    ddesc.depth_stencil = Option.<zui_gfx.AttachmentAccess>.Some(depth_att);
+    let _ = bad_depth_plan.add_pass(zui_gfx.RenderPassPlan {
+        desc: ddesc,
+        is_borrowed_host_pass: false,
+        allows_transient_memory: false,
+    });
+    bad_depth_plan.validate() match {
+        .ok(_) => { return 6; }
+        .err(e) => {
+            e match {
+                zui_gfx.PlanValidationError.DiscardStoreWithSubsequentReader(tid) => {
+                    if tid != 41u64 { return 7; }
+                }
+                _ => { return 8; }
+            };
+        }
+    };
+    return 0;
+}
+
+pub fn test_webgpu_lowering_maps_discard_previous_to_clear() -> i32 {
+    var plan = zui_gfx.RenderPlan.new();
+    var desc = zui_gfx.PassDesc.new(
+        1u64,
+        zui_gfx.PassKind.MainOpaque,
+        zui_abi.RectF.new(0.0, 0.0, 640.0, 480.0),
+        zui_abi.RectI.new(0, 0, 640, 480)
+    );
+    desc.color_attachments.push(zui_gfx.AttachmentAccess.full_coverage_overwrite_target(
+        50u64, zui_gfx.PixelFormat.Bgra8UnormSrgb, true
+    ));
+    let _ = plan.add_pass(zui_gfx.RenderPassPlan {
+        desc: desc,
+        is_borrowed_host_pass: false,
+        allows_transient_memory: false,
+    });
+    plan.validate() match {
+        .ok(_) => {}
+        .err(_) => { return 1; }
+    };
+
+    // Vulkan preserves DiscardPrevious; WebGPU lowers DiscardPrevious -> Clear legally.
+    let vk = plan.lower_for_backend(zui_gfx.TargetBackend.Vulkan);
+    let vk_load = vk.passes.as_slice()[0].desc.color_attachments.as_slice()[0].load_op;
+    if !zui_gfx.load_op_eq(vk_load, zui_gfx.AttachmentLoadOp.DiscardPrevious) { return 2; }
+
+    let wgpu = plan.lower_for_backend(zui_gfx.TargetBackend.WebGpu);
+    let wgpu_load = wgpu.passes.as_slice()[0].desc.color_attachments.as_slice()[0].load_op;
+    if !zui_gfx.load_op_eq(wgpu_load, zui_gfx.AttachmentLoadOp.Clear) { return 3; }
+    wgpu.validate() match {
+        .ok(_) => {}
+        .err(_) => { return 4; }
+    };
+    return 0;
+}
+
+pub fn test_pass_authority_borrowed_vs_prepass_vs_full_graph() -> i32 {
+    let root = zui_abi.RootId.new(1u64, 1u64);
+    let surf = zui_abi.SurfaceId.new(1u64, 1u64);
+    let dev = zui_abi.DeviceId.new(1u64, 1u64);
+    let vp = zui_abi.RectF.new(0.0, 0.0, 800.0, 600.0);
+
+    var dl = zui_2d.DrawList.new();
+    let white = zui_abi.LinearRgba.from_straight(1.0f32, 1.0f32, 1.0f32, 1.0f32);
+    dl.fill_rect(zui_abi.RectF.new(10.0, 10.0, 100.0, 40.0), zui_abi.CornerRadiiF.zero(), white);
+
+    var dirty_uploads: Vec<zui_gfx.PendingAtlasUpload> = Vec.new();
+    dirty_uploads.push(zui_gfx.PendingAtlasUpload {
+        page_id: 9u64,
+        page_gen: 1u64,
+        x: 0,
+        y: 0,
+        w: 64,
+        h: 64,
+        format: zui_gfx.PixelFormat.R8Unorm,
+        stride: 64,
+        byte_len: 4096,
+    });
+    let no_uploads: Vec<zui_gfx.PendingAtlasUpload> = Vec.new();
+
+    // 1. BorrowedPass with dirty atlas -> MUST refuse and return NeedsUpload (0 passes emitted).
+    let borrowed_opts = zui_gfx.PrepareOptions.borrowed_hud(root, surf, dev, vp, 1.0);
+    let f_dirty = zui_gfx.prepare_frame(dl^, dirty_uploads.as_slice(), borrowed_opts);
+    if !zui_gfx.prepared_status_eq(f_dirty.status, zui_gfx.PreparedStatus.NeedsUpload) { return 1; }
+    if f_dirty.passes.pass_count() != 0 { return 2; }
+
+    // 2. BorrowedPass with clean atlas & flat draw list -> Ready with 1 borrowed host pass.
+    let f_clean = zui_gfx.prepare_frame(dl^, no_uploads.as_slice(), borrowed_opts);
+    if !zui_gfx.prepared_status_eq(f_clean.status, zui_gfx.PreparedStatus.Ready) { return 3; }
+    if f_clean.passes.pass_count() != 1 { return 4; }
+    if !f_clean.passes.passes.as_slice()[0].is_borrowed_host_pass { return 5; }
+    f_clean.passes.validate() match {
+        .ok(_) => {}
+        .err(_) => { return 6; }
+    };
+
+    // 3. FullFrameGraph with dirty atlas + opacity isolation group -> emits AtlasUpload + Isolation + Main + deps!
+    var dl_iso = zui_2d.DrawList.new();
+    dl_iso.push_opacity_group(zui_abi.RectF.new(0.0, 0.0, 200.0, 200.0), 0.5f32);
+    dl_iso.fill_rect(zui_abi.RectF.new(10.0, 10.0, 80.0, 80.0), zui_abi.CornerRadiiF.zero(), white);
+    dl_iso.pop_opacity_group();
+
+    // BorrowedPass cannot handle opacity isolation without prepass -> NeedsPrepass!
+    let f_iso_borrowed = zui_gfx.prepare_frame(dl_iso^, no_uploads.as_slice(), borrowed_opts);
+    if !zui_gfx.prepared_status_eq(f_iso_borrowed.status, zui_gfx.PreparedStatus.NeedsPrepass) { return 7; }
+
+    let full_opts = zui_gfx.PrepareOptions.standalone_window(root, surf, dev, vp, 1.0);
+    let f_full = zui_gfx.prepare_frame(dl_iso^, dirty_uploads.as_slice(), full_opts);
+    if !zui_gfx.prepared_status_eq(f_full.status, zui_gfx.PreparedStatus.Ready) { return 8; }
+    // Expect 3 passes: AtlasUpload (0), OffscreenIsolation (1), MainOpaque (2), with 3 dependency edges!
+    if f_full.passes.pass_count() != 3 { return 9; }
+    if f_full.passes.dependency_count() != 3 { return 10; }
+    f_full.passes.validate() match {
+        .ok(_) => {}
+        .err(_) => { return 11; }
+    };
+    return 0;
+}
+
+pub fn test_visibility_culling_and_order_preserving_batching() -> i32 {
+    let root = zui_abi.RootId.new(1u64, 1u64);
+    let surf = zui_abi.SurfaceId.new(1u64, 1u64);
+    let dev = zui_abi.DeviceId.new(1u64, 1u64);
+    let vp = zui_abi.RectF.new(0.0, 0.0, 200.0, 200.0);
+
+    let opaque_red = zui_abi.LinearRgba.from_straight(1.0f32, 0.0f32, 0.0f32, 1.0f32);
+    let opaque_blue = zui_abi.LinearRgba.from_straight(0.0f32, 0.0f32, 1.0f32, 1.0f32);
+    let trans_white = zui_abi.LinearRgba.from_straight(1.0f32, 1.0f32, 1.0f32, 0.5f32);
+
+    var dl = zui_2d.DrawList.new();
+    // 2 visible consecutive opaque sharp rects -> merge into 1 RectFill batch (instance_count == 2).
+    dl.fill_rect(zui_abi.RectF.new(10.0, 10.0, 20.0, 20.0), zui_abi.CornerRadiiF.zero(), opaque_red);
+    dl.fill_rect(zui_abi.RectF.new(40.0, 10.0, 20.0, 20.0), zui_abi.CornerRadiiF.zero(), opaque_blue);
+    // 1 completely off-viewport rect -> MUST be culled!
+    dl.fill_rect(zui_abi.RectF.new(500.0, 500.0, 20.0, 20.0), zui_abi.CornerRadiiF.zero(), opaque_red);
+    // Opacity isolation group breaks batching and emits CompositeGroup barrier!
+    dl.push_opacity_group(zui_abi.RectF.new(10.0, 50.0, 60.0, 60.0), 0.5f32);
+    dl.fill_rect(zui_abi.RectF.new(10.0, 50.0, 40.0, 40.0), zui_abi.CornerRadiiF.zero(), opaque_red);
+    dl.pop_opacity_group();
+    // Translucent rect after isolation group -> separate batch (cannot merge across isolation or blend mode).
+    dl.fill_rect(zui_abi.RectF.new(15.0, 55.0, 30.0, 30.0), zui_abi.CornerRadiiF.zero(), trans_white);
+
+    let no_uploads: Vec<zui_gfx.PendingAtlasUpload> = Vec.new();
+    let opts = zui_gfx.PrepareOptions.standalone_window(root, surf, dev, vp, 1.0);
+    let frame = zui_gfx.prepare_frame(dl^, no_uploads.as_slice(), opts);
+
+    if frame.culled_ops != 1 { return 1; }
+    if frame.total_draw_ops != 5 { return 2; }
+    // Expected batches:
+    // [0] RectFill (2 merged opaque rects)
+    // [1] RectFill (1 rect inside isolation_depth=1)
+    // [2] CompositeGroup (isolation barrier)
+    // [3] RectFill (1 translucent rect after isolation)
+    let bs = frame.batches.as_slice();
+    if bs.len() != 4 { return 3; }
+    if bs[0].instance_count != 2 { return 4; }
+    if bs[1].isolation_depth != 1 { return 5; }
+    if !zui_gfx.batch_kind_eq(bs[2].kind, zui_gfx.BatchKind.CompositeGroup) { return 6; }
+    if bs[3].is_opaque { return 7; }
+    return 0;
+}
+
+pub fn test_detach_surface_and_device_lost_ticket_lifecycle() -> i32 {
+    let dev = zui_abi.DeviceId.new(1u64, 1u64);
+    let root = zui_abi.RootId.new(1u64, 1u64);
+    let s1 = zui_abi.SurfaceId.new(10u64, 1u64);
+    let s2 = zui_abi.SurfaceId.new(20u64, 1u64);
+
+    var state = zui_gfx.DeviceState.new(dev);
+    state.attach_surface(s1);
+    state.attach_surface(s2);
+
+    let _ = state.acquire_lease(zui_gfx.ResourceKind.TextureAtlas);
+    let _ = state.acquire_lease(zui_gfx.ResourceKind.Pipeline);
+    if state.active_lease_count() != 2 { return 1; }
+
+    // Create 2 tickets on s1 (one submitted, one pending) and 1 submitted ticket on s2.
+    let t1_sub = state.begin_frame_ticket(root, s1, 1u64, zui_abi.OutputSeq { seq: 1u64 }) match {
+        Option.Some(t) => { t.ticket_id }
+        Option.None() => { return 2; }
+    };
+    let t1_pend = state.begin_frame_ticket(root, s1, 1u64, zui_abi.OutputSeq { seq: 2u64 }) match {
+        Option.Some(t) => { t.ticket_id }
+        Option.None() => { return 3; }
+    };
+    let t2_sub = state.begin_frame_ticket(root, s2, 1u64, zui_abi.OutputSeq { seq: 1u64 }) match {
+        Option.Some(t) => { t.ticket_id }
+        Option.None() => { return 4; }
+    };
+    if !state.submit_ticket(t1_sub) { return 5; }
+    if !state.submit_ticket(t2_sub) { return 6; }
+
+    // Detach s1: discards s1's Pending ticket, revokes s1 acquisition, keeps s2 alive!
+    let discarded = state.detach_surface(s1);
+    if discarded != 1 { return 7; }
+    if state.is_surface_attached(s1) { return 8; }
+    if !state.is_surface_attached(s2) { return 9; }
+
+    // New frame on detached s1 MUST fail.
+    state.begin_frame_ticket(root, s1, 2u64, zui_abi.OutputSeq { seq: 3u64 }) match {
+        Option.None() => {}
+        Option.Some(_) => { return 10; }
+    };
+    // Late receipt for already-submitted t1_sub retires work but returns false (no new hits!).
+    if state.complete_ticket(t1_sub) { return 11; }
+    state.get_ticket(t1_sub) match {
+        Option.Some(t) => {
+            if !t.is_late_receipt { return 12; }
+        }
+        Option.None() => { return 13; }
+    };
+    // t1_pend must be Discarded.
+    state.get_ticket(t1_pend) match {
+        Option.Some(t) => {
+            if !zui_gfx.ticket_state_eq(t.state, zui_gfx.TicketState.Discarded) { return 14; }
+        }
+        Option.None() => { return 15; }
+    };
+    // s2 is still alive and can begin a new pending ticket!
+    let t2_pend = state.begin_frame_ticket(root, s2, 2u64, zui_abi.OutputSeq { seq: 2u64 }) match {
+        Option.Some(t) => { t.ticket_id }
+        Option.None() => { return 16; }
+    };
+
+    // Device lost: immediately invalidates all 2 leases AND moves t2_sub + t2_pend to DeviceLost
+    // WITHOUT waiting for GPU fences!
+    let retired = state.on_device_lost(dev);
+    if retired != 4 { return 17; }
+    if state.alive { return 18; }
+    if state.active_lease_count() != 0 { return 19; }
+    if state.count_tickets_in_state(zui_gfx.TicketState.DeviceLost) != 2 { return 20; }
+    state.get_ticket(t2_pend) match {
+        Option.Some(t) => {
+            if !zui_gfx.ticket_state_eq(t.state, zui_gfx.TicketState.DeviceLost) { return 21; }
+        }
+        Option.None() => { return 22; }
+    };
+    return 0;
+}
+
+pub fn test_pipeline_key_and_wgsl_manifest_rejects_swapped_fields() -> i32 {
+    // 1. PipelineKey compares and hashes only pipeline-affecting state.
+    let k1 = zui_gfx.PipelineKey {
+        shader: zui_gfx.ShaderEntry.RectSdf,
+        vertex_layout: zui_gfx.VertexLayoutKind.RectInstanceV1,
+        color_format: zui_gfx.PixelFormat.Bgra8UnormSrgb,
+        depth_stencil_format: Option.<zui_gfx.PixelFormat>.None(),
+        blend: zui_gfx.BlendMode.PremulSourceOver,
+        sample_count: 1u8,
+    };
+    let k2 = zui_gfx.PipelineKey {
+        shader: zui_gfx.ShaderEntry.RectSdf,
+        vertex_layout: zui_gfx.VertexLayoutKind.RectInstanceV1,
+        color_format: zui_gfx.PixelFormat.Bgra8UnormSrgb,
+        depth_stencil_format: Option.<zui_gfx.PixelFormat>.None(),
+        blend: zui_gfx.BlendMode.PremulSourceOver,
+        sample_count: 1u8,
+    };
+    let k3 = zui_gfx.PipelineKey {
+        shader: zui_gfx.ShaderEntry.GlyphQuad,
+        vertex_layout: zui_gfx.VertexLayoutKind.GlyphInstanceV1,
+        color_format: zui_gfx.PixelFormat.Bgra8UnormSrgb,
+        depth_stencil_format: Option.<zui_gfx.PixelFormat>.None(),
+        blend: zui_gfx.BlendMode.PremulSourceOver,
+        sample_count: 4u8,
+    };
+    if !k1.eq(k2) || k1.hash_u64() != k2.hash_u64() { return 1; }
+    if k1.eq(k3) { return 2; }
+
+    // 2. All four built-in WGSL shader manifests validate cleanly against themselves.
+    let m_rect = zui_gfx.manifest_rect_sdf();
+    let m_glyph = zui_gfx.manifest_glyph_quad();
+    let m_img = zui_gfx.manifest_image_quad();
+    let m_comp = zui_gfx.manifest_composite_group();
+    zui_gfx.verify_manifest_compatibility(m_rect^, m_rect^) match { .ok(_) => {} .err(_) => { return 3; } };
+    zui_gfx.verify_manifest_compatibility(m_glyph^, m_glyph^) match { .ok(_) => {} .err(_) => { return 4; } };
+    zui_gfx.verify_manifest_compatibility(m_img^, m_img^) match { .ok(_) => {} .err(_) => { return 5; } };
+    zui_gfx.verify_manifest_compatibility(m_comp^, m_comp^) match { .ok(_) => {} .err(_) => { return 6; } };
+
+    // 3. v0.6.2 §5.4 counterexample: swapping two SAME-TYPE Vec4F fields (`bounds` <-> `radii`)
+    // preserves total stride (64) and field types, yet MUST be rejected by semantic name check!
+    var swapped_fields: Vec<zui_gfx.ShaderBindingField> = Vec.new();
+    swapped_fields.push(zui_gfx.ShaderBindingField.new(0u32, 0u32, "radii", zui_gfx.WgslFieldType.Vec4F, 0u32, 16u32, 16u32));
+    swapped_fields.push(zui_gfx.ShaderBindingField.new(0u32, 1u32, "bounds", zui_gfx.WgslFieldType.Vec4F, 16u32, 16u32, 16u32));
+    swapped_fields.push(zui_gfx.ShaderBindingField.new(0u32, 2u32, "color", zui_gfx.WgslFieldType.Vec4F, 32u32, 16u32, 16u32));
+    swapped_fields.push(zui_gfx.ShaderBindingField.new(0u32, 3u32, "stroke_width", zui_gfx.WgslFieldType.F32, 48u32, 4u32, 4u32));
+    swapped_fields.push(zui_gfx.ShaderBindingField.new(0u32, 4u32, "flags", zui_gfx.WgslFieldType.U32, 52u32, 4u32, 4u32));
+    let swapped = zui_gfx.ShaderManifest {
+        entry: zui_gfx.ShaderEntry.RectSdf,
+        stride: 64u32,
+        struct_align: 16u32,
+        fields: swapped_fields,
+    };
+    zui_gfx.verify_manifest_compatibility(m_rect^, swapped^) match {
+        .ok(_) => { return 7; }
+        .err(e) => {
+            e match {
+                zui_gfx.ManifestMismatch.FieldSemanticMismatch(idx) => {
+                    if idx != 0 { return 8; }
+                }
+                _ => { return 9; }
+            };
+        }
+    };
+    return 0;
+}
+
+pub fn test_prepass_incomplete_and_validation_edge_cases() -> i32 {
+    let root = zui_abi.RootId.new(1u64, 1u64);
+    let surf = zui_abi.SurfaceId.new(1u64, 1u64);
+    let dev = zui_abi.DeviceId.new(1u64, 1u64);
+    let vp = zui_abi.RectF.new(0.0, 0.0, 640.0, 480.0);
+
+    var dl = zui_2d.DrawList.new();
+    let white = zui_abi.LinearRgba.from_straight(1.0f32, 1.0f32, 1.0f32, 1.0f32);
+    dl.fill_rect(zui_abi.RectF.new(0.0, 0.0, 100.0, 40.0), zui_abi.CornerRadiiF.zero(), white);
+
+    var uploads: Vec<zui_gfx.PendingAtlasUpload> = Vec.new();
+    uploads.push(zui_gfx.PendingAtlasUpload {
+        page_id: 7u64,
+        page_gen: 1u64,
+        x: 0,
+        y: 0,
+        w: 32,
+        h: 32,
+        format: zui_gfx.PixelFormat.R8Unorm,
+        stride: 32,
+        byte_len: 1024,
+    });
+
+    // 1. PrepassAllowed splits atlas upload prepass before host-preserved HUD pass + marks IncompleteContent when critical content missing.
+    var pre_opts = zui_gfx.PrepareOptions.borrowed_hud(root, surf, dev, vp, 1.0);
+    pre_opts.authority = zui_abi.PassAuthority.PrepassAllowed;
+    pre_opts.incomplete_critical_content = true;
+    let f_pre = zui_gfx.prepare_frame(dl^, uploads.as_slice(), pre_opts);
+    if !zui_gfx.prepared_status_eq(f_pre.status, zui_gfx.PreparedStatus.IncompleteContent) { return 1; }
+    if !f_pre.incomplete_critical_content { return 2; }
+    if f_pre.passes.pass_count() != 2 || f_pre.passes.dependency_count() != 1 { return 3; }
+    f_pre.passes.validate() match { .ok(_) => {} .err(_) => { return 4; } };
+
+    // 2. Non-color-renderable target format -> TargetIncompatible.
+    var bad_fmt_opts = zui_gfx.PrepareOptions.standalone_window(root, surf, dev, vp, 1.0);
+    bad_fmt_opts.target_format = zui_gfx.PixelFormat.Stencil8;
+    let no_uploads: Vec<zui_gfx.PendingAtlasUpload> = Vec.new();
+    let f_bad = zui_gfx.prepare_frame(dl^, no_uploads.as_slice(), bad_fmt_opts);
+    if !zui_gfx.prepared_status_eq(f_bad.status, zui_gfx.PreparedStatus.TargetIncompatible) { return 5; }
+
+    // 3. Borrowed host pass attempting Clear MUST be rejected.
+    var bad_borrow = zui_gfx.RenderPlan.new();
+    var bdesc = zui_gfx.PassDesc.new(1u64, zui_gfx.PassKind.HudOverlay, vp, zui_abi.RectI.new(0, 0, 640, 480));
+    bdesc.color_attachments.push(zui_gfx.AttachmentAccess.cleared_color_target(
+        1u64, zui_gfx.PixelFormat.Rgba8UnormSrgb, zui_abi.LinearRgba.transparent(), true
+    ));
+    let _ = bad_borrow.add_pass(zui_gfx.RenderPassPlan {
+        desc: bdesc,
+        is_borrowed_host_pass: true,
+        allows_transient_memory: false,
+    });
+    bad_borrow.validate() match {
+        .ok(_) => { return 6; }
+        .err(e) => {
+            e match {
+                zui_gfx.PlanValidationError.BorrowedPassMutatesAttachmentOps(_) => {}
+                _ => { return 7; }
+            };
+        }
+    };
+
+    // 4. DiscardPrevious without full_coverage_proven MUST be rejected.
+    var unproved = zui_gfx.RenderPlan.new();
+    var udesc = zui_gfx.PassDesc.new(2u64, zui_gfx.PassKind.MainOpaque, vp, zui_abi.RectI.new(0, 0, 640, 480));
+    var uatt = zui_gfx.AttachmentAccess.full_coverage_overwrite_target(2u64, zui_gfx.PixelFormat.Rgba8UnormSrgb, true);
+    uatt.full_coverage_proven = false;
+    udesc.color_attachments.push(uatt);
+    let _ = unproved.add_pass(zui_gfx.RenderPassPlan {
+        desc: udesc,
+        is_borrowed_host_pass: false,
+        allows_transient_memory: false,
+    });
+    unproved.validate() match {
+        .ok(_) => { return 8; }
+        .err(e) => {
+            e match {
+                zui_gfx.PlanValidationError.DiscardPreviousWithoutCoverageProof(_) => {}
+                _ => { return 9; }
+            };
+        }
+    };
+    return 0;
+}
+
