@@ -1,0 +1,2569 @@
+// ZUI Controls Package (`zui_controls`) — v0.6.2 §1, §5.1, §5.6–5.7.
+// Canonical single-module root (`import zui_controls;`).
+// 100% cross-platform: ZERO dependency on `zui_platform_win32` or `zui_platform_linux`.
+//
+// Sections:
+//   1. Plain ZIL Author API (`El`, `TabDef`, `UiBuilder`, `ControlTree`, candidate validation)
+//   2. FocusManager, ModalBoundary, Esc 1-layer cancel & ActionRouter
+//   3. Pointer & Multi-Touch GestureArena (`(device_id, pointer_id, seq_gen)`, zero sticky touch hover)
+//   4. SharedTextEditor (Chinese IME preedit/commit, UAX #29 grapheme editing, CmdHistory undo/redo, GM #2 async paste)
+//   5. End-to-End `layout_controls`, `paint_controls` (real FreeType/HarfBuzz glyph runs -> `zui_2d`), & `sync_semantics`
+
+import std.string;
+import zui_abi;
+import zui_core;
+import zui_style;
+import zui_text;
+import zui_2d;
+import zui_host;
+
+pub fn controls_version() -> u32 {
+    return 602u32;
+}
+
+fn clone_bytes(src: [u8]^) -> Vec<u8> {
+    var out: Vec<u8> = Vec.new();
+    let _ = out.reserve(src.len());
+    var i: i64 = 0;
+    while i < src.len() {
+        out.push(src[i]);
+        i += 1;
+    }
+    return out;
+}
+
+fn append_bytes(dst: Vec<u8>~, src: [u8]^) {
+    var i: i64 = 0;
+    while i < src.len() {
+        dst.push(src[i]);
+        i += 1;
+    }
+}
+
+// ============================================================================
+// SECTION 1: Plain ZIL Author API (`El`, `TabDef`, `UiBuilder`, `ControlTree`)
+// ============================================================================
+
+pub enum ControlKind {
+    Col,
+    Row,
+    Stack,
+    Split,
+    Text,
+    Button,
+    Checkbox,
+    TextInput,
+    ListItem,
+    Tabs,
+    Popup,
+    ConditionalSlot,
+}
+
+pub fn control_kind_tag(k: ControlKind) -> i32 {
+    k match {
+        ControlKind.Col => { return 0; }
+        ControlKind.Row => { return 1; }
+        ControlKind.Stack => { return 2; }
+        ControlKind.Split => { return 3; }
+        ControlKind.Text => { return 4; }
+        ControlKind.Button => { return 5; }
+        ControlKind.Checkbox => { return 6; }
+        ControlKind.TextInput => { return 7; }
+        ControlKind.ListItem => { return 8; }
+        ControlKind.Tabs => { return 9; }
+        ControlKind.Popup => { return 10; }
+        ControlKind.ConditionalSlot => { return 11; }
+    };
+}
+
+pub struct El {
+    pub root: zui_abi.RootId,
+    pub node_id: u64,
+    pub slot: u32,
+    pub binding: zui_abi.BindingId,
+    pub round: u64,
+}
+
+impl El {
+    pub fn invalid() -> El {
+        return El {
+            root: zui_abi.RootId.invalid(),
+            node_id: 0u64,
+            slot: 0u32,
+            binding: zui_abi.BindingId.invalid(),
+            round: 0u64,
+        };
+    }
+
+    pub fn is_valid(self^) -> bool {
+        return self.root.is_valid() && self.node_id != 0u64 && self.binding.is_valid();
+    }
+}
+
+pub struct TabDef {
+    pub key: u32,
+    pub title: Vec<u8>,
+    pub content: El,
+}
+
+impl TabDef {
+    pub fn new(key: u32, title: [u8]^, content: El) -> TabDef {
+        return TabDef {
+            key: key,
+            title: clone_bytes(title),
+            content: content,
+        };
+    }
+}
+
+pub enum BuildError {
+    InvalidEl,
+    CrossRootEl,
+    StaleRoundEl,
+    DoubleMountEl,
+    CycleDetected,
+    DuplicateTabKey,
+    InvalidRoot,
+}
+
+pub fn build_error_tag(e: BuildError) -> i32 {
+    e match {
+        BuildError.InvalidEl => { return 1; }
+        BuildError.CrossRootEl => { return 2; }
+        BuildError.StaleRoundEl => { return 3; }
+        BuildError.DoubleMountEl => { return 4; }
+        BuildError.CycleDetected => { return 5; }
+        BuildError.DuplicateTabKey => { return 6; }
+        BuildError.InvalidRoot => { return 7; }
+    };
+}
+
+pub struct ControlNode {
+    pub node_id: u64,
+    pub slot: u32,
+    pub binding: zui_abi.BindingId,
+    pub parent_id: u64,
+    pub kind: ControlKind,
+    pub style_tokens: Vec<u8>,
+    pub text: Vec<u8>,
+    pub placeholder: Vec<u8>,
+    pub a11y_name: Vec<u8>,
+    pub action_id: u32,
+    pub item_key: zui_abi.ItemKey,
+    pub checked: bool,
+    pub selected: bool,
+    pub expanded: bool,
+    pub disabled: bool,
+    pub hidden: bool,
+    pub password: bool,
+    pub incomplete_content: bool,
+    pub modal: bool,
+    pub owner_node_id: u64,
+    pub popup_anchor: zui_abi.PopupAnchor,
+    pub split_ratio: f64,
+    pub split_min_a: f64,
+    pub split_min_b: f64,
+    pub active_tab_key: u32,
+    pub tab_keys: Vec<u32>,
+    pub tab_titles: Vec<Vec<u8>>,
+    pub hovered: bool,
+    pub pressed: bool,
+    pub focused: bool,
+    pub focusable: bool,
+    pub children: Vec<i64>,
+    pub mounted: bool,
+    pub rect: zui_abi.RectF,
+    pub resolved_style: zui_style.ResolvedStyle,
+    pub has_caret: bool,
+    pub caret_rect: zui_abi.RectF,
+    pub sel_start_byte: i64,
+    pub sel_end_byte: i64,
+}
+
+pub struct NodeParagraph {
+    pub node_idx: i64,
+    pub origin: zui_abi.PointF,
+    pub is_placeholder: bool,
+    pub layout: zui_text.ParagraphLayout,
+}
+
+pub struct ControlTree {
+    pub root: zui_abi.RootId,
+    pub round: u64,
+    pub root_idx: i64,
+    pub nodes: Vec<ControlNode>,
+    pub paragraphs: Vec<NodeParagraph>,
+    pub active_popup_idx: i64,
+    pub active_modal_idx: i64,
+    pub env_rev: u64,
+}
+
+impl ControlTree {
+    pub fn node_count(self^) -> i64 {
+        return self.nodes.len();
+    }
+
+    pub fn find_index_by_node_id(self^, node_id: u64) -> i64 {
+        if node_id == 0u64 { return -1; }
+        let s = self.nodes.as_slice();
+        var i: i64 = 0;
+        while i < s.len() {
+            if s[i].node_id == node_id { return i; }
+            i += 1;
+        }
+        return -1;
+    }
+
+    pub fn find_index_by_binding(self^, binding: zui_abi.BindingId) -> i64 {
+        if !binding.is_valid() { return -1; }
+        let s = self.nodes.as_slice();
+        var i: i64 = 0;
+        while i < s.len() {
+            if s[i].binding.eq(binding) { return i; }
+            i += 1;
+        }
+        return -1;
+    }
+
+    pub fn is_descendant_of(self^, node_idx: i64, ancestor_idx: i64) -> bool {
+        if node_idx < 0 || ancestor_idx < 0 || node_idx >= self.nodes.len() || ancestor_idx >= self.nodes.len() {
+            return false;
+        }
+        if node_idx == ancestor_idx { return true; }
+        let anc_id = self.nodes.as_slice()[ancestor_idx].node_id;
+        var cur = node_idx;
+        var guard: i64 = 0;
+        while cur >= 0 && guard < self.nodes.len() + 2 {
+            let pid = self.nodes.as_slice()[cur].parent_id;
+            if pid == 0u64 { return false; }
+            if pid == anc_id { return true; }
+            cur = self.find_index_by_node_id(pid);
+            guard += 1;
+        }
+        return false;
+    }
+
+    pub fn is_effectively_hidden(self^, node_idx: i64) -> bool {
+        if node_idx < 0 || node_idx >= self.nodes.len() { return true; }
+        var cur = node_idx;
+        var guard: i64 = 0;
+        while cur >= 0 && guard < self.nodes.len() + 2 {
+            if self.nodes.as_slice()[cur].hidden { return true; }
+            let pid = self.nodes.as_slice()[cur].parent_id;
+            if pid == 0u64 { return false; }
+            cur = self.find_index_by_node_id(pid);
+            guard += 1;
+        }
+        return false;
+    }
+
+    pub fn is_effectively_disabled(self^, node_idx: i64) -> bool {
+        if node_idx < 0 || node_idx >= self.nodes.len() { return true; }
+        var cur = node_idx;
+        var guard: i64 = 0;
+        while cur >= 0 && guard < self.nodes.len() + 2 {
+            if self.nodes.as_slice()[cur].disabled { return true; }
+            let pid = self.nodes.as_slice()[cur].parent_id;
+            if pid == 0u64 { return false; }
+            cur = self.find_index_by_node_id(pid);
+            guard += 1;
+        }
+        return false;
+    }
+
+    // Rotate BindingId generation on a node (e.g., list row recycled / rebound mid-gesture).
+    pub fn rebind_node(self~, node_id: u64) -> zui_abi.BindingId {
+        let idx = self.find_index_by_node_id(node_id);
+        if idx < 0 { return zui_abi.BindingId.invalid(); }
+        let old_b = self.nodes.as_slice()[idx].binding;
+        let next_bgen = zui_abi.next_gen(old_b.binding_gen) match {
+            Option.Some(g) => g,
+            Option.None() => old_b.binding_gen,
+        };
+        let nb = zui_abi.BindingId.new(old_b.root, old_b.node_slot, old_b.node_gen, next_bgen);
+        self.nodes.as_mut_slice()[idx].binding = nb;
+        self.nodes.as_mut_slice()[idx].pressed = false;
+        return nb;
+    }
+
+    pub fn find_paragraph_index(self^, node_idx: i64) -> i64 {
+        let ps = self.paragraphs.as_slice();
+        var i: i64 = 0;
+        while i < ps.len() {
+            if ps[i].node_idx == node_idx { return i; }
+            i += 1;
+        }
+        return -1;
+    }
+}
+
+pub struct UiBuilder {
+    pub root: zui_abi.RootId,
+    pub round: u64,
+    next_node_id: u64,
+    next_slot: u32,
+    nodes: Vec<ControlNode>,
+    first_error: Option<BuildError>,
+}
+
+fn default_resolved_placeholder() -> zui_style.ResolvedStyle {
+    let t = zui_style.Theme.dark();
+    return zui_style.ResolvedStyle.defaults(t^, 16.0);
+}
+
+impl UiBuilder {
+    pub fn begin(root: zui_abi.RootId, round: u64) -> UiBuilder {
+        var err: Option<BuildError> = Option.None();
+        if !root.is_valid() {
+            err = Option.Some(BuildError.InvalidRoot);
+        }
+        return UiBuilder {
+            root: root,
+            round: if round == 0u64 { 1u64 } else { round },
+            next_node_id: 1u64,
+            next_slot: 1u32,
+            nodes: Vec.new(),
+            first_error: err,
+        };
+    }
+
+    fn record_error(self~, err: BuildError) {
+        self.first_error match {
+            Option.None() => { self.first_error = Option.Some(err); }
+            Option.Some(_) => {}
+        };
+    }
+
+    fn alloc_node(
+        self~,
+        kind: ControlKind,
+        style_tokens: [u8]^,
+        text: [u8]^,
+        placeholder: [u8]^,
+        action_id: u32,
+        focusable: bool,
+    ) -> i64 {
+        let nid = self.next_node_id;
+        self.next_node_id += 1u64;
+        let sl = self.next_slot;
+        self.next_slot += 1u32;
+        let binding = zui_abi.BindingId.new(self.root, sl, self.round, 1u64);
+        let idx = self.nodes.len();
+        self.nodes.push(ControlNode {
+            node_id: nid,
+            slot: sl,
+            binding: binding,
+            parent_id: 0u64,
+            kind: kind,
+            style_tokens: clone_bytes(style_tokens),
+            text: clone_bytes(text),
+            placeholder: clone_bytes(placeholder),
+            a11y_name: Vec.new(),
+            action_id: action_id,
+            item_key: zui_abi.ItemKey.invalid(),
+            checked: false,
+            selected: false,
+            expanded: false,
+            disabled: false,
+            hidden: false,
+            password: false,
+            incomplete_content: false,
+            modal: false,
+            owner_node_id: 0u64,
+            popup_anchor: zui_abi.PopupAnchor.below(zui_abi.RectF.zero()),
+            split_ratio: 0.5,
+            split_min_a: 0.0,
+            split_min_b: 0.0,
+            active_tab_key: 0u32,
+            tab_keys: Vec.new(),
+            tab_titles: Vec.new(),
+            hovered: false,
+            pressed: false,
+            focused: false,
+            focusable: focusable,
+            children: Vec.new(),
+            mounted: false,
+            rect: zui_abi.RectF.zero(),
+            resolved_style: default_resolved_placeholder(),
+            has_caret: false,
+            caret_rect: zui_abi.RectF.zero(),
+            sel_start_byte: 0,
+            sel_end_byte: 0,
+        });
+        return idx;
+    }
+
+    fn el_for_index(self^, idx: i64) -> El {
+        let n = self.nodes.as_slice()[idx]^;
+        return El {
+            root: self.root,
+            node_id: n.node_id,
+            slot: n.slot,
+            binding: n.binding,
+            round: self.round,
+        };
+    }
+
+    fn validate_and_mount_child(self~, parent_idx: i64, child: El) -> i64 {
+        if !child.is_valid() {
+            self.record_error(BuildError.InvalidEl);
+            return -1;
+        }
+        if !child.root.eq(self.root) {
+            self.record_error(BuildError.CrossRootEl);
+            return -1;
+        }
+        if child.round != self.round {
+            self.record_error(BuildError.StaleRoundEl);
+            return -1;
+        }
+        // Locate child index
+        var cidx: i64 = -1;
+        var i: i64 = 0;
+        while i < self.nodes.len() {
+            if self.nodes.as_slice()[i].node_id == child.node_id {
+                cidx = i;
+                break;
+            }
+            i += 1;
+        }
+        if cidx < 0 {
+            self.record_error(BuildError.InvalidEl);
+            return -1;
+        }
+        if cidx == parent_idx {
+            self.record_error(BuildError.CycleDetected);
+            return -1;
+        }
+        if self.nodes.as_slice()[cidx].mounted {
+            self.record_error(BuildError.DoubleMountEl);
+            return -1;
+        }
+        let pid = self.nodes.as_slice()[parent_idx].node_id;
+        self.nodes.as_mut_slice()[cidx].mounted = true;
+        self.nodes.as_mut_slice()[cidx].parent_id = pid;
+        self.nodes.as_mut_slice()[parent_idx].children.push(cidx);
+        return cidx;
+    }
+
+    fn find_local_index(self^, el: El) -> i64 {
+        if !el.is_valid() || !el.root.eq(self.root) || el.round != self.round { return -1; }
+        var i: i64 = 0;
+        while i < self.nodes.len() {
+            if self.nodes.as_slice()[i].node_id == el.node_id { return i; }
+            i += 1;
+        }
+        return -1;
+    }
+
+    // --- Layout containers ---
+
+    pub fn col(self~, style_tokens: [u8]^, kids: [El]^) -> El {
+        let idx = self.alloc_node(ControlKind.Col, style_tokens, "", "", 0u32, false);
+        var i: i64 = 0;
+        while i < kids.len() {
+            let _ = self.validate_and_mount_child(idx, kids[i]);
+            i += 1;
+        }
+        return self.el_for_index(idx);
+    }
+
+    pub fn col2(self~, style_tokens: [u8]^, a: El, b: El) -> El {
+        let arr: [El; 2] = [a, b];
+        return self.col(style_tokens, arr[0..2]^);
+    }
+
+    pub fn col3(self~, style_tokens: [u8]^, a: El, b: El, c: El) -> El {
+        let arr: [El; 3] = [a, b, c];
+        return self.col(style_tokens, arr[0..3]^);
+    }
+
+    pub fn col4(self~, style_tokens: [u8]^, a: El, b: El, c: El, d: El) -> El {
+        let arr: [El; 4] = [a, b, c, d];
+        return self.col(style_tokens, arr[0..4]^);
+    }
+
+    pub fn col5(self~, style_tokens: [u8]^, a: El, b: El, c: El, d: El, e: El) -> El {
+        let arr: [El; 5] = [a, b, c, d, e];
+        return self.col(style_tokens, arr[0..5]^);
+    }
+
+    pub fn row(self~, style_tokens: [u8]^, kids: [El]^) -> El {
+        let idx = self.alloc_node(ControlKind.Row, style_tokens, "", "", 0u32, false);
+        var i: i64 = 0;
+        while i < kids.len() {
+            let _ = self.validate_and_mount_child(idx, kids[i]);
+            i += 1;
+        }
+        return self.el_for_index(idx);
+    }
+
+    pub fn row2(self~, style_tokens: [u8]^, a: El, b: El) -> El {
+        let arr: [El; 2] = [a, b];
+        return self.row(style_tokens, arr[0..2]^);
+    }
+
+    pub fn row3(self~, style_tokens: [u8]^, a: El, b: El, c: El) -> El {
+        let arr: [El; 3] = [a, b, c];
+        return self.row(style_tokens, arr[0..3]^);
+    }
+
+    pub fn row4(self~, style_tokens: [u8]^, a: El, b: El, c: El, d: El) -> El {
+        let arr: [El; 4] = [a, b, c, d];
+        return self.row(style_tokens, arr[0..4]^);
+    }
+
+    pub fn stack(self~, style_tokens: [u8]^, kids: [El]^) -> El {
+        let idx = self.alloc_node(ControlKind.Stack, style_tokens, "", "", 0u32, false);
+        var i: i64 = 0;
+        while i < kids.len() {
+            let _ = self.validate_and_mount_child(idx, kids[i]);
+            i += 1;
+        }
+        return self.el_for_index(idx);
+    }
+
+    pub fn stack2(self~, style_tokens: [u8]^, a: El, b: El) -> El {
+        let arr: [El; 2] = [a, b];
+        return self.stack(style_tokens, arr[0..2]^);
+    }
+
+    pub fn split(self~, style_tokens: [u8]^, ratio: f64, min_a: f64, min_b: f64, left: El, right: El) -> El {
+        let idx = self.alloc_node(ControlKind.Split, style_tokens, "", "", 0u32, false);
+        self.nodes.as_mut_slice()[idx].split_ratio = ratio;
+        self.nodes.as_mut_slice()[idx].split_min_a = min_a;
+        self.nodes.as_mut_slice()[idx].split_min_b = min_b;
+        let _ = self.validate_and_mount_child(idx, left);
+        let _ = self.validate_and_mount_child(idx, right);
+        return self.el_for_index(idx);
+    }
+
+    // --- Standard Controls ---
+
+    pub fn txt(self~, style_tokens: [u8]^, text: [u8]^) -> El {
+        let idx = self.alloc_node(ControlKind.Text, style_tokens, text, "", 0u32, false);
+        return self.el_for_index(idx);
+    }
+
+    pub fn btn(self~, style_tokens: [u8]^, label: [u8]^, action_id: u32) -> El {
+        let idx = self.alloc_node(ControlKind.Button, style_tokens, label, "", action_id, true);
+        return self.el_for_index(idx);
+    }
+
+    pub fn check(self~, style_tokens: [u8]^, label: [u8]^, checked: bool, action_id: u32) -> El {
+        let idx = self.alloc_node(ControlKind.Checkbox, style_tokens, label, "", action_id, true);
+        self.nodes.as_mut_slice()[idx].checked = checked;
+        return self.el_for_index(idx);
+    }
+
+    pub fn inp(self~, style_tokens: [u8]^, text: [u8]^, placeholder: [u8]^, action_id: u32) -> El {
+        let idx = self.alloc_node(ControlKind.TextInput, style_tokens, text, placeholder, action_id, true);
+        return self.el_for_index(idx);
+    }
+
+    pub fn list_item(self~, style_tokens: [u8]^, key: zui_abi.ItemKey, selected: bool, label: [u8]^, activate_action: u32) -> El {
+        let idx = self.alloc_node(ControlKind.ListItem, style_tokens, label, "", activate_action, true);
+        self.nodes.as_mut_slice()[idx].item_key = key;
+        self.nodes.as_mut_slice()[idx].selected = selected;
+        return self.el_for_index(idx);
+    }
+
+    pub fn tabs(self~, style_tokens: [u8]^, active_tab_key: u32, tabs_in: [TabDef]^) -> El {
+        let idx = self.alloc_node(ControlKind.Tabs, style_tokens, "", "", 0u32, false);
+        self.nodes.as_mut_slice()[idx].active_tab_key = active_tab_key;
+
+        // Validate unique TabDef keys (author-api.md rule: duplicate tab keys rejected on candidate commit!)
+        var i: i64 = 0;
+        while i < tabs_in.len() {
+            let k = tabs_in[i].key;
+            var j: i64 = 0;
+            while j < i {
+                if tabs_in[j].key == k {
+                    self.record_error(BuildError.DuplicateTabKey);
+                    break;
+                }
+                j += 1;
+            }
+            self.nodes.as_mut_slice()[idx].tab_keys.push(k);
+            self.nodes.as_mut_slice()[idx].tab_titles.push(clone_bytes(tabs_in[i].title.as_slice()));
+            let cidx = self.validate_and_mount_child(idx, tabs_in[i].content);
+            if cidx >= 0 {
+                // Hide inactive tab content panels so only active tab receives input/focus/a11y
+                self.nodes.as_mut_slice()[cidx].hidden = (k != active_tab_key);
+            }
+            i += 1;
+        }
+        return self.el_for_index(idx);
+    }
+
+    // GM Rule #1: parent-surface-relative Popup (zero global screen coordinates).
+    pub fn popup(self~, style_tokens: [u8]^, owner_node: u64, anchor: zui_abi.PopupAnchor, modal: bool, content: El) -> El {
+        let idx = self.alloc_node(ControlKind.Popup, style_tokens, "", "", 0u32, false);
+        self.nodes.as_mut_slice()[idx].owner_node_id = owner_node;
+        self.nodes.as_mut_slice()[idx].popup_anchor = anchor;
+        self.nodes.as_mut_slice()[idx].modal = modal;
+        let _ = self.validate_and_mount_child(idx, content);
+        return self.el_for_index(idx);
+    }
+
+    // Conditional helpers: `when` mounts only when true; `show`/`keep` pause input/focus/a11y when hidden.
+    pub fn when(self~, cond: bool, branch: El) -> El {
+        let idx = self.alloc_node(ControlKind.ConditionalSlot, "", "", "", 0u32, false);
+        if cond {
+            let _ = self.validate_and_mount_child(idx, branch);
+        } else {
+            self.nodes.as_mut_slice()[idx].hidden = true;
+        }
+        return self.el_for_index(idx);
+    }
+
+    pub fn show(self~, cond: bool, child: El) -> El {
+        let idx = self.alloc_node(ControlKind.ConditionalSlot, "", "", "", 0u32, false);
+        self.nodes.as_mut_slice()[idx].hidden = !cond;
+        let cidx = self.validate_and_mount_child(idx, child);
+        if cidx >= 0 && !cond {
+            self.nodes.as_mut_slice()[cidx].hidden = true;
+        }
+        return self.el_for_index(idx);
+    }
+
+    pub fn keep(self~, cond: bool, child: El) -> El {
+        return self.show(cond, child);
+    }
+
+    // --- Fluent Control Attribute Modifiers (plain ZIL explicit `u.` methods) ---
+
+    pub fn disabled(self~, el: El, v: bool) -> El {
+        let idx = self.find_local_index(el);
+        if idx >= 0 { self.nodes.as_mut_slice()[idx].disabled = v; }
+        return el;
+    }
+
+    pub fn expanded(self~, el: El, v: bool) -> El {
+        let idx = self.find_local_index(el);
+        if idx >= 0 { self.nodes.as_mut_slice()[idx].expanded = v; }
+        return el;
+    }
+
+    pub fn name(self~, el: El, name_utf8: [u8]^) -> El {
+        let idx = self.find_local_index(el);
+        if idx >= 0 { self.nodes.as_mut_slice()[idx].a11y_name = clone_bytes(name_utf8); }
+        return el;
+    }
+
+    pub fn incomplete_content(self~, el: El, v: bool) -> El {
+        let idx = self.find_local_index(el);
+        if idx >= 0 { self.nodes.as_mut_slice()[idx].incomplete_content = v; }
+        return el;
+    }
+
+    pub fn password(self~, el: El, v: bool) -> El {
+        let idx = self.find_local_index(el);
+        if idx >= 0 { self.nodes.as_mut_slice()[idx].password = v; }
+        return el;
+    }
+
+    pub fn set_selection(self~, el: El, start_byte: i64, end_byte: i64) -> El {
+        let idx = self.find_local_index(el);
+        if idx >= 0 {
+            self.nodes.as_mut_slice()[idx].sel_start_byte = start_byte;
+            self.nodes.as_mut_slice()[idx].sel_end_byte = end_byte;
+        }
+        return el;
+    }
+
+    // Candidate commit & strict validation (rejects cross-root, stale-round, double-mount, duplicate tab key, cycle).
+    pub fn finish_build(self, root_el: El) -> ControlTree!BuildError {
+        self.first_error match {
+            Option.Some(err) => { return .err(err); }
+            Option.None() => {}
+        };
+        if !root_el.is_valid() { return .err(BuildError.InvalidEl); }
+        if !root_el.root.eq(self.root) { return .err(BuildError.CrossRootEl); }
+        if root_el.round != self.round { return .err(BuildError.StaleRoundEl); }
+
+        var ridx: i64 = -1;
+        var i: i64 = 0;
+        while i < self.nodes.len() {
+            if self.nodes.as_slice()[i].node_id == root_el.node_id {
+                ridx = i;
+                break;
+            }
+            i += 1;
+        }
+        if ridx < 0 { return .err(BuildError.InvalidEl); }
+        if self.nodes.as_slice()[ridx].mounted { return .err(BuildError.DoubleMountEl); }
+
+        // Cycle check via iterative DFS coloring (0=unvisited, 1=visiting, 2=done)
+        var color: Vec<u8> = Vec.new();
+        i = 0;
+        while i < self.nodes.len() {
+            color.push(0u8);
+            i += 1;
+        }
+        var stack_n: Vec<i64> = Vec.new();
+        var stack_ci: Vec<i64> = Vec.new();
+        stack_n.push(ridx);
+        stack_ci.push(0);
+        color.as_mut_slice()[ridx] = 1u8;
+
+        var popup_idx: i64 = -1;
+        var modal_idx: i64 = -1;
+
+        while stack_n.len() > 0 {
+            let top = stack_n.len() - 1;
+            let cur = stack_n.as_slice()[top];
+            let ci = stack_ci.as_slice()[top];
+
+            if ci == 0 {
+                let n = self.nodes.as_slice()[cur]^;
+                if control_kind_tag(n.kind) == 10 && !n.hidden {
+                    popup_idx = cur;
+                    if n.modal { modal_idx = cur; }
+                }
+            }
+
+            let child_len = self.nodes.as_slice()[cur].children.len();
+            if ci < child_len {
+                let ch = self.nodes.as_slice()[cur].children.as_slice()[ci];
+                stack_ci.as_mut_slice()[top] = ci + 1;
+                if ch < 0 || ch >= self.nodes.len() {
+                    return .err(BuildError.InvalidEl);
+                }
+                let col_ch = color.as_slice()[ch];
+                if col_ch == 1u8 {
+                    return .err(BuildError.CycleDetected);
+                }
+                if col_ch == 0u8 {
+                    color.as_mut_slice()[ch] = 1u8;
+                    stack_n.push(ch);
+                    stack_ci.push(0);
+                }
+            } else {
+                color.as_mut_slice()[cur] = 2u8;
+                let _ = stack_n.pop();
+                let _ = stack_ci.pop();
+            }
+        }
+
+        return ControlTree {
+            root: self.root,
+            round: self.round,
+            root_idx: ridx,
+            nodes: self.nodes,
+            paragraphs: Vec.new(),
+            active_popup_idx: popup_idx,
+            active_modal_idx: modal_idx,
+            env_rev: 0u64,
+        };
+    }
+}
+
+// ============================================================================
+// SECTION 2: FocusManager, ModalBoundary, Esc 1-Layer & ActionRouter (§5.1)
+// ============================================================================
+
+pub enum ActionSource {
+    Pointer,
+    Keyboard,
+    Touch,
+    Accessibility,
+    Shortcut,
+}
+
+pub enum ActionStatus {
+    Dispatched,
+    RejectedStaleBinding,
+    RejectedDisabled,
+    RejectedHidden,
+    RejectedBlockedByModal,
+    RejectedIncompleteContent,
+    RejectedNotFound,
+}
+
+pub fn action_status_is_ok(s: ActionStatus) -> bool {
+    s match { ActionStatus.Dispatched => { return true; } _ => { return false; } };
+}
+
+pub struct DispatchedAction {
+    pub status: ActionStatus,
+    pub source: ActionSource,
+    pub action_id: u32,
+    pub node_id: u64,
+    pub binding: zui_abi.BindingId,
+    pub item_key: zui_abi.ItemKey,
+    pub seen_bool: bool,
+    pub desired_bool: bool,
+    pub optimistic_op_seq: u64,
+    pub payload_tag: u32,
+}
+
+impl DispatchedAction {
+    pub fn rejected(status: ActionStatus, source: ActionSource) -> DispatchedAction {
+        return DispatchedAction {
+            status: status,
+            source: source,
+            action_id: 0u32,
+            node_id: 0u64,
+            binding: zui_abi.BindingId.invalid(),
+            item_key: zui_abi.ItemKey.invalid(),
+            seen_bool: false,
+            desired_bool: false,
+            optimistic_op_seq: 0u64,
+            payload_tag: 0u32,
+        };
+    }
+}
+
+pub struct ModalEntry {
+    pub modal_node_id: u64,
+    pub restore_focus_node_id: u64,
+    pub restore_focus_binding: zui_abi.BindingId,
+}
+
+pub struct FocusManager {
+    pub focused_node_id: u64,
+    pub focused_binding: zui_abi.BindingId,
+    pub modal_stack: Vec<ModalEntry>,
+}
+
+impl FocusManager {
+    pub fn new() -> FocusManager {
+        return FocusManager {
+            focused_node_id: 0u64,
+            focused_binding: zui_abi.BindingId.invalid(),
+            modal_stack: Vec.new(),
+        };
+    }
+
+    pub fn has_active_modal(self^) -> bool {
+        return self.modal_stack.len() > 0;
+    }
+
+    pub fn active_modal_node_id(self^) -> u64 {
+        if self.modal_stack.len() == 0 { return 0u64; }
+        return self.modal_stack.as_slice()[self.modal_stack.len() - 1].modal_node_id;
+    }
+
+    pub fn is_within_active_modal(self^, tree: ControlTree^, node_idx: i64) -> bool {
+        if self.modal_stack.len() == 0 {
+            // Also respect tree's active_modal_idx if a modal popup is mounted
+            if tree.active_modal_idx >= 0 {
+                return tree.is_descendant_of(node_idx, tree.active_modal_idx);
+            }
+            return true;
+        }
+        let modal_id = self.active_modal_node_id();
+        let midx = tree.find_index_by_node_id(modal_id);
+        if midx < 0 { return true; }
+        return tree.is_descendant_of(node_idx, midx);
+    }
+
+    pub fn can_focus(self^, tree: ControlTree^, node_idx: i64) -> bool {
+        if node_idx < 0 || node_idx >= tree.nodes.len() { return false; }
+        let n = tree.nodes.as_slice()[node_idx]^;
+        if !n.focusable { return false; }
+        if tree.is_effectively_hidden(node_idx) { return false; }
+        if tree.is_effectively_disabled(node_idx) { return false; }
+        if !self.is_within_active_modal(tree, node_idx) { return false; }
+        return true;
+    }
+
+    fn apply_focus_flags(self^, tree: ControlTree~) {
+        var i: i64 = 0;
+        let n = tree.nodes.len();
+        while i < n {
+            let is_f = self.focused_node_id != 0u64 && tree.nodes.as_slice()[i].node_id == self.focused_node_id;
+            tree.nodes.as_mut_slice()[i].focused = is_f;
+            i += 1;
+        }
+    }
+
+    pub fn clear_focus(self~, tree: ControlTree~) {
+        self.focused_node_id = 0u64;
+        self.focused_binding = zui_abi.BindingId.invalid();
+        self.apply_focus_flags(tree);
+    }
+
+    pub fn focus_node(self~, tree: ControlTree~, node_id: u64) -> bool {
+        let idx = tree.find_index_by_node_id(node_id);
+        if !self.can_focus(tree.*^, idx) {
+            return false;
+        }
+        self.focused_node_id = node_id;
+        self.focused_binding = tree.nodes.as_slice()[idx].binding;
+        self.apply_focus_flags(tree);
+        return true;
+    }
+
+    fn collect_focusable_order(self^, tree: ControlTree^, root_idx: i64, out: Vec<i64>~) {
+        if root_idx < 0 || root_idx >= tree.nodes.len() { return; }
+        if tree.nodes.as_slice()[root_idx].hidden { return; }
+        if self.can_focus(tree, root_idx) {
+            out.push(root_idx);
+        }
+        let child_count = tree.nodes.as_slice()[root_idx].children.len();
+        var i: i64 = 0;
+        while i < child_count {
+            let ch = tree.nodes.as_slice()[root_idx].children.as_slice()[i];
+            self.collect_focusable_order(tree, ch, out);
+            i += 1;
+        }
+    }
+
+    pub fn move_focus(self~, tree: ControlTree~, forward: bool) -> u64 {
+        var order: Vec<i64> = Vec.new();
+        var scope_root = tree.root_idx;
+        if self.modal_stack.len() > 0 {
+            let midx = tree.find_index_by_node_id(self.active_modal_node_id());
+            if midx >= 0 { scope_root = midx; }
+        } else if tree.active_modal_idx >= 0 {
+            scope_root = tree.active_modal_idx;
+        }
+        self.collect_focusable_order(tree.*^, scope_root, order~);
+        if order.len() == 0 {
+            self.clear_focus(tree);
+            return 0u64;
+        }
+
+        let os = order.as_slice();
+        var cur_pos: i64 = -1;
+        var i: i64 = 0;
+        while i < os.len() {
+            if tree.nodes.as_slice()[os[i]].node_id == self.focused_node_id {
+                cur_pos = i;
+                break;
+            }
+            i += 1;
+        }
+
+        var next_pos: i64 = 0;
+        if cur_pos < 0 {
+            next_pos = if forward { 0 } else { os.len() - 1 };
+        } else if forward {
+            next_pos = (cur_pos + 1) % os.len();
+        } else {
+            next_pos = if cur_pos == 0 { os.len() - 1 } else { cur_pos - 1 };
+        }
+
+        let target_idx = os[next_pos];
+        let target_id = tree.nodes.as_slice()[target_idx].node_id;
+        self.focused_node_id = target_id;
+        self.focused_binding = tree.nodes.as_slice()[target_idx].binding;
+        self.apply_focus_flags(tree);
+        return target_id;
+    }
+
+    // Open modal boundary: records current focused trigger and traps focus inside modal subtree.
+    pub fn push_modal(self~, tree: ControlTree~, modal_node_id: u64) {
+        self.modal_stack.push(ModalEntry {
+            modal_node_id: modal_node_id,
+            restore_focus_node_id: self.focused_node_id,
+            restore_focus_binding: self.focused_binding,
+        });
+        let midx = tree.find_index_by_node_id(modal_node_id);
+        if midx >= 0 {
+            tree.active_modal_idx = midx;
+            tree.nodes.as_mut_slice()[midx].hidden = false;
+        }
+        // Move focus inside the modal immediately
+        self.focused_node_id = 0u64;
+        self.focused_binding = zui_abi.BindingId.invalid();
+        let _ = self.move_focus(tree, true);
+    }
+
+    // Close active modal: hides modal node, restores focus to surviving trigger (or next live fallback).
+    pub fn pop_modal(self~, tree: ControlTree~) -> bool {
+        let entry = self.modal_stack.pop() match {
+            Option.Some(e) => e,
+            Option.None() => {
+                if tree.active_modal_idx >= 0 {
+                    tree.nodes.as_mut_slice()[tree.active_modal_idx].hidden = true;
+                    tree.active_modal_idx = -1;
+                    let _ = self.move_focus(tree, true);
+                    return true;
+                }
+                return false;
+            }
+        };
+
+        let midx = tree.find_index_by_node_id(entry.modal_node_id);
+        if midx >= 0 {
+            tree.nodes.as_mut_slice()[midx].hidden = true;
+        }
+        if self.modal_stack.len() > 0 {
+            tree.active_modal_idx = tree.find_index_by_node_id(self.active_modal_node_id());
+        } else {
+            tree.active_modal_idx = -1;
+        }
+
+        // Restore focus to still-live trigger node (verifying live BindingId!)
+        if entry.restore_focus_node_id != 0u64 {
+            let tidx = tree.find_index_by_node_id(entry.restore_focus_node_id);
+            if tidx >= 0 && tree.nodes.as_slice()[tidx].binding.eq(entry.restore_focus_binding) && self.can_focus(tree.*^, tidx) {
+                let _ = self.focus_node(tree, entry.restore_focus_node_id);
+                return true;
+            }
+        }
+        // Trigger disappeared or became disabled -> focus next live fallback
+        let _ = self.move_focus(tree, true);
+        return true;
+    }
+
+    pub fn reconcile_after_rebuild(self~, tree: ControlTree~) {
+        if self.focused_node_id != 0u64 {
+            let idx = tree.find_index_by_node_id(self.focused_node_id);
+            if !self.can_focus(tree.*^, idx) {
+                self.focused_node_id = 0u64;
+                self.focused_binding = zui_abi.BindingId.invalid();
+            } else {
+                self.focused_binding = tree.nodes.as_slice()[idx].binding;
+            }
+        }
+        self.apply_focus_flags(tree);
+    }
+}
+
+pub enum EscLayer {
+    None,
+    ImePreedit,
+    ModalOrPopup,
+    SelectionOrFocus,
+}
+
+pub fn esc_layer_tag(e: EscLayer) -> i32 {
+    e match {
+        EscLayer.None => { return 0; }
+        EscLayer.ImePreedit => { return 1; }
+        EscLayer.ModalOrPopup => { return 2; }
+        EscLayer.SelectionOrFocus => { return 3; }
+    };
+}
+
+pub struct ActionRouter {
+    pub dispatched: Vec<DispatchedAction>,
+    pub optimistic: zui_core.OptimisticTracker,
+    pub find_action_id: u32,
+    pub confirm_action_id: u32,
+    pub cancel_action_id: u32,
+    pub last_esc_layer: EscLayer,
+}
+
+impl ActionRouter {
+    pub fn new() -> ActionRouter {
+        return ActionRouter {
+            dispatched: Vec.new(),
+            optimistic: zui_core.OptimisticTracker.new(),
+            find_action_id: 1001u32,
+            confirm_action_id: 1002u32,
+            cancel_action_id: 1003u32,
+            last_esc_layer: EscLayer.None,
+        };
+    }
+
+    pub fn dispatched_count(self^) -> i64 {
+        return self.dispatched.len();
+    }
+
+    pub fn dispatch_control_activation(
+        self~,
+        tree: ControlTree^,
+        focus: FocusManager^,
+        node_id: u64,
+        binding: zui_abi.BindingId,
+        source: ActionSource,
+    ) -> DispatchedAction {
+        let idx = tree.find_index_by_node_id(node_id);
+        if idx < 0 {
+            return DispatchedAction.rejected(ActionStatus.RejectedNotFound, source);
+        }
+        let n = tree.nodes.as_slice()[idx]^;
+        if !n.binding.eq(binding) {
+            return DispatchedAction.rejected(ActionStatus.RejectedStaleBinding, source);
+        }
+        if tree.is_effectively_hidden(idx) {
+            return DispatchedAction.rejected(ActionStatus.RejectedHidden, source);
+        }
+        if tree.is_effectively_disabled(idx) {
+            return DispatchedAction.rejected(ActionStatus.RejectedDisabled, source);
+        }
+        if !focus.is_within_active_modal(tree, idx) {
+            return DispatchedAction.rejected(ActionStatus.RejectedBlockedByModal, source);
+        }
+        if n.incomplete_content {
+            return DispatchedAction.rejected(ActionStatus.RejectedIncompleteContent, source);
+        }
+
+        var seen_b = n.checked;
+        var desired_b = n.checked;
+        var opt_seq: u64 = 0u64;
+        if control_kind_tag(n.kind) == 6 {
+            // 2-state controlled Checkbox: carries visible `seen_checked` proof -> Set(desired = !seen_checked)
+            desired_b = !seen_b;
+            opt_seq = self.optimistic.enqueue_set_bool(binding, desired_b);
+        }
+
+        let act = DispatchedAction {
+            status: ActionStatus.Dispatched,
+            source: source,
+            action_id: n.action_id,
+            node_id: n.node_id,
+            binding: n.binding,
+            item_key: n.item_key,
+            seen_bool: seen_b,
+            desired_bool: desired_b,
+            optimistic_op_seq: opt_seq,
+            payload_tag: u32(control_kind_tag(n.kind)),
+        };
+        self.dispatched.push(act);
+        return act;
+    }
+
+    // Esc cancels strictly ONE layer per keypress:
+    //   1. Active IME preedit
+    //   2. Active modal / open popup
+    //   3. Active selection / focus
+    pub fn handle_esc_one_layer(
+        self~,
+        tree: ControlTree~,
+        focus: FocusManager~,
+        has_ime_preedit: bool,
+    ) -> EscLayer {
+        if has_ime_preedit {
+            self.last_esc_layer = EscLayer.ImePreedit;
+            return EscLayer.ImePreedit;
+        }
+        if focus.has_active_modal() || tree.active_modal_idx >= 0 {
+            let _ = focus.pop_modal(tree);
+            self.last_esc_layer = EscLayer.ModalOrPopup;
+            return EscLayer.ModalOrPopup;
+        }
+        if tree.active_popup_idx >= 0 && !tree.nodes.as_slice()[tree.active_popup_idx].hidden {
+            tree.nodes.as_mut_slice()[tree.active_popup_idx].hidden = true;
+            tree.active_popup_idx = -1;
+            self.last_esc_layer = EscLayer.ModalOrPopup;
+            return EscLayer.ModalOrPopup;
+        }
+        if focus.focused_node_id != 0u64 {
+            focus.clear_focus(tree);
+            self.last_esc_layer = EscLayer.SelectionOrFocus;
+            return EscLayer.SelectionOrFocus;
+        }
+        self.last_esc_layer = EscLayer.None;
+        return EscLayer.None;
+    }
+
+    pub fn dispatch_key_event(
+        self~,
+        tree: ControlTree~,
+        focus: FocusManager~,
+        key: zui_abi.KeyEvent,
+        has_active_ime_preedit: bool,
+    ) -> DispatchedAction {
+        if !key.pressed {
+            return DispatchedAction.rejected(ActionStatus.RejectedNotFound, ActionSource.Keyboard);
+        }
+
+        key.intent match {
+            zui_abi.KeyIntent.TabNext => {
+                let _ = focus.move_focus(tree, true);
+                return DispatchedAction.rejected(ActionStatus.RejectedNotFound, ActionSource.Keyboard);
+            }
+            zui_abi.KeyIntent.TabPrev => {
+                let _ = focus.move_focus(tree, false);
+                return DispatchedAction.rejected(ActionStatus.RejectedNotFound, ActionSource.Keyboard);
+            }
+            zui_abi.KeyIntent.Cancel => {
+                let _ = self.handle_esc_one_layer(tree, focus, has_active_ime_preedit);
+                return DispatchedAction.rejected(ActionStatus.RejectedNotFound, ActionSource.Keyboard);
+            }
+            zui_abi.KeyIntent.Find => {
+                let act = DispatchedAction {
+                    status: ActionStatus.Dispatched,
+                    source: ActionSource.Shortcut,
+                    action_id: self.find_action_id,
+                    node_id: focus.focused_node_id,
+                    binding: focus.focused_binding,
+                    item_key: zui_abi.ItemKey.invalid(),
+                    seen_bool: false,
+                    desired_bool: false,
+                    optimistic_op_seq: 0u64,
+                    payload_tag: 100u32,
+                };
+                self.dispatched.push(act);
+                return act;
+            }
+            zui_abi.KeyIntent.Space => {
+                if focus.focused_node_id != 0u64 {
+                    let fidx = tree.find_index_by_node_id(focus.focused_node_id);
+                    if fidx >= 0 {
+                        let ktag = control_kind_tag(tree.nodes.as_slice()[fidx].kind);
+                        // Button, Checkbox, ListItem activate on Space
+                        if ktag == 5 || ktag == 6 || ktag == 8 {
+                            return self.dispatch_control_activation(
+                                tree.*^, focus.*^, focus.focused_node_id, focus.focused_binding, ActionSource.Keyboard
+                            );
+                        }
+                    }
+                }
+                return DispatchedAction.rejected(ActionStatus.RejectedNotFound, ActionSource.Keyboard);
+            }
+            zui_abi.KeyIntent.Confirm => {
+                if has_active_ime_preedit {
+                    // Enter during Chinese IME preedit MUST NOT submit enclosing form or activate button!
+                    return DispatchedAction.rejected(ActionStatus.RejectedNotFound, ActionSource.Keyboard);
+                }
+                if focus.focused_node_id != 0u64 {
+                    let fidx = tree.find_index_by_node_id(focus.focused_node_id);
+                    if fidx >= 0 {
+                        let ktag = control_kind_tag(tree.nodes.as_slice()[fidx].kind);
+                        if ktag == 5 || ktag == 6 || ktag == 7 || ktag == 8 {
+                            return self.dispatch_control_activation(
+                                tree.*^, focus.*^, focus.focused_node_id, focus.focused_binding, ActionSource.Keyboard
+                            );
+                        }
+                    }
+                }
+                return DispatchedAction.rejected(ActionStatus.RejectedNotFound, ActionSource.Keyboard);
+            }
+            _ => {
+                return DispatchedAction.rejected(ActionStatus.RejectedNotFound, ActionSource.Keyboard);
+            }
+        };
+    }
+
+    // Route Assistive Technology `SemanticsActionRequest` through the exact same ActionRouter & liveness checks!
+    pub fn dispatch_semantics_action(
+        self~,
+        tree: ControlTree~,
+        focus: FocusManager~,
+        a11y: zui_host.SemanticsTree^,
+        req: zui_host.SemanticsActionRequest,
+    ) -> DispatchedAction {
+        let outcome = a11y.validate_action(req);
+        outcome match {
+            zui_host.SemanticsActionOutcome.Accepted => {}
+            zui_host.SemanticsActionOutcome.RejectedDisabled => {
+                return DispatchedAction.rejected(ActionStatus.RejectedDisabled, ActionSource.Accessibility);
+            }
+            zui_host.SemanticsActionOutcome.RejectedIncompleteContent => {
+                return DispatchedAction.rejected(ActionStatus.RejectedIncompleteContent, ActionSource.Accessibility);
+            }
+            _ => {
+                return DispatchedAction.rejected(ActionStatus.RejectedStaleBinding, ActionSource.Accessibility);
+            }
+        };
+
+        if (req.action_bit & zui_host.act_focus()) != 0u32 {
+            let _ = focus.focus_node(tree, req.node_id);
+        }
+        if (req.action_bit & (zui_host.act_click() | zui_host.act_toggle())) != 0u32 {
+            return self.dispatch_control_activation(tree.*^, focus.*^, req.node_id, req.binding, ActionSource.Accessibility);
+        }
+        if (req.action_bit & zui_host.act_cancel()) != 0u32 {
+            let _ = self.handle_esc_one_layer(tree, focus, false);
+        }
+        return DispatchedAction.rejected(ActionStatus.RejectedNotFound, ActionSource.Accessibility);
+    }
+}
+
+// ============================================================================
+// SECTION 3: Pointer & Multi-Touch Gesture Arena (v0.6.2 §5.1)
+// Tracks active pointers strictly by `(device_id, pointer_id, seq_gen)`.
+// Touch NEVER leaves sticky `hov:` state; drag beyond slop cancels tap;
+// rebind or surface detach cancels capture with ZERO ghost click!
+// ============================================================================
+
+pub struct PointerKey {
+    pub device_id: u64,
+    pub pointer_id: u64,
+    pub seq_gen: u64,
+}
+
+impl PointerKey {
+    pub fn from_event(ev: zui_abi.PointerEvent) -> PointerKey {
+        return PointerKey {
+            device_id: ev.device_id,
+            pointer_id: ev.pointer_id,
+            seq_gen: ev.seq_gen,
+        };
+    }
+
+    pub fn eq(self^, other: PointerKey) -> bool {
+        return self.device_id == other.device_id
+            && self.pointer_id == other.pointer_id
+            && self.seq_gen == other.seq_gen;
+    }
+}
+
+pub enum GestureState {
+    TapCandidate,
+    DragCaptured,
+    Cancelled,
+}
+
+pub struct ActivePointer {
+    pub key: PointerKey,
+    pub source: zui_abi.PointerSource,
+    pub can_hover: bool,
+    pub down_pos: zui_abi.PointF,
+    pub last_pos: zui_abi.PointF,
+    pub target_node_id: u64,
+    pub target_binding: zui_abi.BindingId,
+    pub state: GestureState,
+}
+
+pub struct PointerOutcome {
+    pub activated: bool,
+    pub drag_started: bool,
+    pub drag_dx: f64,
+    pub drag_dy: f64,
+    pub cancelled: bool,
+    pub action: DispatchedAction,
+}
+
+impl PointerOutcome {
+    pub fn none() -> PointerOutcome {
+        return PointerOutcome {
+            activated: false,
+            drag_started: false,
+            drag_dx: 0.0,
+            drag_dy: 0.0,
+            cancelled: false,
+            action: DispatchedAction.rejected(ActionStatus.RejectedNotFound, ActionSource.Pointer),
+        };
+    }
+}
+
+pub struct GestureArena {
+    pub drag_slop_px: f64,
+    pub hovered_node_id: u64,
+    pub pointers: Vec<ActivePointer>,
+}
+
+fn hit_test_subtree(tree: ControlTree^, node_idx: i64, pos: zui_abi.PointF) -> i64 {
+    if node_idx < 0 || node_idx >= tree.nodes.len() { return -1; }
+    let n = tree.nodes.as_slice()[node_idx]^;
+    if n.hidden { return -1; }
+
+    // Check children in reverse paint order (top-most first)
+    let child_len = n.children.len();
+    var i = child_len - 1;
+    while i >= 0 {
+        let ch = n.children.as_slice()[i];
+        let hit = hit_test_subtree(tree, ch, pos);
+        if hit >= 0 { return hit; }
+        i -= 1;
+    }
+
+    if n.rect.contains(pos) {
+        return node_idx;
+    }
+    return -1;
+}
+
+pub fn hit_test_tree(tree: ControlTree^, focus: FocusManager^, pos: zui_abi.PointF) -> i64 {
+    // Active modal restricts hit-testing strictly to the modal subtree!
+    if focus.has_active_modal() {
+        let midx = tree.find_index_by_node_id(focus.active_modal_node_id());
+        if midx >= 0 {
+            return hit_test_subtree(tree, midx, pos);
+        }
+    }
+    if tree.active_modal_idx >= 0 && !tree.nodes.as_slice()[tree.active_modal_idx].hidden {
+        return hit_test_subtree(tree, tree.active_modal_idx, pos);
+    }
+    // Check non-modal popup first if visible
+    if tree.active_popup_idx >= 0 && !tree.nodes.as_slice()[tree.active_popup_idx].hidden {
+        let phit = hit_test_subtree(tree, tree.active_popup_idx, pos);
+        if phit >= 0 { return phit; }
+    }
+    return hit_test_subtree(tree, tree.root_idx, pos);
+}
+
+fn pointer_source_to_action_source(src: zui_abi.PointerSource) -> ActionSource {
+    src match {
+        zui_abi.PointerSource.Touch => { return ActionSource.Touch; }
+        _ => { return ActionSource.Pointer; }
+    };
+}
+
+impl GestureArena {
+    pub fn new() -> GestureArena {
+        return GestureArena {
+            drag_slop_px: 8.0,
+            hovered_node_id: 0u64,
+            pointers: Vec.new(),
+        };
+    }
+
+    pub fn active_pointer_count(self^) -> i64 {
+        return self.pointers.len();
+    }
+
+    fn find_pointer(self^, key: PointerKey) -> i64 {
+        let s = self.pointers.as_slice();
+        var i: i64 = 0;
+        while i < s.len() {
+            if s[i].key.eq(key) { return i; }
+            i += 1;
+        }
+        return -1;
+    }
+
+    fn remove_pointer_at(self~, idx: i64) {
+        if idx < 0 || idx >= self.pointers.len() { return; }
+        let last = self.pointers.len() - 1;
+        if idx != last {
+            let tail = self.pointers.as_slice()[last];
+            self.pointers.as_mut_slice()[idx] = tail;
+        }
+        let _ = self.pointers.pop();
+    }
+
+    fn apply_hover_flag(self^, tree: ControlTree~) {
+        var i: i64 = 0;
+        while i < tree.nodes.len() {
+            let nid = tree.nodes.as_slice()[i].node_id;
+            let dis = tree.is_effectively_disabled(i);
+            tree.nodes.as_mut_slice()[i].hovered = (!dis && self.hovered_node_id != 0u64 && nid == self.hovered_node_id);
+            i += 1;
+        }
+    }
+
+    fn clear_pressed_for(self^, tree: ControlTree~, node_id: u64) {
+        let idx = tree.find_index_by_node_id(node_id);
+        if idx >= 0 {
+            tree.nodes.as_mut_slice()[idx].pressed = false;
+        }
+    }
+
+    // Surface detach cancels all active captures and clears hover/pressed with ZERO ghost clicks.
+    pub fn on_surface_detached(self~, tree: ControlTree~) {
+        self.pointers.clear();
+        self.hovered_node_id = 0u64;
+        var i: i64 = 0;
+        while i < tree.nodes.len() {
+            tree.nodes.as_mut_slice()[i].hovered = false;
+            tree.nodes.as_mut_slice()[i].pressed = false;
+            i += 1;
+        }
+    }
+
+    // Node rebind cancels any capture holding `old_binding` so release produces ZERO ghost click.
+    pub fn on_node_rebound(self~, tree: ControlTree~, old_binding: zui_abi.BindingId) {
+        var i: i64 = 0;
+        while i < self.pointers.len() {
+            if self.pointers.as_slice()[i].target_binding.eq(old_binding) {
+                let nid = self.pointers.as_slice()[i].target_node_id;
+                self.pointers.as_mut_slice()[i].state = GestureState.Cancelled;
+                self.clear_pressed_for(tree, nid);
+            }
+            i += 1;
+        }
+    }
+
+    pub fn process_pointer_event(
+        self~,
+        tree: ControlTree~,
+        focus: FocusManager~,
+        router: ActionRouter~,
+        ev: zui_abi.PointerEvent,
+    ) -> PointerOutcome {
+        let key = PointerKey.from_event(ev);
+        let p_idx = self.find_pointer(key);
+
+        ev.phase match {
+            zui_abi.PointerPhase.HoverEnter => {
+                if ev.can_hover {
+                    let hit = hit_test_tree(tree.*^, focus.*^, ev.pos);
+                    self.hovered_node_id = if hit >= 0 { tree.nodes.as_slice()[hit].node_id } else { 0u64 };
+                    self.apply_hover_flag(tree);
+                }
+                return PointerOutcome.none();
+            }
+            zui_abi.PointerPhase.HoverLeave => {
+                if ev.can_hover {
+                    self.hovered_node_id = 0u64;
+                    self.apply_hover_flag(tree);
+                }
+                return PointerOutcome.none();
+            }
+            zui_abi.PointerPhase.Down => {
+                let hit = hit_test_tree(tree.*^, focus.*^, ev.pos);
+                if ev.can_hover {
+                    self.hovered_node_id = if hit >= 0 { tree.nodes.as_slice()[hit].node_id } else { 0u64 };
+                    self.apply_hover_flag(tree);
+                }
+                if hit < 0 {
+                    return PointerOutcome.none();
+                }
+                let target_id = tree.nodes.as_slice()[hit].node_id;
+                let target_b = tree.nodes.as_slice()[hit].binding;
+                let is_dis = tree.is_effectively_disabled(hit);
+
+                if !is_dis {
+                    tree.nodes.as_mut_slice()[hit].pressed = true;
+                    if focus.can_focus(tree.*^, hit) {
+                        let _ = focus.focus_node(tree, target_id);
+                    }
+                }
+
+                let ap = ActivePointer {
+                    key: key,
+                    source: ev.source,
+                    can_hover: ev.can_hover,
+                    down_pos: ev.pos,
+                    last_pos: ev.pos,
+                    target_node_id: target_id,
+                    target_binding: target_b,
+                    state: if is_dis { GestureState.Cancelled } else { GestureState.TapCandidate },
+                };
+                if p_idx >= 0 {
+                    self.pointers.as_mut_slice()[p_idx] = ap;
+                } else {
+                    self.pointers.push(ap);
+                }
+                return PointerOutcome.none();
+            }
+            zui_abi.PointerPhase.Move => {
+                // Non-pressed hover move for hover-capable devices only (NEVER touch!)
+                if p_idx < 0 {
+                    if ev.can_hover {
+                        let hit = hit_test_tree(tree.*^, focus.*^, ev.pos);
+                        self.hovered_node_id = if hit >= 0 { tree.nodes.as_slice()[hit].node_id } else { 0u64 };
+                        self.apply_hover_flag(tree);
+                    }
+                    return PointerOutcome.none();
+                }
+
+                let ap = self.pointers.as_slice()[p_idx];
+                let prev_pos = ap.last_pos;
+                self.pointers.as_mut_slice()[p_idx].last_pos = ev.pos;
+
+                // Check if target was rebound/unmounted during capture!
+                let live_idx = tree.find_index_by_binding(ap.target_binding);
+                if live_idx < 0 {
+                    self.pointers.as_mut_slice()[p_idx].state = GestureState.Cancelled;
+                    self.clear_pressed_for(tree, ap.target_node_id);
+                    var out = PointerOutcome.none();
+                    out.cancelled = true;
+                    return out;
+                }
+
+                let dx = ev.pos.x - prev_pos.x;
+                let dy = ev.pos.y - prev_pos.y;
+                let dist_sq = ap.down_pos.dist_sq(ev.pos);
+                let slop_sq = self.drag_slop_px * self.drag_slop_px;
+
+                let is_tap_cand = ap.state match { GestureState.TapCandidate => true, _ => false };
+                let is_drag = ap.state match { GestureState.DragCaptured => true, _ => false };
+
+                if is_tap_cand && dist_sq > slop_sq {
+                    // Drag beyond slop cancels tap and wins drag/scroll capture!
+                    self.pointers.as_mut_slice()[p_idx].state = GestureState.DragCaptured;
+                    self.clear_pressed_for(tree, ap.target_node_id);
+                    return PointerOutcome {
+                        activated: false,
+                        drag_started: true,
+                        drag_dx: dx,
+                        drag_dy: dy,
+                        cancelled: false,
+                        action: DispatchedAction.rejected(ActionStatus.RejectedNotFound, pointer_source_to_action_source(ev.source)),
+                    };
+                }
+                if is_drag {
+                    return PointerOutcome {
+                        activated: false,
+                        drag_started: false,
+                        drag_dx: dx,
+                        drag_dy: dy,
+                        cancelled: false,
+                        action: DispatchedAction.rejected(ActionStatus.RejectedNotFound, pointer_source_to_action_source(ev.source)),
+                    };
+                }
+                return PointerOutcome.none();
+            }
+            zui_abi.PointerPhase.Up => {
+                if p_idx < 0 {
+                    return PointerOutcome.none();
+                }
+                let ap = self.pointers.as_slice()[p_idx];
+                self.remove_pointer_at(p_idx);
+                self.clear_pressed_for(tree, ap.target_node_id);
+
+                // Touch NEVER leaves sticky hover state!
+                if !ap.can_hover {
+                    let tidx = tree.find_index_by_node_id(ap.target_node_id);
+                    if tidx >= 0 && self.hovered_node_id != ap.target_node_id {
+                        tree.nodes.as_mut_slice()[tidx].hovered = false;
+                    }
+                } else {
+                    let hit = hit_test_tree(tree.*^, focus.*^, ev.pos);
+                    self.hovered_node_id = if hit >= 0 { tree.nodes.as_slice()[hit].node_id } else { 0u64 };
+                    self.apply_hover_flag(tree);
+                }
+
+                let is_tap = ap.state match { GestureState.TapCandidate => true, _ => false };
+                if !is_tap {
+                    var out = PointerOutcome.none();
+                    out.cancelled = true;
+                    return out;
+                }
+
+                // Verify release is still on the EXACT same live node & BindingId (ZERO ghost click on rebind!)
+                let hit_up = hit_test_tree(tree.*^, focus.*^, ev.pos);
+                if hit_up < 0 {
+                    return PointerOutcome.none();
+                }
+                let up_node = tree.nodes.as_slice()[hit_up]^;
+                if up_node.node_id != ap.target_node_id || !up_node.binding.eq(ap.target_binding) {
+                    var out = PointerOutcome.none();
+                    out.cancelled = true;
+                    return out;
+                }
+
+                let src = pointer_source_to_action_source(ap.source);
+                let act = router.dispatch_control_activation(tree.*^, focus.*^, ap.target_node_id, ap.target_binding, src);
+                return PointerOutcome {
+                    activated: action_status_is_ok(act.status),
+                    drag_started: false,
+                    drag_dx: 0.0,
+                    drag_dy: 0.0,
+                    cancelled: false,
+                    action: act,
+                };
+            }
+            zui_abi.PointerPhase.Cancel => {
+                if p_idx >= 0 {
+                    let ap = self.pointers.as_slice()[p_idx];
+                    self.remove_pointer_at(p_idx);
+                    self.clear_pressed_for(tree, ap.target_node_id);
+                    if !ap.can_hover {
+                        let tidx = tree.find_index_by_node_id(ap.target_node_id);
+                        if tidx >= 0 && self.hovered_node_id != ap.target_node_id {
+                            tree.nodes.as_mut_slice()[tidx].hovered = false;
+                        }
+                    }
+                }
+                var out = PointerOutcome.none();
+                out.cancelled = true;
+                return out;
+            }
+        };
+    }
+}
+
+// ============================================================================
+// SECTION 4: Shared Chinese Text Editor (`SharedTextEditor` — v0.6.2 §5.6)
+// Integrates `zui_host.TextSession` + `zui_text.ParagraphLayout` +
+// `zui_text.move_caret_grapheme` + `zui_core.CmdHistory` (undo/redo) +
+// `zui_host.AsyncServiceHub` (GM Rule #2 async clipboard paste).
+// ============================================================================
+
+pub enum EditorKeyOutcome {
+    Ignored,
+    Handled,
+    ImePreeditCommitted,
+    SubmitRequested,
+    PasteRequested(zui_abi.AsyncReqTicket),
+    CancelHandled,
+}
+
+fn make_std_string(bytes: [u8]^) -> string.String {
+    var s = string.empty();
+    string.append(s~, bytes, 1048576) match {
+        .ok(_) => {}
+        .err(_) => {}
+    };
+    return s;
+}
+
+pub struct SharedTextEditor {
+    pub session: zui_host.TextSession,
+    pub graph: zui_core.ReactiveGraph,
+    pub text_sig: zui_core.SigHandle,
+    pub history: zui_core.CmdHistory,
+    pub next_req_seq: u64,
+    pub has_layout: bool,
+    pub last_layout: zui_text.ParagraphLayout,
+    pub pending_paste: bool,
+    pub pending_paste_ticket: zui_abi.AsyncReqTicket,
+}
+
+fn empty_paragraph_placeholder() -> zui_text.ParagraphLayout {
+    return zui_text.ParagraphLayout {
+        doc_rev: 0u64,
+        font_rev: 0u64,
+        text_byte_len: 0,
+        base_dir: zui_abi.TextDirection.Ltr,
+        style: zui_abi.TextStyle.default_body(),
+        max_width: 0.0,
+        lines: Vec.new(),
+        glyphs: Vec.new(),
+        glyph_is_rtl: Vec.new(),
+        metrics: zui_abi.TextMetrics.zero(),
+        missing_glyph_count: 0,
+    };
+}
+
+impl SharedTextEditor {
+    pub fn open(
+        session_id: zui_abi.SessionId,
+        binding: zui_abi.BindingId,
+        initial_text: [u8]^,
+        is_password: bool,
+    ) -> SharedTextEditor {
+        let sess = zui_host.TextSession.open(session_id, binding, initial_text, 1u64, is_password);
+        var g = zui_core.ReactiveGraph.new(1u64);
+        let sig = g.create_sig_str(make_std_string(initial_text)) match {
+            .ok(h) => h,
+            .err(_) => zui_core.SigHandle.invalid(),
+        };
+        let hist = zui_core.CmdHistory.new(0u64, 128);
+        return SharedTextEditor {
+            session: sess,
+            graph: g,
+            text_sig: sig,
+            history: hist,
+            next_req_seq: 1u64,
+            has_layout: false,
+            last_layout: empty_paragraph_placeholder(),
+            pending_paste: false,
+            pending_paste_ticket: zui_abi.AsyncReqTicket.new(zui_abi.RootId.invalid(), 0u64, 0u32, 0u64, 0u64),
+        };
+    }
+
+    pub fn committed_bytes(self^) -> [u8]^ {
+        return self.session.committed_bytes();
+    }
+
+    pub fn preedit_bytes(self^) -> [u8]^ {
+        return self.session.preedit_bytes();
+    }
+
+    pub fn has_preedit(self^) -> bool {
+        return self.session.preedit_active;
+    }
+
+    pub fn caret_byte(self^) -> i64 {
+        return self.session.sel_active_byte;
+    }
+
+    pub fn sel_anchor(self^) -> i64 {
+        return self.session.sel_anchor_byte;
+    }
+
+    pub fn can_undo(self^) -> bool { return self.history.can_undo(); }
+    pub fn can_redo(self^) -> bool { return self.history.can_redo(); }
+
+    // Compose visual display text (committed with inline IME preedit if active).
+    pub fn display_text_bytes(self^) -> Vec<u8> {
+        let comm = self.session.committed_bytes();
+        if !self.session.preedit_active {
+            return clone_bytes(comm);
+        }
+        let pre = self.session.preedit_bytes();
+        let rs = zui_abi.i64_clamp(self.session.preedit_replace_start, 0, comm.len());
+        let re = zui_abi.i64_clamp(self.session.preedit_replace_end, rs, comm.len());
+        var out: Vec<u8> = Vec.new();
+        var i: i64 = 0;
+        while i < rs { out.push(comm[i]); i += 1; }
+        i = 0;
+        while i < pre.len() { out.push(pre[i]); i += 1; }
+        i = re;
+        while i < comm.len() { out.push(comm[i]); i += 1; }
+        return out;
+    }
+
+    fn alloc_seq(self~) -> u64 {
+        let s = self.next_req_seq;
+        self.next_req_seq += 1u64;
+        return s;
+    }
+
+    fn record_history_snapshot(self~, timestamp_ns: u64, merge_key: u64) {
+        let snap = make_std_string(self.session.committed_bytes());
+        let _ = self.history.execute_set_str(self.graph~, self.text_sig, snap, merge_key, timestamp_ns);
+    }
+
+    pub fn set_ime_preedit(self~, preedit_utf8: [u8]^, cursor_byte: i64) -> zui_host.EditStatus {
+        let seq = self.alloc_seq();
+        let rev = self.session.doc_rev;
+        let sid = self.session.session;
+        return self.session.set_preedit(sid, rev, seq, preedit_utf8, cursor_byte);
+    }
+
+    // Commit Chinese/IME composition in a single atomic document mutation + single undoable CmdHistory entry!
+    pub fn commit_ime_preedit(self~, committed_utf8: [u8]^, timestamp_ns: u64) -> zui_host.EditStatus {
+        let seq = self.alloc_seq();
+        let rev = self.session.doc_rev;
+        let sid = self.session.session;
+        let st = self.session.commit_preedit(sid, rev, seq, committed_utf8);
+        let ok = st match { zui_host.EditStatus.Accepted => true, _ => false };
+        if ok {
+            self.record_history_snapshot(timestamp_ns, 0u64);
+        }
+        return st;
+    }
+
+    pub fn cancel_ime_preedit(self~) -> zui_host.EditStatus {
+        let seq = self.alloc_seq();
+        let sid = self.session.session;
+        return self.session.cancel_preedit(sid, seq);
+    }
+
+    pub fn insert_text(self~, text_utf8: [u8]^, timestamp_ns: u64) -> zui_host.EditStatus {
+        let seq = self.alloc_seq();
+        let rev = self.session.doc_rev;
+        let sid = self.session.session;
+        let lo = zui_abi.i64_min(self.session.sel_anchor_byte, self.session.sel_active_byte);
+        let hi = zui_abi.i64_max(self.session.sel_anchor_byte, self.session.sel_active_byte);
+        let st = self.session.replace_range(sid, rev, seq, zui_host.TextIndexUnit.Utf8Byte, lo, hi, text_utf8);
+        let ok = st match { zui_host.EditStatus.Accepted => true, _ => false };
+        if ok {
+            self.record_history_snapshot(timestamp_ns, 0u64);
+        }
+        return st;
+    }
+
+    // Backspace deletes active selection OR exactly one UAX #29 grapheme cluster backward!
+    pub fn backspace_grapheme(self~, provider: zui_text.UnicodeProvider^, timestamp_ns: u64) -> zui_host.EditStatus {
+        let lo = zui_abi.i64_min(self.session.sel_anchor_byte, self.session.sel_active_byte);
+        let hi = zui_abi.i64_max(self.session.sel_anchor_byte, self.session.sel_active_byte);
+        var del_lo = lo;
+        let del_hi = hi;
+        if lo == hi {
+            if lo <= 0 { return zui_host.EditStatus.Accepted; }
+            del_lo = zui_text.move_caret_grapheme(self.session.committed_bytes(), lo, -1, provider);
+        }
+        let seq = self.alloc_seq();
+        let rev = self.session.doc_rev;
+        let sid = self.session.session;
+        let st = self.session.replace_range(sid, rev, seq, zui_host.TextIndexUnit.Utf8Byte, del_lo, del_hi, "");
+        let ok = st match { zui_host.EditStatus.Accepted => true, _ => false };
+        if ok {
+            self.record_history_snapshot(timestamp_ns, 0u64);
+        }
+        return st;
+    }
+
+    // Move caret by `delta_graphemes` UAX #29 grapheme clusters (optionally extending selection).
+    pub fn move_caret(self~, delta_graphemes: i64, extend_selection: bool, provider: zui_text.UnicodeProvider^) {
+        let cur = self.session.sel_active_byte;
+        let next = zui_text.move_caret_grapheme(self.session.committed_bytes(), cur, delta_graphemes, provider);
+        let anchor = if extend_selection { self.session.sel_anchor_byte } else { next };
+        let seq = self.alloc_seq();
+        let rev = self.session.doc_rev;
+        let sid = self.session.session;
+        let _ = self.session.set_selection(sid, rev, seq, zui_host.TextIndexUnit.Utf8Byte, anchor, next);
+    }
+
+    pub fn select_all(self~) {
+        let end_b = self.session.committed_bytes().len();
+        let seq = self.alloc_seq();
+        let rev = self.session.doc_rev;
+        let sid = self.session.session;
+        let _ = self.session.set_selection(sid, rev, seq, zui_host.TextIndexUnit.Utf8Byte, 0, end_b);
+    }
+
+    fn sync_session_from_signal(self~) -> bool {
+        let sv = self.graph.get_sig_val(self.text_sig) match {
+            .ok(v) => v,
+            .err(_) => { return false; }
+        };
+        let target_str = sv match {
+            zui_core.SigVal.Str(s) => s,
+            _ => { return false; }
+        };
+        let target_bytes = string.as_bytes(target_str^);
+        let cur_len = self.session.committed_bytes().len();
+        let seq = self.alloc_seq();
+        let rev = self.session.doc_rev;
+        let sid = self.session.session;
+        let st = self.session.replace_range(sid, rev, seq, zui_host.TextIndexUnit.Utf8Byte, 0, cur_len, target_bytes);
+        return st match { zui_host.EditStatus.Accepted => true, _ => false };
+    }
+
+    pub fn undo(self~) -> bool {
+        let ok = self.history.undo(self.graph~) match {
+            .ok(_) => true,
+            .err(_) => false,
+        };
+        if !ok { return false; }
+        return self.sync_session_from_signal();
+    }
+
+    pub fn redo(self~) -> bool {
+        let ok = self.history.redo(self.graph~) match {
+            .ok(_) => true,
+            .err(_) => false,
+        };
+        if !ok { return false; }
+        return self.sync_session_from_signal();
+    }
+
+    // GM Rule #2: Initiate async clipboard paste via `zui_host.AsyncServiceHub` (NEVER blocking!).
+    pub fn request_async_paste(
+        self~,
+        gesture: zui_abi.GestureToken,
+        hub: zui_host.AsyncServiceHub~,
+    ) -> zui_host.ServiceReceipt {
+        let b = self.session.binding;
+        let rec = hub.submit_request(
+            zui_host.ServiceKind.ClipboardReadText,
+            gesture,
+            b.node_gen,
+            b.node_slot,
+            b.binding_gen,
+            "",
+        );
+        let is_pending = rec.status match { zui_host.ServiceStatus.Pending => true, _ => false };
+        if is_pending {
+            self.pending_paste = true;
+            self.pending_paste_ticket = rec.ticket;
+        }
+        return rec;
+    }
+
+    pub fn apply_paste_completion(
+        self~,
+        hub: zui_host.AsyncServiceHub^,
+        ticket: zui_abi.AsyncReqTicket,
+        timestamp_ns: u64,
+    ) -> bool {
+        if !self.pending_paste || !self.pending_paste_ticket.eq(ticket) {
+            return false;
+        }
+        let data = hub.read_fulfilled_bytes(ticket) match {
+            Option.Some(s) => s,
+            Option.None() => { return false; }
+        };
+        self.pending_paste = false;
+        let st = self.insert_text(string.as_bytes(data^), timestamp_ns);
+        return st match { zui_host.EditStatus.Accepted => true, _ => false };
+    }
+
+    // Keyboard command handler (respects Chinese IME confirmation Enter != form submit!).
+    pub fn handle_key_event(
+        self~,
+        key: zui_abi.KeyEvent,
+        gesture: zui_abi.GestureToken,
+        hub: zui_host.AsyncServiceHub~,
+        provider: zui_text.UnicodeProvider^,
+    ) -> EditorKeyOutcome {
+        if !key.pressed { return EditorKeyOutcome.Ignored; }
+
+        key.intent match {
+            zui_abi.KeyIntent.Confirm => {
+                if self.session.preedit_active {
+                    // Confirming Chinese IME preedit commits composition and MUST NOT submit enclosing form!
+                    let pre = clone_bytes(self.session.preedit_bytes());
+                    let _ = self.commit_ime_preedit(pre.as_slice(), key.timestamp_ns);
+                    return EditorKeyOutcome.ImePreeditCommitted;
+                }
+                return EditorKeyOutcome.SubmitRequested;
+            }
+            zui_abi.KeyIntent.Cancel => {
+                if self.session.preedit_active {
+                    let _ = self.cancel_ime_preedit();
+                    return EditorKeyOutcome.CancelHandled;
+                }
+                if self.session.sel_anchor_byte != self.session.sel_active_byte {
+                    let cur = self.session.sel_active_byte;
+                    let seq = self.alloc_seq();
+                    let rev = self.session.doc_rev;
+                    let sid = self.session.session;
+                    let _ = self.session.set_selection(sid, rev, seq, zui_host.TextIndexUnit.Utf8Byte, cur, cur);
+                    return EditorKeyOutcome.CancelHandled;
+                }
+                return EditorKeyOutcome.Ignored;
+            }
+            zui_abi.KeyIntent.ArrowLeft => {
+                if !self.session.preedit_active {
+                    self.move_caret(-1, key.modifiers.shift, provider);
+                    return EditorKeyOutcome.Handled;
+                }
+                return EditorKeyOutcome.Handled;
+            }
+            zui_abi.KeyIntent.ArrowRight => {
+                if !self.session.preedit_active {
+                    self.move_caret(1, key.modifiers.shift, provider);
+                    return EditorKeyOutcome.Handled;
+                }
+                return EditorKeyOutcome.Handled;
+            }
+            zui_abi.KeyIntent.Backspace => {
+                if self.session.preedit_active {
+                    let _ = self.cancel_ime_preedit();
+                    return EditorKeyOutcome.Handled;
+                }
+                let _ = self.backspace_grapheme(provider, key.timestamp_ns);
+                return EditorKeyOutcome.Handled;
+            }
+            zui_abi.KeyIntent.Undo => {
+                let _ = self.undo();
+                return EditorKeyOutcome.Handled;
+            }
+            zui_abi.KeyIntent.Redo => {
+                let _ = self.redo();
+                return EditorKeyOutcome.Handled;
+            }
+            zui_abi.KeyIntent.SelectAll => {
+                self.select_all();
+                return EditorKeyOutcome.Handled;
+            }
+            zui_abi.KeyIntent.Paste => {
+                let rec = self.request_async_paste(gesture, hub);
+                let ok = rec.status match { zui_host.ServiceStatus.Pending => true, _ => false };
+                if ok {
+                    return EditorKeyOutcome.PasteRequested(rec.ticket);
+                }
+                return EditorKeyOutcome.Ignored;
+            }
+            _ => {
+                return EditorKeyOutcome.Ignored;
+            }
+        };
+    }
+
+    pub fn update_layout_and_caret(
+        self~,
+        style: zui_abi.TextStyle,
+        max_width: f64,
+        env_rev: u64,
+        fonts: zui_text.FontRegistry~,
+        provider: zui_text.UnicodeProvider^,
+    ) -> zui_abi.RectF {
+        let disp = self.display_text_bytes();
+        let lay = zui_text.layout_paragraph(
+            disp.as_slice(),
+            self.session.doc_rev,
+            style,
+            max_width,
+            zui_abi.TextDirection.Ltr,
+            fonts,
+            provider,
+        );
+        let caret_off = if self.session.preedit_active {
+            self.session.preedit_replace_start + self.session.preedit_cursor_byte
+        } else {
+            self.session.sel_active_byte
+        };
+        let crect = zui_text.caret_rect(lay^, caret_off, false);
+        self.session.update_caret_geometry(crect, env_rev);
+        self.last_layout = lay;
+        self.has_layout = true;
+        return crect;
+    }
+
+    pub fn selection_rects(self^) -> Vec<zui_abi.RectF> {
+        if !self.has_layout { return Vec.new(); }
+        return zui_text.selection_rects(self.last_layout^, self.session.sel_anchor_byte, self.session.sel_active_byte);
+    }
+}
+
+// ============================================================================
+// SECTION 5: End-to-End Layout, Real Paint (`zui_2d` + `zui_text`), & Semantics
+// ============================================================================
+
+fn apply_control_default_style(kind: ControlKind, rs: zui_style.ResolvedStyle, theme: zui_style.Theme^, hovered: bool, pressed: bool, selected: bool, disabled: bool) -> zui_style.ResolvedStyle {
+    var out = rs;
+    let ktag = control_kind_tag(kind);
+    let has_bg = out.bg_color.a > 0.001f32;
+    let has_pad = out.padding.horizontal() > 0.0 || out.padding.vertical() > 0.0;
+
+    if ktag == 5 {
+        // Button defaults
+        if !has_pad { out.padding = zui_abi.EdgeInsetsF.symmetric(12.0, 6.0); }
+        if !has_bg {
+            if pressed && !disabled {
+                out.bg_color = theme.main.active_shade();
+            } else if hovered && !disabled {
+                out.bg_color = theme.main.hover_shade();
+            } else {
+                out.bg_color = theme.main.default_shade();
+            }
+        }
+        if out.radius.is_zero() { out.radius = zui_abi.CornerRadiiF.all(6.0); }
+        if !out.has_min_h { out.has_min_h = true; out.min_h = 32.0; }
+    } else if ktag == 6 {
+        // Checkbox defaults
+        if !has_pad { out.padding = zui_abi.EdgeInsetsF.symmetric(8.0, 6.0); }
+        if !out.has_min_h { out.has_min_h = true; out.min_h = 28.0; }
+    } else if ktag == 7 {
+        // TextInput defaults
+        if !has_pad { out.padding = zui_abi.EdgeInsetsF.symmetric(10.0, 6.0); }
+        if !has_bg { out.bg_color = theme.fore.default_shade(); }
+        if out.border_width <= 0.0 {
+            out.border_width = 1.0;
+            out.border_color = theme.line.default_shade();
+        }
+        if out.radius.is_zero() { out.radius = zui_abi.CornerRadiiF.all(4.0); }
+        if !out.has_min_h { out.has_min_h = true; out.min_h = 34.0; }
+        if !out.has_min_w { out.has_min_w = true; out.min_w = 140.0; }
+    } else if ktag == 8 {
+        // ListItem defaults
+        if !has_pad { out.padding = zui_abi.EdgeInsetsF.symmetric(10.0, 6.0); }
+        if !has_bg && selected {
+            out.bg_color = theme.main.hover_shade();
+        } else if !has_bg && hovered && !disabled {
+            out.bg_color = theme.fore.hover_shade();
+        }
+        if !out.has_min_h { out.has_min_h = true; out.min_h = 28.0; }
+    } else if ktag == 10 {
+        // Popup defaults
+        if !has_pad { out.padding = zui_abi.EdgeInsetsF.all(10.0); }
+        if !has_bg { out.bg_color = theme.fore.default_shade(); }
+        if out.border_width <= 0.0 {
+            out.border_width = 1.0;
+            out.border_color = theme.line.default_shade();
+        }
+        if out.radius.is_zero() { out.radius = zui_abi.CornerRadiiF.all(8.0); }
+    } else if ktag == 0 || ktag == 9 {
+        // Col / Tabs
+        out.direction = zui_style.FlexDirection.Col;
+    } else if ktag == 1 {
+        // Row
+        out.direction = zui_style.FlexDirection.Row;
+    }
+
+    if disabled {
+        out.opacity = zui_abi.f64_min(out.opacity, 0.55);
+    }
+    return out;
+}
+
+fn node_text_left_inset(kind: ControlKind) -> f64 {
+    let ktag = control_kind_tag(kind);
+    if ktag == 6 { return 24.0; } // Checkbox indicator box + gap
+    return 0.0;
+}
+
+fn build_layout_subtree(
+    tree: ControlTree~,
+    ctrl_idx: i64,
+    lt: zui_style.LayoutTree~,
+    ctrl_to_lt: Vec<i64>~,
+    env: zui_abi.LayoutEnv^,
+    styles: zui_style.StyleRegistry~,
+    theme: zui_style.Theme^,
+    fonts: zui_text.FontRegistry~,
+    provider: zui_text.UnicodeProvider^,
+) -> i64 {
+    if ctrl_idx < 0 || ctrl_idx >= tree.nodes.len() { return -1; }
+    let n_hidden = tree.nodes.as_slice()[ctrl_idx].hidden;
+    if n_hidden {
+        return -1;
+    }
+
+    var state = zui_style.StyleState.from_env(theme, env);
+    state.hovered = tree.nodes.as_slice()[ctrl_idx].hovered;
+    state.active = tree.nodes.as_slice()[ctrl_idx].pressed;
+    state.focused = tree.nodes.as_slice()[ctrl_idx].focused;
+    state.disabled = tree.nodes.as_slice()[ctrl_idx].disabled;
+
+    let overrides = zui_style.DynamicOverrides.new();
+    let tok_bytes = clone_bytes(tree.nodes.as_slice()[ctrl_idx].style_tokens.as_slice());
+    let base_rs = styles.resolve_tokens(tok_bytes.as_slice(), theme, env.root_font_px, state, overrides^);
+    let kind = tree.nodes.as_slice()[ctrl_idx].kind;
+    let selected = tree.nodes.as_slice()[ctrl_idx].selected;
+    let rs = apply_control_default_style(kind, base_rs, theme, state.hovered, state.active, selected, state.disabled);
+    tree.nodes.as_mut_slice()[ctrl_idx].resolved_style = rs;
+
+    let ktag = control_kind_tag(kind);
+    var lt_id: i64 = -1;
+
+    if ktag == 0 || ktag == 9 || ktag == 11 {
+        // Col / Tabs / ConditionalSlot
+        lt_id = lt.add_node(zui_style.LayoutKind.Col, rs);
+    } else if ktag == 1 {
+        // Row
+        lt_id = lt.add_node(zui_style.LayoutKind.Row, rs);
+    } else if ktag == 2 {
+        // Stack
+        lt_id = lt.add_node(zui_style.LayoutKind.Stack, rs);
+    } else if ktag == 3 {
+        // Split
+        var scfg = zui_style.SplitConfig.horizontal(tree.nodes.as_slice()[ctrl_idx].split_ratio);
+        scfg.first_min = tree.nodes.as_slice()[ctrl_idx].split_min_a;
+        scfg.second_min = tree.nodes.as_slice()[ctrl_idx].split_min_b;
+        scfg.divider_thickness = 2.0;
+        lt_id = lt.add_split(rs, scfg);
+    } else if ktag == 10 {
+        // Popup (GM Rule #1 parent-surface-relative!)
+        let anchor = tree.nodes.as_slice()[ctrl_idx].popup_anchor;
+        let pop_w = if rs.has_min_w { rs.min_w } else { 220.0 };
+        let pop_h = if rs.has_min_h { rs.min_h } else { 120.0 };
+        lt_id = lt.add_popup(rs, anchor, zui_abi.SizeF.new(pop_w, pop_h));
+    } else {
+        // Leaf / Text-bearing control: measure real text via `zui_text.layout_paragraph`!
+        let text_bytes = if tree.nodes.as_slice()[ctrl_idx].text.len() > 0 {
+            clone_bytes(tree.nodes.as_slice()[ctrl_idx].text.as_slice())
+        } else {
+            clone_bytes(tree.nodes.as_slice()[ctrl_idx].placeholder.as_slice())
+        };
+        let ts = rs.to_text_style();
+        let probe = zui_text.layout_paragraph(
+            text_bytes.as_slice(),
+            tree.round,
+            ts,
+            1.0e18,
+            env.direction,
+            fonts,
+            provider,
+        );
+        let extra_left = node_text_left_inset(kind);
+        let intr_w = probe.metrics.width + extra_left;
+        let intr_h = zui_abi.f64_max(probe.metrics.height, ts.line_height);
+        if ktag == 4 {
+            lt_id = lt.add_text(rs, intr_w, intr_h, probe.metrics.first_baseline);
+        } else {
+            lt_id = lt.add_leaf(rs, zui_abi.SizeF.new(intr_w, intr_h), probe.metrics.first_baseline);
+        }
+    }
+
+    ctrl_to_lt.as_mut_slice()[ctrl_idx] = lt_id;
+
+    // Recurse into children
+    var child_ids: Vec<i64> = Vec.new();
+    let cs = tree.nodes.as_slice()[ctrl_idx].children.as_slice();
+    var ci: i64 = 0;
+    while ci < cs.len() {
+        child_ids.push(cs[ci]);
+        ci += 1;
+    }
+
+    ci = 0;
+    while ci < child_ids.len() {
+        let ch_lt = build_layout_subtree(tree, child_ids.as_slice()[ci], lt, ctrl_to_lt, env, styles, theme, fonts, provider);
+        if ch_lt >= 0 {
+            lt.append_child(lt_id, ch_lt);
+        }
+        ci += 1;
+    }
+
+    return lt_id;
+}
+
+// Compute floating-point layout rects, hit regions, shaped text ParagraphLayouts, and caret rects!
+pub fn layout_controls(
+    tree: ControlTree~,
+    env: zui_abi.LayoutEnv^,
+    styles: zui_style.StyleRegistry~,
+    theme: zui_style.Theme^,
+    fonts: zui_text.FontRegistry~,
+    provider: zui_text.UnicodeProvider^,
+) {
+    tree.paragraphs.clear();
+    tree.env_rev = env.rev;
+
+    let ncount = tree.nodes.len();
+    if ncount == 0 || tree.root_idx < 0 { return; }
+
+    var ctrl_to_lt: Vec<i64> = Vec.new();
+    var i: i64 = 0;
+    while i < ncount {
+        ctrl_to_lt.push(-1);
+        tree.nodes.as_mut_slice()[i].rect = zui_abi.RectF.zero();
+        tree.nodes.as_mut_slice()[i].has_caret = false;
+        i += 1;
+    }
+
+    var lt = zui_style.LayoutTree.new();
+    let root_lt = build_layout_subtree(tree, tree.root_idx, lt~, ctrl_to_lt~, env, styles, theme, fonts, provider);
+    if root_lt < 0 { return; }
+
+    let _ = zui_style.layout_tree(lt~, root_lt, env);
+
+    // Copy computed floating-point rects back and shape final ParagraphLayouts at exact inner width!
+    i = 0;
+    while i < ncount {
+        let ltid = ctrl_to_lt.as_slice()[i];
+        if ltid >= 0 {
+            let res = lt.result_of(ltid);
+            tree.nodes.as_mut_slice()[i].rect = res.rect;
+
+            let kind = tree.nodes.as_slice()[i].kind;
+            let ktag = control_kind_tag(kind);
+            if ktag == 4 || ktag == 5 || ktag == 6 || ktag == 7 || ktag == 8 {
+                let rs = tree.nodes.as_slice()[i].resolved_style;
+                let pad = rs.padding;
+                let extra_left = node_text_left_inset(kind);
+                let inner_x = res.rect.x + pad.left + rs.border_width + extra_left;
+                let inner_w = zui_abi.f64_max(16.0, res.rect.w - pad.horizontal() - rs.border_width * 2.0 - extra_left);
+
+                let has_val = tree.nodes.as_slice()[i].text.len() > 0;
+                let is_ph = !has_val && tree.nodes.as_slice()[i].placeholder.len() > 0;
+                let txt_bytes = if has_val {
+                    clone_bytes(tree.nodes.as_slice()[i].text.as_slice())
+                } else {
+                    clone_bytes(tree.nodes.as_slice()[i].placeholder.as_slice())
+                };
+
+                var ts = rs.to_text_style();
+                if ktag == 5 || ktag == 6 || ktag == 7 || ktag == 8 {
+                    ts.wrap = zui_abi.TextWrap.NoWrap;
+                }
+                let para = zui_text.layout_paragraph(
+                    txt_bytes.as_slice(),
+                    tree.round,
+                    ts,
+                    inner_w,
+                    env.direction,
+                    fonts,
+                    provider,
+                );
+
+                // Vertically center single-line controls cleanly inside their padded box
+                let inner_h = zui_abi.f64_max(0.0, res.rect.h - pad.vertical() - rs.border_width * 2.0);
+                let v_off = if ktag == 4 { 0.0 } else { zui_abi.f64_max(0.0, (inner_h - para.metrics.height) * 0.5) };
+                let inner_y = res.rect.y + pad.top + rs.border_width + v_off;
+
+                if ktag == 7 && tree.nodes.as_slice()[i].focused {
+                    let caret_off = if has_val { tree.nodes.as_slice()[i].sel_end_byte } else { 0 };
+                    let cr = zui_text.caret_rect(para^, caret_off, false).translate(inner_x, inner_y);
+                    tree.nodes.as_mut_slice()[i].caret_rect = cr;
+                    tree.nodes.as_mut_slice()[i].has_caret = true;
+                }
+
+                tree.paragraphs.push(NodeParagraph {
+                    node_idx: i,
+                    origin: zui_abi.PointF.new(inner_x, inner_y),
+                    is_placeholder: is_ph,
+                    layout: para,
+                });
+            }
+        }
+        i += 1;
+    }
+}
+
+fn paint_node_recursive(
+    tree: ControlTree^,
+    node_idx: i64,
+    paint_popups_only: bool,
+    theme: zui_style.Theme^,
+    fonts: zui_text.FontRegistry~,
+    raster_cache: zui_text.GlyphRasterCache~,
+    draw_list: zui_2d.DrawList~,
+) {
+    if node_idx < 0 || node_idx >= tree.nodes.len() { return; }
+    let n = tree.nodes.as_slice()[node_idx]^;
+    if n.hidden { return; }
+
+    let ktag = control_kind_tag(n.kind);
+    let is_popup = (ktag == 10);
+    if is_popup && !paint_popups_only {
+        // Defer popups to top overlay pass
+        return;
+    }
+
+    let r = n.rect;
+    let rs = n.resolved_style;
+
+    if !r.is_empty() {
+        // 1. Background fill
+        if rs.bg_color.a > 0.001f32 {
+            draw_list.fill_rect(r, rs.radius, rs.bg_color);
+        }
+
+        // 2. Border
+        if rs.border_width > 0.0 && rs.border_color.a > 0.001f32 {
+            draw_list.stroke_rect(r, rs.radius, rs.border_width, rs.border_color);
+        }
+
+        // 3. Checkbox indicator box + checked fill
+        if ktag == 6 {
+            let box_sz = 16.0;
+            let bx = r.x + rs.padding.left;
+            let by = r.y + zui_abi.f64_max(0.0, (r.h - box_sz) * 0.5);
+            let brect = zui_abi.RectF.new(bx, by, box_sz, box_sz);
+            let bradii = zui_abi.CornerRadiiF.all(3.0);
+            if n.checked {
+                draw_list.fill_rect(brect, bradii, theme.main.default_shade());
+                let inner_mark = zui_abi.RectF.new(bx + 4.0, by + 4.0, 8.0, 8.0);
+                draw_list.fill_rect(inner_mark, zui_abi.CornerRadiiF.all(1.5), theme.ink.default_shade());
+            } else {
+                draw_list.fill_rect(brect, bradii, theme.fore.default_shade());
+                draw_list.stroke_rect(brect, bradii, 1.5, theme.line.default_shade());
+            }
+        }
+
+        // 4. Text selection highlight + real shaped GlyphRun + caret bar
+        let pidx = tree.find_paragraph_index(node_idx);
+        if pidx >= 0 {
+            let np = tree.paragraphs.as_slice()[pidx]^;
+            let origin = np.origin;
+
+            // Selection rects for TextInput
+            if ktag == 7 && n.sel_start_byte != n.sel_end_byte {
+                let srects = zui_text.selection_rects(np.layout^, n.sel_start_byte, n.sel_end_byte);
+                var si: i64 = 0;
+                let sel_c = theme.main.hover_shade();
+                while si < srects.len() {
+                    draw_list.fill_rect(srects.as_slice()[si].translate(origin.x, origin.y), zui_abi.CornerRadiiF.zero(), sel_c);
+                    si += 1;
+                }
+            }
+
+            // Ensure every glyph mask is rasterized via `GlyphRasterCache` (real FreeType CJK/Latin!) and present in `DrawList`
+            let gs = np.layout.glyphs.as_slice();
+            var gi: i64 = 0;
+            while gi < gs.len() {
+                let g = gs[gi];
+                if g.font.is_valid() && draw_list.find_mask_index(g.font, g.glyph_id) < 0 {
+                    let mask = raster_cache.get_or_rasterize(fonts, g.font, g.glyph_id, g.codepoint, f64(g.font_size_px));
+                    let _ = draw_list.push_mask(mask);
+                }
+                gi += 1;
+            }
+
+            let text_col = if np.is_placeholder { theme.muted.default_shade() } else { rs.text_color };
+            if gs.len() > 0 {
+                draw_list.append_glyph_run(origin, gs, text_col);
+            }
+
+            if n.has_caret {
+                draw_list.fill_rect(n.caret_rect, zui_abi.CornerRadiiF.zero(), theme.ink.default_shade());
+            }
+        }
+
+        // 5. Focus ring
+        if n.focused {
+            let ring_r = zui_abi.RectF.new(r.x - 1.5, r.y - 1.5, r.w + 3.0, r.h + 3.0);
+            draw_list.stroke_rect(ring_r, rs.radius, 2.0, theme.main.hover_shade());
+        }
+    }
+
+    // Recurse into children
+    let cs = n.children.as_slice();
+    var ci: i64 = 0;
+    while ci < cs.len() {
+        paint_node_recursive(tree, cs[ci], false, theme, fonts, raster_cache, draw_list);
+        ci += 1;
+    }
+}
+
+// Emit real `zui_2d.DrawList` commands (fills, rounded borders, focus rings, selection highlights,
+// AND real `zui_text` shaped Chinese/Latin `PlacedGlyph` + `GlyphMask` runs).
+pub fn paint_controls(
+    tree: ControlTree^,
+    styles: zui_style.StyleRegistry^,
+    theme: zui_style.Theme^,
+    fonts: zui_text.FontRegistry~,
+    raster_cache: zui_text.GlyphRasterCache~,
+    draw_list: zui_2d.DrawList~,
+) {
+    let _ = styles;
+    if tree.root_idx < 0 || tree.nodes.len() == 0 { return; }
+
+    // Pass 1: main tree (excluding popups)
+    paint_node_recursive(tree, tree.root_idx, false, theme, fonts, raster_cache, draw_list);
+
+    // Pass 2: visible popups painted on top
+    var i: i64 = 0;
+    while i < tree.nodes.len() {
+        let n = tree.nodes.as_slice()[i]^;
+        if control_kind_tag(n.kind) == 10 && !n.hidden {
+            paint_node_recursive(tree, i, true, theme, fonts, raster_cache, draw_list);
+        }
+        i += 1;
+    }
+}
+
+fn control_kind_to_semantics_role(k: ControlKind) -> zui_host.SemanticsRole {
+    k match {
+        ControlKind.Col => { return zui_host.SemanticsRole.Panel; }
+        ControlKind.Row => { return zui_host.SemanticsRole.Panel; }
+        ControlKind.Stack => { return zui_host.SemanticsRole.Panel; }
+        ControlKind.Split => { return zui_host.SemanticsRole.SplitPane; }
+        ControlKind.Text => { return zui_host.SemanticsRole.Status; }
+        ControlKind.Button => { return zui_host.SemanticsRole.Button; }
+        ControlKind.Checkbox => { return zui_host.SemanticsRole.Checkbox; }
+        ControlKind.TextInput => { return zui_host.SemanticsRole.TextInput; }
+        ControlKind.ListItem => { return zui_host.SemanticsRole.ListItem; }
+        ControlKind.Tabs => { return zui_host.SemanticsRole.TabList; }
+        ControlKind.Popup => { return zui_host.SemanticsRole.Popup; }
+        ControlKind.ConditionalSlot => { return zui_host.SemanticsRole.Panel; }
+    };
+}
+
+fn control_action_mask(k: ControlKind, modal: bool) -> u32 {
+    var mask: u32 = 0u32;
+    let ktag = control_kind_tag(k);
+    if ktag == 5 {
+        mask = zui_host.act_click() | zui_host.act_focus();
+    } else if ktag == 6 {
+        mask = zui_host.act_click() | zui_host.act_toggle() | zui_host.act_focus();
+    } else if ktag == 7 {
+        mask = zui_host.act_focus() | zui_host.act_set_value();
+    } else if ktag == 8 {
+        mask = zui_host.act_click() | zui_host.act_focus() | zui_host.act_scroll_into_view();
+    } else if ktag == 10 && modal {
+        mask = zui_host.act_cancel();
+    }
+    return mask;
+}
+
+fn sync_semantics_recursive(tree: ControlTree^, node_idx: i64, a11y_tree: zui_host.SemanticsTree~) {
+    if node_idx < 0 || node_idx >= tree.nodes.len() { return; }
+    let n = tree.nodes.as_slice()[node_idx]^;
+    // Hidden / paused subtrees (`show(false)` / `keep(false)`) are excluded from live a11y projection!
+    if n.hidden { return; }
+
+    let role = if node_idx == tree.root_idx {
+        zui_host.SemanticsRole.Root
+    } else {
+        control_kind_to_semantics_role(n.kind)
+    };
+
+    var flags = zui_host.SemanticsFlags.default_flags();
+    flags.enabled = !tree.is_effectively_disabled(node_idx);
+    flags.focusable = n.focusable && flags.enabled;
+    flags.focused = n.focused;
+    flags.selected = n.selected;
+    flags.checked = n.checked;
+    flags.expanded = n.expanded;
+    flags.password = n.password;
+    flags.hidden = n.hidden;
+    flags.modal = n.modal;
+    flags.incomplete_content = n.incomplete_content;
+
+    let name_slice = if n.a11y_name.len() > 0 { n.a11y_name.as_slice() } else { n.text.as_slice() };
+    let val_slice = if control_kind_tag(n.kind) == 7 { n.text.as_slice() } else { "" };
+    let mask = control_action_mask(n.kind, n.modal);
+
+    var snode = zui_host.SemanticsNode.new(
+        n.node_id,
+        n.binding,
+        role,
+        name_slice,
+        val_slice,
+        flags,
+        mask,
+        n.parent_id,
+    );
+    snode.bounds = n.rect;
+    snode.has_bounds = !n.rect.is_empty();
+    snode.item_key = n.item_key;
+
+    a11y_tree.push_node(snode);
+
+    let cs = n.children.as_slice();
+    var ci: i64 = 0;
+    while ci < cs.len() {
+        sync_semantics_recursive(tree, cs[ci], a11y_tree);
+        ci += 1;
+    }
+}
+
+// Publish live `zui_host.SemanticsTree` with accurate roles, names, bounds, focus,
+// `expanded`/`checked`/`selected`, and `BindingId`.
+pub fn sync_semantics(tree: ControlTree^, a11y_tree: zui_host.SemanticsTree~) -> zui_host.SemanticsUpdateSummary {
+    a11y_tree.clear_nodes();
+    if tree.root_idx >= 0 && tree.nodes.len() > 0 {
+        sync_semantics_recursive(tree, tree.root_idx, a11y_tree);
+    }
+    return a11y_tree.publish_snapshot();
+}
