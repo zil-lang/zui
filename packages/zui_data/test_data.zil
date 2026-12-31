@@ -1,0 +1,602 @@
+// Comprehensive unit tests for packages/zui_data (v0.6.2 Chapter 3 Data, Virtualization, Query & Replay).
+
+import std.string;
+import zui_abi;
+import lib as zui_data;
+
+extern "C" fn exit(code: i32);
+
+fn fail(code: i32) -> i32 {
+    trust { exit(code); }
+    return code;
+}
+
+fn make_item(source_id: u64, id: i64) -> zui_abi.ItemKey {
+    return zui_abi.ItemKey.new(source_id, 1u64, u64(id + 1), 1u64);
+}
+
+fn make_inst(source_id: u64, id: i64) -> zui_abi.InstanceKey {
+    return zui_abi.InstanceKey.new(1u32, 1u64, make_item(source_id, id), 0u32);
+}
+
+fn make_inst_vec(source_id: u64, count: i64) -> Vec<zui_abi.InstanceKey> {
+    var out: Vec<zui_abi.InstanceKey> = Vec.new();
+    let _ = out.reserve(count);
+    var i: i64 = 0;
+    while i < count {
+        out.push(make_inst(source_id, i));
+        i += 1;
+    }
+    return out;
+}
+
+pub fn test_source_caps_paged_stitching_and_ring_log_anchor() -> i32 {
+    // 1. SourceCaps flags are strictly independent: known_exact_len does NOT imply random_index_seek or key_lookup.
+    var caps = zui_data.SourceCaps.minimal();
+    caps.known_exact_len = true;
+    if caps.supports_anchor(zui_data.AnchorKind.Index(5)) { return fail(1); }
+    if caps.supports_anchor(zui_data.AnchorKind.Key(make_item(1u64, 5))) { return fail(2); }
+    if caps.supports_anchor(zui_data.AnchorKind.End()) { return fail(3); }
+    if !caps.supports_anchor(zui_data.AnchorKind.Start()) { return fail(4); }
+
+    // 2. PagedSource forward stitching + version mismatch rejection + reverse_page enforcement.
+    let pcaps = zui_data.SourceCaps.paged_cursor(false, false);
+    var src = zui_data.PagedSource.new(10u64, 1u64, 100u64, 1u64, pcaps);
+    if !src.validate_anchor(zui_data.AnchorKind.Index(3)).eq(zui_data.WindowStatus.SeekUnsupported) { return fail(5); }
+
+    var p1: Vec<zui_abi.ItemKey> = Vec.new();
+    p1.push(make_item(10u64, 0));
+    p1.push(make_item(10u64, 1));
+    let tok_next1 = zui_data.PageToken.new(11u64, 100u64, 1u64, 1u64);
+    let st_init = src.load_initial_page(
+        0,
+        p1.as_slice(),
+        false,
+        true,
+        Option.<zui_data.PageToken>.None(),
+        Option.<zui_data.PageToken>.Some(tok_next1),
+        zui_data.CountEstimate.LowerBound(2),
+    );
+    if !st_init.is_ready() || src.loaded_count() != 2 { return fail(6); }
+
+    // Reject backward stitch when reverse_page == false.
+    let st_back = src.stitch_page(
+        tok_next1,
+        true,
+        p1.as_slice(),
+        false,
+        Option.<zui_data.PageToken>.None(),
+        zui_data.CountEstimate.LowerBound(2),
+    );
+    if !st_back.eq(zui_data.WindowStatus.SeekUnsupported) { return fail(7); }
+
+    // Reject stitching a token with a mismatched query_id or sort_rev!
+    let bad_query_tok = zui_data.PageToken.new(11u64, 999u64, 1u64, 1u64);
+    let bad_sort_tok = zui_data.PageToken.new(11u64, 100u64, 1u64, 2u64);
+    var p2: Vec<zui_abi.ItemKey> = Vec.new();
+    p2.push(make_item(10u64, 2));
+    p2.push(make_item(10u64, 3));
+    if !src.stitch_page(bad_query_tok, false, p2.as_slice(), false, Option.<zui_data.PageToken>.None(), zui_data.CountEstimate.Exact(4)).eq(zui_data.WindowStatus.AnchorInvalidated) {
+        return fail(8);
+    }
+    if !src.stitch_page(bad_sort_tok, false, p2.as_slice(), false, Option.<zui_data.PageToken>.None(), zui_data.CountEstimate.Exact(4)).eq(zui_data.WindowStatus.AnchorInvalidated) {
+        return fail(9);
+    }
+    if src.loaded_count() != 2 || src.rejected_stitch_count != 3u64 { return fail(10); }
+
+    // Valid token stitches cleanly.
+    let st_ok = src.stitch_page(tok_next1, false, p2.as_slice(), false, Option.<zui_data.PageToken>.None(), zui_data.CountEstimate.Exact(4));
+    if !st_ok.is_ready() || src.loaded_count() != 4 || src.view.count_estimate.exact_or_neg1() != 4 { return fail(11); }
+
+    // 3. Ring-buffer log anchor policy:
+    //    - Tailing follows newly appended tail.
+    //    - Scrolling up keeps anchor stationary across appends while un-evicted.
+    //    - Ring eviction advances anchor to earliest reachable successor & sets truncated = true.
+    var ring = zui_data.RingLogAnchor.new_ring(20u64, 1u64, 100, true);
+    let t0 = ring.append_entries(50);
+    if t0 || !ring.tailing || ring.anchor_seq != 49 { return fail(12); }
+
+    // User scrolls up to seq 10 -> tailing disabled!
+    ring.scroll_to_seq(10);
+    if ring.tailing || ring.anchor_seq != 10 { return fail(13); }
+
+    // Append 30 more (total 80 <= cap 100): anchor stays at 10, not truncated.
+    let t1 = ring.append_entries(30);
+    if t1 || ring.truncated || ring.anchor_seq != 10 || ring.total_appended != 80 { return fail(14); }
+
+    // Append 40 more (total 120, cap 100 -> earliest_seq becomes 20, evicting anchor 10!):
+    let t2 = ring.append_entries(40);
+    if !t2 || !ring.truncated || ring.earliest_seq != 20 || ring.anchor_seq != 20 || ring.reachable_len() != 100 {
+        return fail(15);
+    }
+    return 0;
+}
+
+pub fn test_var_height_fenwick_index_1000_rows() -> i32 {
+    var vh = zui_data.VarHeightIndex.new(1000, 36.0);
+    if vh.len() != 1000 { return fail(1); }
+    if zui_abi.f64_abs(vh.total_height() - 36000.0) > 0.001 { return fail(2); }
+
+    // Update row 42 height to 120.0 (+84.0 delta), row 10 to 20.0 (-16.0 negative delta), row 500 to 88.5 (+52.5 delta).
+    if !vh.set_measured(42, 120.0) { return fail(3); }
+    if !vh.set_measured(10, 20.0) { return fail(4); }
+    if !vh.set_measured(500, 88.5) { return fail(5); }
+    if vh.measured_count != 3 { return fail(6); }
+
+    // Verify exact O(log N) prefix sums.
+    let off10 = vh.row_offset(10); // 10 * 36 = 360
+    let off11 = vh.row_offset(11); // 360 + 20 = 380
+    let off42 = vh.row_offset(42); // 42 * 36 - 16 = 1496
+    let off43 = vh.row_offset(43); // 1496 + 120 = 1616
+    let off500 = vh.row_offset(500); // 500 * 36 - 16 + 84 = 18068
+    let total = vh.total_height(); // 36000 - 16 + 84 + 52.5 = 36120.5
+
+    if zui_abi.f64_abs(off10 - 360.0) > 0.001 { return fail(7); }
+    if zui_abi.f64_abs(off11 - 380.0) > 0.001 { return fail(8); }
+    if zui_abi.f64_abs(off42 - 1496.0) > 0.001 { return fail(9); }
+    if zui_abi.f64_abs(off43 - 1616.0) > 0.001 { return fail(10); }
+    if zui_abi.f64_abs(off500 - 18068.0) > 0.001 { return fail(11); }
+    if zui_abi.f64_abs(total - 36120.5) > 0.001 { return fail(12); }
+
+    // Verify exact O(log N) binary-lift offset_to_row across negative & positive delta boundaries.
+    let hit10 = vh.offset_to_row(375.0); // inside row 10 [360, 380)
+    if !hit10.valid || hit10.row_index != 10 || zui_abi.f64_abs(hit10.row_top - 360.0) > 0.001 || zui_abi.f64_abs(hit10.intra_offset - 15.0) > 0.001 {
+        return fail(13);
+    }
+    let hit42 = vh.offset_to_row(1550.0); // inside row 42 [1496, 1616)
+    if !hit42.valid || hit42.row_index != 42 || zui_abi.f64_abs(hit42.row_top - 1496.0) > 0.001 || zui_abi.f64_abs(hit42.intra_offset - 54.0) > 0.001 {
+        return fail(14);
+    }
+    let hit43 = vh.offset_to_row(1616.0); // exact boundary of row 43
+    if !hit43.valid || hit43.row_index != 43 || zui_abi.f64_abs(hit43.intra_offset) > 0.001 {
+        return fail(15);
+    }
+    let hit500 = vh.offset_to_row(18100.0); // inside row 500 [18068, 18156.5)
+    if !hit500.valid || hit500.row_index != 500 || zui_abi.f64_abs(hit500.row_height - 88.5) > 0.001 {
+        return fail(16);
+    }
+
+    // Revision invalidation resets measured deltas while preserving estimated_h.
+    let inv = vh.sync_env_revisions(2u64, 900.0, 1.5);
+    if !inv || vh.measured_count != 0 || zui_abi.f64_abs(vh.estimated_h - 36.0) > 0.001 {
+        return fail(17);
+    }
+    if zui_abi.f64_abs(vh.total_height() - 36000.0) > 0.001 { return fail(18); }
+    if zui_abi.f64_abs(vh.row_offset(43) - 1548.0) > 0.001 { return fail(19); }
+    return 0;
+}
+
+pub fn test_vlist_fixed_sliding_window_overlap_reuse_and_reorder() -> i32 {
+    let keys = make_inst_vec(1u64, 200);
+    var vlist = zui_data.VirtualList.new_fixed(32.0, 2, 4);
+
+    // Initial mount: scroll_y=0, viewport_h=320 (10 visible rows + 2 overscan -> [0, 12)).
+    let s0 = vlist.sync_viewport(0.0, 320.0, 1u64, keys.as_slice());
+    if s0.visible_start != 0 || s0.visible_end_exclusive != 12 { return fail(1); }
+    if s0.mounted_new_count != 12 { return fail(2); }
+
+    // Record slot and binding_gen for row 5 (which stays inside overlap after scrolling).
+    let k5 = keys.as_slice()[5];
+    let slot5_before = vlist.find_mounted_slot(k5);
+    if slot5_before < 0 { return fail(3); }
+    let gen5_before = vlist.mounted.as_slice()[slot5_before].binding_gen;
+
+    // Pure scroll down to row 4 (128.0px) with unchanged source_order_rev -> O(Delta) fast path!
+    let s1 = vlist.sync_viewport(128.0, 320.0, 1u64, keys.as_slice());
+    if !s1.used_overlap_fast_path || s1.used_key_reorder_path { return fail(4); }
+    if s1.visible_start != 2 || s1.visible_end_exclusive != 16 { return fail(5); }
+    // Overlap of [0, 12) and [2, 16) is [2, 12) -> 10 rows reused in place!
+    // Leaving [0, 2) = 2 rows, entering [12, 16) = 4 rows -> touched_rows == 6!
+    if s1.reused_by_overlap != 10 || s1.touched_rows != 6 { return fail(6); }
+    if s1.rebound_count != 2 { return fail(7); }
+
+    // Row 5 MUST keep the exact same mounted slot and binding_gen!
+    let slot5_after = vlist.find_mounted_slot(k5);
+    if slot5_after != slot5_before { return fail(8); }
+    if vlist.mounted.as_slice()[slot5_after].binding_gen != gen5_before { return fail(9); }
+
+    // Rebound slot (row 12 reused from retired row) MUST have incremented binding_gen == 2!
+    let slot12 = vlist.find_mounted_slot(keys.as_slice()[12]);
+    if slot12 < 0 || vlist.mounted.as_slice()[slot12].binding_gen != 2u64 { return fail(10); }
+
+    // Arbitrary reorder: reverse rows [2..16) and bump source_order_rev -> O(W_old + W_new)!
+    var reordered = make_inst_vec(1u64, 200);
+    let rk = reordered.as_mut_slice();
+    var l: i64 = 2;
+    var r: i64 = 15;
+    while l < r {
+        let tmp = rk[l];
+        rk[l] = rk[r];
+        rk[r] = tmp;
+        l += 1;
+        r -= 1;
+    }
+
+    let s2 = vlist.sync_viewport(128.0, 320.0, 2u64, reordered.as_slice());
+    if !s2.used_key_reorder_path || s2.reused_by_key != 14 || s2.rebound_count != 0 { return fail(11); }
+
+    // Row k5 moved from index 5 to index 12 (since 2+15-5 = 12), preserving exact slot & binding_gen!
+    let slot5_reord = vlist.find_mounted_slot(k5);
+    if slot5_reord != slot5_before { return fail(12); }
+    let row5_obj = vlist.mounted.as_slice()[slot5_reord];
+    if row5_obj.row_index != 12 || row5_obj.binding_gen != gen5_before { return fail(13); }
+    if zui_abi.f64_abs(row5_obj.y - 384.0) > 0.001 { return fail(14); }
+    return 0;
+}
+
+pub fn test_vlist_anchor_preservation_insert_delete_and_height_change() -> i32 {
+    let keys = make_inst_vec(1u64, 100);
+    var vlist = zui_data.VirtualList.new_fixed(32.0, 2, 4);
+
+    // Scroll to row 50 + intra-row offset 12.5px -> scroll_y = 1612.5
+    let _ = vlist.sync_viewport(1612.5, 320.0, 1u64, keys.as_slice());
+    let anchor = vlist.capture_anchor(keys.as_slice());
+    if !anchor.valid || anchor.old_row_index != 50 { return fail(1); }
+    if zui_abi.f64_abs(anchor.intra_row_offset - 12.5) > 0.001 { return fail(2); }
+
+    // 1) Insert 5 new items BEFORE row 50 -> anchor moves to index 55, scroll_y shifts by +160.0!
+    var after_insert: Vec<zui_abi.InstanceKey> = Vec.new();
+    var p: i64 = 0;
+    while p < 5 {
+        after_insert.push(make_inst(1u64, 1000 + p));
+        p += 1;
+    }
+    var i: i64 = 0;
+    while i < 100 {
+        after_insert.push(keys.as_slice()[i]);
+        i += 1;
+    }
+    let res_ins = vlist.resolve_anchor(anchor, after_insert.as_slice(), 320.0);
+    let ok_ins = res_ins.outcome match { zui_data.AnchorOutcome.Preserved => true, _ => false };
+    if !ok_ins || res_ins.resolved_row != 55 || zui_abi.f64_abs(res_ins.new_scroll_y - (55.0 * 32.0 + 12.5)) > 0.001 {
+        return fail(3);
+    }
+
+    // 2) Delete the anchored item (original row 50) -> falls back to original next sibling (original row 51)!
+    var after_del_anchor: Vec<zui_abi.InstanceKey> = Vec.new();
+    i = 0;
+    while i < 100 {
+        if i != 50 {
+            after_del_anchor.push(keys.as_slice()[i]);
+        }
+        i += 1;
+    }
+    let res_del = vlist.resolve_anchor(anchor, after_del_anchor.as_slice(), 320.0);
+    let ok_next = res_del.outcome match { zui_data.AnchorOutcome.FallbackNext => true, _ => false };
+    if !ok_next || res_del.resolved_row != 50 || !after_del_anchor.as_slice()[50].eq(keys.as_slice()[51]) {
+        return fail(4);
+    }
+
+    // 3) Delete BOTH anchor (50) and original next sibling (51) -> falls back to original prev sibling (49)!
+    var after_del_both: Vec<zui_abi.InstanceKey> = Vec.new();
+    i = 0;
+    while i < 100 {
+        if i != 50 && i != 51 {
+            after_del_both.push(keys.as_slice()[i]);
+        }
+        i += 1;
+    }
+    let res_prev = vlist.resolve_anchor(anchor, after_del_both.as_slice(), 320.0);
+    let ok_prev = res_prev.outcome match { zui_data.AnchorOutcome.FallbackPrev => true, _ => false };
+    if !ok_prev || res_prev.resolved_row != 49 || !after_del_both.as_slice()[49].eq(keys.as_slice()[49]) {
+        return fail(5);
+    }
+
+    // 4) Variable-height anchor survival when an earlier row grows by +60px!
+    var vvar = zui_data.VirtualList.new_variable(100, 32.0, 2, 4);
+    let _ = vvar.sync_viewport(50.0 * 32.0 + 8.0, 320.0, 1u64, keys.as_slice());
+    let vanchor = vvar.capture_anchor(keys.as_slice());
+    let _ = vvar.heights.set_measured(10, 92.0); // +60.0px above anchor
+    let res_vh = vvar.resolve_anchor(vanchor, keys.as_slice(), 320.0);
+    let ok_vh = res_vh.outcome match { zui_data.AnchorOutcome.Preserved => true, _ => false };
+    if !ok_vh || res_vh.resolved_row != 50 || zui_abi.f64_abs(res_vh.new_scroll_y - (50.0 * 32.0 + 60.0 + 8.0)) > 0.001 {
+        return fail(6);
+    }
+    return 0;
+}
+
+pub fn test_vlist_pinned_composing_row_and_quota_protection() -> i32 {
+    let keys = make_inst_vec(1u64, 200);
+    var vlist = zui_data.VirtualList.new_fixed(32.0, 1, 4);
+    let _ = vlist.sync_viewport(0.0, 320.0, 1u64, keys.as_slice());
+
+    // Pin row 3 with active IME composition + edit draft state.
+    let k3 = keys.as_slice()[3];
+    let pin3 = vlist.request_pin(k3, zui_data.pin_reason_ime() | zui_data.pin_reason_active_edit());
+    if !pin3.is_pinned() { return fail(1); }
+    if !vlist.set_row_edit_draft_rev(k3, 77u64) { return fail(2); }
+    let slot3 = vlist.find_mounted_slot(k3);
+    if slot3 < 0 { return fail(3); }
+    let bgen3 = vlist.mounted.as_slice()[slot3].binding_gen;
+
+    // Scroll far away (row 120, scroll_y = 3840.0): row 3 MUST survive as offscreen_pinned!
+    let s_far = vlist.sync_viewport(3840.0, 320.0, 1u64, keys.as_slice());
+    if s_far.kept_offscreen_pinned != 1 || vlist.offscreen_pinned_count() != 1 { return fail(4); }
+
+    let slot3_far = vlist.find_mounted_slot(k3);
+    if slot3_far != slot3 { return fail(5); }
+    let row3_far = vlist.mounted.as_slice()[slot3_far];
+    if !row3_far.offscreen_pinned || row3_far.is_hit_testable() || row3_far.is_paintable() { return fail(6); }
+    if row3_far.edit_draft_rev != 77u64 || row3_far.binding_gen != bgen3 { return fail(7); }
+
+    // Scroll back to top: row 3 seamlessly promotes back onscreen with state & identity intact!
+    let s_back = vlist.sync_viewport(0.0, 320.0, 1u64, keys.as_slice());
+    if s_back.promoted_from_pinned != 1 || vlist.offscreen_pinned_count() != 0 { return fail(8); }
+    let row3_back = vlist.mounted.as_slice()[slot3];
+    if row3_back.offscreen_pinned || !row3_back.is_hit_testable() || !row3_back.is_paintable() { return fail(9); }
+    if row3_back.edit_draft_rev != 77u64 || row3_back.binding_gen != bgen3 { return fail(10); }
+
+    // Quota protection (max_pinned = 4): fill remaining 3 slots with active edits/pointer capture.
+    if !vlist.request_pin(keys.as_slice()[4], zui_data.pin_reason_active_edit()).is_pinned() { return fail(11); }
+    if !vlist.request_pin(keys.as_slice()[5], zui_data.pin_reason_pointer_capture()).is_pinned() { return fail(12); }
+    if !vlist.request_pin(keys.as_slice()[6], zui_data.pin_reason_ime()).is_pinned() { return fail(13); }
+    if vlist.pinned_count() != 4 { return fail(14); }
+
+    // 5th pin request MUST be rejected with QuotaProtected, protecting all 4 existing active edits!
+    let p5 = vlist.request_pin(keys.as_slice()[7], zui_data.pin_reason_ime());
+    let protected = p5 match { zui_data.PinOutcome.QuotaProtected => true, _ => false };
+    if !protected || vlist.pinned_count() != 4 || vlist.pin_reasons_for(k3) == 0u32 { return fail(15); }
+
+    // If a non-edit focus pin occupies a slot, a higher-priority IME pin MAY evict ONLY the focus pin.
+    let _ = vlist.release_pin(keys.as_slice()[6], zui_data.pin_reason_ime());
+    if !vlist.request_pin(keys.as_slice()[8], zui_data.pin_reason_focus_retained()).is_pinned() { return fail(16); }
+    let p_evict = vlist.request_pin(keys.as_slice()[9], zui_data.pin_reason_ime());
+    let evicted = p_evict match { zui_data.PinOutcome.EvictedLowerPriority => true, _ => false };
+    if !evicted || vlist.pin_reasons_for(keys.as_slice()[8]) != 0u32 || vlist.pin_reasons_for(k3) == 0u32 {
+        return fail(17);
+    }
+    return 0;
+}
+
+pub fn test_async_query_stale_discard_cancellation_and_swr() -> i32 {
+    let root = zui_abi.RootId.new(1u64, 1u64);
+    var coord = zui_data.AsyncQueryCoordinator.new(root, 42u64);
+
+    // Submit query #1 and query #2 (latest-wins).
+    let r1 = coord.submit(zui_data.QueryFilter.from_bytes("输入法", false, false, zui_data.category_mask_all()));
+    let r2 = coord.submit(zui_data.QueryFilter.from_bytes("差异", true, false, zui_data.category_mask_all()));
+    if r2.req_seq <= r1.req_seq || r2.query_gen <= r1.query_gen { return fail(1); }
+    if coord.is_receipt_live(r1) || !coord.is_receipt_live(r2) { return fail(2); }
+
+    // Late completion for stale receipt #1 MUST be discarded and counted!
+    var stale_res: Vec<i64> = Vec.new();
+    stale_res.push(1);
+    let o1 = coord.complete(r1, stale_res, 1u64);
+    if !o1.eq(zui_data.CompleteOutcome.DiscardedStale) || coord.stale_discard_count != 1u64 { return fail(3); }
+    if coord.has_committed_result { return fail(4); }
+
+    // Completion for latest receipt #2 succeeds.
+    var res2: Vec<i64> = Vec.new();
+    res2.push(8);
+    res2.push(42);
+    let o2 = coord.complete(r2, res2, 1u64);
+    if !o2.eq(zui_data.CompleteOutcome.Accepted) || !coord.has_committed_result || coord.committed_result.len() != 2 {
+        return fail(5);
+    }
+    if !coord.status.eq(zui_data.QueryStatus.Ready) { return fail(6); }
+
+    // Submit query #3 -> StaleWhileRefreshing retains committed result #2!
+    let r3 = coord.submit(zui_data.QueryFilter.from_bytes("网络", false, false, zui_data.category_mask_all()));
+    if !coord.status.eq(zui_data.QueryStatus.StaleWhileRefreshing) { return fail(7); }
+    if !coord.has_committed_result || coord.committed_result.len() != 2 { return fail(8); }
+
+    // Explicit cancellation immediately revokes r3 while retaining SWR committed result #2.
+    coord.cancel();
+    if coord.is_receipt_live(r3) || !coord.status.eq(zui_data.QueryStatus.Cancelled) { return fail(9); }
+    var res3: Vec<i64> = Vec.new();
+    res3.push(3);
+    let o3 = coord.complete(r3, res3, 1u64);
+    if !o3.eq(zui_data.CompleteOutcome.DiscardedCancelled) || coord.cancelled_discard_count != 1u64 { return fail(10); }
+    if coord.committed_result.len() != 2 || coord.committed_result.matched_indices.as_slice()[1] != 42 { return fail(11); }
+
+    // Mismatched coordinator receipt rejected.
+    let rogue = zui_data.QueryReceipt { root: root, coordinator_id: 999u64, query_gen: r3.query_gen, req_seq: r3.req_seq };
+    let o_rogue = coord.complete(rogue, Vec.new(), 1u64);
+    if !o_rogue.eq(zui_data.CompleteOutcome.DiscardedMismatchedCoordinator) { return fail(12); }
+    return 0;
+}
+
+pub fn test_chinese_replay_document_search_and_filters() -> i32 {
+    let doc = zui_data.ReplayDocument.build_chinese_demo(1u64, 1u64, 520);
+    if doc.len() != 520 || !doc.is_present() { return fail(1); }
+
+    // 1. UTF-8 Chinese substring search: "输入法"
+    let f_ime = zui_data.QueryFilter.from_bytes("输入法", false, false, zui_data.category_mask_all());
+    let r_ime = zui_data.filter_replay_document(doc^, f_ime^, 1u64);
+    if r_ime.matched_indices.len() < 80 { return fail(2); }
+    let first_ime = doc.events.at(r_ime.matched_indices.as_slice()[0]);
+    if !zui_data.utf8_contains_fold(string.as_bytes(first_ime.title^), "输入法") { return fail(3); }
+
+    // 2. UTF-8 Chinese substring search: "差异"
+    let f_diff_txt = zui_data.QueryFilter.from_bytes("差异", false, false, zui_data.category_mask_all());
+    let r_diff_txt = zui_data.filter_replay_document(doc^, f_diff_txt^, 2u64);
+    if r_diff_txt.matched_indices.len() < 40 { return fail(4); }
+
+    // 3. ASCII/numeric token search: "42" must match step 42!
+    let f_42 = zui_data.QueryFilter.from_bytes("42", false, false, zui_data.category_mask_all());
+    let r_42 = zui_data.filter_replay_document(doc^, f_42^, 3u64);
+    var found_42 = false;
+    var i: i64 = 0;
+    let m42 = r_42.matched_indices.as_slice();
+    while i < m42.len() {
+        if m42[i] == 42 { found_42 = true; }
+        i += 1;
+    }
+    if !found_42 { return fail(5); }
+
+    // 4. Structured filter: only_diff = true
+    let f_only_diff = zui_data.QueryFilter.from_bytes("", true, false, zui_data.category_mask_all());
+    let r_only_diff = zui_data.filter_replay_document(doc^, f_only_diff^, 4u64);
+    if r_only_diff.matched_indices.len() < 20 { return fail(6); }
+    let md = r_only_diff.matched_indices.as_slice();
+    var has_step_42_diff = false;
+    i = 0;
+    while i < md.len() {
+        let ev = doc.events.at(md[i]);
+        if !ev.has_diff { return fail(7); }
+        if md[i] == 42 { has_step_42_diff = true; }
+        i += 1;
+    }
+    if !has_step_42_diff { return fail(8); }
+
+    // 5. Structured filter: only_failed = true
+    let f_fail = zui_data.QueryFilter.from_bytes("", false, true, zui_data.category_mask_all());
+    let r_fail = zui_data.filter_replay_document(doc^, f_fail^, 5u64);
+    if r_fail.matched_indices.len() < 10 { return fail(9); }
+    let mf = r_fail.matched_indices.as_slice();
+    i = 0;
+    while i < mf.len() {
+        if !doc.events.at(mf[i]).severity.is_failed() { return fail(10); }
+        i += 1;
+    }
+
+    // 6. Category filter: Render only
+    let f_ren = zui_data.QueryFilter.from_bytes("", false, false, zui_data.cat_render());
+    let r_ren = zui_data.filter_replay_document(doc^, f_ren^, 6u64);
+    if r_ren.matched_indices.len() < 80 { return fail(11); }
+    let mr = r_ren.matched_indices.as_slice();
+    i = 0;
+    while i < mr.len() {
+        if !doc.events.at(mr[i]).category.eq(zui_data.EventCategory.Render) { return fail(12); }
+        i += 1;
+    }
+    return 0;
+}
+
+pub fn test_two_recording_offline_first_diff_comparator() -> i32 {
+    let doc_a = zui_data.ReplayDocument.build_chinese_demo(1u64, 1u64, 520);
+    var doc_b = zui_data.ReplayDocument.build_chinese_demo(2u64, 1u64, 520);
+
+    // 1. Identical recordings (different source_id, same steps/hashes) -> NoDiff!
+    let rep_eq = zui_data.compare_recordings(doc_a^, doc_b^);
+    if !rep_eq.is_no_diff() || rep_eq.compared_steps != 520 || rep_eq.total_diff_steps != 0 {
+        return fail(1);
+    }
+
+    // 2. Introduce divergences at step 137 (StateHashMismatch) and step 300 (SeverityMismatch).
+    let old_h137 = doc_b.events.at(137).state_hash;
+    doc_b.events.at_mut(137).state_hash = old_h137 |^ 999999u64;
+    doc_b.events.at_mut(300).severity = zui_data.EventSeverity.Error;
+
+    let rep_diff = zui_data.compare_recordings(doc_a^, doc_b^);
+    if rep_diff.is_no_diff() || rep_diff.total_diff_steps != 2 || rep_diff.first_diff_step() != 137 {
+        return fail(2);
+    }
+    let first_ok = rep_diff.status match {
+        zui_data.DiffStatus.FirstDiffAt(info) => {
+            info.step_index == 137
+                && info.reason.eq(zui_data.DiffReason.StateHashMismatch)
+                && info.key_a.item_id == 138u64
+                && info.key_b.item_id == 138u64
+                && doc_a.find_step_by_key(info.key_a) == 137
+        },
+        _ => false,
+    };
+    if !first_ok { return fail(3); }
+
+    // 3. Incompatible format versions MUST be distinguished from diffs!
+    var doc_v2 = doc_a.clone();
+    doc_v2.format_version = 2u32;
+    let rep_fmt = zui_data.compare_recordings(doc_a^, doc_v2^);
+    let fmt_ok = rep_fmt.status match {
+        zui_data.DiffStatus.IncompatibleFormat(fm) => fm.ver_a == 1u32 && fm.ver_b == 2u32,
+        _ => false,
+    };
+    if !fmt_ok { return fail(4); }
+
+    // 4. Missing recording MUST be explicitly reported as MissingRecording!
+    let missing = zui_data.ReplayDocument.empty_missing();
+    let rep_miss = zui_data.compare_recordings(doc_a^, missing^);
+    let miss_ok = rep_miss.status match {
+        zui_data.DiffStatus.MissingRecording() => true,
+        _ => false,
+    };
+    if !miss_ok { return fail(5); }
+
+    // 5. Length mismatch detected at exact truncation point.
+    var doc_short = doc_a.clone();
+    let _ = doc_short.events.pop();
+    let rep_len = zui_data.compare_recordings(doc_a^, doc_short^);
+    let len_ok = rep_len.status match {
+        zui_data.DiffStatus.FirstDiffAt(info) => info.step_index == 519 && info.reason.eq(zui_data.DiffReason.LengthMismatch),
+        _ => false,
+    };
+    if !len_ok { return fail(6); }
+    return 0;
+}
+
+pub fn test_var_height_resize_and_clear_measured() -> i32 {
+    var vh = zui_data.VarHeightIndex.new(50, 40.0);
+    let _ = vh.set_measured(5, 80.0);   // +40
+    let _ = vh.set_measured(45, 20.0);  // -20
+    if zui_abi.f64_abs(vh.total_height() - 2020.0) > 0.001 { return fail(1); }
+
+    // Small growth (<= 64 rows): uses O(Delta log N) BIT node fill.
+    vh.resize(70);
+    if vh.len() != 70 || zui_abi.f64_abs(vh.total_height() - 2820.0) > 0.001 { return fail(2); }
+    if zui_abi.f64_abs(vh.row_offset(60) - 2420.0) > 0.001 { return fail(3); }
+
+    // Large growth (> 64 rows): uses O(N) linear BIT rebuild.
+    vh.resize(300);
+    if vh.len() != 300 || zui_abi.f64_abs(vh.total_height() - 12020.0) > 0.001 { return fail(4); }
+    let hit60 = vh.offset_to_row(2425.0);
+    if !hit60.valid || hit60.row_index != 60 || zui_abi.f64_abs(hit60.intra_offset - 5.0) > 0.001 { return fail(5); }
+
+    // Clear a single measured row and verify exact restoration.
+    let _ = vh.clear_measured(5);
+    if vh.is_measured(5) || vh.measured_count != 1 { return fail(6); }
+    if zui_abi.f64_abs(vh.total_height() - 11980.0) > 0.001 { return fail(7); }
+
+    // Shrink drops measured row 45 and preserves O(1) prefix tree validity.
+    vh.resize(30);
+    if vh.len() != 30 || vh.measured_count != 0 || zui_abi.f64_abs(vh.total_height() - 1200.0) > 0.001 { return fail(8); }
+    return 0;
+}
+
+pub fn test_replay_query_and_vlist_end_to_end_pipeline() -> i32 {
+    let doc_a = zui_data.ReplayDocument.build_chinese_demo(1u64, 1u64, 520);
+    var doc_b = zui_data.ReplayDocument.build_chinese_demo(2u64, 1u64, 520);
+    let old_h = doc_b.events.at(215).state_hash;
+    doc_b.events.at_mut(215).state_hash = old_h |^ 12345u64;
+
+    // 1. Run AsyncQueryCoordinator + filter_replay_document for Chinese query "输入法".
+    var coord = zui_data.AsyncQueryCoordinator.new(zui_abi.RootId.new(1u64, 1u64), 7u64);
+    let filter = zui_data.QueryFilter.from_bytes("输入法", false, false, zui_data.category_mask_all());
+    let receipt = coord.submit(filter.clone());
+    let fres = zui_data.filter_replay_document(doc_a^, filter^, 1u64);
+    let outcome = coord.complete(receipt, fres.matched_indices, doc_a.source_gen);
+    if !outcome.eq(zui_data.CompleteOutcome.Accepted) || coord.committed_result.len() < 80 { return fail(1); }
+
+    // 2. Project matched ReplayEvents into VirtualList InstanceKeys and sync viewport.
+    var matched_keys: Vec<zui_abi.InstanceKey> = Vec.new();
+    let idxs = coord.committed_result.matched_indices.as_slice();
+    var i: i64 = 0;
+    while i < idxs.len() {
+        let ev = doc_a.events.at(idxs[i]);
+        matched_keys.push(zui_abi.InstanceKey.new(1u32, 10u64, ev.item_key, 0u32));
+        i += 1;
+    }
+    var vlist = zui_data.VirtualList.new_variable(matched_keys.len(), 44.0, 2, 4);
+    let s0 = vlist.sync_viewport(0.0, 440.0, 1u64, matched_keys.as_slice());
+    if s0.mounted_new_count != 12 { return fail(2); }
+
+    // 3. Measure expanded Chinese detail row 3 (height 110.0) & scroll -> overlap coordinates refresh!
+    let _ = vlist.heights.set_measured(3, 110.0);
+    let s1 = vlist.sync_viewport(88.0, 440.0, 1u64, matched_keys.as_slice());
+    if !s1.used_overlap_fast_path || s1.reused_by_overlap <= 0 { return fail(3); }
+    let slot4 = vlist.find_mounted_slot(matched_keys.as_slice()[4]);
+    if slot4 < 0 { return fail(4); }
+    // Row 4 offset = 3 * 44 + 110 = 242.0!
+    if zui_abi.f64_abs(vlist.mounted.as_slice()[slot4].y - 242.0) > 0.001 { return fail(5); }
+
+    // 4. Offline first-diff comparator locates step 215 and jumps full-document VirtualList to it!
+    let report = zui_data.compare_recordings(doc_a^, doc_b^);
+    let first_step = report.first_diff_step();
+    if first_step != 215 { return fail(6); }
+    let all_keys = doc_a.collect_instance_keys(2u32, 20u64);
+    var full_vlist = zui_data.VirtualList.new_fixed(36.0, 2, 4);
+    let jump_y = full_vlist.row_offset_for(first_step, all_keys.len());
+    let _ = full_vlist.sync_viewport(jump_y, 360.0, 1u64, all_keys.as_slice());
+    if full_vlist.find_mounted_slot(all_keys.as_slice()[215]) < 0 { return fail(7); }
+    return 0;
+}

@@ -1,0 +1,6 @@
+[package]
+root = "lib.zil"
+tests = ["test_data.zil"]
+
+[dependencies]
+zui_abi = { path = "../zui_abi" }
