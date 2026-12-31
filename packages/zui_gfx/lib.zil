@@ -1,0 +1,1766 @@
+// ZUI GPU RenderPlan & Backend Contract (`zui_gfx`):
+// Content-requirement RenderPlan, visibility culling & state batching, PreparedFrame + PassAuthority,
+// Device/Surface resource lease & FrameTicket accounting, PipelineKey, and offline WGSL shader
+// reflection manifest verification (v0.6.2 §5.4, §6.1, §6.5 + GM Review #4).
+//
+// All public types and functions are exported from canonical `lib.zil` (ZIL-MOD-DEDUP).
+
+import zui_abi;
+import zui_2d;
+
+pub fn package_version() -> u32 {
+    return 602u32;
+}
+
+// ============================================================================
+// Part 1: Content-Requirement Pass Model (`RenderPlan`, v0.6.2 §5.4 & GM #4)
+// ============================================================================
+
+pub enum PixelFormat {
+    Rgba8UnormSrgb,
+    Bgra8UnormSrgb,
+    Rgba16Float,
+    R8Unorm,
+    Depth24PlusStencil8,
+    Depth32Float,
+    Stencil8,
+}
+
+pub fn pixel_format_eq(a: PixelFormat, b: PixelFormat) -> bool {
+    return pixel_format_tag(a) == pixel_format_tag(b);
+}
+
+pub fn pixel_format_tag(f: PixelFormat) -> u64 {
+    f match {
+        PixelFormat.Rgba8UnormSrgb => { return 1u64; }
+        PixelFormat.Bgra8UnormSrgb => { return 2u64; }
+        PixelFormat.Rgba16Float => { return 3u64; }
+        PixelFormat.R8Unorm => { return 4u64; }
+        PixelFormat.Depth24PlusStencil8 => { return 5u64; }
+        PixelFormat.Depth32Float => { return 6u64; }
+        PixelFormat.Stencil8 => { return 7u64; }
+    };
+}
+
+pub fn pixel_format_is_color_renderable(f: PixelFormat) -> bool {
+    f match {
+        PixelFormat.Rgba8UnormSrgb => { return true; }
+        PixelFormat.Bgra8UnormSrgb => { return true; }
+        PixelFormat.Rgba16Float => { return true; }
+        PixelFormat.R8Unorm => { return true; }
+        _ => { return false; }
+    };
+}
+
+pub enum AttachmentLoadOp {
+    Load,
+    Clear,
+    DiscardPrevious,
+}
+
+pub fn load_op_eq(a: AttachmentLoadOp, b: AttachmentLoadOp) -> bool {
+    let ta: u32 = a match {
+        AttachmentLoadOp.Load => { 1u32 }
+        AttachmentLoadOp.Clear => { 2u32 }
+        AttachmentLoadOp.DiscardPrevious => { 3u32 }
+    };
+    let tb: u32 = b match {
+        AttachmentLoadOp.Load => { 1u32 }
+        AttachmentLoadOp.Clear => { 2u32 }
+        AttachmentLoadOp.DiscardPrevious => { 3u32 }
+    };
+    return ta == tb;
+}
+
+pub enum AttachmentStoreOp {
+    Store,
+    Discard,
+}
+
+pub fn store_op_eq(a: AttachmentStoreOp, b: AttachmentStoreOp) -> bool {
+    let ta: u32 = a match {
+        AttachmentStoreOp.Store => { 1u32 }
+        AttachmentStoreOp.Discard => { 2u32 }
+    };
+    let tb: u32 = b match {
+        AttachmentStoreOp.Store => { 1u32 }
+        AttachmentStoreOp.Discard => { 2u32 }
+    };
+    return ta == tb;
+}
+
+pub enum ResolveAction {
+    None,
+    ResolveToTarget(u64),
+}
+
+pub enum AttachmentAspect {
+    Color,
+    Depth,
+    Stencil,
+    DepthStencil,
+}
+
+pub enum TargetBackend {
+    Vulkan,
+    D3D12,
+    Metal,
+    WebGpu,
+    Software,
+}
+
+pub enum PassKind {
+    MainOpaque,
+    HudOverlay,
+    OffscreenIsolation,
+    WorldPanel,
+    AtlasUpload,
+    ShadowOrBlur,
+}
+
+pub struct AttachmentAccess {
+    pub target_id: u64,
+    pub subresource: u32,
+    pub aspect: AttachmentAspect,
+    pub format: PixelFormat,
+    pub sample_count: u8,
+    pub load_op: AttachmentLoadOp,
+    pub store_op: AttachmentStoreOp,
+    pub resolve: ResolveAction,
+    pub clear_color: zui_abi.LinearRgba,
+    pub has_subsequent_reader: bool,
+    pub full_coverage_proven: bool,
+    pub preserves_prior_scene: bool,
+}
+
+impl AttachmentAccess {
+    pub fn preserved_hud_target(target_id: u64, format: PixelFormat) -> AttachmentAccess {
+        return AttachmentAccess {
+            target_id: target_id,
+            subresource: 0u32,
+            aspect: AttachmentAspect.Color,
+            format: format,
+            sample_count: 1u8,
+            load_op: AttachmentLoadOp.Load,
+            store_op: AttachmentStoreOp.Store,
+            resolve: ResolveAction.None,
+            clear_color: zui_abi.LinearRgba.transparent(),
+            has_subsequent_reader: true,
+            full_coverage_proven: false,
+            preserves_prior_scene: true,
+        };
+    }
+
+    pub fn cleared_color_target(
+        target_id: u64,
+        format: PixelFormat,
+        clear_color: zui_abi.LinearRgba,
+        has_subsequent_reader: bool
+    ) -> AttachmentAccess {
+        return AttachmentAccess {
+            target_id: target_id,
+            subresource: 0u32,
+            aspect: AttachmentAspect.Color,
+            format: format,
+            sample_count: 1u8,
+            load_op: AttachmentLoadOp.Clear,
+            store_op: AttachmentStoreOp.Store,
+            resolve: ResolveAction.None,
+            clear_color: clear_color,
+            has_subsequent_reader: has_subsequent_reader,
+            full_coverage_proven: false,
+            preserves_prior_scene: false,
+        };
+    }
+
+    pub fn full_coverage_overwrite_target(
+        target_id: u64,
+        format: PixelFormat,
+        has_subsequent_reader: bool
+    ) -> AttachmentAccess {
+        return AttachmentAccess {
+            target_id: target_id,
+            subresource: 0u32,
+            aspect: AttachmentAspect.Color,
+            format: format,
+            sample_count: 1u8,
+            load_op: AttachmentLoadOp.DiscardPrevious,
+            store_op: AttachmentStoreOp.Store,
+            resolve: ResolveAction.None,
+            clear_color: zui_abi.LinearRgba.transparent(),
+            has_subsequent_reader: has_subsequent_reader,
+            full_coverage_proven: true,
+            preserves_prior_scene: false,
+        };
+    }
+
+    // Tile-GPU friendly transient MSAA color source: resolves into resolve_target and discards MSAA source.
+    pub fn transient_msaa_color(
+        msaa_target_id: u64,
+        resolve_target_id: u64,
+        format: PixelFormat,
+        sample_count: u8,
+        clear_color: zui_abi.LinearRgba
+    ) -> AttachmentAccess {
+        return AttachmentAccess {
+            target_id: msaa_target_id,
+            subresource: 0u32,
+            aspect: AttachmentAspect.Color,
+            format: format,
+            sample_count: sample_count,
+            load_op: AttachmentLoadOp.Clear,
+            store_op: AttachmentStoreOp.Discard,
+            resolve: ResolveAction.ResolveToTarget(resolve_target_id),
+            clear_color: clear_color,
+            has_subsequent_reader: false,
+            full_coverage_proven: false,
+            preserves_prior_scene: false,
+        };
+    }
+
+    pub fn transient_stencil(target_id: u64) -> AttachmentAccess {
+        return AttachmentAccess {
+            target_id: target_id,
+            subresource: 0u32,
+            aspect: AttachmentAspect.Stencil,
+            format: PixelFormat.Stencil8,
+            sample_count: 1u8,
+            load_op: AttachmentLoadOp.Clear,
+            store_op: AttachmentStoreOp.Discard,
+            resolve: ResolveAction.None,
+            clear_color: zui_abi.LinearRgba.transparent(),
+            has_subsequent_reader: false,
+            full_coverage_proven: false,
+            preserves_prior_scene: false,
+        };
+    }
+
+    pub fn retained_depth(target_id: u64, format: PixelFormat) -> AttachmentAccess {
+        return AttachmentAccess {
+            target_id: target_id,
+            subresource: 0u32,
+            aspect: AttachmentAspect.Depth,
+            format: format,
+            sample_count: 1u8,
+            load_op: AttachmentLoadOp.Clear,
+            store_op: AttachmentStoreOp.Store,
+            resolve: ResolveAction.None,
+            clear_color: zui_abi.LinearRgba.transparent(),
+            has_subsequent_reader: true,
+            full_coverage_proven: false,
+            preserves_prior_scene: false,
+        };
+    }
+}
+
+pub struct PassDependency {
+    pub from_pass: i64,
+    pub to_pass: i64,
+    pub target_id: u64,
+    pub subresource: u32,
+}
+
+pub struct PassDesc {
+    pub pass_id: u64,
+    pub kind: PassKind,
+    pub viewport: zui_abi.RectF,
+    pub scissor: zui_abi.RectI,
+    pub color_attachments: Vec<AttachmentAccess>,
+    pub depth_stencil: Option<AttachmentAccess>,
+    pub batch_start: i64,
+    pub batch_count: i64,
+}
+
+impl PassDesc {
+    pub fn new(pass_id: u64, kind: PassKind, viewport: zui_abi.RectF, scissor: zui_abi.RectI) -> PassDesc {
+        return PassDesc {
+            pass_id: pass_id,
+            kind: kind,
+            viewport: viewport,
+            scissor: scissor,
+            color_attachments: Vec.new(),
+            depth_stencil: Option.<AttachmentAccess>.None(),
+            batch_start: 0,
+            batch_count: 0,
+        };
+    }
+}
+
+pub struct RenderPassPlan {
+    pub desc: PassDesc,
+    pub is_borrowed_host_pass: bool,
+    pub allows_transient_memory: bool,
+}
+
+pub enum PlanValidationError {
+    DiscardPreviousOnPreservedScene(u64),
+    DiscardPreviousWithoutCoverageProof(u64),
+    DiscardStoreWithSubsequentReader(u64),
+    ResolveMissingMsaaSource(u64),
+    BorrowedPassMutatesAttachmentOps(u64),
+    InvalidDependencyOrder(i64),
+    EmptyColorAttachments(u64),
+}
+
+pub struct RenderPlan {
+    pub passes: Vec<RenderPassPlan>,
+    pub dependencies: Vec<PassDependency>,
+}
+
+fn validate_attachment(att: AttachmentAccess, kind: PassKind, is_borrowed: bool) -> ()!PlanValidationError {
+    if is_borrowed {
+        // v0.6.2 §5.4 & §6.1: In a borrowed host pass, ZUI MUST NOT mutate load/clear/store/resolve.
+        let bad_load = !load_op_eq(att.load_op, AttachmentLoadOp.Load);
+        let bad_store = !store_op_eq(att.store_op, AttachmentStoreOp.Store);
+        let bad_resolve = att.resolve match {
+            ResolveAction.None() => { false }
+            ResolveAction.ResolveToTarget(_) => { true }
+        };
+        if bad_load || bad_store || bad_resolve {
+            return .err(PlanValidationError.BorrowedPassMutatesAttachmentOps(att.target_id));
+        }
+    }
+
+    let is_hud = kind match {
+        PassKind.HudOverlay => { true }
+        _ => { false }
+    };
+
+    if load_op_eq(att.load_op, AttachmentLoadOp.DiscardPrevious) {
+        if att.preserves_prior_scene || is_hud {
+            return .err(PlanValidationError.DiscardPreviousOnPreservedScene(att.target_id));
+        }
+        if !att.full_coverage_proven {
+            return .err(PlanValidationError.DiscardPreviousWithoutCoverageProof(att.target_id));
+        }
+    }
+
+    if store_op_eq(att.store_op, AttachmentStoreOp.Discard) {
+        // Tile-GPU invariant: NEVER discard an attachment that has a subsequent reader!
+        if att.has_subsequent_reader {
+            return .err(PlanValidationError.DiscardStoreWithSubsequentReader(att.target_id));
+        }
+    }
+
+    att.resolve match {
+        ResolveAction.None() => {}
+        ResolveAction.ResolveToTarget(_) => {
+            if att.sample_count <= 1u8 {
+                return .err(PlanValidationError.ResolveMissingMsaaSource(att.target_id));
+            }
+        }
+    };
+    return ();
+}
+
+fn lower_attachment_for_backend(att: AttachmentAccess, backend: TargetBackend) -> AttachmentAccess {
+    var out = att;
+    backend match {
+        TargetBackend.WebGpu => {
+            // v0.6.2 §5.4: WebGPU has no LoadOp::DiscardPrevious -> legally lower to LoadOp::Clear.
+            if load_op_eq(out.load_op, AttachmentLoadOp.DiscardPrevious) {
+                out.load_op = AttachmentLoadOp.Clear;
+            }
+        }
+        _ => {}
+    };
+    return out;
+}
+
+impl RenderPlan {
+    pub fn new() -> RenderPlan {
+        return RenderPlan {
+            passes: Vec.new(),
+            dependencies: Vec.new(),
+        };
+    }
+
+    pub fn pass_count(self^) -> i64 { return self.passes.len(); }
+    pub fn dependency_count(self^) -> i64 { return self.dependencies.len(); }
+
+    pub fn add_pass(self~, pass: RenderPassPlan) -> i64 {
+        let idx = self.passes.len();
+        self.passes.push(pass);
+        return idx;
+    }
+
+    pub fn add_dependency(self~, from_pass: i64, to_pass: i64, target_id: u64, subresource: u32) {
+        self.dependencies.push(PassDependency {
+            from_pass: from_pass,
+            to_pass: to_pass,
+            target_id: target_id,
+            subresource: subresource,
+        });
+    }
+
+    pub fn validate(self^) -> ()!PlanValidationError {
+        let ps = self.passes.as_slice();
+        var i: i64 = 0;
+        while i < ps.len() {
+            let p = ps[i]^;
+            let is_upload = p.desc.kind match {
+                PassKind.AtlasUpload => { true }
+                _ => { false }
+            };
+            let cols = p.desc.color_attachments.as_slice();
+            if !is_upload && cols.len() == 0 {
+                return .err(PlanValidationError.EmptyColorAttachments(p.desc.pass_id));
+            }
+            var c: i64 = 0;
+            while c < cols.len() {
+                validate_attachment(cols[c], p.desc.kind, p.is_borrowed_host_pass)!;
+                c += 1;
+            }
+            p.desc.depth_stencil match {
+                Option.None() => {}
+                Option.Some(ds) => {
+                    validate_attachment(ds, p.desc.kind, p.is_borrowed_host_pass)!;
+                }
+            };
+            i += 1;
+        }
+
+        let deps = self.dependencies.as_slice();
+        var d: i64 = 0;
+        while d < deps.len() {
+            let dep = deps[d];
+            if dep.from_pass < 0 || dep.to_pass <= dep.from_pass || dep.to_pass >= ps.len() {
+                return .err(PlanValidationError.InvalidDependencyOrder(d));
+            }
+            d += 1;
+        }
+        return ();
+    }
+
+    // Lower content-requirement pass plan for a specific GPU backend.
+    // On WebGPU, maps DiscardPrevious -> Clear legally; on Vulkan/Metal, enables transient tile memory
+    // when attachments discard without subsequent readers.
+    pub fn lower_for_backend(self^, backend: TargetBackend) -> RenderPlan {
+        var out = RenderPlan.new();
+        let ps = self.passes.as_slice();
+        let supports_transient = backend match {
+            TargetBackend.Vulkan => { true }
+            TargetBackend.Metal => { true }
+            _ => { false }
+        };
+
+        var i: i64 = 0;
+        while i < ps.len() {
+            let p = ps[i]^;
+            var new_cols: Vec<AttachmentAccess> = Vec.new();
+            let old_cols = p.desc.color_attachments.as_slice();
+            var has_transient = false;
+            var c: i64 = 0;
+            while c < old_cols.len() {
+                let lowered = lower_attachment_for_backend(old_cols[c], backend);
+                if store_op_eq(lowered.store_op, AttachmentStoreOp.Discard) && !lowered.has_subsequent_reader {
+                    has_transient = true;
+                }
+                new_cols.push(lowered);
+                c += 1;
+            }
+
+            let new_ds = p.desc.depth_stencil match {
+                Option.None() => { Option.<AttachmentAccess>.None() }
+                Option.Some(ds) => {
+                    let lds = lower_attachment_for_backend(ds, backend);
+                    if store_op_eq(lds.store_op, AttachmentStoreOp.Discard) && !lds.has_subsequent_reader {
+                        has_transient = true;
+                    }
+                    Option.<AttachmentAccess>.Some(lds)
+                }
+            };
+
+            out.passes.push(RenderPassPlan {
+                desc: PassDesc {
+                    pass_id: p.desc.pass_id,
+                    kind: p.desc.kind,
+                    viewport: p.desc.viewport,
+                    scissor: p.desc.scissor,
+                    color_attachments: new_cols,
+                    depth_stencil: new_ds,
+                    batch_start: p.desc.batch_start,
+                    batch_count: p.desc.batch_count,
+                },
+                is_borrowed_host_pass: p.is_borrowed_host_pass,
+                allows_transient_memory: p.allows_transient_memory || (supports_transient && has_transient),
+            });
+            i += 1;
+        }
+
+        let deps = self.dependencies.as_slice();
+        var d: i64 = 0;
+        while d < deps.len() {
+            out.dependencies.push(deps[d]);
+            d += 1;
+        }
+        return out;
+    }
+}
+
+// ============================================================================
+// Part 2: Visibility Culling, State Batching & `PreparedFrame` (v0.6.2 §5.4, §6.1)
+// ============================================================================
+
+pub enum BatchKind {
+    RectFill,
+    RectStroke,
+    GlyphRun,
+    Line,
+    ImageRect,
+    ExternalSurface,
+    CompositeGroup,
+}
+
+pub fn batch_kind_tag(k: BatchKind) -> u32 {
+    k match {
+        BatchKind.RectFill => { return 1u32; }
+        BatchKind.RectStroke => { return 2u32; }
+        BatchKind.GlyphRun => { return 3u32; }
+        BatchKind.Line => { return 4u32; }
+        BatchKind.ImageRect => { return 5u32; }
+        BatchKind.ExternalSurface => { return 6u32; }
+        BatchKind.CompositeGroup => { return 7u32; }
+    };
+}
+
+pub fn batch_kind_eq(a: BatchKind, b: BatchKind) -> bool {
+    return batch_kind_tag(a) == batch_kind_tag(b);
+}
+
+pub enum BlendMode {
+    PremulSourceOver,
+    OpaqueReplace,
+}
+
+pub fn blend_mode_tag(b: BlendMode) -> u64 {
+    b match {
+        BlendMode.PremulSourceOver => { return 1u64; }
+        BlendMode.OpaqueReplace => { return 2u64; }
+    };
+}
+
+pub fn blend_mode_eq(a: BlendMode, b: BlendMode) -> bool {
+    return blend_mode_tag(a) == blend_mode_tag(b);
+}
+
+pub struct DrawBatch {
+    pub kind: BatchKind,
+    pub clip_px: zui_abi.RectI,
+    pub blend: BlendMode,
+    pub texture_id: u64,
+    pub op_start: i64,
+    pub instance_count: i64,
+    pub bounds: zui_abi.RectF,
+    pub isolation_depth: i32,
+    pub is_opaque: bool,
+}
+
+pub struct PendingAtlasUpload {
+    pub page_id: u64,
+    pub page_gen: u64,
+    pub x: i64,
+    pub y: i64,
+    pub w: i64,
+    pub h: i64,
+    pub format: PixelFormat,
+    pub stride: i64,
+    pub byte_len: i64,
+}
+
+pub enum PreparedStatus {
+    Ready,
+    NeedsUpload,
+    NeedsPrepass,
+    TargetIncompatible,
+    IncompleteContent,
+}
+
+pub fn prepared_status_tag(s: PreparedStatus) -> u32 {
+    s match {
+        PreparedStatus.Ready => { return 1u32; }
+        PreparedStatus.NeedsUpload => { return 2u32; }
+        PreparedStatus.NeedsPrepass => { return 3u32; }
+        PreparedStatus.TargetIncompatible => { return 4u32; }
+        PreparedStatus.IncompleteContent => { return 5u32; }
+    };
+}
+
+pub fn prepared_status_eq(a: PreparedStatus, b: PreparedStatus) -> bool {
+    return prepared_status_tag(a) == prepared_status_tag(b);
+}
+
+pub struct PrepareOptions {
+    pub root: zui_abi.RootId,
+    pub surface: zui_abi.SurfaceId,
+    pub device: zui_abi.DeviceId,
+    pub env_rev: u64,
+    pub output_seq: zui_abi.OutputSeq,
+    pub viewport: zui_abi.RectF,
+    pub scale: f64,
+    pub target_id: u64,
+    pub target_format: PixelFormat,
+    pub authority: zui_abi.PassAuthority,
+    pub preserve_scene_background: bool,
+    pub clear_color: zui_abi.LinearRgba,
+    pub incomplete_critical_content: bool,
+}
+
+impl PrepareOptions {
+    pub fn standalone_window(
+        root: zui_abi.RootId,
+        surface: zui_abi.SurfaceId,
+        device: zui_abi.DeviceId,
+        viewport: zui_abi.RectF,
+        scale: f64
+    ) -> PrepareOptions {
+        return PrepareOptions {
+            root: root,
+            surface: surface,
+            device: device,
+            env_rev: 1u64,
+            output_seq: zui_abi.OutputSeq { seq: 1u64 },
+            viewport: viewport,
+            scale: scale,
+            target_id: 1u64,
+            target_format: PixelFormat.Bgra8UnormSrgb,
+            authority: zui_abi.PassAuthority.FullFrameGraph,
+            preserve_scene_background: false,
+            clear_color: zui_abi.LinearRgba.from_straight(0.0f32, 0.0f32, 0.0f32, 1.0f32),
+            incomplete_critical_content: false,
+        };
+    }
+
+    pub fn borrowed_hud(
+        root: zui_abi.RootId,
+        surface: zui_abi.SurfaceId,
+        device: zui_abi.DeviceId,
+        viewport: zui_abi.RectF,
+        scale: f64
+    ) -> PrepareOptions {
+        return PrepareOptions {
+            root: root,
+            surface: surface,
+            device: device,
+            env_rev: 1u64,
+            output_seq: zui_abi.OutputSeq { seq: 1u64 },
+            viewport: viewport,
+            scale: scale,
+            target_id: 1u64,
+            target_format: PixelFormat.Rgba8UnormSrgb,
+            authority: zui_abi.PassAuthority.BorrowedPass,
+            preserve_scene_background: true,
+            clear_color: zui_abi.LinearRgba.transparent(),
+            incomplete_critical_content: false,
+        };
+    }
+}
+
+pub struct PreparedFrame {
+    pub root: zui_abi.RootId,
+    pub surface: zui_abi.SurfaceId,
+    pub device: zui_abi.DeviceId,
+    pub env_rev: u64,
+    pub output_seq: zui_abi.OutputSeq,
+    pub authority: zui_abi.PassAuthority,
+    pub status: PreparedStatus,
+    pub batches: Vec<DrawBatch>,
+    pub passes: RenderPlan,
+    pub pending_uploads: Vec<PendingAtlasUpload>,
+    pub culled_ops: i64,
+    pub total_draw_ops: i64,
+    pub isolation_pass_count: i64,
+    pub incomplete_critical_content: bool,
+}
+
+fn rect_i_eq(a: zui_abi.RectI, b: zui_abi.RectI) -> bool {
+    return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h;
+}
+
+fn can_merge_batch(
+    prev: DrawBatch,
+    kind: BatchKind,
+    clip_px: zui_abi.RectI,
+    blend: BlendMode,
+    texture_id: u64,
+    isolation_depth: i32,
+    is_opaque: bool
+) -> bool {
+    // Only merge CONSECUTIVE compatible-state primitives. Never reorder across different
+    // textures, clips, blend modes, or isolation groups (v0.6.2 §5.4).
+    if !batch_kind_eq(prev.kind, kind) { return false; }
+    if batch_kind_eq(kind, BatchKind.CompositeGroup) || batch_kind_eq(kind, BatchKind.ExternalSurface) {
+        return false;
+    }
+    if !rect_i_eq(prev.clip_px, clip_px) { return false; }
+    if !blend_mode_eq(prev.blend, blend) { return false; }
+    if prev.texture_id != texture_id { return false; }
+    if prev.isolation_depth != isolation_depth { return false; }
+    if prev.is_opaque != is_opaque { return false; }
+    return true;
+}
+
+fn emit_or_merge_batch(
+    batches: Vec<DrawBatch>~,
+    barrier_since_last: bool,
+    kind: BatchKind,
+    clip_px: zui_abi.RectI,
+    blend: BlendMode,
+    texture_id: u64,
+    op_index: i64,
+    instance_count: i64,
+    world_bounds: zui_abi.RectF,
+    isolation_depth: i32,
+    is_opaque: bool
+) {
+    if !barrier_since_last && batches.len() > 0 {
+        let last_idx = batches.len() - 1;
+        let bs = batches.as_mut_slice();
+        if can_merge_batch(bs[last_idx], kind, clip_px, blend, texture_id, isolation_depth, is_opaque) {
+            bs[last_idx].instance_count = bs[last_idx].instance_count + instance_count;
+            bs[last_idx].bounds = bs[last_idx].bounds.union_rect(world_bounds);
+            return;
+        }
+    }
+    batches.push(DrawBatch {
+        kind: kind,
+        clip_px: clip_px,
+        blend: blend,
+        texture_id: texture_id,
+        op_start: op_index,
+        instance_count: instance_count,
+        bounds: world_bounds,
+        isolation_depth: isolation_depth,
+        is_opaque: is_opaque,
+    });
+}
+
+fn glyph_run_world_bounds(list: zui_2d.DrawList^, run: zui_2d.GlyphRunOp, tx: zui_abi.Transform2D) -> zui_abi.RectF {
+    let gs = list.glyphs.as_slice();
+    let start = zui_abi.i64_max(0, run.glyph_start);
+    let end = zui_abi.i64_min(gs.len(), run.glyph_start + run.glyph_count);
+    if start >= end { return zui_abi.RectF.zero(); }
+    var acc = zui_abi.RectF.zero();
+    var i = start;
+    while i < end {
+        let g = gs[i];
+        let gw = zui_abi.f64_max(1.0, zui_abi.f64_max(g.advance, f64(g.font_size_px)));
+        let gh = zui_abi.f64_max(1.0, f64(g.font_size_px) * 1.25);
+        let local = zui_abi.RectF.new(run.origin.x + g.x, run.origin.y + g.y - gh, gw, gh * 1.5);
+        acc = acc.union_rect(tx.apply_rect_bounds(local));
+        i += 1;
+    }
+    return acc;
+}
+
+pub fn prepare_frame(
+    list: zui_2d.DrawList^,
+    pending_uploads_in: [PendingAtlasUpload]^,
+    opts: PrepareOptions
+) -> PreparedFrame {
+    var copied_uploads: Vec<PendingAtlasUpload> = Vec.new();
+    var u: i64 = 0;
+    while u < pending_uploads_in.len() {
+        copied_uploads.push(pending_uploads_in[u]);
+        u += 1;
+    }
+
+    if !pixel_format_is_color_renderable(opts.target_format) || opts.viewport.is_empty() {
+        return PreparedFrame {
+            root: opts.root,
+            surface: opts.surface,
+            device: opts.device,
+            env_rev: opts.env_rev,
+            output_seq: opts.output_seq,
+            authority: opts.authority,
+            status: PreparedStatus.TargetIncompatible,
+            batches: Vec.new(),
+            passes: RenderPlan.new(),
+            pending_uploads: copied_uploads,
+            culled_ops: 0,
+            total_draw_ops: 0,
+            isolation_pass_count: 0,
+            incomplete_critical_content: opts.incomplete_critical_content,
+        };
+    }
+
+    let eff_scale = if opts.scale > 0.0 { opts.scale } else { 1.0 };
+    let vp_px = zui_abi.snap_rect_physical(opts.viewport, eff_scale);
+
+    var clip_world_stack: Vec<zui_abi.RectF> = Vec.new();
+    clip_world_stack.push(opts.viewport);
+    var clip_px_stack: Vec<zui_abi.RectI> = Vec.new();
+    clip_px_stack.push(vp_px);
+    var tx_stack: Vec<zui_abi.Transform2D> = Vec.new();
+    tx_stack.push(zui_abi.Transform2D.identity());
+
+    var iso_bounds_stack: Vec<zui_abi.RectF> = Vec.new();
+    var iso_pass_bounds: Vec<zui_abi.RectF> = Vec.new();
+
+    var batches: Vec<DrawBatch> = Vec.new();
+    var culled_ops: i64 = 0;
+    var total_draw_ops: i64 = 0;
+    var isolation_depth: i32 = 0;
+    var isolation_pass_count: i64 = 0;
+    var barrier_since_last = false;
+
+    let ops = list.ops.as_slice();
+    var i: i64 = 0;
+    while i < ops.len() {
+        let active_clip_world = clip_world_stack.as_slice()[clip_world_stack.len() - 1];
+        let active_clip_px = clip_px_stack.as_slice()[clip_px_stack.len() - 1];
+        let active_tx = tx_stack.as_slice()[tx_stack.len() - 1];
+        let op = ops[i];
+
+        op match {
+            zui_2d.DrawOp.FillRect(fop) => {
+                total_draw_ops += 1;
+                let wb = active_tx.apply_rect_bounds(fop.rect);
+                if wb.intersect(active_clip_world).is_empty() {
+                    culled_ops += 1;
+                } else {
+                    let opaque = fop.color.a >= 0.999f32 && fop.radii.is_zero();
+                    let blend = if opaque { BlendMode.OpaqueReplace } else { BlendMode.PremulSourceOver };
+                    emit_or_merge_batch(
+                        batches~, barrier_since_last, BatchKind.RectFill, active_clip_px,
+                        blend, 0u64, i, 1, wb, isolation_depth, opaque
+                    );
+                    barrier_since_last = false;
+                }
+            }
+            zui_2d.DrawOp.StrokeRect(sop) => {
+                total_draw_ops += 1;
+                let wb = active_tx.apply_rect_bounds(sop.rect);
+                if wb.intersect(active_clip_world).is_empty() {
+                    culled_ops += 1;
+                } else {
+                    emit_or_merge_batch(
+                        batches~, barrier_since_last, BatchKind.RectStroke, active_clip_px,
+                        BlendMode.PremulSourceOver, 0u64, i, 1, wb, isolation_depth, false
+                    );
+                    barrier_since_last = false;
+                }
+            }
+            zui_2d.DrawOp.GlyphRun(gop) => {
+                total_draw_ops += 1;
+                let wb = glyph_run_world_bounds(list, gop, active_tx);
+                if wb.intersect(active_clip_world).is_empty() || gop.glyph_count <= 0 {
+                    culled_ops += 1;
+                } else {
+                    emit_or_merge_batch(
+                        batches~, barrier_since_last, BatchKind.GlyphRun, active_clip_px,
+                        BlendMode.PremulSourceOver, 1u64, i, gop.glyph_count, wb, isolation_depth, false
+                    );
+                    barrier_since_last = false;
+                }
+            }
+            zui_2d.DrawOp.Line(lop) => {
+                total_draw_ops += 1;
+                let wp0 = active_tx.apply_point(lop.p0);
+                let wp1 = active_tx.apply_point(lop.p1);
+                let pad = zui_abi.f64_max(1.0, lop.width);
+                let wb = zui_abi.RectF.from_ltrb(
+                    zui_abi.f64_min(wp0.x, wp1.x) - pad,
+                    zui_abi.f64_min(wp0.y, wp1.y) - pad,
+                    zui_abi.f64_max(wp0.x, wp1.x) + pad,
+                    zui_abi.f64_max(wp0.y, wp1.y) + pad
+                );
+                if wb.intersect(active_clip_world).is_empty() {
+                    culled_ops += 1;
+                } else {
+                    emit_or_merge_batch(
+                        batches~, barrier_since_last, BatchKind.Line, active_clip_px,
+                        BlendMode.PremulSourceOver, 0u64, i, 1, wb, isolation_depth, false
+                    );
+                    barrier_since_last = false;
+                }
+            }
+            zui_2d.DrawOp.ImageRect(iop) => {
+                total_draw_ops += 1;
+                let wb = active_tx.apply_rect_bounds(iop.dst);
+                if wb.intersect(active_clip_world).is_empty() {
+                    culled_ops += 1;
+                } else {
+                    emit_or_merge_batch(
+                        batches~, barrier_since_last, BatchKind.ImageRect, active_clip_px,
+                        BlendMode.PremulSourceOver, iop.image_id, i, 1, wb, isolation_depth, false
+                    );
+                    barrier_since_last = false;
+                }
+            }
+            zui_2d.DrawOp.ExternalSurface(eop) => {
+                total_draw_ops += 1;
+                let wb = active_tx.apply_rect_bounds(eop.dst);
+                if wb.intersect(active_clip_world).is_empty() {
+                    culled_ops += 1;
+                } else {
+                    emit_or_merge_batch(
+                        batches~, barrier_since_last, BatchKind.ExternalSurface, active_clip_px,
+                        BlendMode.PremulSourceOver, eop.surface.id, i, 1, wb, isolation_depth, false
+                    );
+                    barrier_since_last = false;
+                }
+            }
+            zui_2d.DrawOp.PushClip(cop) => {
+                let wc = active_tx.apply_rect_bounds(cop.rect);
+                let next_world = active_clip_world.intersect(wc);
+                let next_px = active_clip_px.intersect(zui_abi.snap_rect_physical(wc, eff_scale));
+                clip_world_stack.push(next_world);
+                clip_px_stack.push(next_px);
+            }
+            zui_2d.DrawOp.PopClip() => {
+                if clip_world_stack.len() > 1 {
+                    let _ = clip_world_stack.pop();
+                    let _ = clip_px_stack.pop();
+                }
+            }
+            zui_2d.DrawOp.PushTransform(t) => {
+                tx_stack.push(active_tx.mul(t));
+            }
+            zui_2d.DrawOp.PopTransform() => {
+                if tx_stack.len() > 1 {
+                    let _ = tx_stack.pop();
+                }
+            }
+            zui_2d.DrawOp.PushOpacityGroup(og) => {
+                isolation_depth += 1;
+                isolation_pass_count += 1;
+                let gb = if og.bounds.is_empty() { active_clip_world } else { active_tx.apply_rect_bounds(og.bounds) };
+                iso_bounds_stack.push(gb);
+                iso_pass_bounds.push(gb);
+                barrier_since_last = true;
+            }
+            zui_2d.DrawOp.PopOpacityGroup() => {
+                if isolation_depth > 0 {
+                    isolation_depth -= 1;
+                }
+                let gb = iso_bounds_stack.pop() match {
+                    Option.None() => { active_clip_world }
+                    Option.Some(r) => { r }
+                };
+                // Emit explicit CompositeGroup barrier batch so subsequent ops never merge across isolation!
+                emit_or_merge_batch(
+                    batches~, true, BatchKind.CompositeGroup, active_clip_px,
+                    BlendMode.PremulSourceOver, u64(isolation_pass_count), i, 1, gb, isolation_depth, false
+                );
+                barrier_since_last = true;
+            }
+        };
+        i += 1;
+    }
+
+    // Build RenderPlan according to host PassAuthority (v0.6.2 §6.1).
+    var plan = RenderPlan.new();
+    var status = PreparedStatus.Ready;
+
+    let has_uploads = copied_uploads.len() > 0;
+    let has_isolation = isolation_pass_count > 0;
+
+    opts.authority match {
+        zui_abi.PassAuthority.BorrowedPass => {
+            // BorrowedPass cannot upload atlas pages, spawn offscreen prepasses, or clear/begin/end pass.
+            if has_uploads {
+                status = PreparedStatus.NeedsUpload;
+            } else if has_isolation {
+                status = PreparedStatus.NeedsPrepass;
+            } else {
+                var desc = PassDesc.new(1u64, PassKind.HudOverlay, opts.viewport, vp_px);
+                desc.color_attachments.push(AttachmentAccess.preserved_hud_target(opts.target_id, opts.target_format));
+                desc.batch_start = 0;
+                desc.batch_count = batches.len();
+                let _ = plan.add_pass(RenderPassPlan {
+                    desc: desc,
+                    is_borrowed_host_pass: true,
+                    allows_transient_memory: false,
+                });
+                if opts.incomplete_critical_content {
+                    status = PreparedStatus.IncompleteContent;
+                }
+            }
+        }
+        zui_abi.PassAuthority.PrepassAllowed => {
+            var next_pass_id: u64 = 1u64;
+            var upload_pass_idx: i64 = -1;
+            if has_uploads {
+                let udesc = PassDesc.new(next_pass_id, PassKind.AtlasUpload, opts.viewport, vp_px);
+                upload_pass_idx = plan.add_pass(RenderPassPlan {
+                    desc: udesc,
+                    is_borrowed_host_pass: false,
+                    allows_transient_memory: false,
+                });
+                next_pass_id += 1u64;
+            }
+
+            var iso_indices: Vec<i64> = Vec.new();
+            let iso_bs = iso_pass_bounds.as_slice();
+            var k: i64 = 0;
+            while k < iso_bs.len() {
+                let iso_target = 1000u64 + u64(k);
+                var idesc = PassDesc.new(
+                    next_pass_id,
+                    PassKind.OffscreenIsolation,
+                    iso_bs[k],
+                    zui_abi.snap_rect_physical(iso_bs[k], eff_scale)
+                );
+                idesc.color_attachments.push(AttachmentAccess.cleared_color_target(
+                    iso_target, PixelFormat.Rgba8UnormSrgb, zui_abi.LinearRgba.transparent(), true
+                ));
+                let idx = plan.add_pass(RenderPassPlan {
+                    desc: idesc,
+                    is_borrowed_host_pass: false,
+                    allows_transient_memory: false,
+                });
+                if upload_pass_idx >= 0 {
+                    plan.add_dependency(upload_pass_idx, idx, copied_uploads.as_slice()[0].page_id, 0u32);
+                }
+                iso_indices.push(idx);
+                next_pass_id += 1u64;
+                k += 1;
+            }
+
+            // Main pass preserves scene background if host owns the active scene pass.
+            let main_kind = if opts.preserve_scene_background { PassKind.HudOverlay } else { PassKind.MainOpaque };
+            var mdesc = PassDesc.new(next_pass_id, main_kind, opts.viewport, vp_px);
+            if opts.preserve_scene_background {
+                mdesc.color_attachments.push(AttachmentAccess.preserved_hud_target(opts.target_id, opts.target_format));
+            } else {
+                mdesc.color_attachments.push(AttachmentAccess.cleared_color_target(
+                    opts.target_id, opts.target_format, opts.clear_color, true
+                ));
+            }
+            mdesc.batch_start = 0;
+            mdesc.batch_count = batches.len();
+            let main_idx = plan.add_pass(RenderPassPlan {
+                desc: mdesc,
+                is_borrowed_host_pass: opts.preserve_scene_background,
+                allows_transient_memory: false,
+            });
+            if upload_pass_idx >= 0 {
+                plan.add_dependency(upload_pass_idx, main_idx, copied_uploads.as_slice()[0].page_id, 0u32);
+            }
+            let iso_is = iso_indices.as_slice();
+            var m: i64 = 0;
+            while m < iso_is.len() {
+                plan.add_dependency(iso_is[m], main_idx, 1000u64 + u64(m), 0u32);
+                m += 1;
+            }
+            if opts.incomplete_critical_content {
+                status = PreparedStatus.IncompleteContent;
+            }
+        }
+        zui_abi.PassAuthority.FullFrameGraph => {
+            var next_pass_id: u64 = 1u64;
+            var upload_pass_idx: i64 = -1;
+            if has_uploads {
+                let udesc = PassDesc.new(next_pass_id, PassKind.AtlasUpload, opts.viewport, vp_px);
+                upload_pass_idx = plan.add_pass(RenderPassPlan {
+                    desc: udesc,
+                    is_borrowed_host_pass: false,
+                    allows_transient_memory: false,
+                });
+                next_pass_id += 1u64;
+            }
+
+            var iso_indices: Vec<i64> = Vec.new();
+            let iso_bs = iso_pass_bounds.as_slice();
+            var k: i64 = 0;
+            while k < iso_bs.len() {
+                let iso_target = 1000u64 + u64(k);
+                var idesc = PassDesc.new(
+                    next_pass_id,
+                    PassKind.OffscreenIsolation,
+                    iso_bs[k],
+                    zui_abi.snap_rect_physical(iso_bs[k], eff_scale)
+                );
+                idesc.color_attachments.push(AttachmentAccess.cleared_color_target(
+                    iso_target, PixelFormat.Rgba8UnormSrgb, zui_abi.LinearRgba.transparent(), true
+                ));
+                let idx = plan.add_pass(RenderPassPlan {
+                    desc: idesc,
+                    is_borrowed_host_pass: false,
+                    allows_transient_memory: false,
+                });
+                if upload_pass_idx >= 0 {
+                    plan.add_dependency(upload_pass_idx, idx, copied_uploads.as_slice()[0].page_id, 0u32);
+                }
+                iso_indices.push(idx);
+                next_pass_id += 1u64;
+                k += 1;
+            }
+
+            let main_kind = if opts.preserve_scene_background { PassKind.HudOverlay } else { PassKind.MainOpaque };
+            var mdesc = PassDesc.new(next_pass_id, main_kind, opts.viewport, vp_px);
+            if opts.preserve_scene_background {
+                mdesc.color_attachments.push(AttachmentAccess.preserved_hud_target(opts.target_id, opts.target_format));
+            } else {
+                mdesc.color_attachments.push(AttachmentAccess.cleared_color_target(
+                    opts.target_id, opts.target_format, opts.clear_color, true
+                ));
+            }
+            mdesc.batch_start = 0;
+            mdesc.batch_count = batches.len();
+            let main_idx = plan.add_pass(RenderPassPlan {
+                desc: mdesc,
+                is_borrowed_host_pass: false,
+                allows_transient_memory: false,
+            });
+            if upload_pass_idx >= 0 {
+                plan.add_dependency(upload_pass_idx, main_idx, copied_uploads.as_slice()[0].page_id, 0u32);
+            }
+            let iso_is = iso_indices.as_slice();
+            var m: i64 = 0;
+            while m < iso_is.len() {
+                plan.add_dependency(iso_is[m], main_idx, 1000u64 + u64(m), 0u32);
+                m += 1;
+            }
+            if opts.incomplete_critical_content {
+                status = PreparedStatus.IncompleteContent;
+            }
+        }
+    };
+
+    return PreparedFrame {
+        root: opts.root,
+        surface: opts.surface,
+        device: opts.device,
+        env_rev: opts.env_rev,
+        output_seq: opts.output_seq,
+        authority: opts.authority,
+        status: status,
+        batches: batches,
+        passes: plan,
+        pending_uploads: copied_uploads,
+        culled_ops: culled_ops,
+        total_draw_ops: total_draw_ops,
+        isolation_pass_count: isolation_pass_count,
+        incomplete_critical_content: opts.incomplete_critical_content,
+    };
+}
+
+// ============================================================================
+// Part 3: Resource Lifecycle, Ticket Accounting, PipelineKey & WGSL Manifest (§5.4, §6.5)
+// ============================================================================
+
+pub enum ResourceKind {
+    TextureAtlas,
+    Pipeline,
+    VertexBuffer,
+    OffscreenTarget,
+    ExternalImport,
+}
+
+pub struct ResourceLease {
+    pub resource_id: u64,
+    pub resource_gen: u64,
+    pub device: zui_abi.DeviceId,
+    pub kind: ResourceKind,
+    pub active: bool,
+}
+
+pub enum TicketState {
+    Pending,
+    Submitted,
+    Completed,
+    Discarded,
+    DeviceLost,
+}
+
+pub fn ticket_state_tag(s: TicketState) -> u32 {
+    s match {
+        TicketState.Pending => { return 1u32; }
+        TicketState.Submitted => { return 2u32; }
+        TicketState.Completed => { return 3u32; }
+        TicketState.Discarded => { return 4u32; }
+        TicketState.DeviceLost => { return 5u32; }
+    };
+}
+
+pub fn ticket_state_eq(a: TicketState, b: TicketState) -> bool {
+    return ticket_state_tag(a) == ticket_state_tag(b);
+}
+
+pub struct FrameTicket {
+    pub ticket_id: u64,
+    pub root: zui_abi.RootId,
+    pub surface: zui_abi.SurfaceId,
+    pub device: zui_abi.DeviceId,
+    pub env_rev: u64,
+    pub output_seq: zui_abi.OutputSeq,
+    pub state: TicketState,
+    pub is_late_receipt: bool,
+}
+
+pub struct SurfaceAttachment {
+    pub surface: zui_abi.SurfaceId,
+    pub active: bool,
+}
+
+pub struct DeviceState {
+    pub device: zui_abi.DeviceId,
+    pub alive: bool,
+    pub surfaces: Vec<SurfaceAttachment>,
+    pub leases: Vec<ResourceLease>,
+    pub tickets: Vec<FrameTicket>,
+    pub next_resource_id: u64,
+    pub next_ticket_id: u64,
+}
+
+impl DeviceState {
+    pub fn new(device: zui_abi.DeviceId) -> DeviceState {
+        return DeviceState {
+            device: device,
+            alive: device.is_valid(),
+            surfaces: Vec.new(),
+            leases: Vec.new(),
+            tickets: Vec.new(),
+            next_resource_id: 1u64,
+            next_ticket_id: 1u64,
+        };
+    }
+
+    pub fn attach_surface(self~, surface: zui_abi.SurfaceId) {
+        if !surface.is_valid() { return; }
+        let ss = self.surfaces.as_mut_slice();
+        var i: i64 = 0;
+        while i < ss.len() {
+            if ss[i].surface.eq(surface) {
+                ss[i].active = true;
+                return;
+            }
+            i += 1;
+        }
+        self.surfaces.push(SurfaceAttachment { surface: surface, active: true });
+    }
+
+    pub fn is_surface_attached(self^, surface: zui_abi.SurfaceId) -> bool {
+        let ss = self.surfaces.as_slice();
+        var i: i64 = 0;
+        while i < ss.len() {
+            if ss[i].surface.eq(surface) && ss[i].active {
+                return true;
+            }
+            i += 1;
+        }
+        return false;
+    }
+
+    pub fn acquire_lease(self~, kind: ResourceKind) -> Option<ResourceLease> {
+        if !self.alive {
+            return Option.<ResourceLease>.None();
+        }
+        let rid = self.next_resource_id;
+        self.next_resource_id += 1u64;
+        let lease = ResourceLease {
+            resource_id: rid,
+            resource_gen: 1u64,
+            device: self.device,
+            kind: kind,
+            active: true,
+        };
+        self.leases.push(lease);
+        return Option.<ResourceLease>.Some(lease);
+    }
+
+    pub fn begin_frame_ticket(
+        self~,
+        root: zui_abi.RootId,
+        surface: zui_abi.SurfaceId,
+        env_rev: u64,
+        output_seq: zui_abi.OutputSeq
+    ) -> Option<FrameTicket> {
+        if !self.alive || !self.is_surface_attached(surface) {
+            return Option.<FrameTicket>.None();
+        }
+        let tid = self.next_ticket_id;
+        self.next_ticket_id += 1u64;
+        let ticket = FrameTicket {
+            ticket_id: tid,
+            root: root,
+            surface: surface,
+            device: self.device,
+            env_rev: env_rev,
+            output_seq: output_seq,
+            state: TicketState.Pending,
+            is_late_receipt: false,
+        };
+        self.tickets.push(ticket);
+        return Option.<FrameTicket>.Some(ticket);
+    }
+
+    pub fn submit_ticket(self~, ticket_id: u64) -> bool {
+        if !self.alive { return false; }
+        let ts = self.tickets.as_mut_slice();
+        var i: i64 = 0;
+        while i < ts.len() {
+            if ts[i].ticket_id == ticket_id {
+                if !ticket_state_eq(ts[i].state, TicketState.Pending) {
+                    return false;
+                }
+                let surf = ts[i].surface;
+                if !self.is_surface_attached(surf) {
+                    let ts2 = self.tickets.as_mut_slice();
+                    ts2[i].state = TicketState.Discarded;
+                    return false;
+                }
+                let ts3 = self.tickets.as_mut_slice();
+                ts3[i].state = TicketState.Submitted;
+                return true;
+            }
+            i += 1;
+        }
+        return false;
+    }
+
+    // Complete an in-flight ticket. Returns true ONLY if the ticket belongs to an alive device
+    // and still-attached surface (safe to publish spatial hit-testing); returns false on late
+    // receipts after detach_surface / on_device_lost while still retiring the old work (§6.5).
+    pub fn complete_ticket(self~, ticket_id: u64) -> bool {
+        let ts = self.tickets.as_slice();
+        var found: i64 = -1;
+        var i: i64 = 0;
+        while i < ts.len() {
+            if ts[i].ticket_id == ticket_id {
+                found = i;
+                break;
+            }
+            i += 1;
+        }
+        if found < 0 { return false; }
+        let surf = ts[found].surface;
+        let was_submitted = ticket_state_eq(ts[found].state, TicketState.Submitted);
+        let still_live = self.alive && self.is_surface_attached(surf);
+
+        let tsm = self.tickets.as_mut_slice();
+        if !was_submitted {
+            tsm[found].is_late_receipt = true;
+            return false;
+        }
+        tsm[found].state = TicketState.Completed;
+        if !still_live {
+            tsm[found].is_late_receipt = true;
+            return false;
+        }
+        return true;
+    }
+
+    // v0.6.2 §6.5: Revoke acquisition for `surface` and discard unsubmitted candidates
+    // while keeping all OTHER surfaces and their resources alive.
+    pub fn detach_surface(self~, surface: zui_abi.SurfaceId) -> i64 {
+        let ss = self.surfaces.as_mut_slice();
+        var i: i64 = 0;
+        while i < ss.len() {
+            if ss[i].surface.eq(surface) {
+                ss[i].active = false;
+            }
+            i += 1;
+        }
+        var discarded: i64 = 0;
+        let ts = self.tickets.as_mut_slice();
+        var j: i64 = 0;
+        while j < ts.len() {
+            if ts[j].surface.eq(surface) && ticket_state_eq(ts[j].state, TicketState.Pending) {
+                ts[j].state = TicketState.Discarded;
+                discarded += 1;
+            }
+            j += 1;
+        }
+        return discarded;
+    }
+
+    // v0.6.2 §6.5: Immediately invalidate all resources/pipelines/atlas pages and in-flight
+    // tickets for `lost_device` WITHOUT waiting for GPU completion fences.
+    pub fn on_device_lost(self~, lost_device: zui_abi.DeviceId) -> i64 {
+        if !self.device.eq(lost_device) {
+            return 0;
+        }
+        self.alive = false;
+        var retired: i64 = 0;
+        let ls = self.leases.as_mut_slice();
+        var i: i64 = 0;
+        while i < ls.len() {
+            if ls[i].active {
+                ls[i].active = false;
+                retired += 1;
+            }
+            i += 1;
+        }
+        let ts = self.tickets.as_mut_slice();
+        var j: i64 = 0;
+        while j < ts.len() {
+            if ticket_state_eq(ts[j].state, TicketState.Pending)
+                || ticket_state_eq(ts[j].state, TicketState.Submitted)
+            {
+                ts[j].state = TicketState.DeviceLost;
+                retired += 1;
+            }
+            j += 1;
+        }
+        return retired;
+    }
+
+    pub fn active_lease_count(self^) -> i64 {
+        let ls = self.leases.as_slice();
+        var n: i64 = 0;
+        var i: i64 = 0;
+        while i < ls.len() {
+            if ls[i].active { n += 1; }
+            i += 1;
+        }
+        return n;
+    }
+
+    pub fn count_tickets_in_state(self^, state: TicketState) -> i64 {
+        let ts = self.tickets.as_slice();
+        var n: i64 = 0;
+        var i: i64 = 0;
+        while i < ts.len() {
+            if ticket_state_eq(ts[i].state, state) { n += 1; }
+            i += 1;
+        }
+        return n;
+    }
+
+    pub fn get_ticket(self^, ticket_id: u64) -> Option<FrameTicket> {
+        let ts = self.tickets.as_slice();
+        var i: i64 = 0;
+        while i < ts.len() {
+            if ts[i].ticket_id == ticket_id {
+                return Option.<FrameTicket>.Some(ts[i]);
+            }
+            i += 1;
+        }
+        return Option.<FrameTicket>.None();
+    }
+}
+
+// ----------------------------------------------------------------------------
+// PipelineKey (v0.6.2 §5.4: ONLY pipeline-affecting state, NEVER color/radius/offset!)
+// ----------------------------------------------------------------------------
+
+pub enum ShaderEntry {
+    RectSdf,
+    GlyphQuad,
+    ImageQuad,
+    CompositeGroup,
+}
+
+pub fn shader_entry_tag(e: ShaderEntry) -> u64 {
+    e match {
+        ShaderEntry.RectSdf => { return 1u64; }
+        ShaderEntry.GlyphQuad => { return 2u64; }
+        ShaderEntry.ImageQuad => { return 3u64; }
+        ShaderEntry.CompositeGroup => { return 4u64; }
+    };
+}
+
+pub fn shader_entry_eq(a: ShaderEntry, b: ShaderEntry) -> bool {
+    return shader_entry_tag(a) == shader_entry_tag(b);
+}
+
+pub enum VertexLayoutKind {
+    RectInstanceV1,
+    GlyphInstanceV1,
+    ImageInstanceV1,
+    CompositeQuadV1,
+}
+
+pub fn vertex_layout_tag(v: VertexLayoutKind) -> u64 {
+    v match {
+        VertexLayoutKind.RectInstanceV1 => { return 1u64; }
+        VertexLayoutKind.GlyphInstanceV1 => { return 2u64; }
+        VertexLayoutKind.ImageInstanceV1 => { return 3u64; }
+        VertexLayoutKind.CompositeQuadV1 => { return 4u64; }
+    };
+}
+
+pub struct PipelineKey {
+    pub shader: ShaderEntry,
+    pub vertex_layout: VertexLayoutKind,
+    pub color_format: PixelFormat,
+    pub depth_stencil_format: Option<PixelFormat>,
+    pub blend: BlendMode,
+    pub sample_count: u8,
+}
+
+impl PipelineKey {
+    pub fn eq(self^, other: PipelineKey) -> bool {
+        let ds_eq = self.depth_stencil_format match {
+            Option.None() => {
+                other.depth_stencil_format match {
+                    Option.None() => { true }
+                    Option.Some(_) => { false }
+                }
+            }
+            Option.Some(a) => {
+                other.depth_stencil_format match {
+                    Option.None() => { false }
+                    Option.Some(b) => { pixel_format_eq(a, b) }
+                }
+            }
+        };
+        return shader_entry_eq(self.shader, other.shader)
+            && vertex_layout_tag(self.vertex_layout) == vertex_layout_tag(other.vertex_layout)
+            && pixel_format_eq(self.color_format, other.color_format)
+            && ds_eq
+            && blend_mode_eq(self.blend, other.blend)
+            && self.sample_count == other.sample_count;
+    }
+
+    pub fn hash_u64(self^) -> u64 {
+        var h: u64 = 14695981039346656037u64;
+        h = (h |^ shader_entry_tag(self.shader)) *% 1099511628211u64;
+        h = (h |^ vertex_layout_tag(self.vertex_layout)) *% 1099511628211u64;
+        h = (h |^ pixel_format_tag(self.color_format)) *% 1099511628211u64;
+        let ds_tag = self.depth_stencil_format match {
+            Option.None() => { 0u64 }
+            Option.Some(f) => { pixel_format_tag(f) }
+        };
+        h = (h |^ ds_tag) *% 1099511628211u64;
+        h = (h |^ blend_mode_tag(self.blend)) *% 1099511628211u64;
+        h = (h |^ u64(self.sample_count)) *% 1099511628211u64;
+        return h;
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Offline WGSL Shader Reflection Manifest (v0.6.2 §5.4: rejects swapped same-type fields!)
+// ----------------------------------------------------------------------------
+
+pub enum WgslFieldType {
+    F32,
+    Vec2F,
+    Vec4F,
+    U32,
+    I32,
+    Mat3x3F,
+    Texture2D,
+    Sampler,
+}
+
+pub fn wgsl_field_type_tag(t: WgslFieldType) -> u32 {
+    t match {
+        WgslFieldType.F32 => { return 1u32; }
+        WgslFieldType.Vec2F => { return 2u32; }
+        WgslFieldType.Vec4F => { return 3u32; }
+        WgslFieldType.U32 => { return 4u32; }
+        WgslFieldType.I32 => { return 5u32; }
+        WgslFieldType.Mat3x3F => { return 6u32; }
+        WgslFieldType.Texture2D => { return 7u32; }
+        WgslFieldType.Sampler => { return 8u32; }
+    };
+}
+
+pub fn wgsl_field_type_eq(a: WgslFieldType, b: WgslFieldType) -> bool {
+    return wgsl_field_type_tag(a) == wgsl_field_type_tag(b);
+}
+
+pub struct ShaderBindingField {
+    pub binding_slot: u32,
+    pub location: u32,
+    pub semantic_name: Vec<u8>,
+    pub field_type: WgslFieldType,
+    pub offset: u32,
+    pub size: u32,
+    pub align: u32,
+}
+
+fn copy_bytes(src: [u8]^) -> Vec<u8> {
+    var out: Vec<u8> = Vec.new();
+    let _ = out.reserve(src.len());
+    var i: i64 = 0;
+    while i < src.len() {
+        out.push(src[i]);
+        i += 1;
+    }
+    return out;
+}
+
+fn bytes_eq(a: [u8]^, b: [u8]^) -> bool {
+    if a.len() != b.len() { return false; }
+    var i: i64 = 0;
+    while i < a.len() {
+        if a[i] != b[i] { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+impl ShaderBindingField {
+    pub fn new(
+        binding_slot: u32,
+        location: u32,
+        semantic_name: [u8]^,
+        field_type: WgslFieldType,
+        offset: u32,
+        size: u32,
+        align: u32
+    ) -> ShaderBindingField {
+        return ShaderBindingField {
+            binding_slot: binding_slot,
+            location: location,
+            semantic_name: copy_bytes(semantic_name),
+            field_type: field_type,
+            offset: offset,
+            size: size,
+            align: align,
+        };
+    }
+}
+
+pub struct ShaderManifest {
+    pub entry: ShaderEntry,
+    pub stride: u32,
+    pub struct_align: u32,
+    pub fields: Vec<ShaderBindingField>,
+}
+
+pub enum ManifestMismatch {
+    EntryMismatch,
+    StrideMismatch,
+    AlignMismatch,
+    FieldCountMismatch,
+    FieldSlotMismatch(i64),
+    FieldLocationMismatch(i64),
+    FieldSemanticMismatch(i64),
+    FieldTypeMismatch(i64),
+    FieldOffsetMismatch(i64),
+    FieldSizeMismatch(i64),
+    FieldAlignMismatch(i64),
+    UnalignedOffset(i64),
+    OverlappingFields(i64),
+}
+
+// Built-in WGSL reflection manifests for the four core ZUI primitives.
+pub fn manifest_rect_sdf() -> ShaderManifest {
+    var fields: Vec<ShaderBindingField> = Vec.new();
+    fields.push(ShaderBindingField.new(0u32, 0u32, "bounds", WgslFieldType.Vec4F, 0u32, 16u32, 16u32));
+    fields.push(ShaderBindingField.new(0u32, 1u32, "radii", WgslFieldType.Vec4F, 16u32, 16u32, 16u32));
+    fields.push(ShaderBindingField.new(0u32, 2u32, "color", WgslFieldType.Vec4F, 32u32, 16u32, 16u32));
+    fields.push(ShaderBindingField.new(0u32, 3u32, "stroke_width", WgslFieldType.F32, 48u32, 4u32, 4u32));
+    fields.push(ShaderBindingField.new(0u32, 4u32, "flags", WgslFieldType.U32, 52u32, 4u32, 4u32));
+    return ShaderManifest {
+        entry: ShaderEntry.RectSdf,
+        stride: 64u32,
+        struct_align: 16u32,
+        fields: fields,
+    };
+}
+
+pub fn manifest_glyph_quad() -> ShaderManifest {
+    var fields: Vec<ShaderBindingField> = Vec.new();
+    fields.push(ShaderBindingField.new(0u32, 0u32, "dst_rect", WgslFieldType.Vec4F, 0u32, 16u32, 16u32));
+    fields.push(ShaderBindingField.new(0u32, 1u32, "uv_rect", WgslFieldType.Vec4F, 16u32, 16u32, 16u32));
+    fields.push(ShaderBindingField.new(0u32, 2u32, "color", WgslFieldType.Vec4F, 32u32, 16u32, 16u32));
+    fields.push(ShaderBindingField.new(0u32, 3u32, "atlas_page", WgslFieldType.U32, 48u32, 4u32, 4u32));
+    return ShaderManifest {
+        entry: ShaderEntry.GlyphQuad,
+        stride: 64u32,
+        struct_align: 16u32,
+        fields: fields,
+    };
+}
+
+pub fn manifest_image_quad() -> ShaderManifest {
+    var fields: Vec<ShaderBindingField> = Vec.new();
+    fields.push(ShaderBindingField.new(0u32, 0u32, "dst_rect", WgslFieldType.Vec4F, 0u32, 16u32, 16u32));
+    fields.push(ShaderBindingField.new(0u32, 1u32, "uv_rect", WgslFieldType.Vec4F, 16u32, 16u32, 16u32));
+    fields.push(ShaderBindingField.new(0u32, 2u32, "tint", WgslFieldType.Vec4F, 32u32, 16u32, 16u32));
+    fields.push(ShaderBindingField.new(0u32, 3u32, "flags", WgslFieldType.U32, 48u32, 4u32, 4u32));
+    return ShaderManifest {
+        entry: ShaderEntry.ImageQuad,
+        stride: 64u32,
+        struct_align: 16u32,
+        fields: fields,
+    };
+}
+
+pub fn manifest_composite_group() -> ShaderManifest {
+    var fields: Vec<ShaderBindingField> = Vec.new();
+    fields.push(ShaderBindingField.new(0u32, 0u32, "dst_rect", WgslFieldType.Vec4F, 0u32, 16u32, 16u32));
+    fields.push(ShaderBindingField.new(0u32, 1u32, "uv_rect", WgslFieldType.Vec4F, 16u32, 16u32, 16u32));
+    fields.push(ShaderBindingField.new(0u32, 2u32, "opacity", WgslFieldType.F32, 32u32, 4u32, 4u32));
+    fields.push(ShaderBindingField.new(0u32, 3u32, "flags", WgslFieldType.U32, 36u32, 4u32, 4u32));
+    return ShaderManifest {
+        entry: ShaderEntry.CompositeGroup,
+        stride: 48u32,
+        struct_align: 16u32,
+        fields: fields,
+    };
+}
+
+pub fn validate_manifest_layout(manifest: ShaderManifest^) -> ()!ManifestMismatch {
+    if manifest.struct_align == 0u32 || (manifest.stride % manifest.struct_align) != 0u32 {
+        return .err(ManifestMismatch.AlignMismatch);
+    }
+    let fs = manifest.fields.as_slice();
+    var prev_end: u32 = 0u32;
+    var i: i64 = 0;
+    while i < fs.len() {
+        let f = fs[i]^;
+        if f.align == 0u32 || (f.offset % f.align) != 0u32 {
+            return .err(ManifestMismatch.UnalignedOffset(i));
+        }
+        if f.offset < prev_end {
+            return .err(ManifestMismatch.OverlappingFields(i));
+        }
+        prev_end = f.offset + f.size;
+        if prev_end > manifest.stride {
+            return .err(ManifestMismatch.StrideMismatch);
+        }
+        i += 1;
+    }
+    return ();
+}
+
+// Strict WGSL reflection verification (v0.6.2 §5.4):
+// Checks entry, stride, alignment, slot, location, exact semantic name, field type, offset,
+// size, and alignment. Explicitly rejects swapped same-type fields (e.g. bounds <-> radii)!
+pub fn verify_manifest_compatibility(
+    expected: ShaderManifest^,
+    candidate: ShaderManifest^
+) -> ()!ManifestMismatch {
+    validate_manifest_layout(expected)!;
+    validate_manifest_layout(candidate)!;
+    if !shader_entry_eq(expected.entry, candidate.entry) {
+        return .err(ManifestMismatch.EntryMismatch);
+    }
+    if expected.stride != candidate.stride {
+        return .err(ManifestMismatch.StrideMismatch);
+    }
+    if expected.struct_align != candidate.struct_align {
+        return .err(ManifestMismatch.AlignMismatch);
+    }
+    let ef = expected.fields.as_slice();
+    let cf = candidate.fields.as_slice();
+    if ef.len() != cf.len() {
+        return .err(ManifestMismatch.FieldCountMismatch);
+    }
+    var i: i64 = 0;
+    while i < ef.len() {
+        let a = ef[i]^;
+        let b = cf[i]^;
+        if a.binding_slot != b.binding_slot {
+            return .err(ManifestMismatch.FieldSlotMismatch(i));
+        }
+        if a.location != b.location {
+            return .err(ManifestMismatch.FieldLocationMismatch(i));
+        }
+        if !bytes_eq(a.semantic_name.as_slice(), b.semantic_name.as_slice()) {
+            return .err(ManifestMismatch.FieldSemanticMismatch(i));
+        }
+        if !wgsl_field_type_eq(a.field_type, b.field_type) {
+            return .err(ManifestMismatch.FieldTypeMismatch(i));
+        }
+        if a.offset != b.offset {
+            return .err(ManifestMismatch.FieldOffsetMismatch(i));
+        }
+        if a.size != b.size {
+            return .err(ManifestMismatch.FieldSizeMismatch(i));
+        }
+        if a.align != b.align {
+            return .err(ManifestMismatch.FieldAlignMismatch(i));
+        }
+        i += 1;
+    }
+    return ();
+}

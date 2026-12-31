@@ -1,0 +1,7 @@
+[package]
+root = "lib.zil"
+tests = ["test_gfx.zil"]
+
+[dependencies]
+zui_abi = { path = "../zui_abi" }
+zui_2d = { path = "../zui_2d" }
