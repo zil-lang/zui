@@ -620,3 +620,91 @@ pub fn test_layout_col_text_wrap_stack_scroll_and_popup_tree() -> i32 {
     return 0;
 }
 
+pub fn test_muted_contrast_wcag_aa_dark_and_light() -> i32 {
+    let dark = zui_style.Theme.dark();
+    let light = zui_style.Theme.light();
+    let hc_dark = zui_style.Theme.high_contrast_dark();
+    let hc_light = zui_style.Theme.high_contrast_light();
+
+    // Dark theme muted ink: >= 5.0 on back and >= 4.5 on fore (readable placeholder/secondary text).
+    let dm_back = zui_abi.contrast_ratio(dark.muted.default_shade(), dark.back.default_shade());
+    let dm_fore = zui_abi.contrast_ratio(dark.muted.default_shade(), dark.fore.default_shade());
+    if dm_back < 5.0 { return 1; }
+    if dm_fore < 4.5 { return 2; }
+    if !approx_eq(dm_back, dark.muted_on_back_contrast(), 0.001) { return 3; }
+    if !approx_eq(dm_fore, dark.muted_on_fore_contrast(), 0.001) { return 4; }
+
+    // Light theme muted ink: >= 4.5 on both back and fore.
+    let lm_back = zui_abi.contrast_ratio(light.muted.default_shade(), light.back.default_shade());
+    let lm_fore = zui_abi.contrast_ratio(light.muted.default_shade(), light.fore.default_shade());
+    if lm_back < 4.5 { return 5; }
+    if lm_fore < 4.5 { return 6; }
+
+    // High-contrast themes also pass >= 4.5 on back and fore.
+    if hc_dark.muted_on_back_contrast() < 5.0 || hc_dark.muted_on_fore_contrast() < 4.5 { return 7; }
+    if hc_light.muted_on_back_contrast() < 4.5 || hc_light.muted_on_fore_contrast() < 4.5 { return 8; }
+
+    // Muted remains perceptually softer than primary ink in both themes.
+    if zui_style.linear_rgba_approx_eq(dark.muted.default_shade(), dark.ink.default_shade(), 0.05) { return 9; }
+    if zui_style.linear_rgba_approx_eq(light.muted.default_shade(), light.ink.default_shade(), 0.03) { return 10; }
+
+    return 0;
+}
+
+pub fn test_button_and_tab_hierarchy_recipes() -> i32 {
+    var reg = zui_style.StyleRegistry.new();
+    let dark = zui_style.Theme.dark();
+    let light = zui_style.Theme.light();
+    let empty_ov = zui_style.DynamicOverrides.new();
+    let st_idle = zui_style.StyleState.normal(true, false);
+    var st_hov = zui_style.StyleState.normal(true, false);
+    st_hov.hovered = true;
+    let st_light = zui_style.StyleState.normal(false, false);
+
+    // Zero unknown tokens on all four button/tab hierarchy recipes.
+    if reg.parse_uncached("Act").unknown_token_count != 0 { return 1; }
+    if reg.parse_uncached("Sec").unknown_token_count != 0 { return 2; }
+    if reg.parse_uncached("TabAct").unknown_token_count != 0 { return 3; }
+    if reg.parse_uncached("TabIdle").unknown_token_count != 0 { return 4; }
+
+    let act = reg.resolve_tokens("Act", dark^, 16.0, st_idle, empty_ov^);
+    let sec = reg.resolve_tokens("Sec", dark^, 16.0, st_idle, empty_ov^);
+    let sec_hov = reg.resolve_tokens("Sec", dark^, 16.0, st_hov, empty_ov^);
+    let tab_act = reg.resolve_tokens("TabAct", dark^, 16.0, st_idle, empty_ov^);
+    let tab_idle = reg.resolve_tokens("TabIdle", dark^, 16.0, st_idle, empty_ov^);
+    let tab_idle_hov = reg.resolve_tokens("TabIdle", dark^, 16.0, st_hov, empty_ov^);
+
+    // Act = primary CTA bright blue fill + bright ink.
+    if !zui_style.linear_rgba_approx_eq(act.bg_color, dark.main.default_shade(), 0.001) { return 5; }
+    if !zui_style.linear_rgba_approx_eq(act.text_color, dark.ink.default_shade(), 0.001) { return 6; }
+
+    // Act in light mode uses bright back (white) text on blue CTA for crisp contrast.
+    let act_l = reg.resolve_tokens("Act", light^, 16.0, st_light, empty_ov^);
+    if !zui_style.linear_rgba_approx_eq(act_l.bg_color, light.main.default_shade(), 0.001) { return 7; }
+    if !zui_style.linear_rgba_approx_eq(act_l.text_color, light.back.default_shade(), 0.001) { return 8; }
+
+    // Sec = subtle elevated surface (`fore`) + crisp 1px `line` border + `ink` text + `hov:bg-line`.
+    if !zui_style.linear_rgba_approx_eq(sec.bg_color, dark.fore.default_shade(), 0.001) { return 9; }
+    if !zui_style.linear_rgba_approx_eq(sec.border_color, dark.line.default_shade(), 0.001) { return 10; }
+    if !approx_eq(sec.border_width, 1.0, 0.001) { return 11; }
+    if !zui_style.linear_rgba_approx_eq(sec.text_color, dark.ink.default_shade(), 0.001) { return 12; }
+    if !zui_style.linear_rgba_approx_eq(sec_hov.bg_color, dark.line.default_shade(), 0.001) { return 13; }
+    if zui_style.linear_rgba_approx_eq(sec.bg_color, act.bg_color, 0.05) { return 14; }
+
+    // TabAct = elevated surface (`fore`) + `ink` text + 2px `main` border.
+    if !zui_style.linear_rgba_approx_eq(tab_act.bg_color, dark.fore.default_shade(), 0.001) { return 15; }
+    if !zui_style.linear_rgba_approx_eq(tab_act.text_color, dark.ink.default_shade(), 0.001) { return 16; }
+    if !zui_style.linear_rgba_approx_eq(tab_act.border_color, dark.main.default_shade(), 0.001) { return 17; }
+    if !approx_eq(tab_act.border_width, 2.0, 0.001) { return 18; }
+
+    // TabIdle = flat `back` fill + `muted` text + 1px `line` border + `hov:bg-fore`.
+    if !zui_style.linear_rgba_approx_eq(tab_idle.bg_color, dark.back.default_shade(), 0.001) { return 19; }
+    if !zui_style.linear_rgba_approx_eq(tab_idle.text_color, dark.muted.default_shade(), 0.001) { return 20; }
+    if !zui_style.linear_rgba_approx_eq(tab_idle.border_color, dark.line.default_shade(), 0.001) { return 21; }
+    if !approx_eq(tab_idle.border_width, 1.0, 0.001) { return 22; }
+    if !zui_style.linear_rgba_approx_eq(tab_idle_hov.bg_color, dark.fore.default_shade(), 0.001) { return 23; }
+
+    return 0;
+}
+
+

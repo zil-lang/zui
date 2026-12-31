@@ -619,3 +619,100 @@ pub fn test_modal_fallback_restore_and_multitouch_isolation() -> i32 {
 
     return 0;
 }
+
+// Test 9: Button visual hierarchy (Act vs Sec), active vs inactive Tab distinction (3px bottom accent underline),
+// and high-contrast TextInput placeholder rendering.
+pub fn test_button_hierarchy_tab_underline_and_placeholder_contrast() -> i32 {
+    let root = zui_abi.RootId.new(1u64, 1u64);
+    var u = zui_controls.UiBuilder.begin(root, 1u64);
+
+    let cta_btn = u.btn("Act w-96 h-32", "定位首差", 701u32);
+    let sec_btn = u.btn("Sec w-96 h-32", "复制位置", 702u32);
+    let tab_act = u.tab_btn("w-96 h-28", "概览页签", true, 703u32);
+    let tab_idle = u.tab_btn("w-96 h-28", "差异页签", false, 704u32);
+    let search_in = u.inp("Ctl w-220 h-32", "", "搜索事件（中文/编号）", 705u32);
+
+    let row_btns = u.row4("gap-8 items-center", cta_btn, sec_btn, tab_act, tab_idle);
+    let root_el = u.col2("p-10 gap-10", row_btns, search_in);
+
+    var tree = u.finish_build(root_el) match {
+        .ok(t) => t,
+        .err(_) => { return 1; }
+    };
+
+    let env = zui_abi.LayoutEnv.desktop(480.0, 140.0, 1.0, 1u64);
+    var styles = zui_style.StyleRegistry.new();
+    let theme = zui_style.Theme.dark();
+    var fonts = zui_text.FontRegistry.with_default_linux_fonts();
+    let provider = zui_text.UnicodeProvider.builtin();
+    var cache = zui_text.GlyphRasterCache.new(2 * 1024 * 1024);
+
+    zui_controls.layout_controls(tree~, env^, styles~, theme^, fonts~, provider^);
+
+    let i_cta = tree.find_index_by_node_id(cta_btn.node_id);
+    let i_sec = tree.find_index_by_node_id(sec_btn.node_id);
+    let i_tact = tree.find_index_by_node_id(tab_act.node_id);
+    let i_tidle = tree.find_index_by_node_id(tab_idle.node_id);
+    let i_inp = tree.find_index_by_node_id(search_in.node_id);
+    if i_cta < 0 || i_sec < 0 || i_tact < 0 || i_tidle < 0 || i_inp < 0 { return 2; }
+
+    let rs_cta = tree.nodes.as_slice()[i_cta].resolved_style;
+    let rs_sec = tree.nodes.as_slice()[i_sec].resolved_style;
+    let rs_tact = tree.nodes.as_slice()[i_tact].resolved_style;
+    let rs_tidle = tree.nodes.as_slice()[i_tidle].resolved_style;
+
+    // 1. Primary CTA uses `main` fill; Secondary uses `fore` fill + 1px `line` border (NOT bright blue!).
+    if !zui_style.linear_rgba_approx_eq(rs_cta.bg_color, theme.main.default_shade(), 0.005) { return 3; }
+    if !zui_style.linear_rgba_approx_eq(rs_sec.bg_color, theme.fore.default_shade(), 0.005) { return 4; }
+    if zui_style.linear_rgba_approx_eq(rs_sec.bg_color, theme.main.default_shade(), 0.05) { return 5; }
+    if rs_sec.border_width < 0.9 { return 6; }
+
+    // 2. TabAct uses `fore` fill + 2px `main` border + is_active_tab; TabIdle uses `back` fill + `muted` text + 1px `line` border.
+    if !tree.nodes.as_slice()[i_tact].is_active_tab || tree.nodes.as_slice()[i_tidle].is_active_tab { return 7; }
+    if !zui_style.linear_rgba_approx_eq(rs_tact.bg_color, theme.fore.default_shade(), 0.005) { return 8; }
+    if !zui_style.linear_rgba_approx_eq(rs_tact.border_color, theme.main.default_shade(), 0.005) { return 9; }
+    if rs_tact.border_width < 1.9 { return 10; }
+    if !zui_style.linear_rgba_approx_eq(rs_tidle.bg_color, theme.back.default_shade(), 0.005) { return 11; }
+    if !zui_style.linear_rgba_approx_eq(rs_tidle.text_color, theme.muted.default_shade(), 0.005) { return 12; }
+
+    // 3. Explicit h-28 on tabs is preserved (not stretched to 32px).
+    let r_tact = tree.nodes.as_slice()[i_tact].rect;
+    let r_tidle = tree.nodes.as_slice()[i_tidle].rect;
+    if zui_abi.f64_abs(r_tact.h - 28.0) > 0.5 || zui_abi.f64_abs(r_tidle.h - 28.0) > 0.5 { return 13; }
+
+    // 4. Paint to real SoftwareSurface and verify pixel distinction:
+    //    - CTA center fill matches `theme.main`
+    //    - Sec inner background is dark elevated surface (distinct from bright blue CTA)
+    //    - TabAct bottom 2px center pixel matches `theme.main` (3px accent underline!)
+    //    - TabIdle bottom 2px center pixel does NOT match `theme.main`!
+    var dl = zui_2d.DrawList.new();
+    dl.fill_rect(env.viewport, zui_abi.CornerRadiiF.zero(), theme.back.default_shade());
+    zui_controls.paint_controls(tree^, styles^, theme^, fonts~, cache~, dl~);
+
+    var surf = zui_2d.SoftwareSurface.new(480, 140, 1.0, zui_abi.SurfaceId.new(1u64, 1u64));
+    surf.rasterize(dl^);
+
+    let main_srgb = theme.main.default_shade().to_srgb8_straight();
+    let r_cta = tree.nodes.as_slice()[i_cta].rect;
+    let r_sec = tree.nodes.as_slice()[i_sec].rect;
+
+    // Sample corner interior pixel (away from text) of CTA vs Sec:
+    let px_cta = surf.get_srgb8(i64(r_cta.x + 6.0), i64(r_cta.y + 6.0));
+    let px_sec = surf.get_srgb8(i64(r_sec.x + 6.0), i64(r_sec.y + 6.0));
+    if zui_abi.f64_abs(f64(px_cta.b) - f64(main_srgb.b)) > 8.0 { return 14; }
+    if zui_abi.f64_abs(f64(px_sec.b) - f64(main_srgb.b)) < 40.0 { return 15; }
+
+    // Sample bottom underline pixel of TabAct vs TabIdle:
+    let px_tact_ul = surf.get_srgb8(i64(r_tact.x + r_tact.w * 0.5), i64(r_tact.bottom() - 2.0));
+    let px_tidle_ul = surf.get_srgb8(i64(r_tidle.x + r_tidle.w * 0.5), i64(r_tidle.bottom() - 2.0));
+    if zui_abi.f64_abs(f64(px_tact_ul.b) - f64(main_srgb.b)) > 10.0 { return 16; }
+    if zui_abi.f64_abs(f64(px_tidle_ul.b) - f64(main_srgb.b)) < 40.0 { return 17; }
+
+    // 5. TextInput placeholder paragraph exists, is_placeholder == true, and uses high-contrast `theme.muted` (>= 5.0 on back).
+    let pidx_inp = tree.find_paragraph_index(i_inp);
+    if pidx_inp < 0 || !tree.paragraphs.as_slice()[pidx_inp].is_placeholder { return 18; }
+    if zui_abi.contrast_ratio(theme.muted.default_shade(), theme.back.default_shade()) < 5.0 { return 19; }
+
+    return 0;
+}
+

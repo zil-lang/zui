@@ -163,9 +163,18 @@ fn category_span_color(cat: zui_data.EventCategory, is_diff: bool, is_error: boo
     };
 }
 
+pub struct TimelineTick {
+    pub x: f64,
+    pub time_us: i64,
+}
+
 pub struct TimelineView {
     pub viewport: zui_abi.RectF,
     pub ruler_h: f64,
+    pub ruler_height: f64,
+    pub left_gutter_w: f64,
+    pub right_pad: f64,
+    pub bottom_pad: f64,
     pub track_h: f64,
     pub track_gap: f64,
     pub track_count: i32,
@@ -189,6 +198,10 @@ impl TimelineView {
         return TimelineView {
             viewport: viewport,
             ruler_h: 24.0,
+            ruler_height: 24.0,
+            left_gutter_w: 56.0,
+            right_pad: 8.0,
+            bottom_pad: 8.0,
             track_h: 24.0,
             track_gap: 4.0,
             track_count: tc,
@@ -234,9 +247,9 @@ impl TimelineView {
             view.focused_index = 0;
             view.selected_index = 0;
             view.playhead_us = f64(view.items.as_slice()[0].start_us);
-            // Default zoom shows ~400ms across the viewport so dense 500-1000 span timelines cull aggressively.
+            // Default zoom shows ~400ms across the track content area so dense 500-1000 span timelines cull aggressively.
             let span_us = 400000.0;
-            let w = zui_abi.f64_max(100.0, viewport.w);
+            let w = zui_abi.f64_max(100.0, view.content_width());
             view.px_per_us = zui_abi.f64_clamp(w / span_us, view.min_px_per_us, view.max_px_per_us);
             view.view_start_us = f64(view.items.as_slice()[0].start_us);
         }
@@ -265,16 +278,142 @@ impl TimelineView {
         return self.items.len();
     }
 
+    fn eff_ruler_h(self^) -> f64 {
+        if self.ruler_height != 24.0 {
+            return zui_abi.f64_max(0.0, self.ruler_height);
+        }
+        return zui_abi.f64_max(0.0, self.ruler_h);
+    }
+
+    pub fn content_left(self^) -> f64 {
+        let gutter = zui_abi.f64_min(zui_abi.f64_max(0.0, self.left_gutter_w), zui_abi.f64_max(0.0, self.viewport.w * 0.35));
+        return self.viewport.x + gutter;
+    }
+
+    pub fn content_right(self^) -> f64 {
+        let rpad = zui_abi.f64_max(0.0, self.right_pad);
+        return zui_abi.f64_max(self.content_left() + 1.0, self.viewport.right() - rpad);
+    }
+
+    pub fn content_width(self^) -> f64 {
+        return zui_abi.f64_max(1.0, self.content_right() - self.content_left());
+    }
+
+    pub fn effective_track_gap(self^) -> f64 {
+        let tc = zui_abi.i64_max(1, i64(self.track_count));
+        let rh = self.eff_ruler_h();
+        let top_pad = 4.0;
+        let bpad = zui_abi.f64_max(4.0, self.bottom_pad);
+        let avail = zui_abi.f64_max(0.0, self.viewport.h - rh - top_pad - bpad);
+        let max_gap = zui_abi.f64_max(1.0, (avail / f64(tc)) * 0.22);
+        return zui_abi.f64_min(self.track_gap, max_gap);
+    }
+
+    pub fn effective_track_h(self^) -> f64 {
+        let tc = zui_abi.i64_max(1, i64(self.track_count));
+        let rh = self.eff_ruler_h();
+        let top_pad = 4.0;
+        let bpad = zui_abi.f64_max(4.0, self.bottom_pad);
+        let avail = zui_abi.f64_max(0.0, self.viewport.h - rh - top_pad - bpad);
+        let gap = self.effective_track_gap();
+        let total_gaps = f64(tc - 1) * gap;
+        let max_h = zui_abi.f64_max(2.0, (avail - total_gaps) / f64(tc));
+        return zui_abi.f64_min(self.track_h, max_h);
+    }
+
     pub fn time_to_x(self^, time_us: f64) -> f64 {
-        return self.viewport.x + (time_us - self.view_start_us) * self.px_per_us;
+        return self.content_left() + (time_us - self.view_start_us) * self.px_per_us;
     }
 
     pub fn x_to_time(self^, x: f64) -> f64 {
-        return self.view_start_us + (x - self.viewport.x) / self.px_per_us;
+        return self.view_start_us + (x - self.content_left()) / self.px_per_us;
     }
 
     pub fn track_y(self^, track: i32) -> f64 {
-        return self.viewport.y + self.ruler_h + f64(track) * (self.track_h + self.track_gap);
+        let rh = self.eff_ruler_h();
+        let top_pad = 4.0;
+        let th = self.effective_track_h();
+        let tg = self.effective_track_gap();
+        return self.viewport.y + rh + top_pad + f64(track) * (th + tg);
+    }
+
+    // Logical position inside the left gutter for rendering crisp FreeType track lane labels.
+    pub fn track_label_pos(self^, track: i64) -> zui_abi.PointF {
+        let clamped_t = zui_abi.i64_clamp(track, 0, zui_abi.i64_max(0, i64(self.track_count) - 1));
+        let ty = self.track_y(i32(clamped_t));
+        let th = self.effective_track_h();
+        let ly = ty + zui_abi.f64_max(0.0, (th - 13.0) * 0.5);
+        return zui_abi.PointF.new(self.viewport.x + 8.0, ly);
+    }
+
+    // Compute monotonically increasing, nice-step ruler ticks within the visible time span.
+    pub fn compute_ruler_ticks(self^, max_ticks: i64) -> Vec<TimelineTick> {
+        var ticks: Vec<TimelineTick> = Vec.new();
+        if self.viewport.is_empty() || self.px_per_us <= 0.0 {
+            return ticks;
+        }
+        let vis_s = self.visible_time_start();
+        let vis_e = self.visible_time_end();
+        let span = vis_e - vis_s;
+        if span <= 0.0 {
+            return ticks;
+        }
+
+        let target = zui_abi.i64_clamp(max_ticks, 2, 32);
+        let raw_step = span / f64(zui_abi.i64_max(1, target - 1));
+
+        // Choose smallest 1-2-5 nice step >= raw_step (in microseconds).
+        var step_us: i64 = 1;
+        if raw_step <= 1.0 {
+            step_us = 1;
+        } else {
+            var mag: i64 = 1;
+            var found = false;
+            var iter: i64 = 0;
+            while iter < 14 && !found {
+                let c1 = mag;
+                let c2 = mag * 2;
+                let c5 = mag * 5;
+                if f64(c1) >= raw_step {
+                    step_us = c1;
+                    found = true;
+                } else if f64(c2) >= raw_step {
+                    step_us = c2;
+                    found = true;
+                } else if f64(c5) >= raw_step {
+                    step_us = c5;
+                    found = true;
+                } else {
+                    mag = mag * 10;
+                }
+                iter += 1;
+            }
+            if !found {
+                step_us = zui_abi.i64_max(1, i64(zui_abi.f64_ceil(raw_step)));
+            }
+        }
+
+        let cl = self.content_left();
+        let cr = self.content_right();
+        let first_k = i64(zui_abi.f64_ceil(vis_s / f64(step_us)));
+        var t_us = first_k * step_us;
+        while f64(t_us) <= vis_e + 0.001 && ticks.len() < target {
+            let tx = self.time_to_x(f64(t_us));
+            if tx >= cl - 0.5 && tx <= cr + 0.5 {
+                ticks.push(TimelineTick {
+                    x: zui_abi.f64_clamp(tx, cl, cr),
+                    time_us: t_us,
+                });
+            }
+            t_us += step_us;
+        }
+
+        // Fallback: if rounding produced fewer than 2 ticks, emit start & end ticks cleanly.
+        if ticks.len() == 0 {
+            ticks.push(TimelineTick { x: cl, time_us: i64(zui_abi.f64_floor(vis_s)) });
+            ticks.push(TimelineTick { x: cr, time_us: i64(zui_abi.f64_ceil(vis_e)) });
+        }
+        return ticks;
     }
 
     pub fn visible_time_start(self^) -> f64 {
@@ -282,7 +421,7 @@ impl TimelineView {
     }
 
     pub fn visible_time_end(self^) -> f64 {
-        return self.view_start_us + self.viewport.w / self.px_per_us;
+        return self.view_start_us + self.content_width() / self.px_per_us;
     }
 
     // Smooth anchor-preserving zoom around `pointer_x`:
@@ -294,7 +433,7 @@ impl TimelineView {
         let anchor_time = self.x_to_time(pointer_x);
         let next_scale = zui_abi.f64_clamp(self.px_per_us * factor, self.min_px_per_us, self.max_px_per_us);
         self.px_per_us = next_scale;
-        self.view_start_us = anchor_time - (pointer_x - self.viewport.x) / self.px_per_us;
+        self.view_start_us = anchor_time - (pointer_x - self.content_left()) / self.px_per_us;
     }
 
     // Pan horizontally by logical pixels (`delta_x_px > 0` drags content right -> earlier start time).
@@ -311,7 +450,7 @@ impl TimelineView {
     }
 
     pub fn center_on_time(self~, time_us: f64) {
-        let half_span = (self.viewport.w * 0.5) / self.px_per_us;
+        let half_span = (self.content_width() * 0.5) / self.px_per_us;
         self.view_start_us = time_us - half_span;
     }
 
@@ -325,7 +464,8 @@ impl TimelineView {
         let x1 = self.time_to_x(f64(it.end_us));
         let w = zui_abi.f64_max(2.0, x1 - x0);
         let y0 = self.track_y(it.track);
-        return zui_abi.RectF.new(x0, y0, w, self.track_h);
+        let th = self.effective_track_h();
+        return zui_abi.RectF.new(x0, y0, w, th);
     }
 
     // O(log N) coarse visible index range when items are sorted by start_us; O(N) fallback otherwise.
@@ -376,17 +516,27 @@ impl TimelineView {
         if !self.viewport.contains(pt) {
             return -1;
         }
-        let rel_y = y - (self.viewport.y + self.ruler_h);
+        if x < self.content_left() || x > self.content_right() {
+            return -1;
+        }
+        let rh = self.eff_ruler_h();
+        let top_pad = 4.0;
+        let rel_y = y - (self.viewport.y + rh + top_pad);
         if rel_y < 0.0 {
             return -1;
         }
-        let stride = self.track_h + self.track_gap;
+        let th = self.effective_track_h();
+        let tg = self.effective_track_gap();
+        let stride = th + tg;
+        if stride <= 0.0 {
+            return -1;
+        }
         let track = i32(zui_abi.f64_floor(rel_y / stride));
         if track < 0 || track >= self.track_count {
             return -1;
         }
         let in_lane_y = rel_y - f64(track) * stride;
-        if in_lane_y > self.track_h {
+        if in_lane_y > th {
             return -1;
         }
 
@@ -480,25 +630,25 @@ impl TimelineView {
                 return Option.<zui_abi.ItemKey>.None();
             },
             TimelineKeyNav.ZoomIn => {
-                self.zoom_at_x(1.5, self.viewport.x + self.viewport.w * 0.5);
+                self.zoom_at_x(1.5, self.content_left() + self.content_width() * 0.5);
                 if self.focused_index >= 0 && self.focused_index < n {
                     return Option.<zui_abi.ItemKey>.Some(self.items.as_slice()[self.focused_index].item_key);
                 }
                 return Option.<zui_abi.ItemKey>.None();
             },
             TimelineKeyNav.ZoomOut => {
-                self.zoom_at_x(1.0 / 1.5, self.viewport.x + self.viewport.w * 0.5);
+                self.zoom_at_x(1.0 / 1.5, self.content_left() + self.content_width() * 0.5);
                 if self.focused_index >= 0 && self.focused_index < n {
                     return Option.<zui_abi.ItemKey>.Some(self.items.as_slice()[self.focused_index].item_key);
                 }
                 return Option.<zui_abi.ItemKey>.None();
             },
             TimelineKeyNav.PanLeft => {
-                self.pan_px(self.viewport.w * 0.2);
+                self.pan_px(self.content_width() * 0.2);
                 return Option.<zui_abi.ItemKey>.None();
             },
             TimelineKeyNav.PanRight => {
-                self.pan_px(-(self.viewport.w * 0.2));
+                self.pan_px(-(self.content_width() * 0.2));
                 return Option.<zui_abi.ItemKey>.None();
             },
         };
@@ -558,18 +708,21 @@ impl TimelineView {
         if found < 0 {
             return Option.<zui_abi.RectF>.None();
         }
+        let rh = self.eff_ruler_h();
+        let cl = self.content_left();
+        let cw = self.content_width();
         let track_area = zui_abi.RectF.new(
-            self.viewport.x,
-            self.viewport.y + self.ruler_h,
-            self.viewport.w,
-            zui_abi.f64_max(0.0, self.viewport.h - self.ruler_h),
+            cl,
+            self.viewport.y + rh,
+            cw,
+            zui_abi.f64_max(0.0, self.viewport.h - rh),
         );
         let raw = self.item_rect_at(found);
         let clipped = raw.intersect(track_area);
         if clipped.is_empty() {
             return Option.<zui_abi.RectF>.None();
         }
-        // Ensure overlay editor has comfortable minimum width within the viewport.
+        // Ensure overlay editor has comfortable minimum width within the content area.
         let editor_w = zui_abi.f64_min(track_area.right() - clipped.x, zui_abi.f64_max(clipped.w, 120.0));
         return Option.<zui_abi.RectF>.Some(zui_abi.RectF.new(clipped.x, clipped.y, editor_w, clipped.h));
     }
@@ -587,27 +740,50 @@ impl TimelineView {
             return stats;
         }
 
-        // 1. Background & ruler bar.
-        let bg_color = zui_abi.LinearRgba.from_straight(0.11f32, 0.13f32, 0.16f32, 1.0f32);
-        let ruler_color = zui_abi.LinearRgba.from_straight(0.15f32, 0.18f32, 0.22f32, 1.0f32);
-        let lane_alt = zui_abi.LinearRgba.from_straight(0.13f32, 0.15f32, 0.19f32, 1.0f32);
-        let tick_color = zui_abi.LinearRgba.from_straight(0.35f32, 0.40f32, 0.48f32, 0.9f32);
+        let rh = self.eff_ruler_h();
+        let cl = self.content_left();
+        let cr = self.content_right();
+        let cw = self.content_width();
+        let th = self.effective_track_h();
+        let bpad = zui_abi.f64_max(4.0, self.bottom_pad);
+
+        // 1. Background, left track-label gutter, & top ruler bar.
+        let bg_color = zui_abi.LinearRgba.from_straight(0.10f32, 0.12f32, 0.16f32, 1.0f32);
+        let gutter_color = zui_abi.LinearRgba.from_straight(0.12f32, 0.14f32, 0.19f32, 1.0f32);
+        let ruler_color = zui_abi.LinearRgba.from_straight(0.15f32, 0.18f32, 0.23f32, 1.0f32);
+        let lane_alt = zui_abi.LinearRgba.from_straight(0.13f32, 0.15f32, 0.20f32, 1.0f32);
+        let divider_color = zui_abi.LinearRgba.from_straight(0.26f32, 0.30f32, 0.38f32, 1.0f32);
+        let major_tick_color = zui_abi.LinearRgba.from_straight(0.58f32, 0.64f32, 0.74f32, 0.95f32);
+        let minor_tick_color = zui_abi.LinearRgba.from_straight(0.38f32, 0.43f32, 0.52f32, 0.85f32);
+        let grid_color = zui_abi.LinearRgba.from_straight(0.22f32, 0.26f32, 0.33f32, 0.55f32);
 
         list.push_clip(self.viewport, zui_abi.CornerRadiiF.zero());
         list.fill_rect(self.viewport, zui_abi.CornerRadiiF.zero(), bg_color);
+
+        // Left gutter column for track labels.
+        let gutter_w = cl - self.viewport.x;
+        if gutter_w > 0.5 {
+            list.fill_rect(
+                zui_abi.RectF.new(self.viewport.x, self.viewport.y + rh, gutter_w, zui_abi.f64_max(0.0, self.viewport.h - rh)),
+                zui_abi.CornerRadiiF.zero(),
+                gutter_color,
+            );
+        }
+
+        // Top time ruler header bar.
         list.fill_rect(
-            zui_abi.RectF.new(self.viewport.x, self.viewport.y, self.viewport.w, self.ruler_h),
+            zui_abi.RectF.new(self.viewport.x, self.viewport.y, self.viewport.w, rh),
             zui_abi.CornerRadiiF.zero(),
             ruler_color,
         );
 
-        // Alternating track lanes.
+        // Alternating track lanes (using clamped `effective_track_h` so ALL tracks fit with zero bottom clipping).
         var t: i32 = 0;
         while t < self.track_count {
             let ly = self.track_y(t);
-            if ly < self.viewport.bottom() && (t % 2 == 1) {
+            if ly + th <= self.viewport.bottom() && (t % 2 == 1) {
                 list.fill_rect(
-                    zui_abi.RectF.new(self.viewport.x, ly, self.viewport.w, self.track_h),
+                    zui_abi.RectF.new(cl, ly, cw, th),
                     zui_abi.CornerRadiiF.zero(),
                     lane_alt,
                 );
@@ -615,25 +791,63 @@ impl TimelineView {
             t += 1;
         }
 
-        // Ruler ticks (8 evenly spaced guides).
-        var tick_i: i64 = 1;
-        while tick_i < 8 {
-            let tx = self.viewport.x + (self.viewport.w * f64(tick_i)) / 8.0;
+        // Crisp ruler divider & gutter separator.
+        list.line(
+            zui_abi.PointF.new(self.viewport.x, self.viewport.y + rh),
+            zui_abi.PointF.new(self.viewport.right(), self.viewport.y + rh),
+            1.0,
+            divider_color,
+        );
+        if gutter_w > 0.5 {
             list.line(
-                zui_abi.PointF.new(tx, self.viewport.y + self.ruler_h - 8.0),
-                zui_abi.PointF.new(tx, self.viewport.bottom()),
+                zui_abi.PointF.new(cl, self.viewport.y),
+                zui_abi.PointF.new(cl, self.viewport.bottom()),
                 1.0,
-                tick_color,
+                divider_color,
             );
-            tick_i += 1;
+        }
+
+        // Major & minor vertical ruler ticks + subtle vertical track grid lines.
+        let ticks = self.compute_ruler_ticks(8);
+        let tks = ticks.as_slice();
+        var ti: i64 = 0;
+        while ti < tks.len() {
+            let tx = tks[ti].x;
+            // Major tick inside ruler header.
+            list.line(
+                zui_abi.PointF.new(tx, self.viewport.y + zui_abi.f64_max(0.0, rh - 8.0)),
+                zui_abi.PointF.new(tx, self.viewport.y + rh),
+                1.0,
+                major_tick_color,
+            );
+            // Subtle vertical grid line through track area.
+            list.line(
+                zui_abi.PointF.new(tx, self.viewport.y + rh + 1.0),
+                zui_abi.PointF.new(tx, self.viewport.bottom() - bpad * 0.5),
+                1.0,
+                grid_color,
+            );
+            // Minor midpoint tick inside ruler bar between consecutive major ticks.
+            if ti + 1 < tks.len() {
+                let mx = (tx + tks[ti + 1].x) * 0.5;
+                if mx > cl && mx < cr {
+                    list.line(
+                        zui_abi.PointF.new(mx, self.viewport.y + zui_abi.f64_max(0.0, rh - 4.0)),
+                        zui_abi.PointF.new(mx, self.viewport.y + rh),
+                        1.0,
+                        minor_tick_color,
+                    );
+                }
+            }
+            ti += 1;
         }
 
         // 2. Coarse visible-range culling + single `append_rect_batch`!
         let track_area = zui_abi.RectF.new(
-            self.viewport.x,
-            self.viewport.y + self.ruler_h,
-            self.viewport.w,
-            zui_abi.f64_max(0.0, self.viewport.h - self.ruler_h),
+            cl,
+            self.viewport.y + rh,
+            cw,
+            zui_abi.f64_max(0.0, self.viewport.h - rh),
         );
         list.push_clip(track_area, zui_abi.CornerRadiiF.zero());
 
@@ -658,13 +872,14 @@ impl TimelineView {
             let w = zui_abi.f64_max(2.0, x1 - x0);
             let y0 = self.track_y(it.track);
 
-            if x0 + w >= vis_l && x0 <= vis_r && y0 < vis_b && y0 + self.track_h > track_area.y {
-                let rect = zui_abi.RectF.new(x0, y0, w, self.track_h);
+            if x0 + w >= vis_l && x0 <= vis_r && y0 < vis_b && y0 + th > track_area.y {
+                let rect = zui_abi.RectF.new(x0, y0, w, th);
                 batch.push(zui_2d.RectInstance.new(rect, radii, it.color));
                 if it.is_diff {
                     // Top diff marker bar inside the same rect batch.
+                    let bar_h = zui_abi.f64_min(3.0, th * 0.25);
                     batch.push(zui_2d.RectInstance.solid(
-                        zui_abi.RectF.new(x0, y0, w, 3.0),
+                        zui_abi.RectF.new(x0, y0, w, bar_h),
                         diff_accent,
                     ));
                 }
@@ -691,17 +906,25 @@ impl TimelineView {
 
         list.pop_clip();
 
-        // 4. Playhead vertical cursor across ruler + tracks.
+        // 4. Playhead vertical cursor across ruler + tracks (strictly inside track content bounds).
         let px = self.time_to_x(self.playhead_us);
-        if px >= self.viewport.x && px <= self.viewport.right() {
+        if px >= cl && px <= cr {
             let playhead_col = zui_abi.LinearRgba.from_straight(0.98f32, 0.30f32, 0.32f32, 1.0f32);
+            list.fill_rect(
+                zui_abi.RectF.new(px - 3.0, self.viewport.y + zui_abi.f64_max(0.0, rh - 6.0), 6.0, 6.0),
+                zui_abi.CornerRadiiF.all(1.0),
+                playhead_col,
+            );
             list.line(
-                zui_abi.PointF.new(px, self.viewport.y),
-                zui_abi.PointF.new(px, self.viewport.bottom()),
+                zui_abi.PointF.new(px, self.viewport.y + rh),
+                zui_abi.PointF.new(px, self.viewport.bottom() - bpad * 0.5),
                 2.0,
                 playhead_col,
             );
         }
+
+        // Subtle outer border around timeline viewport.
+        list.stroke_rect(self.viewport, zui_abi.CornerRadiiF.zero(), 1.0, divider_color);
 
         list.pop_clip();
         self.last_stats = stats;
