@@ -163,10 +163,10 @@ pub fn test_native_host_preserves_focus_and_caret_on_unrelated_update_and_revoke
     let (_, inp_resp) = host.handle_line("{\"cmd\":\"TEXT_INPUT\",\"key\":\"filter_input\",\"text\":\"渲染\"}");
     if !bytes_contains(inp_resp.as_slice(), "\"accepted\":true") { return 5; }
 
-    // Commit controlled Value="渲染" back from TS
+    // Commit controlled Value="渲染" back from TS (matching seq 2 returned by TEXT_INPUT)
     let _ = host.handle_line("{\"cmd\":\"BEGIN_BATCH\",\"base_rev\":1,\"next_rev\":2,\"handler_gen\":2,\"root_node_id\":1}");
     let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":4,\"prop\":\"Value\",\"kind\":\"Utf8\",\"s\":\"渲染\",\"file_id\":1,\"line\":30,\"col\":1}");
-    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":4,\"prop\":\"EditSeqAck\",\"kind\":\"I64\",\"i\":1,\"file_id\":1,\"line\":31,\"col\":1}");
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":4,\"prop\":\"EditSeqAck\",\"kind\":\"I64\",\"i\":2,\"file_id\":1,\"line\":31,\"col\":1}");
     let (_, c2) = host.handle_line("{\"cmd\":\"COMMIT_BATCH\"}");
     if !bytes_contains(c2.as_slice(), "\"status\":\"Committed\"") { return 6; }
     if host.tree_rebuilds != 1u64 || host.incremental_updates != 1u64 { return 7; }
@@ -221,5 +221,182 @@ pub fn test_native_host_preserves_focus_and_caret_on_unrelated_update_and_revoke
     if !bytes_contains(dis_inp.as_slice(), "\"accepted\":false") { return 27; }
     if !bytes_contains(dis_inp.as_slice(), "\"reason\":\"disabled\"") { return 28; }
 
+    return 0;
+}
+
+fn mount_single_input_host() -> host_app.TsNativeHost {
+    var host = host_app.TsNativeHost.new(600.0, 400.0);
+    let _ = host.handle_line("{\"cmd\":\"BEGIN_BATCH\",\"base_rev\":0,\"next_rev\":1,\"handler_gen\":1,\"root_node_id\":1}");
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"CreateNode\",\"node_id\":1,\"tag\":\"Section\",\"file_id\":1,\"line\":1,\"col\":1}");
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":1,\"prop\":\"NodeKey\",\"kind\":\"Utf8\",\"s\":\"settings_root\",\"file_id\":1,\"line\":2,\"col\":1}");
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":1,\"prop\":\"ClassZss\",\"kind\":\"ZssTokens\",\"s\":\"Panel col p-16 gap-10\",\"file_id\":1,\"line\":3,\"col\":1}");
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":1,\"prop\":\"WidthPx\",\"kind\":\"F64\",\"f\":560.0,\"file_id\":1,\"line\":4,\"col\":1}");
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":1,\"prop\":\"HeightPx\",\"kind\":\"F64\",\"f\":360.0,\"file_id\":1,\"line\":5,\"col\":1}");
+
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"CreateNode\",\"node_id\":4,\"tag\":\"Input\",\"file_id\":1,\"line\":12,\"col\":1}");
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":4,\"prop\":\"NodeKey\",\"kind\":\"Utf8\",\"s\":\"filter_input\",\"file_id\":1,\"line\":13,\"col\":1}");
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":4,\"prop\":\"AriaLabel\",\"kind\":\"Utf8\",\"s\":\"搜索关键字\",\"file_id\":1,\"line\":14,\"col\":1}");
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":4,\"prop\":\"Value\",\"kind\":\"Utf8\",\"s\":\"\",\"file_id\":1,\"line\":15,\"col\":1}");
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":4,\"prop\":\"WidthPx\",\"kind\":\"F64\",\"f\":380.0,\"file_id\":1,\"line\":16,\"col\":1}");
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":4,\"prop\":\"HeightPx\",\"kind\":\"F64\",\"f\":34.0,\"file_id\":1,\"line\":17,\"col\":1}");
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"BindHandler\",\"node_id\":4,\"event\":\"Input\",\"handler_id\":301}");
+
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetChildren\",\"node_id\":1,\"children\":[4]}");
+    let _ = host.handle_line("{\"cmd\":\"COMMIT_BATCH\"}");
+    return host;
+}
+
+// Regression Case 1 (GPT-6 Round-16 Bug 1):
+// "渲染" -> ack seq 2 -> SET_SELECTION(3, 3) -> TEXT_INPUT("新") -> seq 3 MUST produce "渲新染" with caret byte 6 (char 2)!
+pub fn test_native_host_caret_move_and_mid_string_cjk_insert() -> i32 {
+    var host = mount_single_input_host();
+
+    let (_, inp1) = host.handle_line("{\"cmd\":\"TEXT_INPUT\",\"key\":\"filter_input\",\"text\":\"渲染\"}");
+    if !bytes_contains(inp1.as_slice(), "\"accepted\":true") { return 1; }
+    if !bytes_contains(inp1.as_slice(), "\"edit_seq\":2") { return 2; }
+    if !bytes_contains(inp1.as_slice(), "\"value\":\"渲染\"") { return 3; }
+    if !bytes_contains(inp1.as_slice(), "\"start_byte\":6,\"end_byte\":6,\"char_start\":2,\"char_end\":2") { return 4; }
+
+    // Ack seq 2 from TS
+    let _ = host.handle_line("{\"cmd\":\"BEGIN_BATCH\",\"base_rev\":1,\"next_rev\":2,\"handler_gen\":2,\"root_node_id\":1}");
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":4,\"prop\":\"Value\",\"kind\":\"Utf8\",\"s\":\"渲染\",\"file_id\":1,\"line\":20,\"col\":1}");
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":4,\"prop\":\"EditSeqAck\",\"kind\":\"I64\",\"i\":2,\"file_id\":1,\"line\":21,\"col\":1}");
+    let (_, c2) = host.handle_line("{\"cmd\":\"COMMIT_BATCH\"}");
+    if !bytes_contains(c2.as_slice(), "\"status\":\"Committed\"") { return 5; }
+
+    // Move caret between "渲" and "染" (byte 3, char 1)
+    let (_, sel) = host.handle_line("{\"cmd\":\"SET_SELECTION\",\"key\":\"filter_input\",\"start_byte\":3,\"end_byte\":3}");
+    if !bytes_contains(sel.as_slice(), "\"accepted\":true") { return 6; }
+    if !bytes_contains(sel.as_slice(), "\"start_byte\":3,\"end_byte\":3,\"char_start\":1,\"char_end\":1") { return 7; }
+
+    // Insert "新" at caret byte 3 -> MUST produce "渲新染" (NOT "渲染新"!) at edit_seq 3, caret byte 6 (char 2)!
+    let (_, inp2) = host.handle_line("{\"cmd\":\"TEXT_INPUT\",\"key\":\"filter_input\",\"text\":\"新\"}");
+    if !bytes_contains(inp2.as_slice(), "\"accepted\":true") { return 8; }
+    if !bytes_contains(inp2.as_slice(), "\"edit_seq\":3") { return 9; }
+    if !bytes_contains(inp2.as_slice(), "\"value\":\"渲新染\"") { return 10; }
+    if !bytes_contains(inp2.as_slice(), "\"start_byte\":6,\"end_byte\":6,\"char_start\":2,\"char_end\":2") { return 11; }
+
+    // Ack seq 3 from TS and verify SNAPSHOT + ControlTree + zero rebuilds
+    let _ = host.handle_line("{\"cmd\":\"BEGIN_BATCH\",\"base_rev\":2,\"next_rev\":3,\"handler_gen\":3,\"root_node_id\":1}");
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":4,\"prop\":\"Value\",\"kind\":\"Utf8\",\"s\":\"渲新染\",\"file_id\":1,\"line\":30,\"col\":1}");
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":4,\"prop\":\"EditSeqAck\",\"kind\":\"I64\",\"i\":3,\"file_id\":1,\"line\":31,\"col\":1}");
+    let (_, c3) = host.handle_line("{\"cmd\":\"COMMIT_BATCH\"}");
+    if !bytes_contains(c3.as_slice(), "\"status\":\"Committed\"") { return 12; }
+    if host.tree_rebuilds != 1u64 { return 13; }
+
+    let (_, snap) = host.handle_line("{\"cmd\":\"SNAPSHOT\"}");
+    if !bytes_contains(snap.as_slice(), "\"filter_input\":\"渲新染\"") { return 14; }
+    if !bytes_contains(snap.as_slice(), "\"start_byte\":6,\"end_byte\":6,\"char_start\":2,\"char_end\":2") { return 15; }
+    return 0;
+}
+
+// Regression Case 2 (GPT-6 Round-16 Bug 2):
+// Rapid "渲染" (seq 2) + "新" (seq 3, "渲染新") -> delayed stale ack (Value="渲染", EditSeqAck=2) MUST be rejected!
+// ControlTree, SemanticsTree, and SNAPSHOT MUST continue showing "渲染新" until fresh ack (>= 3) arrives!
+pub fn test_native_host_stale_controlled_ack_does_not_overwrite_newer_local_edit() -> i32 {
+    var host = mount_single_input_host();
+
+    let (_, inp1) = host.handle_line("{\"cmd\":\"TEXT_INPUT\",\"key\":\"filter_input\",\"text\":\"渲染\"}");
+    if !bytes_contains(inp1.as_slice(), "\"edit_seq\":2") { return 1; }
+    if !bytes_contains(inp1.as_slice(), "\"value\":\"渲染\"") { return 2; }
+
+    // Rapid second edit BEFORE TS acks seq 2!
+    let (_, inp2) = host.handle_line("{\"cmd\":\"TEXT_INPUT\",\"key\":\"filter_input\",\"text\":\"新\"}");
+    if !bytes_contains(inp2.as_slice(), "\"edit_seq\":3") { return 3; }
+    if !bytes_contains(inp2.as_slice(), "\"value\":\"渲染新\"") { return 4; }
+
+    // Delayed stale controlled ack carrying old Value="渲染" with EditSeqAck=2 arrives!
+    let _ = host.handle_line("{\"cmd\":\"BEGIN_BATCH\",\"base_rev\":1,\"next_rev\":2,\"handler_gen\":2,\"root_node_id\":1}");
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":4,\"prop\":\"Value\",\"kind\":\"Utf8\",\"s\":\"渲染\",\"file_id\":1,\"line\":20,\"col\":1}");
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":4,\"prop\":\"EditSeqAck\",\"kind\":\"I64\",\"i\":2,\"file_id\":1,\"line\":21,\"col\":1}");
+    let (_, c_stale) = host.handle_line("{\"cmd\":\"COMMIT_BATCH\"}");
+    if !bytes_contains(c_stale.as_slice(), "\"status\":\"Committed\"") { return 5; }
+    if host.stale_acks_ignored != 1u64 { return 6; }
+
+    // Verify ControlTree + SemanticsTree + SNAPSHOT STILL display "渲染新" (caret byte 9, char 3)!
+    let tidx = host.tree.find_index_by_node_id(4u64);
+    if tidx < 0 { return 7; }
+    let tnd = host.tree.nodes.as_slice()[tidx]^;
+    if !bytes_contains(tnd.text.as_slice(), "渲染新") || tnd.text.len() != 9 { return 8; }
+    if tnd.sel_start_byte != 9 || tnd.sel_end_byte != 9 { return 9; }
+
+    let (_, snap_after_stale) = host.handle_line("{\"cmd\":\"SNAPSHOT\"}");
+    if !bytes_contains(snap_after_stale.as_slice(), "\"filter_input\":\"渲染新\"") { return 10; }
+    if !bytes_contains(snap_after_stale.as_slice(), "\"start_byte\":9,\"end_byte\":9,\"char_start\":3,\"char_end\":3") { return 11; }
+
+    // Unacknowledged Value="渲染" without EditSeqAck while seq 3 is in-flight MUST ALSO be ignored!
+    let _ = host.handle_line("{\"cmd\":\"BEGIN_BATCH\",\"base_rev\":2,\"next_rev\":3,\"handler_gen\":3,\"root_node_id\":1}");
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":4,\"prop\":\"Value\",\"kind\":\"Utf8\",\"s\":\"渲染\",\"file_id\":1,\"line\":25,\"col\":1}");
+    let (_, c_unacked) = host.handle_line("{\"cmd\":\"COMMIT_BATCH\"}");
+    if !bytes_contains(c_unacked.as_slice(), "\"status\":\"Committed\"") { return 12; }
+    if host.stale_acks_ignored != 2u64 { return 13; }
+    let (_, snap_after_unacked) = host.handle_line("{\"cmd\":\"SNAPSHOT\"}");
+    if !bytes_contains(snap_after_unacked.as_slice(), "\"filter_input\":\"渲染新\"") { return 14; }
+
+    // Fresh ack arrives for seq 3 with "渲染新" -> accepted cleanly!
+    let _ = host.handle_line("{\"cmd\":\"BEGIN_BATCH\",\"base_rev\":3,\"next_rev\":4,\"handler_gen\":4,\"root_node_id\":1}");
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":4,\"prop\":\"Value\",\"kind\":\"Utf8\",\"s\":\"渲染新\",\"file_id\":1,\"line\":30,\"col\":1}");
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":4,\"prop\":\"EditSeqAck\",\"kind\":\"I64\",\"i\":3,\"file_id\":1,\"line\":31,\"col\":1}");
+    let (_, c_fresh) = host.handle_line("{\"cmd\":\"COMMIT_BATCH\"}");
+    if !bytes_contains(c_fresh.as_slice(), "\"status\":\"Committed\"") { return 15; }
+    if host.stale_acks_ignored != 2u64 { return 16; }
+
+    let (_, snap_fresh) = host.handle_line("{\"cmd\":\"SNAPSHOT\"}");
+    if !bytes_contains(snap_fresh.as_slice(), "\"filter_input\":\"渲染新\"") { return 17; }
+    if !bytes_contains(snap_fresh.as_slice(), "\"start_byte\":9,\"end_byte\":9,\"char_start\":3,\"char_end\":3") { return 18; }
+    return 0;
+}
+
+// Regression Case 3 (GPT-6 Round-16 Bug 3):
+// "渲染" caret at byte 3 (char 1) -> accepted controlled rewrite to "A渲染" (bytes: 0:'A', 1..4:'渲', 4..7:'染').
+// Selection offset MUST remain a valid UTF-8 boundary (byte 1 / char 1, NEVER byte 3 inside '渲'!),
+// and subsequent typing at the remapped caret MUST cleanly produce "AB渲染"!
+pub fn test_native_host_controlled_rewrite_guarantees_valid_utf8_selection_boundary() -> i32 {
+    var host = mount_single_input_host();
+
+    let (_, inp1) = host.handle_line("{\"cmd\":\"TEXT_INPUT\",\"key\":\"filter_input\",\"text\":\"渲染\"}");
+    if !bytes_contains(inp1.as_slice(), "\"edit_seq\":2") { return 1; }
+
+    let _ = host.handle_line("{\"cmd\":\"BEGIN_BATCH\",\"base_rev\":1,\"next_rev\":2,\"handler_gen\":2,\"root_node_id\":1}");
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":4,\"prop\":\"Value\",\"kind\":\"Utf8\",\"s\":\"渲染\",\"file_id\":1,\"line\":20,\"col\":1}");
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":4,\"prop\":\"EditSeqAck\",\"kind\":\"I64\",\"i\":2,\"file_id\":1,\"line\":21,\"col\":1}");
+    let _ = host.handle_line("{\"cmd\":\"COMMIT_BATCH\"}");
+
+    // Caret at byte 3 (char 1, between '渲' and '染')
+    let (_, sel1) = host.handle_line("{\"cmd\":\"SET_SELECTION\",\"key\":\"filter_input\",\"start_byte\":3,\"end_byte\":3}");
+    if !bytes_contains(sel1.as_slice(), "\"start_byte\":3,\"end_byte\":3,\"char_start\":1,\"char_end\":1") { return 2; }
+
+    // Accepted controlled rewrite changes "渲染" -> "A渲染" (byte 3 is now a UTF-8 continuation byte 0xB2 inside '渲'!)
+    let _ = host.handle_line("{\"cmd\":\"BEGIN_BATCH\",\"base_rev\":2,\"next_rev\":3,\"handler_gen\":3,\"root_node_id\":1}");
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":4,\"prop\":\"Value\",\"kind\":\"Utf8\",\"s\":\"A渲染\",\"file_id\":1,\"line\":30,\"col\":1}");
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":4,\"prop\":\"EditSeqAck\",\"kind\":\"I64\",\"i\":2,\"file_id\":1,\"line\":31,\"col\":1}");
+    let (_, c_rewrite) = host.handle_line("{\"cmd\":\"COMMIT_BATCH\"}");
+    if !bytes_contains(c_rewrite.as_slice(), "\"status\":\"Committed\"") { return 3; }
+
+    let tidx = host.tree.find_index_by_node_id(4u64);
+    if tidx < 0 { return 4; }
+    let tnd = host.tree.nodes.as_slice()[tidx]^;
+    let txt = tnd.text.as_slice();
+    if txt.len() != 7 || !bytes_contains(txt, "A渲染") { return 5; }
+    // Defense-in-depth UTF-8 boundary check: NEVER continuation byte (0x80..0xBF), NEVER byte 3!
+    if tnd.sel_start_byte < 0 || tnd.sel_start_byte > txt.len() { return 6; }
+    if tnd.sel_start_byte < txt.len() && (txt[tnd.sel_start_byte] & 0xC0u8) == 0x80u8 { return 7; }
+    if tnd.sel_end_byte < txt.len() && (txt[tnd.sel_end_byte] & 0xC0u8) == 0x80u8 { return 8; }
+    // Exact char-offset preservation policy: char 1 -> byte 1 ("A|渲染")
+    if tnd.sel_start_byte != 1 || tnd.sel_end_byte != 1 { return 9; }
+
+    let (_, snap_rw) = host.handle_line("{\"cmd\":\"SNAPSHOT\"}");
+    if !bytes_contains(snap_rw.as_slice(), "\"filter_input\":\"A渲染\"") { return 10; }
+    if !bytes_contains(snap_rw.as_slice(), "\"start_byte\":1,\"end_byte\":1,\"char_start\":1,\"char_end\":1") { return 11; }
+
+    // Defense-in-depth: requesting SET_SELECTION(3, 3) mid-codepoint inside '渲' snaps cleanly to byte 1!
+    let (_, sel_mid) = host.handle_line("{\"cmd\":\"SET_SELECTION\",\"key\":\"filter_input\",\"start_byte\":3,\"end_byte\":3}");
+    if !bytes_contains(sel_mid.as_slice(), "\"start_byte\":1,\"end_byte\":1,\"char_start\":1,\"char_end\":1") { return 12; }
+
+    // Typing "B" at the remapped valid UTF-8 boundary cleanly produces "AB渲染" with caret at byte 2 (char 2)!
+    let (_, inp_after) = host.handle_line("{\"cmd\":\"TEXT_INPUT\",\"key\":\"filter_input\",\"text\":\"B\"}");
+    if !bytes_contains(inp_after.as_slice(), "\"accepted\":true") { return 13; }
+    if !bytes_contains(inp_after.as_slice(), "\"value\":\"AB渲染\"") { return 14; }
+    if !bytes_contains(inp_after.as_slice(), "\"start_byte\":2,\"end_byte\":2,\"char_start\":2,\"char_end\":2") { return 15; }
     return 0;
 }

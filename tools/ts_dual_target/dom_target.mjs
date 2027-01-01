@@ -427,11 +427,18 @@ export async function runDomTargetScript(tsComponentPath, steps) {
         eventResult = { accepted: false, reason: 'disabled', key: step.key };
       } else if (nd.inputHandlerId) {
         dom.focusedNodeId = nd.nodeId;
-        nd.selectionStart = step.text.length;
-        nd.selectionEnd = step.text.length;
+        const rawStart = Math.max(0, Math.min(nd.selectionStart, nd.value.length));
+        const rawEnd = Math.max(0, Math.min(nd.selectionEnd, nd.value.length));
+        const lo = Math.min(rawStart, rawEnd);
+        const hi = Math.max(rawStart, rawEnd);
+        const nextValue = nd.value.slice(0, lo) + step.text + nd.value.slice(hi);
+        const nextCaret = lo + step.text.length;
+        nd.value = nextValue;
+        nd.selectionStart = nextCaret;
+        nd.selectionEnd = nextCaret;
         dom.editSeq += 1;
         const nextBatch = session.invokeHandler(nd.inputHandlerId, {
-          value: step.text,
+          value: nextValue,
           editSeq: dom.editSeq,
         });
         dom.commitBatch(nextBatch);

@@ -53,6 +53,77 @@ fn copy_u64_vec(s: [u64]^) -> Vec<u64> {
 }
 
 // ============================================================================
+// UTF-8 Boundary & Selection Remapping Helpers (Defense-in-Depth Invariants)
+// ============================================================================
+
+// Returns true iff `off` is a valid UTF-8 character boundary in `s`
+// (i.e., `0`, `s.len()`, or pointing to a non-continuation byte `(b & 0xC0) != 0x80`).
+pub fn is_utf8_char_boundary(s: [u8]^, off: i64) -> bool {
+    if off < 0 || off > s.len() {
+        return false;
+    }
+    if off == 0 || off == s.len() {
+        return true;
+    }
+    return (s[off] & 0xC0u8) != 0x80u8;
+}
+
+// Clamps `off` to `[0, s.len()]` and snaps backward past any UTF-8 continuation bytes
+// (`0x80..0xBF`) so no selection offset can EVER land inside a multi-byte UTF-8 sequence.
+pub fn clamp_to_utf8_boundary(s: [u8]^, off: i64) -> i64 {
+    var pos = off;
+    if pos < 0 { pos = 0; }
+    if pos > s.len() { pos = s.len(); }
+    while pos > 0 && pos < s.len() && (s[pos] & 0xC0u8) == 0x80u8 {
+        pos -= 1;
+    }
+    return pos;
+}
+
+// Returns the Unicode scalar character index corresponding to `byte_off` (snapped to UTF-8 boundary).
+pub fn utf8_char_index_at_byte(s: [u8]^, byte_off: i64) -> i64 {
+    let limit = clamp_to_utf8_boundary(s, byte_off);
+    var chars: i64 = 0;
+    var i: i64 = 0;
+    while i < limit {
+        if (s[i] & 0xC0u8) != 0x80u8 {
+            chars += 1;
+        }
+        i += 1;
+    }
+    return chars;
+}
+
+// Maps Unicode scalar character index `char_idx` (clamped to `[0, char_len]`) to its exact UTF-8 byte offset.
+pub fn utf8_char_index_to_byte(s: [u8]^, char_idx: i64) -> i64 {
+    if char_idx <= 0 {
+        return 0;
+    }
+    var chars: i64 = 0;
+    var i: i64 = 0;
+    while i < s.len() {
+        if (s[i] & 0xC0u8) != 0x80u8 {
+            if chars == char_idx {
+                return i;
+            }
+            chars += 1;
+        }
+        i += 1;
+    }
+    return s.len();
+}
+
+// Explicit UTF-8-safe selection remapping policy on accepted controlled rewrites:
+// Preserves the Unicode scalar character offset (clamped to `new_text`'s character length),
+// matching browser `<input>` char-offset behavior on BMP/CJK text and guaranteeing a valid
+// UTF-8 character boundary (never landing on continuation bytes `0x80..0xBF`).
+pub fn remap_selection_on_controlled_rewrite(old_text: [u8]^, old_byte: i64, new_text: [u8]^) -> i64 {
+    let char_idx = utf8_char_index_at_byte(old_text, old_byte);
+    let mapped = utf8_char_index_to_byte(new_text, char_idx);
+    return clamp_to_utf8_boundary(new_text, mapped);
+}
+
+// ============================================================================
 // PART 1: Portable Component & Prop Schema, SupportLevel Audit & Diagnostics
 // ============================================================================
 
@@ -1668,6 +1739,38 @@ impl ControlledSearchInput {
         return self.session.preedit_bytes();
     }
 
+    pub fn selection_start_byte(self^) -> i64 {
+        return clamp_to_utf8_boundary(self.session.committed_bytes(), self.session.sel_anchor_byte);
+    }
+
+    pub fn selection_end_byte(self^) -> i64 {
+        return clamp_to_utf8_boundary(self.session.committed_bytes(), self.session.sel_active_byte);
+    }
+
+    pub fn has_unacked_local_edits(self^) -> bool {
+        return self.last_ts_ack_seq < self.session.edit_seq;
+    }
+
+    // Update canonical caret/selection in the editing session, strictly snapped to valid
+    // UTF-8 character boundaries, WITHOUT mutating document text or bumping `edit_seq`
+    // (so caret navigation does not cause in-flight controlled text acks to be misclassified as stale).
+    pub fn set_native_selection(
+        self~,
+        caller: zui_abi.SessionId,
+        start_byte: i64,
+        end_byte: i64,
+    ) -> bool {
+        if !self.session.active || !self.session.session.eq(caller) {
+            return false;
+        }
+        let bytes = self.session.committed_bytes();
+        let sb = clamp_to_utf8_boundary(bytes, start_byte);
+        let eb = clamp_to_utf8_boundary(bytes, end_byte);
+        self.session.sel_anchor_byte = sb;
+        self.session.sel_active_byte = eb;
+        return true;
+    }
+
     // Immediate native IME preedit feedback without waiting for TS round-trip (§6.4).
     pub fn on_native_preedit(
         self~,
@@ -1680,7 +1783,8 @@ impl ControlledSearchInput {
         return self.session.set_preedit(caller, rev, req_seq, preedit_utf8, cursor_byte);
     }
 
-    // Immediate native IME commit / typing -> advances `session.edit_seq` locally before TS ack!
+    // Immediate native IME commit / typing -> replaces `[sel_anchor..sel_active)` in the canonical
+    // editing session, advances caret to `sel_lo + committed_utf8.len()`, and increments `edit_seq`!
     pub fn on_native_commit(
         self~,
         caller: zui_abi.SessionId,
@@ -1694,6 +1798,9 @@ impl ControlledSearchInput {
     // Controlled acknowledgement back from TS carrying `ack_edit_seq` and TS's canonical value.
     // v0.6.2 §6.4 Invariant: A stale TS ack (`ack_edit_seq < self.session.edit_seq`) MUST NOT
     // overwrite newer user typing or active IME composition!
+    // On an accepted controlled rewrite, selection endpoints are remapped via
+    // `remap_selection_on_controlled_rewrite` (preserving Unicode char offset clamped to
+    // new length and guaranteeing valid UTF-8 boundaries — NEVER landing on continuation bytes).
     pub fn apply_ts_controlled_ack(
         self~,
         caller: zui_abi.SessionId,
@@ -1710,7 +1817,10 @@ impl ControlledSearchInput {
         self.last_ts_ack_seq = ack_edit_seq;
         self.ts_confirmed_value = copy_bytes(ts_value_utf8);
         if !self.session.preedit_active && !bytes_eq(self.session.committed_bytes(), ts_value_utf8) {
-            let cur_len = self.session.committed_bytes().len();
+            let old_bytes = self.session.committed_bytes();
+            let old_anchor_char = utf8_char_index_at_byte(old_bytes, self.session.sel_anchor_byte);
+            let old_active_char = utf8_char_index_at_byte(old_bytes, self.session.sel_active_byte);
+            let cur_len = old_bytes.len();
             let rev = self.session.doc_rev;
             let _ = self.session.replace_range(
                 caller,
@@ -1721,9 +1831,41 @@ impl ControlledSearchInput {
                 cur_len,
                 ts_value_utf8,
             );
+            let new_bytes = self.session.committed_bytes();
+            let remapped_anchor = clamp_to_utf8_boundary(
+                new_bytes,
+                utf8_char_index_to_byte(new_bytes, old_anchor_char),
+            );
+            let remapped_active = clamp_to_utf8_boundary(
+                new_bytes,
+                utf8_char_index_to_byte(new_bytes, old_active_char),
+            );
+            self.session.sel_anchor_byte = remapped_anchor;
+            self.session.sel_active_byte = remapped_active;
             self.last_ts_ack_seq = self.session.edit_seq;
         }
         return ControlledAckOutcome.AppliedConfirmed;
+    }
+
+    // Unified controlled-prop reconciliation when a TS commit batch sets `Value` and/or `EditSeqAck`:
+    // - Explicit `EditSeqAck > 0`: applies standard `apply_ts_controlled_ack` (`ack < edit_seq` => stale).
+    // - Programmatic external `Value` update without `EditSeqAck` (or `ack == 0`):
+    //   * Rejects as `IgnoredStaleAck` if unacked local edits are still in-flight (`last_ts_ack_seq < edit_seq`).
+    //   * Accepts as a controlled rewrite at `current_edit_seq()` when idle (remapping selection UTF-8-safely).
+    pub fn apply_ts_controlled_prop(
+        self~,
+        caller: zui_abi.SessionId,
+        has_ack_seq: bool,
+        ack_edit_seq: u64,
+        ts_value_utf8: [u8]^,
+    ) -> ControlledAckOutcome {
+        if has_ack_seq && ack_edit_seq > 0u64 {
+            return self.apply_ts_controlled_ack(caller, ack_edit_seq, ts_value_utf8);
+        }
+        if self.has_unacked_local_edits() {
+            return ControlledAckOutcome.IgnoredStaleAck;
+        }
+        return self.apply_ts_controlled_ack(caller, self.session.edit_seq, ts_value_utf8);
     }
 
     pub fn build_sync_batch(

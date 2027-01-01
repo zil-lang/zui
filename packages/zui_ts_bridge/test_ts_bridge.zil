@@ -465,4 +465,42 @@ pub fn test_switch_checked_size_and_node_key_props() -> i32 {
     return 0;
 }
 
+pub fn test_controlled_input_mid_string_insert_and_utf8_boundary_rewrite() -> i32 {
+    let root_id = zui_abi.RootId.new(8u64, 1u64);
+    let hv = zui_abi.HostViewId.new(1u64, 1u64);
+    let sess_id = zui_abi.SessionId.new(root_id, hv, 0u32, 1u64);
+    let binding = zui_abi.BindingId.new(root_id, 220u32, 1u64, 1u64);
 
+    var search = ts_bridge.ControlledSearchInput.open(220u64, sess_id, binding, "");
+    let _ = search.on_native_commit(sess_id, 1u64, "渲染");
+    if search.current_edit_seq() != 2u64 { return 1; }
+    if !slice_eq(search.visible_committed_bytes(), "渲染") { return 2; }
+    if search.selection_start_byte() != 6 || search.selection_end_byte() != 6 { return 3; }
+
+    // Ack seq 2, then move caret to byte 3 (between '渲' and '染') without bumping edit_seq
+    search.apply_ts_controlled_prop(sess_id, true, 2u64, "渲染") match {
+        ts_bridge.ControlledAckOutcome.AppliedConfirmed => {}
+        _ => { return 4; }
+    };
+    if !search.set_native_selection(sess_id, 3, 3) { return 5; }
+    if search.current_edit_seq() != 2u64 { return 6; }
+    if search.selection_start_byte() != 3 || search.selection_end_byte() != 3 { return 7; }
+
+    // Controlled rewrite "渲染" (caret byte 3, char 1) -> "A渲染" (byte 3 is inside '渲'!)
+    // MUST remap caret to byte 1 (char 1, valid UTF-8 boundary between 'A' and '渲')!
+    search.apply_ts_controlled_prop(sess_id, false, 0u64, "A渲染") match {
+        ts_bridge.ControlledAckOutcome.AppliedConfirmed => {}
+        _ => { return 8; }
+    };
+    if !slice_eq(search.visible_committed_bytes(), "A渲染") { return 9; }
+    if !ts_bridge.is_utf8_char_boundary(search.visible_committed_bytes(), search.selection_start_byte()) { return 10; }
+    if search.selection_start_byte() != 1 || search.selection_end_byte() != 1 { return 11; }
+
+    // Move caret between '渲' and '染' (byte 4 in "A渲染") and insert "新" -> "A渲新染", caret byte 7!
+    if !search.set_native_selection(sess_id, 4, 4) { return 12; }
+    let _ = search.on_native_commit(sess_id, 2u64, "新");
+    if !slice_eq(search.visible_committed_bytes(), "A渲新染") { return 13; }
+    if search.selection_start_byte() != 7 || search.selection_end_byte() != 7 { return 14; }
+
+    return 0;
+}

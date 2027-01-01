@@ -389,22 +389,25 @@ export async function runRealBrowserDomScript(tsComponentPath, steps, { screensh
         const cx = rect.x + rect.w * 0.5;
         const cy = rect.y + rect.h * 0.5;
 
-        // Real mouse click on <input> to focus + REAL CDP Input.insertText (UTF-8 Chinese!)
-        await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: cx, y: cy });
-        await cdp.send('Input.dispatchMouseEvent', {
-          type: 'mousePressed',
-          x: cx,
-          y: cy,
-          button: 'left',
-          clickCount: 1,
-        });
-        await cdp.send('Input.dispatchMouseEvent', {
-          type: 'mouseReleased',
-          x: cx,
-          y: cy,
-          button: 'left',
-          clickCount: 1,
-        });
+        // Click <input> to focus ONLY when it is not already focused (so an active mid-string caret
+        // moved via ArrowLeft / preserved across unrelated updates is NOT reset to the end before typing!).
+        if (before.focused_key !== step.key) {
+          await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: cx, y: cy });
+          await cdp.send('Input.dispatchMouseEvent', {
+            type: 'mousePressed',
+            x: cx,
+            y: cy,
+            button: 'left',
+            clickCount: 1,
+          });
+          await cdp.send('Input.dispatchMouseEvent', {
+            type: 'mouseReleased',
+            x: cx,
+            y: cy,
+            button: 'left',
+            clickCount: 1,
+          });
+        }
         await cdp.send('Input.insertText', { text: step.text });
 
         const afterInput = await readLiveState();
@@ -511,11 +514,12 @@ if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
     { name: 'step_2_type_chinese_query', action: 'input', key: 'filter_input', text: '渲染' },
     { name: 'step_3_move_caret_mid_cjk', action: 'set_caret', key: 'filter_input', charIndex: 1 },
     { name: 'step_4_unrelated_stepper_preserves_focus_caret', action: 'click_preserve_focus', key: 'stepper_inc' },
-    { name: 'step_5_enable_power_lock', action: 'click', key: 'power_lock_switch', pngName: 'chrome_5_locked.png' },
-    { name: 'step_6_locked_click_rejected', action: 'click', key: 'high_refresh_switch' },
-    { name: 'step_7_locked_input_rejected', action: 'input', key: 'filter_input', text: '非法修改' },
-    { name: 'step_8_unlock_power_lock', action: 'click', key: 'power_lock_switch' },
-    { name: 'step_9_stepper_inc_final', action: 'click', key: 'stepper_inc', pngName: 'chrome_9_final.png' },
+    { name: 'step_5_insert_mid_cjk_at_caret', action: 'input', key: 'filter_input', text: '新' },
+    { name: 'step_6_enable_power_lock_revokes_focus', action: 'click_preserve_focus', key: 'power_lock_switch', pngName: 'chrome_6_locked.png' },
+    { name: 'step_7_locked_click_rejected', action: 'click', key: 'high_refresh_switch' },
+    { name: 'step_8_locked_input_rejected', action: 'input', key: 'filter_input', text: '非法修改' },
+    { name: 'step_9_unlock_power_lock', action: 'click', key: 'power_lock_switch' },
+    { name: 'step_10_stepper_inc_final', action: 'click', key: 'stepper_inc', pngName: 'chrome_10_final.png' },
   ];
   const tmpShotDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zui-w5-chrome-shots-'));
   try {
@@ -525,10 +529,11 @@ if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
       { screenshotDir: tmpShotDir },
     );
     console.log(`Real Browser: ${res.browser_version} (${res.chrome_path})`);
-    console.log(`stepper_bar getBoundingClientRect().width: ${res.trace[0].rects.stepper_bar.w} -> ${res.trace[4].rects.stepper_bar.w} -> ${res.trace[9].rects.stepper_bar.w}`);
+    console.log(`stepper_bar getBoundingClientRect().width: ${res.trace[0].rects.stepper_bar.w} -> ${res.trace[4].rects.stepper_bar.w} -> ${res.trace[10].rects.stepper_bar.w}`);
     console.log(`Step 4 focus=${res.trace[4].focused_key}, sel=${JSON.stringify(res.trace[4].selections.filter_input)}, dom_creates=${res.trace[0].dom_creates}->${res.trace[4].dom_creates}`);
-    console.log(`Step 5 (locked) focus=${res.trace[5].focused_key}, disabled=${res.trace[5].snapshot.disabled.filter_input}`);
-    console.log(`Final status: ${res.trace[9].snapshot.derived_status}`);
+    console.log(`Step 5 mid-CJK insert: value="${res.trace[5].snapshot.text_values.filter_input}", sel=${JSON.stringify(res.trace[5].selections.filter_input)}`);
+    console.log(`Step 6 (locked) focus=${res.trace[6].focused_key}, disabled=${res.trace[6].snapshot.disabled.filter_input}`);
+    console.log(`Final status: ${res.trace[10].snapshot.derived_status}`);
     console.log(`Screenshots captured: ${res.screenshots.map((s) => `${path.basename(s.png_path)}(${s.bytes}B)`).join(', ')}`);
   } finally {
     fs.rmSync(tmpShotDir, { recursive: true, force: true });

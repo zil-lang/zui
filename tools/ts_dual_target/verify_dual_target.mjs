@@ -144,7 +144,7 @@ function runNegativeSupportLevelAuditTests() {
   );
 }
 
-// Exact same 10-step interaction script executed on ALL THREE layers:
+// Exact same 11-step interaction script executed on ALL THREE layers:
 //   (1) In-memory DOM model fast-check
 //   (2) Real headless Google Chrome / Chromium browser DOM
 //   (3) Zero-WebView Native ZUI Desktop (`apps/ts_native_host`)
@@ -154,11 +154,12 @@ const SHARED_INTERACTION_STEPS = [
   { name: 'step_2_type_chinese_query', action: 'input', key: 'filter_input', text: '渲染' },
   { name: 'step_3_move_caret_mid_cjk', action: 'set_caret', key: 'filter_input', charIndex: 1 },
   { name: 'step_4_unrelated_stepper_preserves_focus_caret', action: 'click_preserve_focus', key: 'stepper_inc' },
-  { name: 'step_5_enable_power_lock_revokes_focus', action: 'click_preserve_focus', key: 'power_lock_switch', ppmName: 'frame_5_locked.ppm', pngName: 'chrome_5_locked.png' },
-  { name: 'step_6_locked_click_rejected', action: 'click', key: 'high_refresh_switch' },
-  { name: 'step_7_locked_input_rejected', action: 'input', key: 'filter_input', text: '非法修改' },
-  { name: 'step_8_unlock_power_lock', action: 'click', key: 'power_lock_switch' },
-  { name: 'step_9_stepper_inc_final', action: 'click', key: 'stepper_inc', ppmName: 'frame_9_final.ppm', pngName: 'chrome_9_final.png' },
+  { name: 'step_5_insert_mid_cjk_at_caret', action: 'input', key: 'filter_input', text: '新' },
+  { name: 'step_6_enable_power_lock_revokes_focus', action: 'click_preserve_focus', key: 'power_lock_switch', ppmName: 'frame_6_locked.ppm', pngName: 'chrome_6_locked.png' },
+  { name: 'step_7_locked_click_rejected', action: 'click', key: 'high_refresh_switch' },
+  { name: 'step_8_locked_input_rejected', action: 'input', key: 'filter_input', text: '非法修改' },
+  { name: 'step_9_unlock_power_lock', action: 'click', key: 'power_lock_switch' },
+  { name: 'step_10_stepper_inc_final', action: 'click', key: 'stepper_inc', ppmName: 'frame_10_final.ppm', pngName: 'chrome_10_final.png' },
 ];
 
 async function main() {
@@ -204,7 +205,7 @@ async function main() {
     assert.ok(fs.existsSync(hostBin), 'Expected compiled ts_native_host binary to exist');
     console.log('PASS [2/5]: Compiled native ZUI desktop host (apps/ts_native_host) cleanly.');
 
-    // 3. Run EXACT SAME `.ts` component & 10-step interaction script across:
+    // 3. Run EXACT SAME `.ts` component & 11-step interaction script across:
     //    (a) Layer 1: In-memory DOM model fast-check
     //    (b) Layer 2: Real headless Google Chrome / Chromium Browser DOM (when available)
     //    (c) Layer 3: Zero-WebView Native ZUI Desktop Host
@@ -232,7 +233,7 @@ async function main() {
     // Verify Layer 1 in-memory DOM model HTML/CSS output (including real CSS width/height px!)
     assert.equal(modelRes.target, 'dom_model_in_memory');
     assert.ok(modelRes.html.includes('渲染与语言设置'), 'DOM model HTML must contain Chinese title');
-    assert.ok(modelRes.html.includes('value="渲染"'), 'DOM model HTML must contain Chinese input value');
+    assert.ok(modelRes.html.includes('value="渲新染"'), 'DOM model HTML must contain mid-string inserted Chinese input value "渲新染"');
     assert.ok(modelRes.html.includes('width: 240px; height: 24px;'), 'DOM model HTML must emit real CSS width/height px on stepper_bar');
     assert.ok(modelRes.css.includes('.Panel'), 'DOM model CSS must include compiled ZSS .Panel rule');
 
@@ -285,35 +286,48 @@ async function main() {
     assert.equal(nativeRes.trace[4].selections.filter_input.char_start, 1, 'Native caret char index must stay at 1');
     assert.equal(nativeRes.trace[4].snapshot.text_values.filter_input, '渲染');
 
-    // Step 5: Disabling filter_input via power_lock_switch MUST cleanly revoke focus!
-    assert.equal(nativeRes.trace[5].snapshot.checked.power_lock_switch, true);
-    assert.equal(nativeRes.trace[5].snapshot.disabled.high_refresh_switch, true);
-    assert.equal(nativeRes.trace[5].snapshot.disabled.filter_input, true);
-    assert.equal(nativeRes.trace[5].snapshot.disabled.stepper_inc, true);
-    assert.equal(nativeRes.trace[5].focused_key, '', 'Native focus must be revoked when filter_input becomes disabled');
-    assert.equal(nativeRes.trace[5].focused_has_caret, false, 'Native caret must be cleared when disabled');
+    // Step 5: Typing "新" at the preserved mid-string caret (byte 3 / char 1) MUST produce "渲新染" (NOT "渲染新"!)
+    // with caret at byte 6 / char 2 and matching derived status!
+    assert.equal(nativeRes.trace[5].event_result.accepted, true);
+    assert.equal(nativeRes.trace[5].snapshot.text_values.filter_input, '渲新染', 'Mid-string CJK insert must produce "渲新染"');
+    assert.equal(nativeRes.trace[5].snapshot.derived_status, '状态: 120Hz | 关键字=渲新染 | 宽度=220px | 锁定=否');
+    assert.equal(nativeRes.trace[5].focused_key, 'filter_input');
+    assert.equal(nativeRes.trace[5].focused_has_caret, true);
+    assert.equal(nativeRes.trace[5].selections.filter_input.start_byte, 6, 'Caret after mid-string "新" must be at byte 6');
+    assert.equal(nativeRes.trace[5].selections.filter_input.end_byte, 6);
+    assert.equal(nativeRes.trace[5].selections.filter_input.char_start, 2, 'Caret after mid-string "新" must be at char 2');
+    assert.equal(nativeRes.trace[5].selections.filter_input.char_end, 2);
+    assert.equal(nativeRes.trace[5].tree_rebuilds, 1);
 
-    // Steps 6-9: Disabled rejection, unlock, final 240px width, ZERO extra tree rebuilds!
-    assert.equal(nativeRes.trace[6].event_result.accepted, false);
-    assert.equal(nativeRes.trace[6].event_result.reason, 'disabled');
-    assert.equal(nativeRes.trace[6].snapshot.checked.high_refresh_switch, true);
+    // Step 6: Disabling filter_input via power_lock_switch MUST cleanly revoke focus!
+    assert.equal(nativeRes.trace[6].snapshot.checked.power_lock_switch, true);
+    assert.equal(nativeRes.trace[6].snapshot.disabled.high_refresh_switch, true);
+    assert.equal(nativeRes.trace[6].snapshot.disabled.filter_input, true);
+    assert.equal(nativeRes.trace[6].snapshot.disabled.stepper_inc, true);
+    assert.equal(nativeRes.trace[6].focused_key, '', 'Native focus must be revoked when filter_input becomes disabled');
+    assert.equal(nativeRes.trace[6].focused_has_caret, false, 'Native caret must be cleared when disabled');
+
+    // Steps 7-10: Disabled rejection, unlock, final 240px width, ZERO extra tree rebuilds!
     assert.equal(nativeRes.trace[7].event_result.accepted, false);
     assert.equal(nativeRes.trace[7].event_result.reason, 'disabled');
-    assert.equal(nativeRes.trace[7].snapshot.text_values.filter_input, '渲染');
-    assert.equal(nativeRes.trace[8].snapshot.checked.power_lock_switch, false);
-    assert.equal(nativeRes.trace[8].snapshot.disabled.stepper_inc, false);
-    assert.equal(nativeRes.trace[9].snapshot.derived_status, '状态: 120Hz | 关键字=渲染 | 宽度=240px | 锁定=否');
-    assert.equal(nativeRes.trace[9].tree_rebuilds, 1, 'Native ControlTree must have exactly 1 mount build and 0 destructive rebuilds across entire session!');
+    assert.equal(nativeRes.trace[7].snapshot.checked.high_refresh_switch, true);
+    assert.equal(nativeRes.trace[8].event_result.accepted, false);
+    assert.equal(nativeRes.trace[8].event_result.reason, 'disabled');
+    assert.equal(nativeRes.trace[8].snapshot.text_values.filter_input, '渲新染');
+    assert.equal(nativeRes.trace[9].snapshot.checked.power_lock_switch, false);
+    assert.equal(nativeRes.trace[9].snapshot.disabled.stepper_inc, false);
+    assert.equal(nativeRes.trace[10].snapshot.derived_status, '状态: 120Hz | 关键字=渲新染 | 宽度=240px | 锁定=否');
+    assert.equal(nativeRes.trace[10].tree_rebuilds, 1, 'Native ControlTree must have exactly 1 mount build and 0 destructive rebuilds across entire session!');
 
     const initBarW = nativeRes.trace[0].rects.stepper_bar.w;
     const midBarW = nativeRes.trace[4].rects.stepper_bar.w;
-    const finalBarW = nativeRes.trace[9].rects.stepper_bar.w;
+    const finalBarW = nativeRes.trace[10].rects.stepper_bar.w;
     assert.ok(Math.abs(initBarW - 200) < 0.5, `Expected initial native stepper_bar width ~200, got ${initBarW}`);
     assert.ok(Math.abs(midBarW - 220) < 0.5, `Expected mid native stepper_bar width ~220, got ${midBarW}`);
     assert.ok(Math.abs(finalBarW - 240) < 0.5, `Expected final native stepper_bar width ~240, got ${finalBarW}`);
 
     console.log(
-      `PASS [3/5]: Layer 1 (In-memory DOM model fast-check) === Layer 3 (Native ZUI) across all ${SHARED_INTERACTION_STEPS.length} steps (native tree_rebuilds=${nativeRes.trace[9].tree_rebuilds}, incremental_updates=${nativeRes.trace[9].incremental_updates}).`,
+      `PASS [3/5]: Layer 1 (In-memory DOM model fast-check) === Layer 3 (Native ZUI) across all ${SHARED_INTERACTION_STEPS.length} steps (native tree_rebuilds=${nativeRes.trace[10].tree_rebuilds}, incremental_updates=${nativeRes.trace[10].incremental_updates}).`,
     );
 
     // 5. Assert 100% step-by-step parity: Layer 2 (REAL Headless Google Chrome DOM) === Layer 3 (Native ZUI)!
@@ -342,7 +356,7 @@ async function main() {
       // Real Chrome getBoundingClientRect().width MUST match Native ZUI layout rect (200 -> 220 -> 240)!
       const chromeInitW = browserRes.trace[0].rects.stepper_bar.w;
       const chromeMidW = browserRes.trace[4].rects.stepper_bar.w;
-      const chromeFinalW = browserRes.trace[9].rects.stepper_bar.w;
+      const chromeFinalW = browserRes.trace[10].rects.stepper_bar.w;
       assert.ok(Math.abs(chromeInitW - 200) < 0.5, `Expected Chrome initial getBoundingClientRect().width ~200, got ${chromeInitW}`);
       assert.ok(Math.abs(chromeMidW - 220) < 0.5, `Expected Chrome mid getBoundingClientRect().width ~220, got ${chromeMidW}`);
       assert.ok(Math.abs(chromeFinalW - 240) < 0.5, `Expected Chrome final getBoundingClientRect().width ~240, got ${chromeFinalW}`);
@@ -352,8 +366,8 @@ async function main() {
       // Real Chrome incremental DOM patching MUST NOT recreate DOM nodes on prop-only updates!
       assert.equal(
         browserRes.trace[0].dom_creates,
-        browserRes.trace[9].dom_creates,
-        `Expected Chrome dom_creates to remain constant (${browserRes.trace[0].dom_creates}), got ${browserRes.trace[9].dom_creates}`,
+        browserRes.trace[10].dom_creates,
+        `Expected Chrome dom_creates to remain constant (${browserRes.trace[0].dom_creates}), got ${browserRes.trace[10].dom_creates}`,
       );
       assert.equal(browserRes.screenshots.length, 3, 'Expected 3 real Chrome PNG screenshots');
 
@@ -367,7 +381,10 @@ async function main() {
         `  - Unrelated update (step 4): Chrome activeElement=${browserRes.trace[4].focused_key} sel=${browserRes.trace[4].selections.filter_input.char_start}..${browserRes.trace[4].selections.filter_input.char_end} (dom_creates=${browserRes.trace[0].dom_creates}->${browserRes.trace[4].dom_creates}) === Native focused_key=${nativeRes.trace[4].focused_key} bytes=${nativeRes.trace[4].selections.filter_input.start_byte}..${nativeRes.trace[4].selections.filter_input.end_byte} char=${nativeRes.trace[4].selections.filter_input.char_start}..${nativeRes.trace[4].selections.filter_input.char_end} (tree_rebuilds=${nativeRes.trace[4].tree_rebuilds})`,
       );
       console.log(
-        `  - Disable while focused (step 5): Chrome activeElement="${browserRes.trace[5].focused_key}" === Native focused_key="${nativeRes.trace[5].focused_key}" (cleanly revoked!)`,
+        `  - Mid-CJK insert at caret (step 5): Chrome value="${browserRes.trace[5].snapshot.text_values.filter_input}" sel=${browserRes.trace[5].selections.filter_input.char_start}..${browserRes.trace[5].selections.filter_input.char_end} === Native value="${nativeRes.trace[5].snapshot.text_values.filter_input}" bytes=${nativeRes.trace[5].selections.filter_input.start_byte}..${nativeRes.trace[5].selections.filter_input.end_byte} char=${nativeRes.trace[5].selections.filter_input.char_start}..${nativeRes.trace[5].selections.filter_input.char_end}`,
+      );
+      console.log(
+        `  - Disable while focused (step 6): Chrome activeElement="${browserRes.trace[6].focused_key}" === Native focused_key="${nativeRes.trace[6].focused_key}" (cleanly revoked!)`,
       );
       console.log(
         `  - Real Chrome PNG screenshots: ${browserRes.screenshots.map((s) => `${path.basename(s.png_path)}(${s.bytes} B)`).join(', ')}`,
