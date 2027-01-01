@@ -312,14 +312,7 @@ impl ControlTree {
     }
 
     pub fn active_binding_count(self^) -> i64 {
-        var count: i64 = 0;
-        let bs = self.binder.bindings.as_slice();
-        var i: i64 = 0;
-        while i < bs.len() {
-            if bs[i].active { count += 1; }
-            i += 1;
-        }
-        return count;
+        return self.binder.active_binding_count();
     }
 
     pub fn find_index_by_node_id(self^, node_id: u64) -> i64 {
@@ -4458,6 +4451,7 @@ pub struct SignalBindingBucket {
     pub sig: zui_core.SigHandle,
     pub last_rev: u64,
     pub binding_indices: Vec<i64>,
+    pub next_same_slot: i64,
 }
 
 pub struct DeclarativeBinder {
@@ -4472,6 +4466,7 @@ pub struct DeclarativeBinder {
     pub visit_marks: Vec<u64>,
     pub visit_epoch: u64,
     pub binding_subscriptions: i64,
+    pub live_binding_count: i64,
     pub last_theme_rev: u64,
     pub last_theme_obj_rev: u64,
     pub theme_rev_initialized: bool,
@@ -4497,6 +4492,7 @@ impl DeclarativeBinder {
             visit_marks: Vec.new(),
             visit_epoch: 0u64,
             binding_subscriptions: 0,
+            live_binding_count: 0,
             last_theme_rev: 0u64,
             last_theme_obj_rev: 0u64,
             theme_rev_initialized: false,
@@ -4508,22 +4504,63 @@ impl DeclarativeBinder {
         };
     }
 
+    pub fn active_binding_count(self^) -> i64 {
+        return self.live_binding_count;
+    }
+
+    pub fn deactivate_binding(self~, bi: i64) -> bool {
+        if bi < 0 || bi >= self.bindings.len() { return false; }
+        if !self.bindings.as_slice()[bi].active { return false; }
+        let sc = self.bindings.as_slice()[bi].subscription_count;
+        self.bindings.as_mut_slice()[bi].active = false;
+        self.bindings.as_mut_slice()[bi].subscription_count = 0;
+        self.binding_subscriptions -= sc;
+        if self.binding_subscriptions < 0 {
+            self.binding_subscriptions = 0;
+        }
+        if self.live_binding_count > 0 {
+            self.live_binding_count -= 1;
+        }
+        return true;
+    }
+
+    pub fn reset(self~) {
+        self.bindings.clear();
+        self.signal_buckets.clear();
+        self.sig_slot_to_bucket.clear();
+        self.dirty_bucket_queue.clear();
+        self.dirty_bucket_marks.clear();
+        self.dirty_bucket_epoch = 1u64;
+        self.controlled_switch_bindings.clear();
+        self.dirty_switch_queue.clear();
+        self.visit_marks.clear();
+        self.visit_epoch = 0u64;
+        self.binding_subscriptions = 0;
+        self.live_binding_count = 0;
+        self.last_theme_rev = 0u64;
+        self.last_theme_obj_rev = 0u64;
+        self.theme_rev_initialized = false;
+        self.has_initial_sync = false;
+        self.last_synced_graph_cursor = 0u64;
+        self.last_synced_graph_tag = zui_abi.StoreTag.invalid();
+        self.last_synced_theme_id = 0u64;
+        self.bindings_dirty = false;
+    }
+
+    // Strict O(1) lookup on BOTH hits and unsubscribed misses via dense slot index + same-slot chain.
+    // Never falls back to an O(B) scan over `signal_buckets`!
     fn find_bucket_for_sig(self^, sig: zui_core.SigHandle) -> i64 {
         if !sig.is_valid() { return -1; }
         let slot = i64(sig.handle.slot);
-        if slot >= 0 && slot < self.sig_slot_to_bucket.len() {
-            let bk = self.sig_slot_to_bucket.as_slice()[slot];
-            if bk >= 0 && bk < self.signal_buckets.len() && self.signal_buckets.as_slice()[bk].sig.eq(sig) {
+        if slot < 0 || slot >= self.sig_slot_to_bucket.len() {
+            return -1;
+        }
+        var bk = self.sig_slot_to_bucket.as_slice()[slot];
+        while bk >= 0 && bk < self.signal_buckets.len() {
+            if self.signal_buckets.as_slice()[bk].sig.eq(sig) {
                 return bk;
             }
-        }
-        let n = self.signal_buckets.len();
-        var i: i64 = 0;
-        while i < n {
-            if self.signal_buckets.as_slice()[i].sig.eq(sig) {
-                return i;
-            }
-            i += 1;
+            bk = self.signal_buckets.as_slice()[bk].next_same_slot;
         }
         return -1;
     }
@@ -4594,21 +4631,22 @@ impl DeclarativeBinder {
         var idxs: Vec<i64> = Vec.new();
         idxs.push(bi);
         let new_bk = self.signal_buckets.len();
-        self.signal_buckets.push(SignalBindingBucket {
-            sig: sig,
-            last_rev: read_sig_rev(graph, sig),
-            binding_indices: idxs,
-        });
-        self.dirty_bucket_marks.push(0u64);
         let slot = i64(sig.handle.slot);
+        var prev_head: i64 = -1;
         if slot >= 0 {
             while self.sig_slot_to_bucket.len() <= slot {
                 self.sig_slot_to_bucket.push(-1);
             }
-            if self.sig_slot_to_bucket.as_slice()[slot] < 0 {
-                self.sig_slot_to_bucket.as_mut_slice()[slot] = new_bk;
-            }
+            prev_head = self.sig_slot_to_bucket.as_slice()[slot];
+            self.sig_slot_to_bucket.as_mut_slice()[slot] = new_bk;
         }
+        self.signal_buckets.push(SignalBindingBucket {
+            sig: sig,
+            last_rev: read_sig_rev(graph, sig),
+            binding_indices: idxs,
+            next_same_slot: prev_head,
+        });
+        self.dirty_bucket_marks.push(0u64);
     }
 
     pub fn register_binding(
@@ -4664,6 +4702,7 @@ impl DeclarativeBinder {
 
         let bi = self.bindings.len();
         self.binding_subscriptions += subs;
+        self.live_binding_count += 1;
         self.bindings.push(NodeBinding {
             active: true,
             scope: scope,
@@ -4710,6 +4749,11 @@ impl DeclarativeBinder {
     }
 
     pub fn prune_inactive_buckets(self~) {
+        var s: i64 = 0;
+        while s < self.sig_slot_to_bucket.len() {
+            self.sig_slot_to_bucket.as_mut_slice()[s] = -1;
+            s += 1;
+        }
         let bcount = self.signal_buckets.len();
         var i: i64 = 0;
         while i < bcount {
@@ -4723,7 +4767,23 @@ impl DeclarativeBinder {
                 }
                 j += 1;
             }
+            let has_live = kept.len() > 0;
             self.signal_buckets.as_mut_slice()[i].binding_indices = kept;
+            if has_live {
+                let slot = i64(self.signal_buckets.as_slice()[i].sig.handle.slot);
+                if slot >= 0 {
+                    while self.sig_slot_to_bucket.len() <= slot {
+                        self.sig_slot_to_bucket.push(-1);
+                    }
+                    let prev_head = self.sig_slot_to_bucket.as_slice()[slot];
+                    self.signal_buckets.as_mut_slice()[i].next_same_slot = prev_head;
+                    self.sig_slot_to_bucket.as_mut_slice()[slot] = i;
+                } else {
+                    self.signal_buckets.as_mut_slice()[i].next_same_slot = -1;
+                }
+            } else {
+                self.signal_buckets.as_mut_slice()[i].next_same_slot = -1;
+            }
             i += 1;
         }
         var kept_sw: Vec<i64> = Vec.new();
@@ -4809,13 +4869,7 @@ fn resolve_binding_node_slot(tree: ControlTree~, bi: i64, linear_scans: i64~) ->
     let found = tree.find_index_by_node_id(nid);
     tree.binder.bindings.as_mut_slice()[bi].node_slot = found;
     if found < 0 {
-        let sc = tree.binder.bindings.as_slice()[bi].subscription_count;
-        tree.binder.bindings.as_mut_slice()[bi].active = false;
-        tree.binder.bindings.as_mut_slice()[bi].subscription_count = 0;
-        tree.binder.binding_subscriptions -= sc;
-        if tree.binder.binding_subscriptions < 0 {
-            tree.binder.binding_subscriptions = 0;
-        }
+        let _ = tree.binder.deactivate_binding(bi);
     }
     return found;
 }
@@ -5326,7 +5380,7 @@ pub fn sync_declarative_bindings_incremental(
     let same_graph = tree.binder.has_initial_sync
         && tree.binder.last_synced_graph_tag.eq(graph.graph_tag());
 
-    if same_graph {
+    if same_graph && !tree.binder.bindings_dirty {
         // O(1) idle early return when graph cursor is unchanged and no controlled switches diverged!
         if graph.dirty_log_cursor() == tree.binder.last_synced_graph_cursor
             && tree.binder.dirty_bucket_queue.len() == 0
@@ -5348,6 +5402,12 @@ pub fn sync_declarative_bindings_incremental(
             while si < batch.signals.len() {
                 tree.binder.mark_signal_dirty(batch.signals.at(si).*);
                 si += 1;
+            }
+
+            if tree.binder.dirty_bucket_queue.len() == 0
+                && tree.binder.dirty_switch_queue.len() == 0
+            {
+                return report;
             }
 
             var queued_buckets: Vec<i64> = Vec.new();
@@ -5552,14 +5612,9 @@ pub fn unmount_scope(tree: ControlTree~, scope: zui_core.ScopeHandle) -> i64 {
         if tree.binder.bindings.as_slice()[bi].active
             && tree.binder.bindings.as_slice()[bi].scope.eq(scope)
         {
-            let sc = tree.binder.bindings.as_slice()[bi].subscription_count;
-            tree.binder.bindings.as_mut_slice()[bi].active = false;
-            tree.binder.bindings.as_mut_slice()[bi].subscription_count = 0;
-            tree.binder.binding_subscriptions -= sc;
-            if tree.binder.binding_subscriptions < 0 {
-                tree.binder.binding_subscriptions = 0;
+            if tree.binder.deactivate_binding(bi) {
+                revoked += 1;
             }
-            revoked += 1;
         }
         bi += 1;
     }

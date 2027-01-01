@@ -1031,3 +1031,99 @@ pub fn test_reactive_dirty_signal_log_coalescing_draft_undo_redo_and_multi_curso
     return 0;
 }
 
+// ---- Test 17: O(K) dirty-log deduplication, O(1) batch/tx coalescing (K=512), rollback cleanup & slot-gen distinction ----
+
+pub fn test_dirty_log_o_k_dedup_and_batch_coalescing_512() -> i32 {
+    var g = zui_core.ReactiveGraph.new(77u64);
+    var sigs: Vec<zui_core.SigHandle> = Vec.new();
+    var i: i64 = 0;
+    while i < 512 {
+        let h = g.create_sig_i64(i) match { .ok(sh) => sh, .err(_) => { return 1; } };
+        sigs.push(h);
+        i += 1;
+    }
+
+    // 1. Batch write 512 distinct signals TWICE (1024 writes) -> coalesced in O(1)/write to 512 dirty entries!
+    let cur0 = g.dirty_log_cursor();
+    g.begin_batch() match { .ok(_) => {}, .err(_) => { return 2; } };
+    i = 0;
+    while i < 512 {
+        let _ = g.set_i64(sigs.at(i).*, i + 1000) match { .ok(b) => b, .err(_) => { return 3; } };
+        i += 1;
+    }
+    i = 0;
+    while i < 512 {
+        let _ = g.set_i64(sigs.at(i).*, i + 2000) match { .ok(b) => b, .err(_) => { return 4; } };
+        i += 1;
+    }
+    if g.dirty_log_cursor() != cur0 { return 5; }
+    g.end_batch() match { .ok(_) => {}, .err(_) => { return 6; } };
+    if g.dirty_log_cursor() != cur0 + 512u64 { return 7; }
+
+    let b1 = g.collect_dirty_signals_since(cur0);
+    if b1.full_resync_required || b1.signals.len() != 512 { return 8; }
+    i = 0;
+    while i < 512 {
+        if !b1.signals.at(i).*.eq(sigs.at(i).*) { return 9; }
+        i += 1;
+    }
+    let cur1 = b1.next_cursor;
+
+    // 2. Unbatched duplicate writes: mutate all 512 signals TWICE (1024 log entries) -> O(K) hash dedup returns exact 512!
+    i = 0;
+    while i < 512 {
+        let _ = g.set_i64(sigs.at(i).*, i + 3000) match { .ok(b) => b, .err(_) => { return 10; } };
+        i += 1;
+    }
+    i = 0;
+    while i < 512 {
+        let _ = g.set_i64(sigs.at(i).*, i + 4000) match { .ok(b) => b, .err(_) => { return 11; } };
+        i += 1;
+    }
+    if g.dirty_log_cursor() != cur1 + 1024u64 { return 12; }
+    let b2 = g.collect_dirty_signals_since(cur1);
+    if b2.full_resync_required || b2.signals.len() != 512 { return 13; }
+    i = 0;
+    while i < 512 {
+        if !b2.signals.at(i).*.eq(sigs.at(i).*) { return 14; }
+        i += 1;
+    }
+    let cur2 = b2.next_cursor;
+
+    // 3. Aborted transaction clears both `in_tx_journal` and `queued_in_batch` cleanly!
+    g.begin_tx(901u64) match { .ok(_) => {}, .err(_) => { return 15; } };
+    i = 0;
+    while i < 64 {
+        let _ = g.set_i64(sigs.at(i).*, i + 9000) match { .ok(b) => b, .err(_) => { return 16; } };
+        let _ = g.set_i64(sigs.at(i).*, i + 9500) match { .ok(b) => b, .err(_) => { return 17; } };
+        i += 1;
+    }
+    g.abort_tx(901u64) match { .ok(_) => {}, .err(_) => { return 18; } };
+    if g.dirty_log_cursor() != cur2 { return 19; }
+    // Verify values rolled back and subsequent batch still queues all 64 signals!
+    g.begin_batch() match { .ok(_) => {}, .err(_) => { return 20; } };
+    i = 0;
+    while i < 64 {
+        let cur_v = g.get_i64(sigs.at(i).*) match { .ok(v) => v, .err(_) => { return 21; } };
+        if cur_v != i + 4000 { return 22; }
+        let _ = g.set_i64(sigs.at(i).*, i + 5000) match { .ok(b) => b, .err(_) => { return 23; } };
+        i += 1;
+    }
+    g.end_batch() match { .ok(_) => {}, .err(_) => { return 24; } };
+    let b3 = g.collect_dirty_signals_since(cur2);
+    if b3.full_resync_required || b3.signals.len() != 64 { return 25; }
+    let cur3 = b3.next_cursor;
+
+    // 4. Slot reuse with bumped generation: dedup distinguishes (slot, old_gen) vs (slot, new_gen)!
+    let s0_old = sigs.at(0).*;
+    g.revoke_sig(s0_old) match { .ok(_) => {}, .err(_) => { return 26; } };
+    let s0_new = g.create_sig_i64(1) match { .ok(sh) => sh, .err(_) => { return 27; } };
+    let _ = g.set_i64(s0_new, 2) match { .ok(b) => b, .err(_) => { return 28; } };
+    let _ = g.set_i64(s0_new, 3) match { .ok(b) => b, .err(_) => { return 29; } };
+    let b4 = g.collect_dirty_signals_since(cur3);
+    if b4.full_resync_required || b4.signals.len() != 2 { return 30; }
+    if !b4.signals.at(0).*.eq(s0_old) || !b4.signals.at(1).*.eq(s0_new) { return 31; }
+    return 0;
+}
+
+

@@ -1077,6 +1077,8 @@ struct SigNode {
     rev: u64,
     readers: Vec<CalcHandle>,
     notify_count: u64,
+    queued_in_batch: bool,
+    in_tx_journal: bool,
 }
 
 struct CalcNode {
@@ -1167,14 +1169,24 @@ fn remove_calc_from_vec(list: Vec<CalcHandle>~, target: CalcHandle) {
     list.* = kept;
 }
 
-fn push_unique_sig(list: Vec<SigHandle>~, item: SigHandle) {
-    var i: i64 = 0;
-    let n = list.len();
-    while i < n {
-        if list.at(i).*.eq(item) { return; }
-        i += 1;
+fn hash_sig_handle(sig: SigHandle) -> u64 {
+    var h: u64 = 14695981039346656037u64;
+    h = (h |^ sig.handle.store.store_id) *% 1099511628211u64;
+    h = (h |^ sig.handle.store.store_gen) *% 1099511628211u64;
+    h = (h |^ u64(sig.handle.slot)) *% 1099511628211u64;
+    h = (h |^ sig.handle.gen) *% 1099511628211u64;
+    h = h |^ (h >> 30u64);
+    h = h *% 13787848793156543929u64;
+    h = h |^ (h >> 27u64);
+    return h;
+}
+
+fn next_pow2_i64(min_cap: i64) -> i64 {
+    var cap: i64 = 16;
+    while cap < min_cap {
+        cap = cap * 2;
     }
-    list.push(item);
+    return cap;
 }
 
 pub struct DirtySignalChange {
@@ -1313,7 +1325,7 @@ impl ReactiveGraph {
         self.compact_dirty_log_if_needed();
     }
 
-    // Collect deduplicated dirty signals committed strictly after `last_cursor`.
+    // Collect deduplicated dirty signals committed strictly after `last_cursor` in strict O(K) time & O(K) memory.
     // Zero extra allocations when unchanged; supports multiple independent consumers with separate cursors;
     // sets `full_resync_required = true` if the bounded log compacted past `last_cursor`.
     pub fn collect_dirty_signals_since(self^, last_cursor: u64) -> DirtySignalBatch {
@@ -1332,12 +1344,60 @@ impl ReactiveGraph {
                 signals: Vec.new(),
             };
         }
-        var out: Vec<SigHandle> = Vec.new();
         let start = i64(last_cursor - self.dirty_log_base_cursor);
         let n = self.dirty_log.len();
+        let window_len = n - start;
+        var out: Vec<SigHandle> = Vec.new();
+        if window_len == 1 {
+            out.push(self.dirty_log.at(start).sig);
+            return DirtySignalBatch {
+                next_cursor: cur,
+                full_resync_required: false,
+                signals: out,
+            };
+        }
+        if window_len == 2 {
+            let s0 = self.dirty_log.at(start).sig;
+            let s1 = self.dirty_log.at(start + 1).sig;
+            out.push(s0);
+            if !s0.eq(s1) {
+                out.push(s1);
+            }
+            return DirtySignalBatch {
+                next_cursor: cur,
+                full_resync_required: false,
+                signals: out,
+            };
+        }
+        // O(K) open-addressed power-of-2 hash table keyed by full SigHandle (store, slot, gen).
+        // Load factor <= 0.5 guarantees O(1) expected probes per entry and O(K) total time & memory.
+        let cap = next_pow2_i64(window_len * 2);
+        let mask = u64(cap - 1);
+        var table: Vec<i64> = Vec.new();
+        let _ = table.reserve(cap);
+        var ti: i64 = 0;
+        while ti < cap {
+            table.push(-1);
+            ti += 1;
+        }
+        let _ = out.reserve(window_len);
         var i = start;
         while i < n {
-            push_unique_sig(out~, self.dirty_log.at(i).sig);
+            let sig = self.dirty_log.at(i).sig;
+            var idx = i64(hash_sig_handle(sig) & mask);
+            while true {
+                let entry = table.as_slice()[idx];
+                if entry < 0 {
+                    let out_idx = out.len();
+                    out.push(sig);
+                    table.as_mut_slice()[idx] = out_idx;
+                    break;
+                }
+                if out.as_slice()[entry].eq(sig) {
+                    break;
+                }
+                idx = i64(u64(idx + 1) & mask);
+            }
             i += 1;
         }
         return DirtySignalBatch {
@@ -1366,6 +1426,8 @@ impl ReactiveGraph {
             rev: self.model_rev,
             readers: Vec.new(),
             notify_count: 0u64,
+            queued_in_batch: false,
+            in_tx_journal: false,
         };
         self.sigs.alloc(node) match {
             .ok(h) => { return SigHandle.from_slot(h); }
@@ -1544,25 +1606,35 @@ impl ReactiveGraph {
         var i: i64 = 0;
         let n = pending.len();
         while i < n {
-            self.notify_sig_now(pending.at(i).*);
+            let sh = pending.at(i).*;
+            self.sigs.get_mut(sh.handle) match {
+                .ok(node) => { node.queued_in_batch = false; }
+                .err(_) => {}
+            };
+            self.notify_sig_now(sh);
             i += 1;
         }
     }
 
     fn record_tx_undo_if_needed(self~, sig: SigHandle, old_val: SigVal^, old_rev: u64) {
         if self.tx_depth <= 0 { return; }
-        var i: i64 = 0;
-        while i < self.tx_journal.len() {
-            if self.tx_journal.at(i).sig.eq(sig) {
-                return;
+        var should_push = false;
+        self.sigs.get_mut(sig.handle) match {
+            .ok(node) => {
+                if !node.in_tx_journal {
+                    node.in_tx_journal = true;
+                    should_push = true;
+                }
             }
-            i += 1;
+            .err(_) => {}
+        };
+        if should_push {
+            self.tx_journal.push(TxUndoEntry {
+                sig: sig,
+                old_val: clone_sig_val(old_val),
+                old_rev: old_rev,
+            });
         }
-        self.tx_journal.push(TxUndoEntry {
-            sig: sig,
-            old_val: clone_sig_val(old_val),
-            old_rev: old_rev,
-        });
     }
 
     // ---- Sig<T> writing (equality cutoff + phase guard + batch/tx) ----
@@ -1572,14 +1644,19 @@ impl ReactiveGraph {
         var old_val_copy = SigVal.Bool(false);
         var old_rev: u64 = 0u64;
         var changed = false;
+        let need_tx_undo = self.tx_depth > 0;
+        var already_in_tx = false;
 
         self.sigs.get(sig.handle) match {
             .ok(node) => {
                 if sig_val_eq(node.value^, new_val^) {
                     return false;
                 }
-                old_val_copy = clone_sig_val(node.value^);
-                old_rev = node.rev;
+                already_in_tx = node.in_tx_journal;
+                if need_tx_undo && !already_in_tx {
+                    old_val_copy = clone_sig_val(node.value^);
+                    old_rev = node.rev;
+                }
                 changed = true;
             }
             .err(e) => { return .err(map_store_to_reactive_err(e)); }
@@ -1587,26 +1664,36 @@ impl ReactiveGraph {
 
         if !changed { return false; }
 
-        self.record_tx_undo_if_needed(sig, old_val_copy^, old_rev);
+        if need_tx_undo && !already_in_tx {
+            self.record_tx_undo_if_needed(sig, old_val_copy^, old_rev);
+        }
 
         // Advance model_rev immediately if unbatched/outside tx, or use pending rev inside tx/batch.
-        let target_rev = if self.tx_depth > 0 || self.batch_depth > 0 {
+        let is_deferred = self.tx_depth > 0 || self.batch_depth > 0;
+        let target_rev = if is_deferred {
             self.model_rev + 1u64
         } else {
             self.model_rev += 1u64;
             self.model_rev
         };
 
+        var should_push_deferred = false;
         self.sigs.get_mut(sig.handle) match {
             .ok(node) => {
                 node.value = new_val;
                 node.rev = target_rev;
+                if is_deferred && !node.queued_in_batch {
+                    node.queued_in_batch = true;
+                    should_push_deferred = true;
+                }
             }
             .err(e) => { return .err(map_store_to_reactive_err(e)); }
         };
 
-        if self.tx_depth > 0 || self.batch_depth > 0 {
-            push_unique_sig(self.deferred_dirty_sigs~, sig);
+        if is_deferred {
+            if should_push_deferred {
+                self.deferred_dirty_sigs.push(sig);
+            }
         } else {
             self.notify_sig_now(sig);
         }
@@ -1674,6 +1761,20 @@ impl ReactiveGraph {
         return ();
     }
 
+    fn clear_tx_journal_flags(self~) {
+        var i: i64 = 0;
+        let n = self.tx_journal.len();
+        while i < n {
+            let sh = self.tx_journal.at(i).sig;
+            self.sigs.get_mut(sh.handle) match {
+                .ok(node) => { node.in_tx_journal = false; }
+                .err(_) => {}
+            };
+            i += 1;
+        }
+        self.tx_journal.truncate(0);
+    }
+
     // Atomic short transaction within one owner; nested tx joins outer.
     pub fn begin_tx(self~, owner_id: u64) -> ()!ReactiveError {
         if self.eval_depth > 0 { return .err(ReactiveError.WriteDuringDerive); }
@@ -1682,7 +1783,7 @@ impl ReactiveGraph {
             self.tx_depth = 1;
             self.tx_poisoned = false;
             self.tx_saved_model_rev = self.model_rev;
-            self.tx_journal.truncate(0);
+            self.clear_tx_journal_flags();
             return ();
         }
         if self.tx_owner != owner_id {
@@ -1705,11 +1806,21 @@ impl ReactiveGraph {
                 .ok(node) => {
                     node.value = clone_sig_val(entry.old_val^);
                     node.rev = entry.old_rev;
+                    node.in_tx_journal = false;
                 }
                 .err(_) => {}
             };
         }
         self.model_rev = self.tx_saved_model_rev;
+        var di: i64 = 0;
+        while di < self.deferred_dirty_sigs.len() {
+            let sh = self.deferred_dirty_sigs.at(di).*;
+            self.sigs.get_mut(sh.handle) match {
+                .ok(node) => { node.queued_in_batch = false; }
+                .err(_) => {}
+            };
+            di += 1;
+        }
         self.deferred_dirty_sigs.truncate(0);
         self.tx_depth = 0;
         self.tx_owner = 0u64;
@@ -1762,7 +1873,7 @@ impl ReactiveGraph {
         }
         self.tx_depth -= 1;
         if self.tx_depth == 0 {
-            self.tx_journal.truncate(0);
+            self.clear_tx_journal_flags();
             self.tx_owner = 0u64;
             if self.batch_depth == 0 && self.deferred_dirty_sigs.len() > 0 {
                 self.model_rev += 1u64;

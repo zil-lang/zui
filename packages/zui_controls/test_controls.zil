@@ -2616,6 +2616,166 @@ pub fn test_w1_automatic_dirty_log_o_dirty_readers_and_multi_tree_cursors() -> i
     return 0;
 }
 
+fn exact_active_binding_count_scan(tree: zui_controls.ControlTree^) -> i64 {
+    var count: i64 = 0;
+    let bs = tree.binder.bindings.as_slice();
+    var i: i64 = 0;
+    while i < bs.len() {
+        if bs[i].active { count += 1; }
+        i += 1;
+    }
+    return count;
+}
+
+// 25. W1 O(1) `live_binding_count` accuracy across register/revoke/unmount/reset
+//     AND O(1) unsubscribed-signal skip across two independent ControlTrees sharing one ReactiveGraph!
+pub fn test_w1_live_binding_count_and_o1_unrelated_signal_skip() -> i32 {
+    var core_root = zui_core.Root.new(105u64, 1u64);
+    let scope_a1 = core_root.create_scope(core_root.root_scope()) match { .ok(s) => s, .err(_) => { return 1; } };
+    let scope_a2 = core_root.create_scope(core_root.root_scope()) match { .ok(s) => s, .err(_) => { return 2; } };
+    let scope_b = core_root.create_scope(core_root.root_scope()) match { .ok(s) => s, .err(_) => { return 3; } };
+
+    var graph = zui_core.ReactiveGraph.new(105u64);
+    // Allocate a low-slot signal unsubscribed by Tree A (slot 0 -> maps to -1 inside Tree A's sig_slot_to_bucket!)
+    let sig_low_unsub = graph.create_sig_bool(false) match { .ok(h) => h, .err(_) => { return 4; } };
+
+    let empty_kids: Vec<zui_controls.El> = Vec.new();
+    var ua = zui_controls.UiBuilder.begin(zui_abi.RootId.new(105u64, 1u64), 1u64);
+    let ra = ua.col("Panel", empty_kids.as_slice());
+    var tree_a = ua.finish_build(ra) match { .ok(t) => t, .err(_) => { return 5; } };
+
+    var sigs_a1: Vec<zui_core.SigHandle> = Vec.new();
+    var sigs_a2: Vec<zui_core.SigHandle> = Vec.new();
+    var i: i64 = 0;
+    while i < 64 {
+        let s1 = graph.create_sig_bool(false) match { .ok(h) => h, .err(_) => { return 6; } };
+        sigs_a1.push(s1);
+        let _ = zui_controls.declare_bound_button(
+            tree_a~, graph^, scope_a1, ra.node_id,
+            zui_controls.TextSource.derived1(s1, w1_test_theme_label_resolver),
+            zui_controls.TextSource.same_as_label(),
+            zui_controls.BoolSource.constant(false),
+            "Sec", zui_controls.ZssBinding.none(), 1000u32 + u32(i),
+        );
+        let s2 = graph.create_sig_bool(false) match { .ok(h) => h, .err(_) => { return 7; } };
+        sigs_a2.push(s2);
+        let _ = zui_controls.declare_bound_button(
+            tree_a~, graph^, scope_a2, ra.node_id,
+            zui_controls.TextSource.derived1(s2, w1_test_theme_label_resolver),
+            zui_controls.TextSource.same_as_label(),
+            zui_controls.BoolSource.constant(false),
+            "Sec", zui_controls.ZssBinding.none(), 2000u32 + u32(i),
+        );
+        i += 1;
+    }
+
+    if tree_a.active_binding_count() != 128 || exact_active_binding_count_scan(tree_a^) != 128 {
+        return 8;
+    }
+
+    // Independent Tree B on the SAME ReactiveGraph subscribing to high-slot signals (slot >= Tree A's table len!)
+    var ub = zui_controls.UiBuilder.begin(zui_abi.RootId.new(106u64, 1u64), 1u64);
+    let rb = ub.col("Panel", empty_kids.as_slice());
+    var tree_b = ub.finish_build(rb) match { .ok(t) => t, .err(_) => { return 9; } };
+    let sig_b0 = graph.create_sig_bool(false) match { .ok(h) => h, .err(_) => { return 10; } };
+    let sig_b1 = graph.create_sig_bool(false) match { .ok(h) => h, .err(_) => { return 11; } };
+    let _ = zui_controls.declare_bound_button(
+        tree_b~, graph^, scope_b, rb.node_id,
+        zui_controls.TextSource.derived1(sig_b0, w1_test_theme_label_resolver),
+        zui_controls.TextSource.same_as_label(),
+        zui_controls.BoolSource.constant(false),
+        "Sec", zui_controls.ZssBinding.none(), 3001u32,
+    );
+    let _ = zui_controls.declare_bound_button(
+        tree_b~, graph^, scope_b, rb.node_id,
+        zui_controls.TextSource.derived1(sig_b1, w1_test_theme_label_resolver),
+        zui_controls.TextSource.same_as_label(),
+        zui_controls.BoolSource.constant(false),
+        "Sec", zui_controls.ZssBinding.none(), 3002u32,
+    );
+    if tree_b.active_binding_count() != 2 || exact_active_binding_count_scan(tree_b^) != 2 {
+        return 12;
+    }
+
+    let theme = zui_style.Theme.dark();
+    let _ = zui_controls.sync_declarative_bindings(tree_a~, graph^, zui_core.SigHandle.invalid(), theme^);
+    let _ = zui_controls.sync_declarative_bindings(tree_b~, graph^, zui_core.SigHandle.invalid(), theme^);
+
+    // 1. Mutate BOTH a low-slot unsubscribed signal AND a high-slot Tree B signal on the shared ReactiveGraph:
+    //    Tree A MUST skip BOTH in O(1) with `buckets_scanned == 0`, `bindings_scanned == 0`!
+    let _ = graph.set_bool(sig_low_unsub, true);
+    let _ = graph.set_bool(sig_b0, true);
+    let rep_a_miss = zui_controls.sync_declarative_bindings(tree_a~, graph^, zui_core.SigHandle.invalid(), theme^);
+    if !rep_a_miss.used_incremental_dirty_path
+        || rep_a_miss.dirty_signals_count != 2
+        || rep_a_miss.buckets_scanned != 0
+        || rep_a_miss.bindings_scanned != 0
+        || rep_a_miss.bindings_visited != 0
+        || rep_a_miss.bindings_evaluated != 0
+        || rep_a_miss.total_registered_bindings != 128
+        || rep_a_miss.linear_node_scans != 0
+    {
+        return 13;
+    }
+    // Tree B still receives its own `sig_b0` update (and skips `sig_low_unsub` in O(1))!
+    let rep_b_hit = zui_controls.sync_declarative_bindings(tree_b~, graph^, zui_core.SigHandle.invalid(), theme^);
+    if !rep_b_hit.used_incremental_dirty_path
+        || rep_b_hit.dirty_signals_count != 2
+        || rep_b_hit.buckets_scanned != 1
+        || rep_b_hit.bindings_scanned != 1
+        || rep_b_hit.bindings_evaluated != 1
+    {
+        return 14;
+    }
+
+    // 2. Unmount `scope_a1` -> `live_binding_count` drops from 128 -> 64, and unmounted signals become O(1) misses!
+    let rev_a1 = zui_controls.unmount_scope(tree_a~, scope_a1);
+    if rev_a1 <= 0 || tree_a.active_binding_count() != 64 || exact_active_binding_count_scan(tree_a^) != 64 {
+        return 15;
+    }
+    let _ = graph.set_bool(sigs_a1.at(0).*, true);
+    let rep_unmounted = zui_controls.sync_declarative_bindings(tree_a~, graph^, zui_core.SigHandle.invalid(), theme^);
+    if !rep_unmounted.used_incremental_dirty_path
+        || rep_unmounted.buckets_scanned != 0
+        || rep_unmounted.bindings_scanned != 0
+        || rep_unmounted.bindings_evaluated != 0
+        || rep_unmounted.total_registered_bindings != 64
+    {
+        return 16;
+    }
+
+    // Still-live `scope_a2` signal still updates cleanly!
+    let _ = graph.set_bool(sigs_a2.at(0).*, true);
+    let rep_a2_live = zui_controls.sync_declarative_bindings(tree_a~, graph^, zui_core.SigHandle.invalid(), theme^);
+    if !rep_a2_live.used_incremental_dirty_path
+        || rep_a2_live.buckets_scanned != 1
+        || rep_a2_live.bindings_scanned != 1
+        || rep_a2_live.bindings_evaluated != 1
+        || rep_a2_live.total_registered_bindings != 64
+    {
+        return 17;
+    }
+
+    // 3. Direct single binding deactivation (idempotent on repeat call) keeps `live_binding_count` exact!
+    if !tree_a.binder.deactivate_binding(1) { return 18; }
+    if tree_a.binder.deactivate_binding(1) { return 19; }
+    if tree_a.active_binding_count() != 63 || exact_active_binding_count_scan(tree_a^) != 63 {
+        return 20;
+    }
+
+    // 4. Unmount remaining `scope_a2` -> 0 live bindings; `reset()` on `tree_b` -> 0 live bindings!
+    let _ = zui_controls.unmount_scope(tree_a~, scope_a2);
+    if tree_a.active_binding_count() != 0 || exact_active_binding_count_scan(tree_a^) != 0 {
+        return 21;
+    }
+    tree_b.binder.reset();
+    if tree_b.active_binding_count() != 0 || exact_active_binding_count_scan(tree_b^) != 0 {
+        return 22;
+    }
+    return 0;
+}
+
+
 
 
 
