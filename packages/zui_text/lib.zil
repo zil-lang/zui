@@ -1408,10 +1408,90 @@ impl OffsetMap {
 //   hb_glyph_position_t (20B): x_advance@0(i32), y_advance@4(i32), x_offset@8(i32), y_offset@12(i32)
 // ============================================================================
 
-extern "C" fn dlopen(filename: u8^&, flags: i32) -> c_handle;
-extern "C" fn dlsym(handle: c_handle, symbol: u8^&) -> c_handle;
-extern "C" fn dlclose(handle: c_handle) -> i32;
 extern "C" fn memcpy(dst: u8~&, src: c_handle, n: usize) -> c_handle;
+
+// OS-agnostic dynamic library symbol table injected by host platform adapters
+// (`zui_platform_linux` via dlopen, `zui_platform_win32` via Win32 loader/DirectWrite, etc.).
+// Shared `zui_text` contains ZERO OS-specific dynamic library calls (`dlopen`/`dlsym`/`dlclose`)
+// and ZERO hardcoded OS font paths so Win64/Wasm/Apple/Android cross-compilation stays clean.
+pub struct NativeFontLibTable {
+    pub ft_dl: c_handle,
+    pub hb_dl: c_handle,
+    pub sym_close_lib: c_handle,
+    pub sym_ft_init: c_handle,
+    pub sym_ft_done: c_handle,
+    pub sym_ft_new_face: c_handle,
+    pub sym_ft_done_face: c_handle,
+    pub sym_ft_set_pixel_sizes: c_handle,
+    pub sym_ft_get_char_index: c_handle,
+    pub sym_ft_load_glyph: c_handle,
+    pub sym_ft_get_kerning: c_handle,
+    pub sym_hb_ft_font_create: c_handle,
+    pub sym_hb_font_destroy: c_handle,
+    pub sym_hb_buf_create: c_handle,
+    pub sym_hb_buf_destroy: c_handle,
+    pub sym_hb_buf_add_utf8: c_handle,
+    pub sym_hb_buf_guess: c_handle,
+    pub sym_hb_buf_set_dir: c_handle,
+    pub sym_hb_shape: c_handle,
+    pub sym_hb_get_infos: c_handle,
+    pub sym_hb_get_pos: c_handle,
+}
+
+impl NativeFontLibTable {
+    pub fn empty() -> NativeFontLibTable {
+        return NativeFontLibTable {
+            ft_dl: c_null(),
+            hb_dl: c_null(),
+            sym_close_lib: c_null(),
+            sym_ft_init: c_null(),
+            sym_ft_done: c_null(),
+            sym_ft_new_face: c_null(),
+            sym_ft_done_face: c_null(),
+            sym_ft_set_pixel_sizes: c_null(),
+            sym_ft_get_char_index: c_null(),
+            sym_ft_load_glyph: c_null(),
+            sym_ft_get_kerning: c_null(),
+            sym_hb_ft_font_create: c_null(),
+            sym_hb_font_destroy: c_null(),
+            sym_hb_buf_create: c_null(),
+            sym_hb_buf_destroy: c_null(),
+            sym_hb_buf_add_utf8: c_null(),
+            sym_hb_buf_guess: c_null(),
+            sym_hb_buf_set_dir: c_null(),
+            sym_hb_shape: c_null(),
+            sym_hb_get_infos: c_null(),
+            sym_hb_get_pos: c_null(),
+        };
+    }
+}
+
+pub struct FontCandidateSpec {
+    pub family: Vec<u8>,
+    pub path: Vec<u8>,
+    pub weight: u16,
+    pub italic: bool,
+}
+
+impl FontCandidateSpec {
+    pub fn new(family: [u8]^, path: [u8]^, weight: u16, italic: bool) -> FontCandidateSpec {
+        return FontCandidateSpec {
+            family: clone_bytes(family),
+            path: clone_bytes(path),
+            weight: weight,
+            italic: italic,
+        };
+    }
+}
+
+fn call_close_lib(sym: c_handle, handle: c_handle) {
+    if sym == c_null() || handle == c_null() { return; }
+    var h = sym;
+    trust {
+        let f = (h.^&.cast.<fn(c_handle) -> i32>()).*;
+        let _ = f(handle);
+    }
+}
 
 fn make_cstr(s: [u8]^) -> Vec<u8> {
     var out: Vec<u8> = Vec.new();
@@ -1442,23 +1522,6 @@ fn bytes_eq(a: [u8]^, b: [u8]^) -> bool {
         i += 1;
     }
     return true;
-}
-
-fn dlopen_str(name: [u8]^) -> c_handle {
-    let cs = make_cstr(name);
-    let sl = cs.as_slice();
-    trust {
-        return dlopen(sl[0].^&, 1); // RTLD_LAZY = 1
-    }
-}
-
-fn dlsym_str(lib: c_handle, sym: [u8]^) -> c_handle {
-    if lib == c_null() { return c_null(); }
-    let cs = make_cstr(sym);
-    let sl = cs.as_slice();
-    trust {
-        return dlsym(lib, sl[0].^&);
-    }
 }
 
 fn read_u16_le(buf: [u8]^, off: i64) -> u16 {
@@ -1734,6 +1797,7 @@ pub struct FontRegistry {
     next_id: u64,
     ft_dl: c_handle,
     hb_dl: c_handle,
+    sym_close_lib: c_handle,
     ft_lib: c_handle,
     ft_available: bool,
     hb_available: bool,
@@ -1778,121 +1842,117 @@ impl Drop for FontRegistry {
             let _ = call_ft_done(self.sym_ft_done, self.ft_lib);
         }
         if self.hb_dl != c_null() {
-            trust { let _ = dlclose(self.hb_dl); }
+            call_close_lib(self.sym_close_lib, self.hb_dl);
         }
         if self.ft_dl != c_null() {
-            trust { let _ = dlclose(self.ft_dl); }
+            call_close_lib(self.sym_close_lib, self.ft_dl);
         }
     }
 }
 
 impl FontRegistry {
-    pub fn new(allow_system_fallback: bool) -> FontRegistry {
-        let ft_dl = dlopen_str("libfreetype.so.6");
+    // Construct a FontRegistry backed by an OS-adapter-supplied NativeFontLibTable
+    // (zero dlopen/dlsym/dlclose in shared zui_text).
+    pub fn with_native_libs(allow_system_fallback: bool, libs: NativeFontLibTable) -> FontRegistry {
         var ft_lib: c_handle = c_null();
         var ft_ok = false;
 
-        let sym_ft_init = dlsym_str(ft_dl, "FT_Init_FreeType");
-        let sym_ft_done = dlsym_str(ft_dl, "FT_Done_FreeType");
-        let sym_ft_new_face = dlsym_str(ft_dl, "FT_New_Face");
-        let sym_ft_done_face = dlsym_str(ft_dl, "FT_Done_Face");
-        let sym_ft_set_px = dlsym_str(ft_dl, "FT_Set_Pixel_Sizes");
-        let sym_ft_char_idx = dlsym_str(ft_dl, "FT_Get_Char_Index");
-        let sym_ft_load = dlsym_str(ft_dl, "FT_Load_Glyph");
-        let sym_ft_kern = dlsym_str(ft_dl, "FT_Get_Kerning");
-
-        if sym_ft_init != c_null() && sym_ft_done != c_null() && sym_ft_new_face != c_null()
-            && sym_ft_done_face != c_null() && sym_ft_set_px != c_null()
-            && sym_ft_char_idx != c_null() && sym_ft_load != c_null()
+        if libs.sym_ft_init != c_null() && libs.sym_ft_done != c_null() && libs.sym_ft_new_face != c_null()
+            && libs.sym_ft_done_face != c_null() && libs.sym_ft_set_pixel_sizes != c_null()
+            && libs.sym_ft_get_char_index != c_null() && libs.sym_ft_load_glyph != c_null()
         {
-            if call_ft_init(sym_ft_init, ft_lib~) == 0 && ft_lib != c_null() {
+            if call_ft_init(libs.sym_ft_init, ft_lib~) == 0 && ft_lib != c_null() {
                 ft_ok = true;
             }
         }
 
-        let hb_dl = dlopen_str("libharfbuzz.so.0");
-        let sym_hb_ft_create = dlsym_str(hb_dl, "hb_ft_font_create_referenced");
-        let sym_hb_font_destroy = dlsym_str(hb_dl, "hb_font_destroy");
-        let sym_hb_buf_create = dlsym_str(hb_dl, "hb_buffer_create");
-        let sym_hb_buf_destroy = dlsym_str(hb_dl, "hb_buffer_destroy");
-        let sym_hb_buf_add_utf8 = dlsym_str(hb_dl, "hb_buffer_add_utf8");
-        let sym_hb_buf_guess = dlsym_str(hb_dl, "hb_buffer_guess_segment_properties");
-        let sym_hb_buf_set_dir = dlsym_str(hb_dl, "hb_buffer_set_direction");
-        let sym_hb_shape = dlsym_str(hb_dl, "hb_shape");
-        let sym_hb_get_infos = dlsym_str(hb_dl, "hb_buffer_get_glyph_infos");
-        let sym_hb_get_pos = dlsym_str(hb_dl, "hb_buffer_get_glyph_positions");
-
         let hb_ok = ft_ok
-            && sym_hb_ft_create != c_null()
-            && sym_hb_font_destroy != c_null()
-            && sym_hb_buf_create != c_null()
-            && sym_hb_buf_destroy != c_null()
-            && sym_hb_buf_add_utf8 != c_null()
-            && sym_hb_buf_guess != c_null()
-            && sym_hb_shape != c_null()
-            && sym_hb_get_infos != c_null()
-            && sym_hb_get_pos != c_null();
+            && libs.sym_hb_ft_font_create != c_null()
+            && libs.sym_hb_font_destroy != c_null()
+            && libs.sym_hb_buf_create != c_null()
+            && libs.sym_hb_buf_destroy != c_null()
+            && libs.sym_hb_buf_add_utf8 != c_null()
+            && libs.sym_hb_buf_guess != c_null()
+            && libs.sym_hb_shape != c_null()
+            && libs.sym_hb_get_infos != c_null()
+            && libs.sym_hb_get_pos != c_null();
 
         return FontRegistry {
             rev: 1u64,
             allow_system_fallback: allow_system_fallback,
             next_id: 1u64,
-            ft_dl: ft_dl,
-            hb_dl: hb_dl,
+            ft_dl: libs.ft_dl,
+            hb_dl: libs.hb_dl,
+            sym_close_lib: libs.sym_close_lib,
             ft_lib: ft_lib,
             ft_available: ft_ok,
             hb_available: hb_ok,
-            sym_ft_done: sym_ft_done,
-            sym_ft_new_face: sym_ft_new_face,
-            sym_ft_done_face: sym_ft_done_face,
-            sym_ft_set_pixel_sizes: sym_ft_set_px,
-            sym_ft_get_char_index: sym_ft_char_idx,
-            sym_ft_load_glyph: sym_ft_load,
-            sym_ft_get_kerning: sym_ft_kern,
-            sym_hb_ft_font_create: sym_hb_ft_create,
-            sym_hb_font_destroy: sym_hb_font_destroy,
-            sym_hb_buf_create: sym_hb_buf_create,
-            sym_hb_buf_destroy: sym_hb_buf_destroy,
-            sym_hb_buf_add_utf8: sym_hb_buf_add_utf8,
-            sym_hb_buf_guess: sym_hb_buf_guess,
-            sym_hb_buf_set_dir: sym_hb_buf_set_dir,
-            sym_hb_shape: sym_hb_shape,
-            sym_hb_get_infos: sym_hb_get_infos,
-            sym_hb_get_pos: sym_hb_get_pos,
+            sym_ft_done: libs.sym_ft_done,
+            sym_ft_new_face: libs.sym_ft_new_face,
+            sym_ft_done_face: libs.sym_ft_done_face,
+            sym_ft_set_pixel_sizes: libs.sym_ft_set_pixel_sizes,
+            sym_ft_get_char_index: libs.sym_ft_get_char_index,
+            sym_ft_load_glyph: libs.sym_ft_load_glyph,
+            sym_ft_get_kerning: libs.sym_ft_get_kerning,
+            sym_hb_ft_font_create: libs.sym_hb_ft_font_create,
+            sym_hb_font_destroy: libs.sym_hb_font_destroy,
+            sym_hb_buf_create: libs.sym_hb_buf_create,
+            sym_hb_buf_destroy: libs.sym_hb_buf_destroy,
+            sym_hb_buf_add_utf8: libs.sym_hb_buf_add_utf8,
+            sym_hb_buf_guess: libs.sym_hb_buf_guess,
+            sym_hb_buf_set_dir: libs.sym_hb_buf_set_dir,
+            sym_hb_shape: libs.sym_hb_shape,
+            sym_hb_get_infos: libs.sym_hb_get_infos,
+            sym_hb_get_pos: libs.sym_hb_get_pos,
             faces: Vec.new(),
             fallback_chain: Vec.new(),
             missing_codepoints: Vec.new(),
         };
     }
 
+    // Pure OS-agnostic FontRegistry (no dlopen, no hardcoded OS font paths).
+    pub fn new(allow_system_fallback: bool) -> FontRegistry {
+        return FontRegistry.with_native_libs(allow_system_fallback, NativeFontLibTable.empty());
+    }
+
+    // Fixed replay mode: strictly disables system fallback; caller registers explicit font bundle.
     pub fn fixed_replay() -> FontRegistry {
         return FontRegistry.new(false);
     }
 
-    pub fn with_default_linux_fonts() -> FontRegistry {
-        var reg = FontRegistry.new(true);
-        // Primary Latin sans -> CJK WenQuanYi Zen Hei -> Noto Sans CJK Bold -> Mono
-        reg.register_font_file("DejaVu Sans", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 400u16, false) match {
-            .ok(id) => { reg.add_fallback(id); }
-            .err(_) => {}
-        };
-        reg.register_font_file("WenQuanYi Zen Hei", "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 400u16, false) match {
-            .ok(id) => { reg.add_fallback(id); }
-            .err(_) => {}
-        };
-        reg.register_font_file("Noto Sans CJK", "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc", 700u16, false) match {
-            .ok(id) => { reg.add_fallback(id); }
-            .err(_) => {}
-        };
-        reg.register_font_file("DejaVu Sans Mono", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", 400u16, false) match {
-            .ok(id) => { reg.add_fallback(id); }
-            .err(_) => {}
-        };
-        if reg.faces.len() == 0 {
-            let pf = reg.register_procedural_font("ZUI Procedural", 400u16, false);
-            reg.add_fallback(pf);
+    pub fn fixed_replay_with_libs(libs: NativeFontLibTable) -> FontRegistry {
+        return FontRegistry.with_native_libs(false, libs);
+    }
+
+    // Register host-discovered or bundled FontCandidateSpec list in priority order.
+    pub fn register_candidate_specs(self~, specs: [FontCandidateSpec]^) -> i64 {
+        var loaded: i64 = 0;
+        var i: i64 = 0;
+        while i < specs.len() {
+            let sp = specs[i]^;
+            self.register_font_file(sp.family.as_slice(), sp.path.as_slice(), sp.weight, sp.italic) match {
+                .ok(id) => {
+                    self.add_fallback(id);
+                    loaded += 1;
+                }
+                .err(_) => {}
+            };
+            i += 1;
         }
+        return loaded;
+    }
+
+    // Platform-neutral fallback FontRegistry (procedural glyphs only; host adapters supply OS fonts).
+    pub fn with_procedural_fallback() -> FontRegistry {
+        var reg = FontRegistry.new(true);
+        let pf = reg.register_procedural_font("ZUI Procedural", 400u16, false);
+        reg.add_fallback(pf);
         return reg;
+    }
+
+    // Backwards-compatible platform-neutral alias for tests; real Linux/Win32 fonts live in host adapters.
+    pub fn with_default_linux_fonts() -> FontRegistry {
+        return FontRegistry.with_procedural_fallback();
     }
 
     pub fn has_freetype(self^) -> bool { return self.ft_available; }

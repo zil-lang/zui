@@ -1058,6 +1058,33 @@ impl PresentCandidate {
         };
     }
 
+    pub fn from_credential(cred: zui_abi.FrameCredential) -> PresentCandidate {
+        return PresentCandidate {
+            surface: cred.surface,
+            device: cred.device,
+            env_rev: cred.env_rev,
+            output_seq: cred.output_seq,
+            covered_layout_rev: cred.covered_layout_rev,
+            covered_paint_rev: cred.covered_paint_rev,
+            width_px: cred.width_px,
+            height_px: cred.height_px,
+        };
+    }
+
+    pub fn to_credential(self^, scale: f64) -> zui_abi.FrameCredential {
+        return zui_abi.FrameCredential.new(
+            self.surface,
+            self.device,
+            self.env_rev,
+            scale,
+            self.output_seq,
+            self.width_px,
+            self.height_px,
+            self.covered_layout_rev,
+            self.covered_paint_rev,
+        );
+    }
+
     pub fn into_receipt(self^, outcome: PresentOutcome) -> PresentReceipt {
         if outcome.is_accepted() {
             return PresentReceipt.accepted(
@@ -1533,6 +1560,24 @@ impl HostDriver {
             remaining_work: rem_work,
             processed_events: processed_events,
         };
+    }
+
+    // Capture prepare-time FrameCredential binding exact target, scale, output_seq, and
+    // currently dirty layout/paint revisions so presentation receipts ONLY confirm covered work.
+    pub fn capture_frame_credential(self^, output_seq: u64) -> zui_abi.FrameCredential {
+        let w_px = zui_abi.snap_edge(self.env.viewport.w, self.env.scale);
+        let h_px = zui_abi.snap_edge(self.env.viewport.h, self.env.scale);
+        return zui_abi.FrameCredential.new(
+            self.surface,
+            self.device,
+            self.env.rev,
+            self.env.scale,
+            output_seq,
+            w_px,
+            h_px,
+            self.layout_dirty_rev,
+            self.paint_dirty_rev,
+        );
     }
 
     // Unified pre-submit candidate validation shared by ALL platform presentation exits.

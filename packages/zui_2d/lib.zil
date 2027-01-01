@@ -467,6 +467,7 @@ pub struct SoftwareSurface {
     pub scale: f64,
     pub surface_id: zui_abi.SurfaceId,
     pub env_rev: u64,
+    pub credential: zui_abi.FrameCredential,
     pub linear_pixels: Vec<f32>,
 }
 
@@ -932,6 +933,7 @@ impl SoftwareSurface {
             scale: eff_scale,
             surface_id: surface_id,
             env_rev: 0u64,
+            credential: zui_abi.FrameCredential.none(),
             linear_pixels: pixels,
         };
     }
@@ -948,8 +950,30 @@ impl SoftwareSurface {
         return surf;
     }
 
+    pub fn new_with_credential(
+        width: i64,
+        height: i64,
+        scale: f64,
+        cred: zui_abi.FrameCredential,
+    ) -> SoftwareSurface {
+        var surf = SoftwareSurface.new(width, height, scale, cred.surface);
+        surf.bind_credential(cred);
+        return surf;
+    }
+
     pub fn bind_env_rev(self~, env_rev: u64) {
         self.env_rev = env_rev;
+    }
+
+    pub fn bind_credential(self~, cred: zui_abi.FrameCredential) {
+        self.credential = cred;
+        if cred.valid {
+            self.surface_id = cred.surface;
+            self.env_rev = cred.env_rev;
+            if cred.scale > 0.0 {
+                self.scale = cred.scale;
+            }
+        }
     }
 
     pub fn clear(self~, c: zui_abi.LinearRgba) {

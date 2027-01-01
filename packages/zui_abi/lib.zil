@@ -1361,4 +1361,63 @@ impl GlyphMask {
     }
 }
 
+// Prepare-time frame presentation credential (Round 8 UI-3 contract).
+// Captured when a frame is prepared so ALL presentation paths (checked and simplified,
+// Linux and Win32) carry exact target identity and covered layout/paint dirty revisions,
+// and NEVER clear newer dirty work with commit-time latest revisions.
+pub struct FrameCredential {
+    pub valid: bool,
+    pub surface: SurfaceId,
+    pub device: DeviceId,
+    pub env_rev: u64,
+    pub scale: f64,
+    pub output_seq: u64,
+    pub width_px: i64,
+    pub height_px: i64,
+    pub covered_layout_rev: u64,
+    pub covered_paint_rev: u64,
+}
+
+impl FrameCredential {
+    pub fn none() -> FrameCredential {
+        return FrameCredential {
+            valid: false,
+            surface: SurfaceId.invalid(),
+            device: DeviceId.invalid(),
+            env_rev: 0u64,
+            scale: 1.0,
+            output_seq: 0u64,
+            width_px: 0,
+            height_px: 0,
+            covered_layout_rev: 0u64,
+            covered_paint_rev: 0u64,
+        };
+    }
+
+    pub fn new(
+        surface: SurfaceId,
+        device: DeviceId,
+        env_rev: u64,
+        scale: f64,
+        output_seq: u64,
+        width_px: i64,
+        height_px: i64,
+        covered_layout_rev: u64,
+        covered_paint_rev: u64,
+    ) -> FrameCredential {
+        return FrameCredential {
+            valid: true,
+            surface: surface,
+            device: device,
+            env_rev: env_rev,
+            scale: if scale > 0.0 { scale } else { 1.0 },
+            output_seq: output_seq,
+            width_px: width_px,
+            height_px: height_px,
+            covered_layout_rev: covered_layout_rev,
+            covered_paint_rev: covered_paint_rev,
+        };
+    }
+}
+
 pub fn abi_version() -> u32 { return 602u32; }

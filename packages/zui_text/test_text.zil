@@ -5,6 +5,66 @@ import std.io as io;
 import zui_abi;
 import lib as zui_text;
 
+// Test-only Linux dynamic loader for FreeType + HarfBuzz (NEVER compiled into library consumers like Win64!).
+extern "C" fn dlopen(filename: u8^&, flags: i32) -> c_handle;
+extern "C" fn dlsym(handle: c_handle, symbol: u8^&) -> c_handle;
+
+fn test_make_cstr(s: [u8]^) -> Vec<u8> {
+    var out: Vec<u8> = Vec.new();
+    var i: i64 = 0;
+    while i < s.len() {
+        out.push(s[i]);
+        i += 1;
+    }
+    out.push(0u8);
+    return out;
+}
+
+fn test_dlopen_str(name: [u8]^) -> c_handle {
+    let cs = test_make_cstr(name);
+    let sl = cs.as_slice();
+    trust { return dlopen(sl[0].^&, 1); }
+}
+
+fn test_dlsym_str(lib: c_handle, sym: [u8]^) -> c_handle {
+    if lib == c_null() { return c_null(); }
+    let cs = test_make_cstr(sym);
+    let sl = cs.as_slice();
+    trust { return dlsym(lib, sl[0].^&); }
+}
+
+fn load_linux_ft_hb_libs() -> zui_text.NativeFontLibTable {
+    let ft_dl = test_dlopen_str("libfreetype.so.6");
+    let hb_dl = test_dlopen_str("libharfbuzz.so.0");
+    let cs_close = test_make_cstr("dlclose");
+    let sl_close = cs_close.as_slice();
+    var sym_close: c_handle = c_null();
+    trust { sym_close = dlsym(c_null(), sl_close[0].^&); }
+    return zui_text.NativeFontLibTable {
+        ft_dl: ft_dl,
+        hb_dl: hb_dl,
+        sym_close_lib: sym_close,
+        sym_ft_init: test_dlsym_str(ft_dl, "FT_Init_FreeType"),
+        sym_ft_done: test_dlsym_str(ft_dl, "FT_Done_FreeType"),
+        sym_ft_new_face: test_dlsym_str(ft_dl, "FT_New_Face"),
+        sym_ft_done_face: test_dlsym_str(ft_dl, "FT_Done_Face"),
+        sym_ft_set_pixel_sizes: test_dlsym_str(ft_dl, "FT_Set_Pixel_Sizes"),
+        sym_ft_get_char_index: test_dlsym_str(ft_dl, "FT_Get_Char_Index"),
+        sym_ft_load_glyph: test_dlsym_str(ft_dl, "FT_Load_Glyph"),
+        sym_ft_get_kerning: test_dlsym_str(ft_dl, "FT_Get_Kerning"),
+        sym_hb_ft_font_create: test_dlsym_str(hb_dl, "hb_ft_font_create_referenced"),
+        sym_hb_font_destroy: test_dlsym_str(hb_dl, "hb_font_destroy"),
+        sym_hb_buf_create: test_dlsym_str(hb_dl, "hb_buffer_create"),
+        sym_hb_buf_destroy: test_dlsym_str(hb_dl, "hb_buffer_destroy"),
+        sym_hb_buf_add_utf8: test_dlsym_str(hb_dl, "hb_buffer_add_utf8"),
+        sym_hb_buf_guess: test_dlsym_str(hb_dl, "hb_buffer_guess_segment_properties"),
+        sym_hb_buf_set_dir: test_dlsym_str(hb_dl, "hb_buffer_set_direction"),
+        sym_hb_shape: test_dlsym_str(hb_dl, "hb_shape"),
+        sym_hb_get_infos: test_dlsym_str(hb_dl, "hb_buffer_get_glyph_infos"),
+        sym_hb_get_pos: test_dlsym_str(hb_dl, "hb_buffer_get_glyph_positions"),
+    };
+}
+
 // Helper to build byte slices with explicit UTF-8 codepoints when needed.
 fn push_bytes(dst: Vec<u8>~, s: [u8]^) {
     var i: i64 = 0;
@@ -249,20 +309,18 @@ fn register_portable_cjk_font(fonts: zui_text.FontRegistry~, prefer_otf: bool) -
 }
 
 fn ensure_portable_default_fonts() -> zui_text.FontRegistry {
-    let provider = zui_text.UnicodeProvider.builtin();
-    var fonts = zui_text.FontRegistry.with_default_linux_fonts();
-    var probe_style = zui_abi.TextStyle.default_body();
-    probe_style.font_size = 16.0;
-    let probe = zui_text.layout_paragraph("A搜", 0u64, probe_style, 200.0, zui_abi.TextDirection.Ltr, fonts~, provider^);
-    if probe.missing_glyph_count > 0 || fonts.face_count() <= 1 {
-        register_portable_latin_sans(fonts~) match {
-            Option.Some(id) => { fonts.add_fallback(id); },
-            Option.None() => {},
-        };
-        register_portable_cjk_font(fonts~, false) match {
-            Option.Some(id) => { fonts.add_fallback(id); },
-            Option.None() => {},
-        };
+    var fonts = zui_text.FontRegistry.with_native_libs(true, load_linux_ft_hb_libs());
+    register_portable_latin_sans(fonts~) match {
+        Option.Some(id) => { fonts.add_fallback(id); },
+        Option.None() => {},
+    };
+    register_portable_cjk_font(fonts~, false) match {
+        Option.Some(id) => { fonts.add_fallback(id); },
+        Option.None() => {},
+    };
+    if fonts.face_count() == 0 {
+        let pf = fonts.register_procedural_font("ZUI Procedural", 400u16, false);
+        fonts.add_fallback(pf);
     }
     return fonts;
 }
@@ -536,7 +594,7 @@ pub fn test_uax9_bidi_visual_reordering() -> i32 {
 // Test 6: Real FreeType + HarfBuzz loading portable system Latin & CJK fonts, shaping & rasterizing "搜索事件 42".
 pub fn test_freetype_harfbuzz_cjk_shaping_and_rasterization() -> i32 {
     let provider = zui_text.UnicodeProvider.builtin();
-    var fonts = zui_text.FontRegistry.new(true);
+    var fonts = zui_text.FontRegistry.with_native_libs(true, load_linux_ft_hb_libs());
     if !fonts.has_freetype() { return 1; }
     if !fonts.has_harfbuzz() { return 2; }
 
@@ -599,7 +657,7 @@ pub fn test_freetype_harfbuzz_cjk_shaping_and_rasterization() -> i32 {
 // Test 7: Strict v0.6.2 §4.6 fixed-replay mode NEVER silently substitutes missing fonts.
 pub fn test_fixed_replay_no_silent_font_fallback() -> i32 {
     let provider = zui_text.UnicodeProvider.builtin();
-    var fonts = zui_text.FontRegistry.fixed_replay();
+    var fonts = zui_text.FontRegistry.fixed_replay_with_libs(load_linux_ft_hb_libs());
     let latin_font = register_portable_latin_sans(fonts~) match {
         Option.Some(id) => id,
         Option.None() => {
@@ -767,7 +825,7 @@ pub fn test_empty_trailing_newline_and_alignment() -> i32 {
 // Test 11: Real FreeType + HarfBuzz OpenType/CFF CJK (preferring NotoSansCJK/SourceHanSans) + Latin monospace.
 pub fn test_noto_cjk_otf_and_dejavu_mono_real_rasterization() -> i32 {
     let provider = zui_text.UnicodeProvider.builtin();
-    var fonts = zui_text.FontRegistry.new(true);
+    var fonts = zui_text.FontRegistry.with_native_libs(true, load_linux_ft_hb_libs());
     let mono = register_portable_latin_mono(fonts~) match {
         Option.Some(id) => id,
         Option.None() => {
