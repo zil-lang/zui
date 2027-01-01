@@ -1,7 +1,14 @@
-// Comprehensive Standalone Tests for W5 First Independent Business Consumer (`zui_settings_panel`).
-// Verifies W1 declarative controls reuse, zero Inspector dependency, validation rejection rollback,
-// strict `dis:` precedence, 20-step zero-reparse drag slider, CmdHistory Save/Undo, DrawList render,
-// and scope unmount revocation!
+// Comprehensive Standalone Tests for W5 First Independent Business Consumer + W3 CJK IME & A11y (`zui_settings_panel`).
+// Verifies:
+//   1. W1 declarative controls reuse, zero Inspector/data/platform dependency, DrawList render parity
+//   2. Same-batch double-click on controlled switch (OFF -> ON -> OFF) & same-batch disabled lock blocking (mouse + keyboard)
+//   3. High-readability disabled tokens (`dis:bg-dis dis:tx-dis dis:bd-dis`) with WCAG contrast >= 4.5:1 in dark & light
+//      AND pixel-level foreground-vs-background contrast verification on rendered disabled button pixels!
+//   4. `drag_scale_to(340)` + real PointerPhase Down->Move->Up slider drag updating rendered `rect.w`, non-identical PPM,
+//      expanded hit-test at `x0 + 300`, 0 ZSS reparses, 0 tree rebuilds, and post-unmount drag rejection!
+//   5. 50-control scaling proof: O(dirty_readers) `bindings_visited <= 2` & `linear_node_scans == 0`!
+//   6. W3 CJK IME composition -> 1.0x & 1.5x HiDPI caret geometry -> commit `"中文配置"` -> focus switch rejecting
+//      stale IME commit -> screen-reader `SemanticsTree` Press / SetValue / disabled blocking / controlled rollback!
 
 import std.string;
 import zui_abi;
@@ -35,6 +42,9 @@ fn find_a11y_idx(a11y: zui_host.SemanticsTree^, node_id: u64) -> i64 {
 }
 
 fn click_node_center(wb: sp.SettingsWorkbench~, env: zui_abi.LayoutEnv^, node_id: u64, seq: u64, ts: u64) -> sp.SettingsActionResult {
+    if wb.pending_layout {
+        let _ = wb.sync_state(env, true);
+    }
     let idx = wb.tree.find_index_by_node_id(node_id);
     if idx < 0 { return sp.SettingsActionResult.none(); }
     let r = wb.tree.nodes.as_slice()[idx].rect;
@@ -54,13 +64,52 @@ fn space_key_event(ts: u64) -> zui_abi.KeyEvent {
     };
 }
 
+fn scale_dummy_label(v: i64, unused: i64) -> [u8]^ {
+    let _ = unused;
+    return if v != 0 { "开" } else { "关" };
+}
+
+fn surface_linear_pixel(surf: zui_2d.SoftwareSurface^, x: i64, y: i64) -> zui_abi.LinearRgba {
+    let off = (y * surf.width + x) * 4;
+    let lp = surf.linear_pixels.as_slice();
+    return zui_abi.LinearRgba {
+        r: lp[off],
+        g: lp[off + 1],
+        b: lp[off + 2],
+        a: lp[off + 3],
+    };
+}
+
+// Compute max WCAG pixel contrast between pixels inside `rect` on `surf` and its corner background pixel.
+fn max_rendered_contrast_in_rect(surf: zui_2d.SoftwareSurface^, rect: zui_abi.RectF) -> f64 {
+    let x0 = zui_abi.i64_clamp(i64(rect.x) + 3, 0, surf.width - 1);
+    let y0 = zui_abi.i64_clamp(i64(rect.y) + 3, 0, surf.height - 1);
+    let x1 = zui_abi.i64_clamp(i64(rect.right()) - 3, x0, surf.width - 1);
+    let y1 = zui_abi.i64_clamp(i64(rect.bottom()) - 3, y0, surf.height - 1);
+    let bg_lin = surface_linear_pixel(surf, x0, y0);
+    var best: f64 = 1.0;
+    var y = y0;
+    while y <= y1 {
+        var x = x0;
+        while x <= x1 {
+            let p_lin = surface_linear_pixel(surf, x, y);
+            let cr = zui_abi.contrast_ratio(p_lin, bg_lin);
+            if cr > best {
+                best = cr;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    return best;
+}
+
 // Test 1: Expand/collapse group + single-declaration theme toggle (mouse & keyboard) + DrawList parity!
 pub fn test_w5_group_expand_theme_toggle_and_draw_list() -> i32 {
     let root_id = zui_abi.RootId.new(50u64, 1u64);
     let env = zui_abi.LayoutEnv.desktop(560.0, 420.0, 1.0, 1u64);
     var wb = sp.SettingsWorkbench.new_with_fonts(root_id, zui_text.FontRegistry.with_default_linux_fonts());
 
-    // Initial render builds DrawList & populates ZSS cache
     let dl_dark = wb.build_draw_list(env^);
     if dl_dark.op_count() < 5 || dl_dark.glyph_count() < 10 { return 1; }
     var surf_dark = zui_2d.SoftwareSurface.new(560, 420, 1.0, zui_abi.SurfaceId.new(1u64, 1u64));
@@ -107,7 +156,6 @@ pub fn test_w5_group_expand_theme_toggle_and_draw_list() -> i32 {
     if wb.is_group_expanded() || !wb.tree.nodes.as_slice()[bidx].hidden { return 16; }
     if !bytes_eq(wb.tree.nodes.as_slice()[gidx].text.as_slice(), "▸ 渲染与外观设置") { return 17; }
 
-    // Re-expand via keyboard Space
     let _ = wb.handle_key_event(space_key_event(400u64));
     let _ = wb.build_draw_list(env^);
     if !wb.is_group_expanded() || wb.tree.nodes.as_slice()[bidx].hidden { return 18; }
@@ -115,7 +163,8 @@ pub fn test_w5_group_expand_theme_toggle_and_draw_list() -> i32 {
     return 0;
 }
 
-// Test 2: Controlled switch external validation rejection rollback + strict `dis:` precedence!
+// Test 2: Controlled switch policy rejection + high-contrast disabled tokens (`dis:bg-dis dis:tx-dis`)
+// + programmatic rendered pixel contrast >= 3.0:1 in dark & light themes!
 pub fn test_w5_controlled_switch_policy_rejection_and_dis_precedence() -> i32 {
     let root_id = zui_abi.RootId.new(51u64, 1u64);
     let env = zui_abi.LayoutEnv.desktop(560.0, 420.0, 1.0, 1u64);
@@ -131,7 +180,6 @@ pub fn test_w5_controlled_switch_policy_rejection_and_dis_precedence() -> i32 {
     let _ = wb.build_draw_list(env^);
     let rej = click_node_center(wb~, env^, wb.high_refresh_switch_node_id, 1u64, 100u64);
     if !rej.handled || !rej.rejected_by_policy || wb.validation_rejections != 1u64 { return 2; }
-    // Even if local UI tentatively flipped checked = true, sync guarantees rollback on BOTH visual & semantics!
     let _ = wb.tree.set_node_checked(wb.high_refresh_switch_node_id, true);
     let _ = wb.build_draw_list(env^);
     if wb.is_high_refresh_enabled() || wb.tree.nodes.as_slice()[sw_idx].checked { return 3; }
@@ -153,18 +201,39 @@ pub fn test_w5_controlled_switch_policy_rejection_and_dis_precedence() -> i32 {
     let sem_sw2 = find_a11y_idx(wb.a11y_tree^, wb.high_refresh_switch_node_id);
     if sem_sw2 < 0 || !wb.a11y_tree.nodes.as_slice()[sem_sw2].flags.checked { return 8; }
 
-    // 3. Enable Disabled Lock -> explicit `dis:bg-mut` & `dis:tx-mut` override dynamic bg_override AND block activation!
+    // 3. Enable Disabled Lock -> explicit `dis:bg-dis dis:tx-dis dis:bd-dis` override dynamic bg_override & hover,
+    //    AND disabled text vs disabled bg WCAG contrast MUST be >= 4.5:1 (and rendered pixels >= 3.0:1)!
     let r_lock = click_node_center(wb~, env^, wb.disabled_lock_btn_node_id, 2u64, 300u64);
     if !r_lock.handled || !wb.is_disabled_locked() { return 9; }
     wb.tree.nodes.as_mut_slice()[theme_idx].hovered = true;
-    let _ = wb.build_draw_list(env^);
+    let dl_dis_dark = wb.build_draw_list(env^);
 
-    let active_theme = wb.themes.effective_theme(env.high_contrast);
+    let active_dark = wb.themes.effective_theme(env.high_contrast);
     let rs_theme_dis = wb.tree.nodes.as_slice()[theme_idx].resolved_style;
-    if !zui_style.linear_rgba_approx_eq(rs_theme_dis.bg_color, active_theme.muted.default_shade(), 0.001) { return 10; }
-    if !zui_style.linear_rgba_approx_eq(rs_theme_dis.text_color, active_theme.muted.default_shade(), 0.001) { return 11; }
+    if !zui_style.linear_rgba_approx_eq(rs_theme_dis.bg_color, active_dark.disabled_bg_color(), 0.001) { return 10; }
+    if !zui_style.linear_rgba_approx_eq(rs_theme_dis.text_color, active_dark.disabled_fg_color(), 0.001) { return 11; }
+    if zui_abi.contrast_ratio(rs_theme_dis.text_color, rs_theme_dis.bg_color) < 4.5 { return 14; }
+    // Verify rendered disabled pixels on dark theme actually draw crisp readable text (>= 3.0:1 pixel contrast)!
+    var surf_dis = zui_2d.SoftwareSurface.new(560, 420, 1.0, zui_abi.SurfaceId.new(2u64, 1u64));
+    surf_dis.rasterize(dl_dis_dark^);
+    let px_contrast = max_rendered_contrast_in_rect(surf_dis^, wb.tree.nodes.as_slice()[theme_idx].rect);
+    if px_contrast < 3.0 { return 15; }
 
-    // Disabled blocks mouse AND keyboard activation on both theme button and controlled switch!
+    // Also verify light theme disabled contrast >= 4.5:1!
+    let _ = wb.graph.set_bool(wb.sig_dark_theme, false);
+    let dl_dis_light = wb.build_draw_list(env^);
+    let active_light = wb.themes.effective_theme(env.high_contrast);
+    let rs_theme_dis_light = wb.tree.nodes.as_slice()[theme_idx].resolved_style;
+    if !zui_style.linear_rgba_approx_eq(rs_theme_dis_light.bg_color, active_light.disabled_bg_color(), 0.001) { return 16; }
+    if !zui_style.linear_rgba_approx_eq(rs_theme_dis_light.text_color, active_light.disabled_fg_color(), 0.001) { return 17; }
+    if zui_abi.contrast_ratio(rs_theme_dis_light.text_color, rs_theme_dis_light.bg_color) < 4.5 { return 18; }
+    var surf_dis_l = zui_2d.SoftwareSurface.new(560, 420, 1.0, zui_abi.SurfaceId.new(3u64, 1u64));
+    surf_dis_l.rasterize(dl_dis_light^);
+    if max_rendered_contrast_in_rect(surf_dis_l^, wb.tree.nodes.as_slice()[theme_idx].rect) < 3.0 { return 19; }
+
+    // Restore dark theme while still disabled, verify disabled blocks mouse & keyboard activation!
+    let _ = wb.graph.set_bool(wb.sig_dark_theme, true);
+    let _ = wb.build_draw_list(env^);
     let blocked_click = click_node_center(wb~, env^, wb.theme_btn_node_id, 3u64, 400u64);
     if blocked_click.handled || !wb.is_dark_theme() { return 12; }
     let blocked_sw = click_node_center(wb~, env^, wb.high_refresh_switch_node_id, 4u64, 500u64);
@@ -173,13 +242,78 @@ pub fn test_w5_controlled_switch_policy_rejection_and_dis_precedence() -> i32 {
     return 0;
 }
 
-// Test 3: 20-step continuous drag slider (0 ZSS reparses, 0 tree rebuilds),
-// CmdHistory Save/Undo transactions, AND scope unmount revocation (0 updates, 0 invocations)!
+// Test 3 (Fix 1): Same-batch double-click on controlled switch (OFF -> ON -> OFF)
+// AND same-batch disabled lock + theme click (blocked!) WITHOUT painting in between!
+pub fn test_w5_same_batch_double_click_and_disabled_lock_propagation() -> i32 {
+    let root_id = zui_abi.RootId.new(53u64, 1u64);
+    let env = zui_abi.LayoutEnv.desktop(560.0, 420.0, 1.0, 1u64);
+    var wb = sp.SettingsWorkbench.new_with_fonts(root_id, zui_text.FontRegistry.with_default_linux_fonts());
+    let _ = wb.build_draw_list(env^);
+
+    let paints0 = wb.paint_runs;
+    let sw_idx = wb.tree.find_index_by_node_id(wb.high_refresh_switch_node_id);
+    if wb.is_high_refresh_enabled() || wb.tree.nodes.as_slice()[sw_idx].checked { return 1; }
+
+    // 1. TWO consecutive mouse clicks (different seq_gen) on controlled switch in the SAME batch (ZERO paints!):
+    //    MUST toggle OFF -> ON -> OFF!
+    let c1 = click_node_center(wb~, env^, wb.high_refresh_switch_node_id, 10u64, 100u64);
+    if !c1.handled || !wb.is_high_refresh_enabled() || !wb.tree.nodes.as_slice()[sw_idx].checked { return 2; }
+    let c2 = click_node_center(wb~, env^, wb.high_refresh_switch_node_id, 11u64, 140u64);
+    if !c2.handled || wb.is_high_refresh_enabled() || wb.tree.nodes.as_slice()[sw_idx].checked { return 3; }
+    if wb.paint_runs != paints0 { return 4; }
+
+    // Duplicate Up with SAME seq_gen MUST NOT double-fire!
+    let sw_r = wb.tree.nodes.as_slice()[sw_idx].rect;
+    let sw_pt = zui_abi.PointF.new(sw_r.x + sw_r.w * 0.5, sw_r.y + sw_r.h * 0.5);
+    let dup_up = wb.handle_pointer_event(zui_abi.PointerEvent.mouse(zui_abi.PointerPhase.Up, sw_pt, env.rev, 11u64, 160u64, 0u32), env^);
+    if dup_up.handled || wb.is_high_refresh_enabled() { return 5; }
+
+    // 2. TWO consecutive keyboard Space presses on focused controlled switch in the SAME batch (ZERO paints!):
+    let k1 = wb.handle_key_event(space_key_event(200u64));
+    if !k1.handled || !wb.is_high_refresh_enabled() || !wb.tree.nodes.as_slice()[sw_idx].checked { return 6; }
+    let k2 = wb.handle_key_event(space_key_event(220u64));
+    if !k2.handled || wb.is_high_refresh_enabled() || wb.tree.nodes.as_slice()[sw_idx].checked { return 7; }
+    if wb.paint_runs != paints0 { return 8; }
+
+    // 3. Same-batch Disabled Lock + immediate Theme Click (ZERO paints in between!):
+    //    Clicking disabled lock MUST immediately propagate `disabled = true` to theme button & switch BEFORE click #2!
+    if !wb.is_dark_theme() || wb.is_disabled_locked() { return 9; }
+    let r_lock = click_node_center(wb~, env^, wb.disabled_lock_btn_node_id, 20u64, 300u64);
+    if !r_lock.handled || !wb.is_disabled_locked() { return 10; }
+    let theme_idx = wb.tree.find_index_by_node_id(wb.theme_btn_node_id);
+    if !wb.tree.nodes.as_slice()[theme_idx].disabled || !wb.tree.nodes.as_slice()[sw_idx].disabled { return 11; }
+
+    // Immediately click Theme button in the SAME batch -> MUST be blocked (theme stays dark)!
+    let r_theme_blocked = click_node_center(wb~, env^, wb.theme_btn_node_id, 21u64, 340u64);
+    if r_theme_blocked.handled || !wb.is_dark_theme() { return 12; }
+
+    // Keyboard Space while disabled MUST also be blocked!
+    let r_kb_blocked = wb.handle_key_event(space_key_event(380u64));
+    if r_kb_blocked.handled && r_kb_blocked.action_id == sp.act_settings_toggle_theme() { return 13; }
+    if !wb.is_dark_theme() || wb.paint_runs != paints0 { return 14; }
+
+    return 0;
+}
+
+// Test 4 (Fix 3): `drag_scale_to(340)` updates actual rendered rect.w (200 -> 340),
+// produces non-identical PPM, expands hit-test to `x0 + 300`, real PointerPhase Down->Move->Up drag
+// updates slider with 0 ZSS reparses & 0 tree rebuilds, Save/Undo, AND post-unmount drag rejection!
 pub fn test_w5_continuous_drag_save_undo_and_unmount_cleanup() -> i32 {
     let root_id = zui_abi.RootId.new(52u64, 1u64);
     let env = zui_abi.LayoutEnv.desktop(560.0, 420.0, 1.0, 1u64);
     var wb = sp.SettingsWorkbench.new_with_fonts(root_id, zui_text.FontRegistry.with_default_linux_fonts());
-    let _ = wb.build_draw_list(env^);
+    let dl_200 = wb.build_draw_list(env^);
+    var surf_200 = zui_2d.SoftwareSurface.new(560, 420, 1.0, zui_abi.SurfaceId.new(10u64, 1u64));
+    surf_200.rasterize(dl_200^);
+    let csum_200 = surf_200.checksum_u64();
+
+    let sidx = wb.tree.find_index_by_node_id(wb.slider_bar_node_id);
+    let bar_r0 = wb.tree.nodes.as_slice()[sidx].rect;
+    if zui_abi.f64_abs(bar_r0.w - 200.0) > 0.5 { return 20; }
+    // Before drag_scale_to(340), point at `x0 + 300` MUST NOT hit `slider_bar_node_id`!
+    let probe_300 = zui_abi.PointF.new(bar_r0.x + 300.0, bar_r0.y + bar_r0.h * 0.5);
+    let hit_before = zui_controls.hit_test_tree(wb.tree^, wb.focus^, probe_300);
+    if hit_before >= 0 && wb.tree.nodes.as_slice()[hit_before].node_id == wb.slider_bar_node_id { return 21; }
 
     let rebuilds0 = wb.tree_rebuilds;
     let parses0 = wb.styles.zss_parse_count();
@@ -189,18 +323,47 @@ pub fn test_w5_continuous_drag_save_undo_and_unmount_cleanup() -> i32 {
     while step <= 20 {
         let target_w = 140.0 + f64(step) * 10.0;
         let rep = wb.drag_scale_to(target_w, env^);
-        if rep.bindings_evaluated != 1 || rep.layout_updates != 1 || rep.needs_tree_rebuild || rep.zss_reparses != 0 {
+        if rep.bindings_evaluated != 1 || rep.bindings_visited != 1 || rep.linear_node_scans != 0
+            || rep.layout_updates != 1 || rep.needs_tree_rebuild || rep.zss_reparses != 0
+        {
             return 1;
         }
         step += 1;
     }
+    if !wb.pending_layout { return 22; }
     if wb.styles.zss_parse_count() != parses0 || wb.zss_reparses != 0u64 { return 2; }
     if wb.tree_rebuilds != rebuilds0 { return 3; }
-    let sidx = wb.tree.find_index_by_node_id(wb.slider_bar_node_id);
-    if zui_abi.f64_abs(wb.tree.nodes.as_slice()[sidx].resolved_style.width - 340.0) > 0.01 { return 4; }
 
-    // 2. Transactional Save & Undo via zui_core.CmdHistory!
-    // Snapshot 1: dark=false, high_refresh=true, width=340 -> Save
+    // Render after `drag_scale_to(340)`: MUST flush `pending_layout`, update actual `rect.w` to 340.0,
+    // produce a NON-IDENTICAL frame, and expand hit-testing so `x0 + 300` hits `slider_bar_node_id`!
+    let dl_340 = wb.build_draw_list(env^);
+    if wb.pending_layout { return 23; }
+    let bar_r340 = wb.tree.nodes.as_slice()[sidx].rect;
+    if zui_abi.f64_abs(bar_r340.w - 340.0) > 0.5 { return 4; }
+    if zui_abi.f64_abs(bar_r340.right() - (bar_r0.x + 340.0)) > 1.0 { return 24; }
+    var surf_340 = zui_2d.SoftwareSurface.new(560, 420, 1.0, zui_abi.SurfaceId.new(11u64, 1u64));
+    surf_340.rasterize(dl_340^);
+    if surf_340.checksum_u64() == csum_200 { return 25; }
+    let hit_after = zui_controls.hit_test_tree(wb.tree^, wb.focus^, probe_300);
+    if hit_after < 0 || wb.tree.nodes.as_slice()[hit_after].node_id != wb.slider_bar_node_id { return 26; }
+
+    // 2. Real PointerPhase.Down -> Move -> Up drag on the slider track!
+    let tidx = wb.tree.find_index_by_node_id(wb.slider_track_node_id);
+    let tr = wb.tree.nodes.as_slice()[tidx].rect;
+    let drag_y = tr.y + tr.h * 0.5;
+    let p_down = zui_abi.PointF.new(tr.x + 220.0, drag_y);
+    let p_mid = zui_abi.PointF.new(tr.x + 280.0, drag_y);
+    let p_end = zui_abi.PointF.new(tr.x + 340.0, drag_y);
+    let r_dn = wb.handle_pointer_event(zui_abi.PointerEvent.mouse(zui_abi.PointerPhase.Down, p_down, env.rev, 50u64, 50u64, 1u32), env^);
+    let r_mv = wb.handle_pointer_event(zui_abi.PointerEvent.mouse(zui_abi.PointerPhase.Move, p_mid, env.rev, 50u64, 60u64, 1u32), env^);
+    let r_up = wb.handle_pointer_event(zui_abi.PointerEvent.mouse(zui_abi.PointerPhase.Up, p_end, env.rev, 50u64, 70u64, 0u32), env^);
+    if !r_dn.handled || !r_mv.handled || !r_up.handled || r_up.action_id != sp.act_settings_drag_scale() { return 27; }
+    let _ = wb.build_draw_list(env^);
+    if zui_abi.f64_abs(wb.slider_width_px() - 340.0) > 1.0 { return 28; }
+    if zui_abi.f64_abs(wb.tree.nodes.as_slice()[sidx].rect.w - 340.0) > 1.0 { return 29; }
+    if wb.styles.zss_parse_count() != parses0 || wb.zss_reparses != 0u64 || wb.tree_rebuilds != rebuilds0 { return 30; }
+
+    // 3. Transactional Save & Undo via zui_core.CmdHistory!
     let _ = click_node_center(wb~, env^, wb.theme_btn_node_id, 1u64, 100u64);
     let _ = click_node_center(wb~, env^, wb.high_refresh_switch_node_id, 2u64, 200u64);
     let _ = wb.build_draw_list(env^);
@@ -231,13 +394,22 @@ pub fn test_w5_continuous_drag_save_undo_and_unmount_cleanup() -> i32 {
         return 11;
     }
 
-    // 3. Unmount scope cleanup: revokes ALL readers & actions (0 updates after signal mutations, 0 invocations)!
+    // 4. Unmount scope cleanup: revokes ALL readers & actions AND rejects `drag_scale_to(190)`!
     let theme_idx = wb.tree.find_index_by_node_id(wb.theme_btn_node_id);
     let old_theme_binding = wb.tree.nodes.as_slice()[theme_idx].binding;
     let revoked = wb.unmount_panel();
-    if revoked <= 0 || !wb.unmounted || wb.tree.binding_subscriptions() != 0 || wb.tree.active_binding_count() != 0 {
+    if revoked <= 0 || !wb.unmounted || wb.mounted || wb.tree.binding_subscriptions() != 0 || wb.tree.active_binding_count() != 0 {
         return 12;
     }
+
+    // Calling `drag_scale_to(190)` / `try_drag_scale_to(190)` after unmount MUST be rejected and leave width == 200!
+    let inv_before_drag = wb.action_invocations;
+    let ok_post_unmount = wb.try_drag_scale_to(190.0, env^);
+    let rep_post_unmount = wb.drag_scale_to(190.0, env^);
+    if ok_post_unmount || rep_post_unmount.bindings_evaluated != 0 || wb.action_invocations != inv_before_drag {
+        return 31;
+    }
+    if zui_abi.f64_abs(wb.slider_width_px() - 200.0) > 0.01 { return 32; }
 
     let _ = wb.graph.set_bool(wb.sig_dark_theme, false);
     let _ = wb.graph.set_bool(wb.sig_high_refresh, true);
@@ -248,7 +420,7 @@ pub fn test_w5_continuous_drag_save_undo_and_unmount_cleanup() -> i32 {
         zui_core.SigHandle.invalid(),
         wb.themes.active_theme()^,
     );
-    if rep_dead.bindings_evaluated != 0 || rep_dead.layout_updates != 0 || rep_dead.semantics_updates != 0 {
+    if rep_dead.bindings_visited != 0 || rep_dead.bindings_evaluated != 0 || rep_dead.layout_updates != 0 || rep_dead.semantics_updates != 0 {
         return 13;
     }
 
@@ -264,6 +436,187 @@ pub fn test_w5_continuous_drag_save_undo_and_unmount_cleanup() -> i32 {
     if zui_controls.action_status_is_ok(stale_act.status) || res_stale.handled || wb.action_invocations != inv_before {
         return 14;
     }
+
+    return 0;
+}
+
+// Test 5 (Fix 4): 50-control scaling test proving O(dirty_readers) `bindings_visited <= 2` & `linear_node_scans == 0`!
+pub fn test_w5_50_control_o_dirty_readers_and_zero_linear_node_scans() -> i32 {
+    let root_id = zui_abi.RootId.new(54u64, 1u64);
+    let env = zui_abi.LayoutEnv.desktop(560.0, 420.0, 1.0, 1u64);
+    var wb = sp.SettingsWorkbench.new_with_fonts(root_id, zui_text.FontRegistry.with_default_linux_fonts());
+    let _ = wb.build_draw_list(env^);
+
+    let extra_scope = wb.core_root.create_scope(wb.panel_scope) match {
+        .ok(s) => s,
+        .err(_) => { return 1; }
+    };
+    let sig_target = wb.graph.create_sig_bool(false) match { .ok(h) => h, .err(_) => { return 2; } };
+    let sig_bg_noise = wb.graph.create_sig_bool(false) match { .ok(h) => h, .err(_) => { return 3; } };
+
+    let target_btn = zui_controls.declare_bound_button(
+        wb.tree~,
+        wb.graph^,
+        extra_scope,
+        wb.group_body_node_id,
+        zui_controls.TextSource.derived1(sig_target, scale_dummy_label),
+        zui_controls.TextSource.same_as_label(),
+        zui_controls.BoolSource.constant(false),
+        "Sec px-6 py-2 dis:bg-dis dis:tx-dis",
+        zui_controls.ZssBinding.static_params(zui_style.DynamicStyleParams.with_size(64.0, 22.0)),
+        7000u32,
+    );
+    if target_btn == 0u64 { return 4; }
+
+    var k: i64 = 0;
+    while k < 50 {
+        let _ = zui_controls.declare_bound_button(
+            wb.tree~,
+            wb.graph^,
+            extra_scope,
+            wb.group_body_node_id,
+            zui_controls.TextSource.derived1(sig_bg_noise, scale_dummy_label),
+            zui_controls.TextSource.same_as_label(),
+            zui_controls.BoolSource.constant(false),
+            "Sec px-6 py-2 dis:bg-dis dis:tx-dis",
+            zui_controls.ZssBinding.static_params(zui_style.DynamicStyleParams.with_size(64.0, 22.0)),
+            7100u32 + u32(k),
+        );
+        k += 1;
+    }
+    if wb.tree.active_binding_count() < 55 { return 5; }
+
+    // Toggle ONLY `sig_target` (1 reader out of ~60 active bindings!) -> MUST visit strictly 1 binding, 0 linear scans!
+    let _ = wb.graph.set_bool(sig_target, true);
+    let rep = zui_controls.sync_declarative_bindings(
+        wb.tree~,
+        wb.graph^,
+        wb.sig_dark_theme,
+        wb.themes.active_theme()^,
+    );
+    if rep.bindings_visited != 1 || rep.bindings_evaluated != 1 || rep.linear_node_scans != 0 {
+        return 6;
+    }
+    // Mutating `wb.sig_slider_width` (1 reader) -> strictly 1 binding visited, 0 linear scans!
+    let _ = wb.graph.set_f64(wb.sig_slider_width, 250.0);
+    let rep2 = zui_controls.sync_declarative_bindings(
+        wb.tree~,
+        wb.graph^,
+        wb.sig_dark_theme,
+        wb.themes.active_theme()^,
+    );
+    if rep2.bindings_visited != 1 || rep2.bindings_evaluated != 1 || rep2.linear_node_scans != 0 {
+        return 7;
+    }
+    return 0;
+}
+
+// Test 6 (Fix 5 — W3): CJK IME composition -> 1.0x & 1.5x HiDPI caret geometry match ->
+// commit `"中文配置"` -> focus switch rejecting late stale IME commit ->
+// screen-reader `SemanticsTree` Press / SetValue / controlled rollback / disabled blocking!
+pub fn test_w3_cjk_ime_hidpi_caret_stale_session_and_screen_reader_actions() -> i32 {
+    let root_id = zui_abi.RootId.new(55u64, 1u64);
+    let env_1x = zui_abi.LayoutEnv.desktop(560.0, 420.0, 1.0, 1u64);
+    let env_15x = zui_abi.LayoutEnv.desktop(560.0, 420.0, 1.5, 2u64);
+    var wb = sp.SettingsWorkbench.new_with_fonts(root_id, zui_text.FontRegistry.with_default_linux_fonts());
+    let _ = wb.build_draw_list(env_1x^);
+
+    let dn_idx = wb.tree.find_index_by_node_id(wb.display_name_input_node_id);
+    let nt_idx = wb.tree.find_index_by_node_id(wb.notes_input_node_id);
+    if dn_idx < 0 || nt_idx < 0 { return 1; }
+
+    // 1. Focus "显示名称" CJK TextInput -> acquires live TextSession `sid1`!
+    let sid1 = wb.focus_node_with_ime(wb.display_name_input_node_id, env_1x^);
+    if !sid1.is_valid() || !wb.text_session.active { return 2; }
+
+    // 2. IME preedit "zhongwen" -> "中文" at 1.0x, verify caret rect strictly inside input box!
+    let st_p1 = wb.on_preedit_update(sid1, 1u64, "zhongwen", 8, env_1x^);
+    let p1_ok = st_p1 match { zui_host.EditStatus.Accepted => true, _ => false };
+    if !p1_ok || !bytes_eq(wb.tree.nodes.as_slice()[dn_idx].text.as_slice(), "zhongwen") { return 3; }
+
+    let st_p2 = wb.on_preedit_update(sid1, 2u64, "中文", 6, env_1x^);
+    let p2_ok = st_p2 match { zui_host.EditStatus.Accepted => true, _ => false };
+    if !p2_ok || !bytes_eq(wb.tree.nodes.as_slice()[dn_idx].text.as_slice(), "中文") { return 4; }
+    let cg_1x = wb.query_caret_geometry(sid1, env_1x^);
+    let cg_1x_ok = cg_1x.status match { zui_host.GeometryStatus.Valid => true, _ => false };
+    let dn_rect = wb.tree.nodes.as_slice()[dn_idx].rect;
+    if !cg_1x_ok || cg_1x.rect.x < dn_rect.x || cg_1x.rect.x > dn_rect.right() || cg_1x.rect.y < dn_rect.y {
+        return 5;
+    }
+
+    // 3. Scale-aware HiDPI 1.5x caret & candidate-window geometry match!
+    let _ = wb.sync_caret_rect(env_15x^);
+    let cg_15x_log = wb.query_caret_geometry(sid1, env_15x^);
+    let cg_15x_phys = wb.query_caret_geometry_physical(sid1, env_15x^);
+    let cg_15x_ok = cg_15x_phys.status match { zui_host.GeometryStatus.Valid => true, _ => false };
+    if !cg_15x_ok { return 6; }
+    if zui_abi.f64_abs(cg_15x_phys.rect.x - cg_15x_log.rect.x * 1.5) > 0.01
+        || zui_abi.f64_abs(cg_15x_phys.rect.y - cg_15x_log.rect.y * 1.5) > 0.01
+        || zui_abi.f64_abs(cg_15x_phys.rect.h - cg_15x_log.rect.h * 1.5) > 0.01
+    {
+        return 7;
+    }
+    // Physical caret rect MUST sit inside physical input rect (`dn_rect * 1.5`)!
+    if cg_15x_phys.rect.x < dn_rect.x * 1.5 || cg_15x_phys.rect.x > dn_rect.right() * 1.5 { return 8; }
+
+    // 4. Commit `"中文配置"` -> updates authoritative signal, node text, and SemanticsTree value!
+    let st_commit = wb.on_commit(sid1, 3u64, "中文配置", env_15x^);
+    let c_ok = st_commit match { zui_host.EditStatus.Accepted => true, _ => false };
+    let dn_str = wb.display_name_text();
+    if !c_ok || !bytes_eq(string.as_bytes(dn_str^), "中文配置") || wb.ime_commit_count != 1u64 { return 9; }
+    let sem_dn = find_a11y_idx(wb.a11y_tree^, wb.display_name_input_node_id);
+    if sem_dn < 0 || !bytes_eq(string.as_bytes(wb.a11y_tree.nodes.as_slice()[sem_dn].value^), "中文配置") { return 10; }
+
+    // 5. Stale-session isolation on focus switch:
+    //    Switch focus from "显示名称" to "配置备注" -> revokes `sid1`, mints `sid2`!
+    let sid2 = wb.focus_node_with_ime(wb.notes_input_node_id, env_15x^);
+    if !sid2.is_valid() || sid2.eq(sid1) { return 11; }
+    // Late stale commit from old `sid1` MUST be strictly rejected and NEVER write into "配置备注"!
+    let stale_st = wb.on_commit(sid1, 4u64, "脏数据不应写入", env_15x^);
+    let stale_revoked = stale_st match { zui_host.EditStatus.SessionRevoked => true, _ => false };
+    let nt_after_stale = wb.notes_text();
+    let dn_after_stale = wb.display_name_text();
+    if !stale_revoked || wb.stale_ime_rejections < 1u64 { return 12; }
+    if string.byte_len(nt_after_stale^) != 0 || !bytes_eq(string.as_bytes(dn_after_stale^), "中文配置") { return 13; }
+
+    // Live commit on `sid2` succeeds ONLY on "配置备注"!
+    let st_notes = wb.on_commit(sid2, 1u64, "高刷配置备注", env_15x^);
+    let notes_ok = st_notes match { zui_host.EditStatus.Accepted => true, _ => false };
+    let nt_committed = wb.notes_text();
+    if !notes_ok || !bytes_eq(string.as_bytes(nt_committed^), "高刷配置备注") { return 14; }
+
+    // 6. Screen Reader (`SemanticsTree`) export & semantic action invocation!
+    let sum = wb.sync_semantics_tree(env_15x^);
+    if sum.node_count < 8 { return 15; }
+    // Screen reader Press on Theme button -> toggles dark -> light!
+    let sr_theme = wb.invoke_semantics_press(wb.theme_btn_node_id, env_15x^, 500u64);
+    if !sr_theme.handled || sr_theme.action_id != sp.act_settings_toggle_theme() || wb.is_dark_theme() { return 16; }
+
+    // Screen reader Press on Controlled Switch -> toggles OFF -> ON!
+    let sr_sw1 = wb.invoke_semantics_press(wb.high_refresh_switch_node_id, env_15x^, 520u64);
+    if !sr_sw1.handled || !wb.is_high_refresh_enabled() { return 17; }
+    let sem_sw_on = find_a11y_idx(wb.a11y_tree^, wb.high_refresh_switch_node_id);
+    if sem_sw_on < 0 || !wb.a11y_tree.nodes.as_slice()[sem_sw_on].flags.checked { return 18; }
+
+    // Turn switch back OFF, enable power-saver lock, then Screen Reader Press -> MUST reject & keep a11y checked == false!
+    let _ = wb.invoke_semantics_press(wb.high_refresh_switch_node_id, env_15x^, 540u64);
+    wb.set_power_saver_lock(true);
+    let sr_sw_rej = wb.invoke_semantics_press(wb.high_refresh_switch_node_id, env_15x^, 560u64);
+    if !sr_sw_rej.handled || !sr_sw_rej.rejected_by_policy || wb.is_high_refresh_enabled() { return 19; }
+    let sem_sw_off = find_a11y_idx(wb.a11y_tree^, wb.high_refresh_switch_node_id);
+    if sem_sw_off < 0 || wb.a11y_tree.nodes.as_slice()[sem_sw_off].flags.checked { return 20; }
+
+    // Screen reader SetValue on "显示名称" updates committed text + SemanticsTree value!
+    let sr_sv = wb.invoke_semantics_set_value(wb.display_name_input_node_id, "读屏设置名称", env_15x^, 580u64);
+    let dn_sr = wb.display_name_text();
+    if !sr_sv.handled || !bytes_eq(string.as_bytes(dn_sr^), "读屏设置名称") { return 21; }
+
+    // Enable disabled lock via Screen Reader Press -> subsequent Screen Reader Press on theme & switch MUST be blocked!
+    let sr_lock = wb.invoke_semantics_press(wb.disabled_lock_btn_node_id, env_15x^, 600u64);
+    if !sr_lock.handled || !wb.is_disabled_locked() { return 22; }
+    let sr_blocked_theme = wb.invoke_semantics_press(wb.theme_btn_node_id, env_15x^, 620u64);
+    let sr_blocked_sw = wb.invoke_semantics_press(wb.high_refresh_switch_node_id, env_15x^, 640u64);
+    if sr_blocked_theme.handled || sr_blocked_sw.handled || wb.is_dark_theme() { return 23; }
 
     return 0;
 }

@@ -325,7 +325,7 @@ pub fn test_r4_p0_malformed_row_and_bilateral_symmetry_and_zero_match() -> i32 {
 
     let r_1v3 = app.load_external_pair(drv~, "/tmp/zui_r4_1.zrec", "/tmp/zui_r4_3.zrec");
     if !r_1v3.ok || app.diff_report.total_diff_steps != 2 || app.diff_report.first_diff_step() != 1 { return fail(7); }
-    app.only_diff = true;
+    app.set_only_diff(true);
     app.run_filter_sync(drv~);
     if app.filtered_indices.len() != 2 || app.filtered_indices.as_slice()[0] != 1 || app.filtered_indices.as_slice()[1] != 2 {
         return fail(8);
@@ -344,7 +344,7 @@ pub fn test_r4_p0_malformed_row_and_bilateral_symmetry_and_zero_match() -> i32 {
     }
 
     // 4c. Zero-match query + locate_first_diff -> selected_step MUST remain -1 (never leak #108 into empty filtered list)!
-    app.only_diff = false;
+    app.set_only_diff(false);
     let _ = app.load_external_pair(drv~, "/tmp/zui_r4_a.zrec", "/tmp/zui_r4_c108.zrec");
     app.set_search_query(drv~, "不存在的事件");
     let _ = app.locate_first_diff(drv~);
@@ -851,7 +851,7 @@ pub fn test_r6_p0_2_collision_free_detail_identity_and_prefs_persistence() -> i3
     var drv = make_driver(960.0, 540.0);
     var app = core_mod.InspectorCore.new(drv~);
     let _ = app.load_external_pair(drv~, "/tmp/zui_r6_det_a.zrec", "/tmp/zui_r6_det_b9.zrec");
-    app.only_diff = true;
+    app.set_only_diff(true);
     app.run_filter_sync(drv~);
     let _ = app.locate_first_diff(drv~);
     let _ = app.render_frame_bundle(drv~, "");
@@ -1163,7 +1163,13 @@ pub fn test_w1_inspector_declarative_theme_and_only_diff_call_sites() -> i32 {
     let kb_od = app.handle_key_and_text(drv~, space_key, 32u64, " ");
     if !kb_od.handled || kb_od.activated_action_id != core_mod.act_toggle_only_diff() { return fail(25); }
     let _ = app.render_frame_bundle(drv~, "");
-    if !app.only_diff || !app.tree.nodes.as_slice()[oidx].checked { return fail(26); }
+    if !app.is_only_diff() || !app.tree.nodes.as_slice()[oidx].checked { return fail(26); }
+
+    // Same-batch double-toggle without painting in between: ON -> OFF -> ON!
+    let _ = app.handle_key_and_text(drv~, space_key, 32u64, " ");
+    if app.is_only_diff() || app.tree.nodes.as_slice()[oidx].checked { return fail(30); }
+    let _ = app.handle_key_and_text(drv~, space_key, 32u64, " ");
+    if !app.is_only_diff() || !app.tree.nodes.as_slice()[oidx].checked { return fail(31); }
 
     // Single-file mode updates `only_diff` label to "仅标记" (compact) and "仅看录制标记" (regular)!
     let single_txt = "ZUI_REPLAY_V1\n# name=single_w1\n0\t1\t1000\t0\t0\t11111\t0\t事件0\t详情0\trow_0\n";

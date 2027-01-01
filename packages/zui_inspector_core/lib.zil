@@ -1505,6 +1505,7 @@ pub struct InspectorCore {
     pub binding_paint_only_updates: u64,
     pub binding_layout_updates: u64,
     pub binding_zss_reparses: u64,
+    pub pending_text_relayout_ids: Vec<u64>,
 
     // Style, Theme, Fonts, Text, Timeline, Semantics & DevTools
     pub styles: zui_style.StyleRegistry,
@@ -1723,6 +1724,7 @@ impl InspectorCore {
             binding_paint_only_updates: 0u64,
             binding_layout_updates: 0u64,
             binding_zss_reparses: 0u64,
+            pending_text_relayout_ids: Vec.new(),
             styles: zui_style.StyleRegistry.new(),
             themes: zui_style.ThemeRegistry.new(),
             fonts: fonts,
@@ -2237,11 +2239,35 @@ impl InspectorCore {
         self.mark_layout_dirty(driver);
     }
 
+    // Single-owner signal authority helpers (`self.graph` owns `sig_dark_theme` & `sig_only_diff`!).
+    pub fn is_dark_theme(self^) -> bool {
+        return self.graph.get_bool(self.sig_dark_theme) match { .ok(v) => v, .err(_) => true };
+    }
+
+    pub fn is_only_diff(self^) -> bool {
+        return self.graph.get_bool(self.sig_only_diff) match { .ok(v) => v, .err(_) => false };
+    }
+
+    fn mirror_compat_fields_from_signals(self~) {
+        self.dark_theme = self.is_dark_theme();
+        self.only_diff = self.is_only_diff();
+    }
+
+    pub fn set_dark_theme(self~, dark: bool) {
+        let _ = self.graph.set_bool(self.sig_dark_theme, dark);
+        self.mirror_compat_fields_from_signals();
+    }
+
+    pub fn set_only_diff(self~, only_diff: bool) {
+        let _ = self.graph.set_bool(self.sig_only_diff, only_diff);
+        self.mirror_compat_fields_from_signals();
+    }
+
     pub fn save_prefs(self^) -> InspectorPrefs {
         return InspectorPrefs {
             split_ratio: self.split_ratio,
-            dark_theme: self.dark_theme,
-            only_diff: self.only_diff,
+            dark_theme: self.is_dark_theme(),
+            only_diff: self.is_only_diff(),
             only_recorded_flag: self.only_recorded_flag,
             only_failed: self.only_failed,
             filter_panel_open: self.filter_panel_open,
@@ -2251,10 +2277,9 @@ impl InspectorCore {
 
     pub fn restore_prefs(self~, driver: zui_host.HostDriver~, prefs: InspectorPrefs) {
         self.split_ratio = zui_abi.f64_clamp(prefs.split_ratio, 0.30, 0.70);
-        self.dark_theme = prefs.dark_theme;
-        let _ = self.graph.set_bool(self.sig_dark_theme, self.dark_theme);
-        self.only_diff = prefs.only_diff;
-        let _ = self.graph.set_bool(self.sig_only_diff, self.only_diff);
+        let _ = self.graph.set_bool(self.sig_dark_theme, prefs.dark_theme);
+        let _ = self.graph.set_bool(self.sig_only_diff, prefs.only_diff);
+        self.mirror_compat_fields_from_signals();
         self.only_recorded_flag = prefs.only_recorded_flag;
         self.only_failed = prefs.only_failed;
         self.filter_panel_open = prefs.filter_panel_open;
@@ -2269,8 +2294,9 @@ impl InspectorCore {
     // ========================================================================
 
     pub fn current_pair_filter(self^) -> zui_data.PairFilterOptions {
-        let use_compare_diff = self.mode.is_dual() && self.only_diff;
-        let use_rec_flag = if self.mode.is_single_file() { self.only_diff || self.only_recorded_flag } else { self.only_recorded_flag };
+        let od = self.is_only_diff();
+        let use_compare_diff = self.mode.is_dual() && od;
+        let use_rec_flag = if self.mode.is_single_file() { od || self.only_recorded_flag } else { self.only_recorded_flag };
         return zui_data.PairFilterOptions.from_bytes(
             self.search_editor.committed_bytes(),
             use_compare_diff,
@@ -2283,7 +2309,7 @@ impl InspectorCore {
     pub fn current_query_filter(self^) -> zui_data.QueryFilter {
         return zui_data.QueryFilter.from_bytes(
             self.search_editor.committed_bytes(),
-            self.only_diff,
+            self.is_only_diff(),
             self.only_failed,
             zui_data.category_mask_all(),
         );
@@ -2336,7 +2362,6 @@ impl InspectorCore {
     }
 
     fn run_filter_sync_with_scroll(self~, driver: zui_host.HostDriver~, preserved_scroll_y: f64, keep_scroll_override: bool) {
-        let _ = self.graph.set_bool(self.sig_only_diff, self.only_diff);
         let _ = self.graph.set_bool(self.sig_single_file_mode, self.mode.is_single_file());
         let qf = self.current_query_filter();
         let receipt = self.query_coord.submit_pair(qf, self.doc_a.source_gen, self.doc_b.source_gen);
@@ -2764,10 +2789,11 @@ impl InspectorCore {
             return res;
         }
         if act.action_id == act_toggle_only_diff() {
-            let cur_od = self.graph.get_bool(self.sig_only_diff) match { .ok(v) => v, .err(_) => self.only_diff };
-            let next_od = !cur_od;
+            // Single-owner signal authority: mutate ONLY `sig_only_diff`, then run lightweight post-action sync
+            // so a second click in the same input batch reads the live confirmed `checked` state!
+            let next_od = !self.is_only_diff();
             let _ = self.graph.set_bool(self.sig_only_diff, next_od);
-            self.only_diff = next_od;
+            self.sync_bindings_after_action(driver);
             self.run_filter_sync(driver);
             res.needs_redraw = true;
             return res;
@@ -2823,13 +2849,11 @@ impl InspectorCore {
             return res;
         }
         if act.action_id == act_toggle_theme() {
-            // W1 single source of truth: ONLY flip `sig_dark_theme`!
-            // Declarative binding sync automatically updates label, a11y name, theme colors,
-            // and targeted paragraph relayout with ZERO full layout and ZERO tree rebuild!
-            let cur_dark = self.graph.get_bool(self.sig_dark_theme) match { .ok(v) => v, .err(_) => self.dark_theme };
-            let next_dark = !cur_dark;
+            // Single-owner signal authority: ONLY flip `sig_dark_theme`, then immediately run
+            // lightweight post-action binding sync (ZERO full layout, ZERO paint, ZERO tree rebuild!).
+            let next_dark = !self.is_dark_theme();
             let _ = self.graph.set_bool(self.sig_dark_theme, next_dark);
-            self.dark_theme = next_dark;
+            self.sync_bindings_after_action(driver);
             self.mark_paint_dirty(driver);
             res.needs_redraw = true;
             return res;
@@ -3241,7 +3265,6 @@ impl InspectorCore {
         let tm_build = zui_style.compute_toolbar_metrics(driver.env.viewport.w);
         let _ = self.graph.set_bool(self.sig_compact_width, tm_build.is_compact());
         let _ = self.graph.set_bool(self.sig_single_file_mode, self.mode.is_single_file());
-        let _ = self.graph.set_bool(self.sig_only_diff, self.only_diff);
         let _ = self.graph.set_f64(self.sig_theme_btn_w, tm_build.btn_theme_w);
         let _ = self.graph.set_f64(self.sig_theme_btn_h, tm_build.toolbar_h);
         let _ = self.graph.set_f64(self.sig_only_diff_w, tm_build.checkbox_diff_w);
@@ -3254,7 +3277,7 @@ impl InspectorCore {
             zui_controls.TextSource.derived2(self.sig_dark_theme, self.sig_compact_width, resolve_theme_btn_label),
             zui_controls.TextSource.same_as_label(),
             zui_controls.BoolSource.signal(self.sig_theme_disabled),
-            "Sec px-6 py-4 fs-13 lh-18 dis:bg-mut dis:tx-mut",
+            "Sec px-6 py-4 fs-13 lh-18 dis:bg-dis dis:tx-dis dis:bd-dis",
             zui_controls.ZssBinding.with_size_sigs(
                 zui_style.DynamicStyleParams.with_size(tm_build.btn_theme_w, tm_build.toolbar_h),
                 self.sig_theme_btn_w,
@@ -3466,7 +3489,6 @@ impl InspectorCore {
         // update ONLY authoritative signals (ZERO duplicate label branches, ZERO ZSS string rebuild!).
         let _ = self.graph.set_bool(self.sig_compact_width, is_cmp);
         let _ = self.graph.set_bool(self.sig_single_file_mode, self.mode.is_single_file());
-        let _ = self.graph.set_bool(self.sig_only_diff, self.only_diff);
         let _ = self.graph.set_f64(self.sig_theme_btn_w, tm.btn_theme_w);
         let _ = self.graph.set_f64(self.sig_theme_btn_h, th);
         let _ = self.graph.set_f64(self.sig_only_diff_w, tm.checkbox_diff_w);
@@ -3516,7 +3538,7 @@ impl InspectorCore {
     fn sync_active_theme_from_signal(self~) -> bool {
         let tid = self.graph.eval_calc_i64(self.calc_theme_id) match {
             .ok(v) => v,
-            .err(_) => if self.dark_theme { 1 } else { 2 },
+            .err(_) => if self.is_dark_theme() { 1 } else { 2 },
         };
         if tid != self.applied_theme_id {
             self.applied_theme_id = tid;
@@ -3796,6 +3818,41 @@ impl InspectorCore {
         let _ = driver;
     }
 
+    // Lightweight post-action sync: immediately propagates dirty `checked`, `disabled`, `text`,
+    // `a11y_name`, and live semantics BEFORE the next input event in the same batch —
+    // with ZERO full layout, ZERO paint, and ZERO tree rebuild!
+    fn sync_bindings_after_action(self~, driver: zui_host.HostDriver~) {
+        self.mirror_compat_fields_from_signals();
+        if !self.tree_built { return; }
+        let _ = self.sync_active_theme_from_signal();
+        let active_theme = self.themes.effective_theme(driver.env.high_contrast);
+        let rep = zui_controls.sync_bindings_post_action(
+            self.tree~,
+            self.focus~,
+            self.graph^,
+            self.sig_dark_theme,
+            active_theme^,
+            self.a11y_tree~,
+        );
+        self.binding_paint_only_updates += u64(rep.paint_only_updates);
+        self.binding_layout_updates += u64(rep.layout_updates);
+        let tc = rep.text_changed_node_ids.as_slice();
+        var ti: i64 = 0;
+        while ti < tc.len() {
+            self.pending_text_relayout_ids.push(tc[ti]);
+            ti += 1;
+        }
+        if rep.needs_layout {
+            self.dirty_layout = true;
+        }
+        if rep.needs_paint {
+            self.dirty_paint = true;
+        }
+        if rep.semantics_updates > 0 {
+            self.semantics_updates += 1u64;
+        }
+    }
+
     // Fine-grained incremental sync powered by W1 `sync_declarative_bindings`:
     //   - Tree rebuild ONLY when initial or row capacity grows beyond allocated pool (NEVER on shrink / swap bar!)
     //   - Full layout ONLY when `dirty_layout` or a width-changing declarative binding requires it
@@ -3826,6 +3883,7 @@ impl InspectorCore {
             self.focus.reconcile_after_rebuild(self.tree~);
             zui_controls.layout_controls(self.tree~, driver.env^, self.styles~, active_theme^, self.fonts~, self.unicode^);
             let _ = zui_controls.sync_semantics(self.tree^, self.a11y_tree~);
+            self.pending_text_relayout_ids.clear();
             self.layout_runs += 1u64;
             self.semantics_updates += 1u64;
             self.dirty_layout = false;
@@ -3845,16 +3903,37 @@ impl InspectorCore {
                 self.focus.reconcile_after_rebuild(self.tree~);
                 zui_controls.layout_controls(self.tree~, driver.env^, self.styles~, active_theme^, self.fonts~, self.unicode^);
                 let _ = zui_controls.sync_semantics(self.tree^, self.a11y_tree~);
+                self.pending_text_relayout_ids.clear();
                 self.layout_runs += 1u64;
                 self.semantics_updates += 1u64;
                 self.dirty_layout = false;
                 self.dirty_semantics = false;
                 self.dirty_paint = true;
-            } else if self.dirty_paint || self.dirty_semantics || bind_rep.needs_paint || bind_rep.semantics_updates > 0 {
+            } else if self.dirty_paint
+                || self.dirty_semantics
+                || bind_rep.needs_paint
+                || bind_rep.semantics_updates > 0
+                || self.pending_text_relayout_ids.len() > 0
+            {
                 self.focus.reconcile_after_rebuild(self.tree~);
                 let parses_before = self.styles.zss_parse_count();
                 zui_controls.update_styles_for_paint(self.tree~, driver.env^, self.styles~, active_theme^);
                 self.binding_zss_reparses += (self.styles.zss_parse_count() - parses_before);
+
+                let ptc = self.pending_text_relayout_ids.as_slice();
+                var pti: i64 = 0;
+                while pti < ptc.len() {
+                    let _ = zui_controls.relayout_node_paragraph(
+                        self.tree~,
+                        ptc[pti],
+                        driver.env^,
+                        self.fonts~,
+                        self.unicode^,
+                    );
+                    self.partial_text_updates += 1u64;
+                    pti += 1;
+                }
+                self.pending_text_relayout_ids.clear();
 
                 let tc = bind_rep.text_changed_node_ids.as_slice();
                 var ti: i64 = 0;
@@ -3876,6 +3955,7 @@ impl InspectorCore {
                 }
             }
         }
+        self.mirror_compat_fields_from_signals();
     }
 
     // ========================================================================

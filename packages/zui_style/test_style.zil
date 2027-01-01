@@ -889,27 +889,47 @@ pub fn test_w1_dynamic_style_params_zero_reparse_and_dis_precedence() -> i32 {
     let _ = reg.resolve_tokens_with_params(rule, light^, 16.0, st_light, params^);
     if reg.zss_parse_count() != parses_after_first { return 9; }
 
-    // Strict `dis:` precedence: disabled + hovered + active + bg_override/fg_override/opacity ->
-    // explicit `dis:bg-mut`, `dis:tx-mut`, `dis:op-50` MUST ALWAYS win!
+    // Strict `dis:` precedence + readability invariant:
+    // Disabled + hovered + active + bg_override/fg_override/opacity ->
+    // 1. Even legacy `dis:bg-mut dis:tx-mut` MUST beat dynamic overrides AND NEVER collapse text onto bg (>= 3.0:1 contrast in dark & light!).
     var st_dis = zui_style.StyleState.normal(true, false);
     st_dis.disabled = true;
     st_dis.hovered = true;
     st_dis.active = true;
     let rs_dis = reg.resolve_tokens_with_params(rule, dark^, 16.0, st_dis, params^);
     if !zui_style.linear_rgba_approx_eq(rs_dis.bg_color, dark.muted.default_shade(), 0.001) { return 10; }
-    if !zui_style.linear_rgba_approx_eq(rs_dis.text_color, dark.muted.default_shade(), 0.001) { return 11; }
+    if zui_style.linear_rgba_approx_eq(rs_dis.text_color, rs_dis.bg_color, 0.01) { return 11; }
+    if zui_abi.contrast_ratio(rs_dis.text_color, rs_dis.bg_color) < 3.0 { return 11; }
     if !approx_eq(rs_dis.opacity, 0.5, 0.001) { return 12; }
     if zui_style.linear_rgba_approx_eq(rs_dis.bg_color, custom_bg, 0.01) { return 13; }
     if zui_style.linear_rgba_approx_eq(rs_dis.text_color, custom_fg, 0.01) { return 14; }
+    // Light theme disabled contrast guard as well:
+    var st_dis_light = zui_style.StyleState.normal(false, false);
+    st_dis_light.disabled = true;
+    let rs_dis_light = reg.resolve_tokens_with_params(rule, light^, 16.0, st_dis_light, params^);
+    if zui_abi.contrast_ratio(rs_dis_light.text_color, rs_dis_light.bg_color) < 3.0 { return 19; }
     // And still ZERO ZSS re-parses!
     if reg.zss_parse_count() != parses_after_first { return 15; }
+
+    // 2. Dedicated `dis:bg-dis dis:tx-dis dis:bd-dis` tokens resolve to high-readability disabled surface/fg/border
+    //    (>= 4.5:1 contrast in BOTH dark and light themes) AND strictly override normal dynamic overrides!
+    let dis_rule = "Sec px-8 py-4 hov:bg-main act:bg-err dis:bg-dis dis:tx-dis dis:bd-dis";
+    let rs_dis_tok_dark = reg.resolve_tokens_with_params(dis_rule, dark^, 16.0, st_dis, params^);
+    if !zui_style.linear_rgba_approx_eq(rs_dis_tok_dark.bg_color, dark.disabled_bg_color(), 0.001) { return 20; }
+    if !zui_style.linear_rgba_approx_eq(rs_dis_tok_dark.text_color, dark.disabled_fg_color(), 0.001) { return 21; }
+    if !zui_style.linear_rgba_approx_eq(rs_dis_tok_dark.border_color, dark.disabled_border_color(), 0.001) { return 22; }
+    if zui_abi.contrast_ratio(rs_dis_tok_dark.text_color, rs_dis_tok_dark.bg_color) < 4.5 { return 23; }
+    let rs_dis_tok_light = reg.resolve_tokens_with_params(dis_rule, light^, 16.0, st_dis_light, params^);
+    if !zui_style.linear_rgba_approx_eq(rs_dis_tok_light.bg_color, light.disabled_bg_color(), 0.001) { return 24; }
+    if !zui_style.linear_rgba_approx_eq(rs_dis_tok_light.text_color, light.disabled_fg_color(), 0.001) { return 25; }
+    if zui_abi.contrast_ratio(rs_dis_tok_light.text_color, rs_dis_tok_light.bg_color) < 4.5 { return 26; }
 
     // Re-enabling restores dynamic overrides cleanly
     st_dis.disabled = false;
     let rs_reenabled = reg.resolve_tokens_with_params(rule, dark^, 16.0, st_dis, params^);
     if !zui_style.linear_rgba_approx_eq(rs_reenabled.bg_color, custom_bg, 0.001) { return 16; }
     if !zui_style.linear_rgba_approx_eq(rs_reenabled.text_color, custom_fg, 0.001) { return 17; }
-    if reg.zss_parse_count() != parses_after_first { return 18; }
+    if reg.zss_parse_count() != parses_after_first + 1u64 { return 18; }
 
     return 0;
 }

@@ -1430,6 +1430,7 @@ impl UiBuilder {
             graph,
             scope,
             nid,
+            idx,
             action_id,
             text_src,
             semantic_src,
@@ -1475,6 +1476,7 @@ impl UiBuilder {
             graph,
             scope,
             nid,
+            idx,
             act_id,
             text_src,
             semantic_src,
@@ -1509,6 +1511,7 @@ impl UiBuilder {
             graph,
             scope,
             nid,
+            idx,
             0u32,
             text_src,
             TextSource.same_as_label(),
@@ -2332,7 +2335,7 @@ impl ActionRouter {
         if (req.action_bit & zui_host.act_focus()) != 0u32 {
             let _ = focus.focus_node(tree, req.node_id);
         }
-        if (req.action_bit & (zui_host.act_click() | zui_host.act_toggle())) != 0u32 {
+        if (req.action_bit & (zui_host.act_click() | zui_host.act_toggle() | zui_host.act_set_value())) != 0u32 {
             return self.dispatch_control_activation(tree.*^, focus.*^, req.node_id, req.binding, ActionSource.Accessibility);
         }
         if (req.action_bit & zui_host.act_cancel()) != 0u32 {
@@ -4407,6 +4410,7 @@ pub struct NodeBinding {
     pub active: bool,
     pub scope: zui_core.ScopeHandle,
     pub node_id: u64,
+    pub node_slot: i64,
     pub action_id: u32,
     pub text_src: TextSource,
     pub semantic_src: TextSource,
@@ -4429,8 +4433,18 @@ pub struct NodeBinding {
     pub last_op_rev: u64,
 }
 
+pub struct SignalBindingBucket {
+    pub sig: zui_core.SigHandle,
+    pub last_rev: u64,
+    pub binding_indices: Vec<i64>,
+}
+
 pub struct DeclarativeBinder {
     pub bindings: Vec<NodeBinding>,
+    pub signal_buckets: Vec<SignalBindingBucket>,
+    pub controlled_switch_bindings: Vec<i64>,
+    pub visit_marks: Vec<u64>,
+    pub visit_epoch: u64,
     pub binding_subscriptions: i64,
     pub last_theme_rev: u64,
     pub last_theme_obj_rev: u64,
@@ -4441,6 +4455,10 @@ impl DeclarativeBinder {
     pub fn new() -> DeclarativeBinder {
         return DeclarativeBinder {
             bindings: Vec.new(),
+            signal_buckets: Vec.new(),
+            controlled_switch_bindings: Vec.new(),
+            visit_marks: Vec.new(),
+            visit_epoch: 0u64,
             binding_subscriptions: 0,
             last_theme_rev: 0u64,
             last_theme_obj_rev: 0u64,
@@ -4448,11 +4466,39 @@ impl DeclarativeBinder {
         };
     }
 
+    fn subscribe_signal_to_binding(self~, graph: zui_core.ReactiveGraph^, sig: zui_core.SigHandle, bi: i64) {
+        if !sig.is_valid() { return; }
+        let n = self.signal_buckets.len();
+        var i: i64 = 0;
+        while i < n {
+            if self.signal_buckets.as_slice()[i].sig.eq(sig) {
+                // Avoid duplicate binding index in the same signal bucket
+                let bs = self.signal_buckets.as_slice()[i].binding_indices.as_slice();
+                var j: i64 = 0;
+                while j < bs.len() {
+                    if bs[j] == bi { return; }
+                    j += 1;
+                }
+                self.signal_buckets.as_mut_slice()[i].binding_indices.push(bi);
+                return;
+            }
+            i += 1;
+        }
+        var idxs: Vec<i64> = Vec.new();
+        idxs.push(bi);
+        self.signal_buckets.push(SignalBindingBucket {
+            sig: sig,
+            last_rev: read_sig_rev(graph, sig),
+            binding_indices: idxs,
+        });
+    }
+
     pub fn register_binding(
         self~,
         graph: zui_core.ReactiveGraph^,
         scope: zui_core.ScopeHandle,
         node_id: u64,
+        node_slot: i64,
         action_id: u32,
         text_src: TextSource,
         semantic_src: TextSource,
@@ -4473,23 +4519,38 @@ impl DeclarativeBinder {
             return;
         }
 
-        let ta_rev = read_sig_rev(graph, text_src.sig_a);
-        let tb_rev = read_sig_rev(graph, text_src.sig_b);
-        let sa_rev = read_sig_rev(graph, semantic_src.sig_a);
-        let sb_rev = read_sig_rev(graph, semantic_src.sig_b);
-        let dis_rev = read_sig_rev(graph, disabled_src.sig);
-        let val_rev = read_sig_rev(graph, value_binding.source_sig);
-        let w_rev = read_sig_rev(graph, zss_binding.width_sig);
-        let h_rev = read_sig_rev(graph, zss_binding.height_sig);
-        let bg_rev = read_sig_rev(graph, zss_binding.bg_rgba_sig);
-        let fg_rev = read_sig_rev(graph, zss_binding.fg_rgba_sig);
-        let op_rev = read_sig_rev(graph, zss_binding.opacity_sig);
+        let ta_sig = text_src.sig_a;
+        let tb_sig = text_src.sig_b;
+        let sa_sig = semantic_src.sig_a;
+        let sb_sig = semantic_src.sig_b;
+        let dis_sig = disabled_src.sig;
+        let val_sig = value_binding.source_sig;
+        let w_sig = zss_binding.width_sig;
+        let h_sig = zss_binding.height_sig;
+        let bg_sig = zss_binding.bg_rgba_sig;
+        let fg_sig = zss_binding.fg_rgba_sig;
+        let op_sig = zss_binding.opacity_sig;
 
+        let ta_rev = read_sig_rev(graph, ta_sig);
+        let tb_rev = read_sig_rev(graph, tb_sig);
+        let sa_rev = read_sig_rev(graph, sa_sig);
+        let sb_rev = read_sig_rev(graph, sb_sig);
+        let dis_rev = read_sig_rev(graph, dis_sig);
+        let val_rev = read_sig_rev(graph, val_sig);
+        let w_rev = read_sig_rev(graph, w_sig);
+        let h_rev = read_sig_rev(graph, h_sig);
+        let bg_rev = read_sig_rev(graph, bg_sig);
+        let fg_rev = read_sig_rev(graph, fg_sig);
+        let op_rev = read_sig_rev(graph, op_sig);
+        let is_ctrl_sw = is_switch && value_binding.is_controlled();
+
+        let bi = self.bindings.len();
         self.binding_subscriptions += subs;
         self.bindings.push(NodeBinding {
             active: true,
             scope: scope,
             node_id: node_id,
+            node_slot: node_slot,
             action_id: action_id,
             text_src: text_src,
             semantic_src: semantic_src,
@@ -4511,11 +4572,59 @@ impl DeclarativeBinder {
             last_fg_rev: fg_rev,
             last_op_rev: op_rev,
         });
+        self.visit_marks.push(0u64);
+
+        // Populate reverse signal -> binding adjacency index for O(dirty_readers) sync!
+        self.subscribe_signal_to_binding(graph, ta_sig, bi);
+        self.subscribe_signal_to_binding(graph, tb_sig, bi);
+        self.subscribe_signal_to_binding(graph, sa_sig, bi);
+        self.subscribe_signal_to_binding(graph, sb_sig, bi);
+        self.subscribe_signal_to_binding(graph, dis_sig, bi);
+        self.subscribe_signal_to_binding(graph, val_sig, bi);
+        self.subscribe_signal_to_binding(graph, w_sig, bi);
+        self.subscribe_signal_to_binding(graph, h_sig, bi);
+        self.subscribe_signal_to_binding(graph, bg_sig, bi);
+        self.subscribe_signal_to_binding(graph, fg_sig, bi);
+        self.subscribe_signal_to_binding(graph, op_sig, bi);
+        if is_ctrl_sw {
+            self.controlled_switch_bindings.push(bi);
+        }
+    }
+
+    pub fn prune_inactive_buckets(self~) {
+        let bcount = self.signal_buckets.len();
+        var i: i64 = 0;
+        while i < bcount {
+            var kept: Vec<i64> = Vec.new();
+            let bs = self.signal_buckets.as_slice()[i].binding_indices.as_slice();
+            var j: i64 = 0;
+            while j < bs.len() {
+                let bi = bs[j];
+                if bi >= 0 && bi < self.bindings.len() && self.bindings.as_slice()[bi].active {
+                    kept.push(bi);
+                }
+                j += 1;
+            }
+            self.signal_buckets.as_mut_slice()[i].binding_indices = kept;
+            i += 1;
+        }
+        var kept_sw: Vec<i64> = Vec.new();
+        var k: i64 = 0;
+        while k < self.controlled_switch_bindings.len() {
+            let bi = self.controlled_switch_bindings.as_slice()[k];
+            if bi >= 0 && bi < self.bindings.len() && self.bindings.as_slice()[bi].active {
+                kept_sw.push(bi);
+            }
+            k += 1;
+        }
+        self.controlled_switch_bindings = kept_sw;
     }
 }
 
 pub struct BindingSyncReport {
+    pub bindings_visited: i64,
     pub bindings_evaluated: i64,
+    pub linear_node_scans: i64,
     pub paint_only_updates: i64,
     pub layout_updates: i64,
     pub semantics_updates: i64,
@@ -4530,7 +4639,9 @@ pub struct BindingSyncReport {
 impl BindingSyncReport {
     pub fn empty() -> BindingSyncReport {
         return BindingSyncReport {
+            bindings_visited: 0,
             bindings_evaluated: 0,
+            linear_node_scans: 0,
             paint_only_updates: 0,
             layout_updates: 0,
             semantics_updates: 0,
@@ -4542,6 +4653,28 @@ impl BindingSyncReport {
             size_changed_node_ids: Vec.new(),
         };
     }
+}
+
+// O(1) verified direct node-slot lookup with fallback ONLY if `tree.nodes` was compacted/reordered.
+fn resolve_binding_node_slot(tree: ControlTree~, bi: i64, linear_scans: i64~) -> i64 {
+    let nid = tree.binder.bindings.as_slice()[bi].node_id;
+    let cached = tree.binder.bindings.as_slice()[bi].node_slot;
+    if cached >= 0 && cached < tree.nodes.len() && tree.nodes.as_slice()[cached].node_id == nid {
+        return cached;
+    }
+    linear_scans.* += 1;
+    let found = tree.find_index_by_node_id(nid);
+    tree.binder.bindings.as_mut_slice()[bi].node_slot = found;
+    if found < 0 {
+        let sc = tree.binder.bindings.as_slice()[bi].subscription_count;
+        tree.binder.bindings.as_mut_slice()[bi].active = false;
+        tree.binder.bindings.as_mut_slice()[bi].subscription_count = 0;
+        tree.binder.binding_subscriptions -= sc;
+        if tree.binder.binding_subscriptions < 0 {
+            tree.binder.binding_subscriptions = 0;
+        }
+    }
+    return found;
 }
 
 // Single-declaration button mounted directly under `parent_id` on an existing `ControlTree`.
@@ -4578,11 +4711,13 @@ pub fn declare_bound_button(
         true,
     );
     if nid == 0u64 { return 0u64; }
+    let nslot = tree.nodes.len() - 1;
 
     tree.binder.register_binding(
         graph,
         scope,
         nid,
+        nslot,
         action_id,
         text_src,
         semantic_src,
@@ -4631,11 +4766,13 @@ pub fn declare_controlled_switch(
         true,
     );
     if nid == 0u64 { return 0u64; }
+    let nslot = tree.nodes.len() - 1;
 
     tree.binder.register_binding(
         graph,
         scope,
         nid,
+        nslot,
         act_id,
         text_src,
         semantic_src,
@@ -4676,11 +4813,13 @@ pub fn declare_bound_text(
         false,
     );
     if nid == 0u64 { return 0u64; }
+    let nslot = tree.nodes.len() - 1;
 
     tree.binder.register_binding(
         graph,
         scope,
         nid,
+        nslot,
         0u32,
         text_src,
         TextSource.same_as_label(),
@@ -4693,8 +4832,65 @@ pub fn declare_bound_text(
     return nid;
 }
 
-// Minimal invalidation sync for all declarative bindings on `ControlTree`:
-//   - Re-evaluates ONLY bindings whose depended signal revision actually changed!
+// Single-declaration editable TextInput node mounted directly under `parent_id` on `ControlTree`.
+pub fn declare_bound_text_input(
+    tree: ControlTree~,
+    graph: zui_core.ReactiveGraph^,
+    scope: zui_core.ScopeHandle,
+    parent_id: u64,
+    text_src: TextSource,
+    semantic_src: TextSource,
+    placeholder_utf8: [u8]^,
+    disabled_src: BoolSource,
+    zss_rule: [u8]^,
+    typed_params: ZssBinding,
+    action_id: u32,
+) -> u64 {
+    let init_text = text_src.resolve(graph);
+    let init_sem = resolve_semantic_source(semantic_src^, init_text.as_slice(), graph);
+    let init_dis = disabled_src.resolve(graph);
+    let init_dyn = typed_params.resolve(graph);
+
+    let nid = tree.mount_child_node(
+        scope,
+        parent_id,
+        ControlKind.TextInput,
+        zss_rule,
+        init_dyn,
+        init_text.as_slice(),
+        init_sem.as_slice(),
+        init_dis,
+        false,
+        false,
+        action_id,
+        true,
+    );
+    if nid == 0u64 { return 0u64; }
+    let nslot = tree.nodes.len() - 1;
+    tree.nodes.as_mut_slice()[nslot].placeholder = clone_bytes(placeholder_utf8);
+    tree.nodes.as_mut_slice()[nslot].sel_start_byte = init_text.len();
+    tree.nodes.as_mut_slice()[nslot].sel_end_byte = init_text.len();
+
+    tree.binder.register_binding(
+        graph,
+        scope,
+        nid,
+        nslot,
+        action_id,
+        text_src,
+        semantic_src,
+        disabled_src,
+        false,
+        ControlledValue.uncontrolled(false, action_id),
+        typed_params,
+        false,
+    );
+    return nid;
+}
+
+// Fine-grained O(dirty_readers) sync for all declarative bindings on `ControlTree`:
+//   - Traverses ONLY bindings subscribed to signals whose revision actually changed (via `signal_buckets`)!
+//   - Uses O(1) verified direct `node_slot` lookup (`linear_node_scans == 0` in steady state)!
 //   - Guarantees controlled switches ALWAYS converge back to their confirmed `source_sig` value on rejection!
 //   - Never mutates ZSS rule strings -> ZERO ZSS re-parses during drag/theme/color changes!
 pub fn sync_declarative_bindings(
@@ -4721,18 +4917,76 @@ pub fn sync_declarative_bindings(
         }
     }
 
-    let bcount = tree.binder.bindings.len();
-    var i: i64 = 0;
-    while i < bcount {
+    tree.binder.visit_epoch += 1u64;
+    let epoch = tree.binder.visit_epoch;
+    var dirty_bindings: Vec<i64> = Vec.new();
+
+    // 1. Check reverse signal -> binding adjacency buckets (visits ONLY readers of changed signals!)
+    let bucket_count = tree.binder.signal_buckets.len();
+    var bk: i64 = 0;
+    while bk < bucket_count {
+        if tree.binder.signal_buckets.as_slice()[bk].binding_indices.len() == 0 {
+            bk += 1;
+            continue;
+        }
+        let sig = tree.binder.signal_buckets.as_slice()[bk].sig;
+        let cur_rev = read_sig_rev(graph, sig);
+        if cur_rev != tree.binder.signal_buckets.as_slice()[bk].last_rev {
+            tree.binder.signal_buckets.as_mut_slice()[bk].last_rev = cur_rev;
+            let b_len = tree.binder.signal_buckets.as_slice()[bk].binding_indices.len();
+            var rj: i64 = 0;
+            while rj < b_len {
+                let bi = tree.binder.signal_buckets.as_slice()[bk].binding_indices.as_slice()[rj];
+                if bi >= 0
+                    && bi < tree.binder.bindings.len()
+                    && tree.binder.bindings.as_slice()[bi].active
+                    && tree.binder.visit_marks.as_slice()[bi] != epoch
+                {
+                    tree.binder.visit_marks.as_mut_slice()[bi] = epoch;
+                    dirty_bindings.push(bi);
+                }
+                rj += 1;
+            }
+        }
+        bk += 1;
+    }
+
+    // 2. Check controlled switches ONLY for local tentative divergence (guaranteed rejection rollback!)
+    let sw_count = tree.binder.controlled_switch_bindings.len();
+    var sk: i64 = 0;
+    while sk < sw_count {
+        let bi = tree.binder.controlled_switch_bindings.as_slice()[sk];
+        if bi >= 0
+            && bi < tree.binder.bindings.len()
+            && tree.binder.bindings.as_slice()[bi].active
+            && tree.binder.visit_marks.as_slice()[bi] != epoch
+        {
+            let nidx = resolve_binding_node_slot(tree, bi, report.linear_node_scans~);
+            if nidx >= 0
+                && tree.nodes.as_slice()[nidx].checked != tree.binder.bindings.as_slice()[bi].last_confirmed_checked
+            {
+                tree.binder.visit_marks.as_mut_slice()[bi] = epoch;
+                dirty_bindings.push(bi);
+            }
+        }
+        sk += 1;
+    }
+
+    // 3. Evaluate ONLY dirty bindings using O(1) verified node_slot lookup!
+    let dcount = dirty_bindings.len();
+    report.bindings_visited = dcount;
+    var di: i64 = 0;
+    while di < dcount {
+        let i = dirty_bindings.as_slice()[di];
         if !tree.binder.bindings.as_slice()[i].active {
-            i += 1;
+            di += 1;
             continue;
         }
 
         let nid = tree.binder.bindings.as_slice()[i].node_id;
-        let nidx = tree.find_index_by_node_id(nid);
+        let nidx = resolve_binding_node_slot(tree, i, report.linear_node_scans~);
         if nidx < 0 {
-            i += 1;
+            di += 1;
             continue;
         }
 
@@ -4766,7 +5020,7 @@ pub fn sync_declarative_bindings(
             || cur_op != tree.binder.bindings.as_slice()[i].last_op_rev;
 
         if !text_dirty && !sem_dirty && !dis_dirty && !val_dirty && !size_dirty && !paint_param_dirty {
-            i += 1;
+            di += 1;
             continue;
         }
 
@@ -4793,7 +5047,13 @@ pub fn sync_declarative_bindings(
                 } else {
                     layout_changed = true;
                 }
+                let new_len = new_text.len();
                 tree.nodes.as_mut_slice()[nidx].text = clone_bytes(new_text.as_slice());
+                if control_kind_tag(tree.nodes.as_slice()[nidx].kind) == 7 {
+                    tree.nodes.as_mut_slice()[nidx].sel_start_byte = new_len;
+                    tree.nodes.as_mut_slice()[nidx].sel_end_byte = new_len;
+                    sem_changed = true;
+                }
                 report.text_changed_node_ids.push(nid);
                 if tree.binder.bindings.as_slice()[i].semantic_src.is_same_as_label() {
                     tree.nodes.as_mut_slice()[nidx].a11y_name = new_text;
@@ -4880,9 +5140,34 @@ pub fn sync_declarative_bindings(
             report.semantics_updates += 1;
         }
 
-        i += 1;
+        di += 1;
     }
 
+    return report;
+}
+
+// Lightweight post-action incremental sync:
+// Runs immediately after ANY state-mutating action BEFORE the next event in the same input batch!
+// Propagates dirty `checked`, `disabled`, `text`, and `a11y_name` (plus live SemanticsTree) in O(dirty_readers)
+// WITHOUT forcing a full paint, layout, or tree rebuild!
+pub fn sync_bindings_post_action(
+    tree: ControlTree~,
+    focus: FocusManager~,
+    graph: zui_core.ReactiveGraph^,
+    theme_sig: zui_core.SigHandle,
+    active_theme: zui_style.Theme^,
+    a11y_tree: zui_host.SemanticsTree~,
+) -> BindingSyncReport {
+    let report = sync_declarative_bindings(tree, graph, theme_sig, active_theme);
+    if report.semantics_updates > 0 {
+        if focus.focused_node_id != 0u64 {
+            let fidx = tree.find_index_by_node_id(focus.focused_node_id);
+            if fidx >= 0 && !focus.can_focus(tree.*^, fidx) {
+                focus.reconcile_after_rebuild(tree);
+            }
+        }
+        let _ = sync_semantics_live(tree.*^, a11y_tree);
+    }
     return report;
 }
 
@@ -4929,6 +5214,7 @@ pub fn unmount_scope(tree: ControlTree~, scope: zui_core.ScopeHandle) -> i64 {
         }
         bi += 1;
     }
+    tree.binder.prune_inactive_buckets();
 
     // Collect every node index belonging to `scope` (and any of its descendants)
     let ncount = tree.nodes.len();

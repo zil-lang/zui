@@ -1,8 +1,10 @@
-// ZUI Standalone Settings Workbench Panel (`zui_settings_panel`) — Workstream W5.
+// ZUI Standalone Settings Workbench Panel (`zui_settings_panel`) — Workstreams W5 + W3.
 // Independent business consumer of W1 Declarative ZIT/ZSS Controls & Reactive Bindings:
 //   - ZERO dependency on `zui_inspector_core`, `zui_data`, or any platform crate.
 //   - 100% safe, OS-agnostic, Win64-clean ZIL.
 //   - Directly renders to `zui_2d.DrawList` for consumption by standalone windows or 3D HUD hosts (W2).
+//   - Includes W3 real editable CJK TextInput backed by `zui_host.TextSession` (IME preedit, HiDPI caret
+//     geometry, stale-session revocation on focus switch) and live `zui_host.SemanticsTree` screen-reader actions.
 
 import std.string;
 import zui_abi;
@@ -14,7 +16,7 @@ import zui_2d;
 import zui_text;
 
 pub fn settings_panel_version() -> u32 {
-    return 100u32;
+    return 110u32;
 }
 
 // ============================================================================
@@ -29,6 +31,8 @@ pub fn act_settings_save() -> u32 { return 5105u32; }
 pub fn act_settings_undo() -> u32 { return 5106u32; }
 pub fn act_settings_drag_scale() -> u32 { return 5107u32; }
 pub fn act_settings_toggle_power_lock() -> u32 { return 5108u32; }
+pub fn act_settings_edit_display_name() -> u32 { return 5109u32; }
+pub fn act_settings_edit_notes() -> u32 { return 5110u32; }
 
 // ============================================================================
 // Single-Source Declarative Label Resolvers (Declared ONCE!)
@@ -67,6 +71,45 @@ fn str_from_bytes(src: [u8]^) -> string.String {
     return zui_core.str_from_bytes_safe(src);
 }
 
+fn edit_status_is_accepted(st: zui_host.EditStatus) -> bool {
+    st match {
+        zui_host.EditStatus.Accepted => { return true; }
+        _ => { return false; }
+    };
+}
+
+fn compose_preedit_display(sess: zui_host.TextSession^) -> Vec<u8> {
+    let committed = sess.committed_bytes();
+    var out: Vec<u8> = Vec.new();
+    if !sess.preedit_active {
+        var i: i64 = 0;
+        while i < committed.len() {
+            out.push(committed[i]);
+            i += 1;
+        }
+        return out;
+    }
+    let lo = zui_abi.i64_clamp(sess.preedit_replace_start, 0, committed.len());
+    let hi = zui_abi.i64_clamp(sess.preedit_replace_end, lo, committed.len());
+    let pre = sess.preedit_bytes();
+    var i: i64 = 0;
+    while i < lo {
+        out.push(committed[i]);
+        i += 1;
+    }
+    var j: i64 = 0;
+    while j < pre.len() {
+        out.push(pre[j]);
+        j += 1;
+    }
+    i = hi;
+    while i < committed.len() {
+        out.push(committed[i]);
+        i += 1;
+    }
+    return out;
+}
+
 pub struct SettingsActionResult {
     pub handled: bool,
     pub rejected_by_policy: bool,
@@ -102,6 +145,8 @@ pub struct SettingsWorkbench {
     pub sig_slider_width: zui_core.SigHandle,
     pub sig_theme_bg_rgba: zui_core.SigHandle,
     pub sig_status_text: zui_core.SigHandle,
+    pub sig_display_name: zui_core.SigHandle,
+    pub sig_notes_text: zui_core.SigHandle,
 
     // Committed saved-settings signals (transactional Save / Undo via zui_core.CmdHistory!)
     pub sig_saved_dark_theme: zui_core.SigHandle,
@@ -120,6 +165,18 @@ pub struct SettingsWorkbench {
     pub raster_cache: zui_text.GlyphRasterCache,
     pub a11y_tree: zui_host.SemanticsTree,
 
+    // W3 CJK TextSession & IME state
+    pub text_session: zui_host.TextSession,
+    pub ime_focused_node_id: u64,
+    pub next_session_gen: u64,
+    pub ime_commit_count: u64,
+    pub stale_ime_rejections: u64,
+
+    // Real slider pointer drag capture state
+    pub slider_dragging: bool,
+    pub slider_drag_key: zui_controls.PointerKey,
+    pub slider_drag_origin_x: f64,
+
     // Node IDs (for test/host inspection & action routing — ZERO manual label patching!)
     pub root_node_id: u64,
     pub group_body_node_id: u64,
@@ -128,12 +185,15 @@ pub struct SettingsWorkbench {
     pub high_refresh_switch_node_id: u64,
     pub disabled_lock_btn_node_id: u64,
     pub power_lock_btn_node_id: u64,
+    pub slider_track_node_id: u64,
     pub slider_bar_node_id: u64,
+    pub display_name_input_node_id: u64,
+    pub notes_input_node_id: u64,
     pub save_btn_node_id: u64,
     pub undo_btn_node_id: u64,
     pub status_node_id: u64,
 
-    // Real cost & validation counters
+    // Persistent dirty / layout / text-relayout queues & real cost counters
     pub tree_rebuilds: u64,
     pub layout_runs: u64,
     pub paint_runs: u64,
@@ -142,8 +202,10 @@ pub struct SettingsWorkbench {
     pub undo_count: u64,
     pub validation_rejections: u64,
     pub action_invocations: u64,
-    pub dirty_layout: bool,
+    pub pending_layout: bool,
     pub dirty_paint: bool,
+    pub pending_text_relayout_ids: Vec<u64>,
+    pub mounted: bool,
     pub unmounted: bool,
 }
 
@@ -175,6 +237,14 @@ impl SettingsWorkbench {
             .ok(h) => h,
             .err(_) => zui_core.SigHandle.invalid(),
         };
+        let sig_display_name = graph.create_sig_str(str_from_bytes("")) match {
+            .ok(h) => h,
+            .err(_) => zui_core.SigHandle.invalid(),
+        };
+        let sig_notes_text = graph.create_sig_str(str_from_bytes("")) match {
+            .ok(h) => h,
+            .err(_) => zui_core.SigHandle.invalid(),
+        };
 
         let sig_saved_dark_theme = graph.create_sig_bool(true) match { .ok(h) => h, .err(_) => zui_core.SigHandle.invalid() };
         let sig_saved_high_refresh = graph.create_sig_bool(false) match { .ok(h) => h, .err(_) => zui_core.SigHandle.invalid() };
@@ -184,7 +254,10 @@ impl SettingsWorkbench {
         var u = zui_controls.UiBuilder.begin(root_id, 1u64);
         let empty_kids: Vec<zui_controls.El> = Vec.new();
         let header_row = u.row("gap-8 items-center", empty_kids.as_slice());
-        let group_body = u.col("Panel p-10 gap-8", empty_kids.as_slice());
+        let lock_row = u.row("gap-8 items-center", empty_kids.as_slice());
+        let slider_track_raw = u.row("bg-back bd-line bw-1 r-4 items-center", empty_kids.as_slice());
+        let slider_track = u.with_dynamic_style(slider_track_raw, zui_style.DynamicStyleParams.with_size(360.0, 26.0));
+        let group_body = u.col2("Panel p-10 gap-8", lock_row, slider_track);
         let footer_row = u.row("gap-8 items-center", empty_kids.as_slice());
         let root_el = u.col3("Panel p-12 gap-8", header_row, group_body, footer_row);
         var tree = u.finish_build(root_el) match {
@@ -201,14 +274,15 @@ impl SettingsWorkbench {
             zui_controls.TextSource.derived1(sig_group_expanded, resolve_group_header_label),
             zui_controls.TextSource.same_as_label(),
             zui_controls.BoolSource.constant(false),
-            "Sec px-10 py-6 fs-13 lh-18",
+            "Sec px-10 py-6 fs-13 lh-18 dis:bg-dis dis:tx-dis dis:bd-dis",
             zui_controls.ZssBinding.static_params(zui_style.DynamicStyleParams.with_size(180.0, 32.0)),
             act_settings_expand_group(),
         );
         let _ = tree.set_node_expanded(group_toggle_id, true);
 
-        // 2. Theme toggle button declared ONCE via `declare_bound_button` (same W1 pattern as Inspector!)
-        //    Includes dynamic bg color override AND explicit `dis:bg-mut dis:tx-mut` so disabled lock proves `dis:` precedence!
+        // 2. Theme toggle button declared ONCE via `declare_bound_button`:
+        //    Includes dynamic bg color override AND dedicated high-contrast `dis:bg-dis dis:tx-dis dis:bd-dis`
+        //    so disabled text remains crisp & readable (>= 4.5:1 contrast) while strictly overriding dynamic bg/hover/active!
         var theme_zss = zui_controls.ZssBinding.static_params(zui_style.DynamicStyleParams.with_size(104.0, 32.0));
         theme_zss.bg_rgba_sig = sig_theme_bg_rgba;
         let theme_btn_id = zui_controls.declare_bound_button(
@@ -219,7 +293,7 @@ impl SettingsWorkbench {
             zui_controls.TextSource.derived2(sig_dark_theme, sig_compact_mode, resolve_settings_theme_label),
             zui_controls.TextSource.same_as_label(),
             zui_controls.BoolSource.signal(sig_disabled_lock),
-            "Sec px-8 py-4 fs-13 lh-18 hov:bg-main dis:bg-mut dis:tx-mut dis:op-50",
+            "Sec px-8 py-4 fs-13 lh-18 hov:bg-main dis:bg-dis dis:tx-dis dis:bd-dis",
             theme_zss,
             act_settings_toggle_theme(),
         );
@@ -234,20 +308,20 @@ impl SettingsWorkbench {
             zui_controls.TextSource.same_as_label(),
             zui_controls.ControlledValue.controlled(sig_high_refresh, act_settings_toggle_controlled_opt()),
             zui_controls.BoolSource.signal(sig_disabled_lock),
-            "px-6 py-4 fs-13 lh-18 dis:bg-mut dis:tx-mut",
-            zui_controls.ZssBinding.static_params(zui_style.DynamicStyleParams.with_size(260.0, 28.0)),
+            "px-6 py-4 r-4 fs-13 lh-18 dis:bg-dis dis:tx-dis dis:bd-dis",
+            zui_controls.ZssBinding.static_params(zui_style.DynamicStyleParams.with_size(280.0, 28.0)),
         );
 
-        // 4. Policy lock & Disabled lock controls
+        // 4. Policy lock & Disabled lock controls inside `lock_row`
         let disabled_lock_id = zui_controls.declare_bound_button(
             tree~,
             graph^,
             panel_scope,
-            group_body.node_id,
+            lock_row.node_id,
             zui_controls.TextSource.derived1(sig_disabled_lock, resolve_disabled_lock_label),
             zui_controls.TextSource.same_as_label(),
             zui_controls.BoolSource.constant(false),
-            "Sec px-8 py-4 fs-13 lh-18",
+            "Sec px-8 py-4 fs-13 lh-18 dis:bg-dis dis:tx-dis dis:bd-dis",
             zui_controls.ZssBinding.static_params(zui_style.DynamicStyleParams.with_size(120.0, 30.0)),
             act_settings_toggle_disabled_lock(),
         );
@@ -255,32 +329,60 @@ impl SettingsWorkbench {
             tree~,
             graph^,
             panel_scope,
-            group_body.node_id,
+            lock_row.node_id,
             zui_controls.TextSource.derived1(sig_power_saver_lock, resolve_power_lock_label),
             zui_controls.TextSource.same_as_label(),
             zui_controls.BoolSource.constant(false),
-            "Sec px-8 py-4 fs-13 lh-18",
+            "Sec px-8 py-4 fs-13 lh-18 dis:bg-dis dis:tx-dis dis:bd-dis",
             zui_controls.ZssBinding.static_params(zui_style.DynamicStyleParams.with_size(144.0, 30.0)),
             act_settings_toggle_power_lock(),
         );
 
-        // 5. Continuous drag slider bar ("UI 缩放/面板宽度"):
+        // 5. Continuous drag slider bar ("UI 缩放/面板宽度") mounted inside `slider_track`:
         //    ONE static ZSS rule + reactive `sig_slider_width` -> ZERO ZSS re-parse during drag!
         let slider_bar_id = zui_controls.declare_bound_text(
             tree~,
             graph^,
             panel_scope,
-            group_body.node_id,
+            slider_track.node_id,
             zui_controls.TextSource.constant("UI 缩放/面板宽度"),
-            "bg-main tx-back px-8 py-4 r-4 fs-12 lh-16",
+            "bg-main dk:tx-ink tx-back px-8 py-4 r-4 fs-12 lh-16",
             zui_controls.ZssBinding.with_size_sigs(
-                zui_style.DynamicStyleParams.with_size(200.0, 26.0),
+                zui_style.DynamicStyleParams.with_size(200.0, 24.0),
                 sig_slider_width,
                 zui_core.SigHandle.invalid(),
             ),
         );
 
-        // 6. Save & Undo buttons (static fast path: constant text, constant disabled, constant style!)
+        // 6. W3 Real Editable CJK Text Fields ("显示名称" + "配置备注") backed by `zui_host.TextSession`!
+        let display_name_id = zui_controls.declare_bound_text_input(
+            tree~,
+            graph^,
+            panel_scope,
+            group_body.node_id,
+            zui_controls.TextSource.from_str_sig(sig_display_name),
+            zui_controls.TextSource.constant("显示名称"),
+            "输入显示名称（支持中文IME）",
+            zui_controls.BoolSource.signal(sig_disabled_lock),
+            "Ctl px-8 py-4 fs-13 lh-18 dis:bg-dis dis:tx-dis dis:bd-dis",
+            zui_controls.ZssBinding.static_params(zui_style.DynamicStyleParams.with_size(280.0, 30.0)),
+            act_settings_edit_display_name(),
+        );
+        let notes_id = zui_controls.declare_bound_text_input(
+            tree~,
+            graph^,
+            panel_scope,
+            group_body.node_id,
+            zui_controls.TextSource.from_str_sig(sig_notes_text),
+            zui_controls.TextSource.constant("配置备注"),
+            "输入配置备注",
+            zui_controls.BoolSource.signal(sig_disabled_lock),
+            "Ctl px-8 py-4 fs-13 lh-18 dis:bg-dis dis:tx-dis dis:bd-dis",
+            zui_controls.ZssBinding.static_params(zui_style.DynamicStyleParams.with_size(280.0, 28.0)),
+            act_settings_edit_notes(),
+        );
+
+        // 7. Save & Undo buttons (static fast path: constant text, constant disabled, constant style!)
         let save_btn_id = zui_controls.declare_bound_button(
             tree~,
             graph^,
@@ -289,7 +391,7 @@ impl SettingsWorkbench {
             zui_controls.TextSource.constant("保存设置"),
             zui_controls.TextSource.same_as_label(),
             zui_controls.BoolSource.constant(false),
-            "Act px-10 py-6 fs-13 lh-18",
+            "Act px-10 py-6 fs-13 lh-18 dis:bg-dis dis:tx-dis dis:bd-dis",
             zui_controls.ZssBinding.static_params(zui_style.DynamicStyleParams.with_size(96.0, 32.0)),
             act_settings_save(),
         );
@@ -301,7 +403,7 @@ impl SettingsWorkbench {
             zui_controls.TextSource.constant("撤销"),
             zui_controls.TextSource.same_as_label(),
             zui_controls.BoolSource.constant(false),
-            "Sec px-10 py-6 fs-13 lh-18",
+            "Sec px-10 py-6 fs-13 lh-18 dis:bg-dis dis:tx-dis dis:bd-dis",
             zui_controls.ZssBinding.static_params(zui_style.DynamicStyleParams.with_size(76.0, 32.0)),
             act_settings_undo(),
         );
@@ -313,6 +415,14 @@ impl SettingsWorkbench {
             zui_controls.TextSource.from_str_sig(sig_status_text),
             "tx-mut fs-12 lh-16",
             zui_controls.ZssBinding.static_params(zui_style.DynamicStyleParams.with_size(260.0, 24.0)),
+        );
+
+        let inactive_sess = zui_host.TextSession.open(
+            zui_abi.SessionId.invalid(),
+            zui_abi.BindingId.invalid(),
+            "",
+            1u64,
+            false,
         );
 
         return SettingsWorkbench {
@@ -330,6 +440,8 @@ impl SettingsWorkbench {
             sig_slider_width: sig_slider_width,
             sig_theme_bg_rgba: sig_theme_bg_rgba,
             sig_status_text: sig_status_text,
+            sig_display_name: sig_display_name,
+            sig_notes_text: sig_notes_text,
             sig_saved_dark_theme: sig_saved_dark_theme,
             sig_saved_high_refresh: sig_saved_high_refresh,
             sig_saved_slider_width_i64: sig_saved_slider_width_i64,
@@ -343,6 +455,14 @@ impl SettingsWorkbench {
             unicode: zui_text.UnicodeProvider.builtin(),
             raster_cache: zui_text.GlyphRasterCache.new(1048576),
             a11y_tree: zui_host.SemanticsTree.new(root_id),
+            text_session: inactive_sess,
+            ime_focused_node_id: 0u64,
+            next_session_gen: 1u64,
+            ime_commit_count: 0u64,
+            stale_ime_rejections: 0u64,
+            slider_dragging: false,
+            slider_drag_key: zui_controls.PointerKey { device_id: 0u64, pointer_id: 0u64, seq_gen: 0u64 },
+            slider_drag_origin_x: 0.0,
             root_node_id: root_el.node_id,
             group_body_node_id: group_body.node_id,
             group_toggle_node_id: group_toggle_id,
@@ -350,7 +470,10 @@ impl SettingsWorkbench {
             high_refresh_switch_node_id: high_refresh_id,
             disabled_lock_btn_node_id: disabled_lock_id,
             power_lock_btn_node_id: power_lock_id,
+            slider_track_node_id: slider_track.node_id,
             slider_bar_node_id: slider_bar_id,
+            display_name_input_node_id: display_name_id,
+            notes_input_node_id: notes_id,
             save_btn_node_id: save_btn_id,
             undo_btn_node_id: undo_btn_id,
             status_node_id: status_id,
@@ -362,8 +485,10 @@ impl SettingsWorkbench {
             undo_count: 0u64,
             validation_rejections: 0u64,
             action_invocations: 0u64,
-            dirty_layout: true,
+            pending_layout: true,
             dirty_paint: true,
+            pending_text_relayout_ids: Vec.new(),
+            mounted: true,
             unmounted: false,
         };
     }
@@ -388,18 +513,297 @@ impl SettingsWorkbench {
         return self.graph.get_f64(self.sig_slider_width) match { .ok(v) => v, .err(_) => 200.0 };
     }
 
+    pub fn display_name_text(self^) -> string.String {
+        return self.graph.get_str(self.sig_display_name) match {
+            .ok(s) => s,
+            .err(_) => str_from_bytes(""),
+        };
+    }
+
+    pub fn notes_text(self^) -> string.String {
+        return self.graph.get_str(self.sig_notes_text) match {
+            .ok(s) => s,
+            .err(_) => str_from_bytes(""),
+        };
+    }
+
+    fn is_text_input_node(self^, node_id: u64) -> bool {
+        return node_id == self.display_name_input_node_id || node_id == self.notes_input_node_id;
+    }
+
+    fn signal_for_text_input(self^, node_id: u64) -> zui_core.SigHandle {
+        if node_id == self.display_name_input_node_id { return self.sig_display_name; }
+        if node_id == self.notes_input_node_id { return self.sig_notes_text; }
+        return zui_core.SigHandle.invalid();
+    }
+
+    // Lightweight post-action incremental sync (runs IMMEDIATELY after any state-mutating action,
+    // BEFORE the next event in the same input batch, WITHOUT forcing a full paint or tree rebuild!).
+    fn sync_bindings_after_action(self~) {
+        if !self.mounted || self.unmounted { return; }
+        let want_tid: u64 = if self.is_dark_theme() { 1u64 } else { 2u64 };
+        let _ = self.themes.set_active_by_id(want_tid);
+        let active_theme = self.themes.effective_theme(zui_abi.HighContrast.Standard);
+
+        let rep = zui_controls.sync_bindings_post_action(
+            self.tree~,
+            self.focus~,
+            self.graph^,
+            self.sig_dark_theme,
+            active_theme^,
+            self.a11y_tree~,
+        );
+        let tc = rep.text_changed_node_ids.as_slice();
+        var ti: i64 = 0;
+        while ti < tc.len() {
+            self.pending_text_relayout_ids.push(tc[ti]);
+            ti += 1;
+        }
+        if rep.layout_updates > 0 || rep.needs_layout {
+            self.pending_layout = true;
+        }
+        if rep.needs_paint || rep.paint_only_updates > 0 {
+            self.dirty_paint = true;
+        }
+    }
+
     pub fn set_power_saver_lock(self~, locked: bool) {
+        if !self.mounted || self.unmounted { return; }
         let _ = self.graph.set_bool(self.sig_power_saver_lock, locked);
         self.dirty_paint = true;
+        self.sync_bindings_after_action();
     }
 
     // Continuous drag update on slider bar: mutates ONLY typed f64 signal (`sig_slider_width`),
+    // preserves `pending_layout = true` until flushed before DrawList / hit-test,
     // ZERO ZSS string concatenation, ZERO ZSS re-parse, ZERO tree rebuild!
+    // Strictly rejected after `unmount_panel()`!
     pub fn drag_scale_to(self~, width_px: f64, env: zui_abi.LayoutEnv^) -> zui_controls.BindingSyncReport {
+        if !self.mounted || self.unmounted {
+            return zui_controls.BindingSyncReport.empty();
+        }
         let clamped = zui_abi.f64_clamp(width_px, 120.0, 360.0);
+        let prev_w = self.slider_width_px();
         let _ = self.graph.set_f64(self.sig_slider_width, clamped);
         self.action_invocations += 1u64;
-        return self.sync_state(env, false);
+        let rep = self.sync_state(env, false);
+        if rep.layout_updates > 0 || rep.needs_layout || zui_abi.f64_abs(clamped - prev_w) > 1.0e-6 {
+            self.pending_layout = true;
+        }
+        return rep;
+    }
+
+    pub fn try_drag_scale_to(self~, width_px: f64, env: zui_abi.LayoutEnv^) -> bool {
+        if !self.mounted || self.unmounted {
+            return false;
+        }
+        let _ = self.drag_scale_to(width_px, env);
+        return true;
+    }
+
+    // ========================================================================
+    // W3 CJK Editable Field (`zui_host.TextSession`) + HiDPI Caret Geometry
+    // ========================================================================
+
+    fn open_ime_session_for_node(self~, node_id: u64, env: zui_abi.LayoutEnv^) -> zui_abi.SessionId {
+        if !self.mounted || self.unmounted || !self.is_text_input_node(node_id) {
+            return zui_abi.SessionId.invalid();
+        }
+        let idx = self.tree.find_index_by_node_id(node_id);
+        if idx < 0 || self.tree.is_effectively_disabled(idx) || self.tree.is_effectively_hidden(idx) {
+            return zui_abi.SessionId.invalid();
+        }
+        let binding = self.tree.nodes.as_slice()[idx].binding;
+        let sig = self.signal_for_text_input(node_id);
+        let cur_str = self.graph.get_str(sig) match {
+            .ok(s) => s,
+            .err(_) => str_from_bytes(""),
+        };
+        let gen = self.next_session_gen;
+        self.next_session_gen += 1u64;
+        let slot_u32: u32 = if node_id == self.display_name_input_node_id { 1u32 } else { 2u32 };
+        let sid = zui_abi.SessionId.new(self.root_id, zui_abi.HostViewId.new(1u64, 1u64), slot_u32, gen);
+        self.text_session = zui_host.TextSession.open(
+            sid,
+            binding,
+            string.as_bytes(cur_str^),
+            1u64,
+            false,
+        );
+        self.ime_focused_node_id = node_id;
+        let _ = self.sync_caret_rect(env);
+        return sid;
+    }
+
+    fn revoke_active_ime_session(self~) {
+        if self.ime_focused_node_id != 0u64 {
+            // Restore committed text display (drop unconfirmed preedit on focus leave!)
+            let old_nid = self.ime_focused_node_id;
+            let sig = self.signal_for_text_input(old_nid);
+            let committed = self.graph.get_str(sig) match {
+                .ok(s) => s,
+                .err(_) => str_from_bytes(""),
+            };
+            let _ = self.tree.set_node_text(old_nid, string.as_bytes(committed^));
+            let clen = string.byte_len(committed^);
+            self.tree.set_node_selection(old_nid, clen, clen);
+            self.pending_text_relayout_ids.push(old_nid);
+        }
+        self.text_session.revoke();
+        self.ime_focused_node_id = 0u64;
+    }
+
+    fn sync_ime_on_focus_change(self~, prev_focused: u64, env: zui_abi.LayoutEnv^) {
+        let cur_focused = self.focus.focused_node_id;
+        if cur_focused == prev_focused && cur_focused == self.ime_focused_node_id {
+            return;
+        }
+        if self.ime_focused_node_id != 0u64 && cur_focused != self.ime_focused_node_id {
+            self.revoke_active_ime_session();
+        }
+        if self.is_text_input_node(cur_focused) && cur_focused != self.ime_focused_node_id {
+            let _ = self.open_ime_session_for_node(cur_focused, env);
+        }
+    }
+
+    pub fn focus_node_with_ime(self~, node_id: u64, env: zui_abi.LayoutEnv^) -> zui_abi.SessionId {
+        if !self.mounted || self.unmounted {
+            return zui_abi.SessionId.invalid();
+        }
+        if self.pending_layout {
+            let _ = self.sync_state(env, true);
+        }
+        let prev = self.focus.focused_node_id;
+        if self.ime_focused_node_id != 0u64 && node_id != self.ime_focused_node_id {
+            self.revoke_active_ime_session();
+        }
+        let ok = self.focus.focus_node(self.tree~, node_id);
+        if !ok {
+            let _ = zui_controls.sync_semantics_live(self.tree^, self.a11y_tree~);
+            return zui_abi.SessionId.invalid();
+        }
+        var sid = zui_abi.SessionId.invalid();
+        if self.is_text_input_node(node_id) {
+            sid = self.open_ime_session_for_node(node_id, env);
+        } else if prev != node_id {
+            self.revoke_active_ime_session();
+        }
+        let _ = zui_controls.sync_semantics_live(self.tree^, self.a11y_tree~);
+        self.dirty_paint = true;
+        return sid;
+    }
+
+    // Recompute logical caret rect for the focused editable field and publish it to `text_session`
+    // tagged with `env.rev` (matches physical layout/hit rect when scaled by `env.scale` at 1.0x & 1.5x!).
+    pub fn sync_caret_rect(self~, env: zui_abi.LayoutEnv^) -> zui_abi.RectF {
+        if !self.mounted || self.unmounted || self.ime_focused_node_id == 0u64 {
+            return zui_abi.RectF.zero();
+        }
+        if self.pending_layout {
+            let _ = self.sync_state(env, true);
+        }
+        let nid = self.ime_focused_node_id;
+        let _ = zui_controls.relayout_node_paragraph(self.tree~, nid, env, self.fonts~, self.unicode^);
+        let idx = self.tree.find_index_by_node_id(nid);
+        if idx < 0 {
+            return zui_abi.RectF.zero();
+        }
+        var cr = self.tree.nodes.as_slice()[idx].caret_rect;
+        if !self.tree.nodes.as_slice()[idx].has_caret || cr.is_empty() {
+            let nr = self.tree.nodes.as_slice()[idx].rect;
+            let rs = self.tree.nodes.as_slice()[idx].resolved_style;
+            cr = zui_abi.RectF.new(
+                nr.x + rs.padding.left + rs.border_width,
+                nr.y + rs.padding.top + rs.border_width,
+                2.0,
+                zui_abi.f64_max(14.0, rs.line_height),
+            );
+            self.tree.nodes.as_mut_slice()[idx].caret_rect = cr;
+            self.tree.nodes.as_mut_slice()[idx].has_caret = true;
+        }
+        self.text_session.update_caret_geometry(cr, env.rev);
+        return cr;
+    }
+
+    pub fn query_caret_geometry(self^, caller: zui_abi.SessionId, env: zui_abi.LayoutEnv^) -> zui_host.CaretGeometryResult {
+        return self.text_session.query_caret_geometry(caller, env.rev);
+    }
+
+    pub fn query_caret_geometry_physical(self^, caller: zui_abi.SessionId, env: zui_abi.LayoutEnv^) -> zui_host.CaretGeometryResult {
+        var res = self.text_session.query_caret_geometry(caller, env.rev);
+        let is_valid = res.status match { zui_host.GeometryStatus.Valid => true, _ => false };
+        if is_valid {
+            let sc = if env.scale > 0.0 { env.scale } else { 1.0 };
+            res.rect = zui_abi.RectF.new(
+                res.rect.x * sc,
+                res.rect.y * sc,
+                res.rect.w * sc,
+                res.rect.h * sc,
+            );
+        }
+        return res;
+    }
+
+    pub fn on_preedit_update(
+        self~,
+        caller: zui_abi.SessionId,
+        req_seq: u64,
+        preedit_utf8: [u8]^,
+        cursor_byte: i64,
+        env: zui_abi.LayoutEnv^,
+    ) -> zui_host.EditStatus {
+        if !self.mounted || self.unmounted {
+            self.stale_ime_rejections += 1u64;
+            return zui_host.EditStatus.SessionRevoked;
+        }
+        let st = self.text_session.set_preedit(caller, self.text_session.doc_rev, req_seq, preedit_utf8, cursor_byte);
+        if !edit_status_is_accepted(st) {
+            self.stale_ime_rejections += 1u64;
+            return st;
+        }
+        let nid = self.ime_focused_node_id;
+        if nid != 0u64 {
+            let disp = compose_preedit_display(self.text_session^);
+            let _ = self.tree.set_node_text(nid, disp.as_slice());
+            let caret_b = self.text_session.preedit_replace_start + self.text_session.preedit_cursor_byte;
+            self.tree.set_node_selection(nid, caret_b, caret_b);
+            let _ = self.sync_caret_rect(env);
+            let _ = zui_controls.sync_semantics_live(self.tree^, self.a11y_tree~);
+            self.dirty_paint = true;
+        }
+        return st;
+    }
+
+    pub fn on_commit(
+        self~,
+        caller: zui_abi.SessionId,
+        req_seq: u64,
+        committed_utf8: [u8]^,
+        env: zui_abi.LayoutEnv^,
+    ) -> zui_host.EditStatus {
+        if !self.mounted || self.unmounted {
+            self.stale_ime_rejections += 1u64;
+            return zui_host.EditStatus.SessionRevoked;
+        }
+        let st = self.text_session.commit_preedit(caller, self.text_session.doc_rev, req_seq, committed_utf8);
+        if !edit_status_is_accepted(st) {
+            self.stale_ime_rejections += 1u64;
+            return st;
+        }
+        let nid = self.ime_focused_node_id;
+        let sig = self.signal_for_text_input(nid);
+        if sig.is_valid() {
+            let committed_copy = str_from_bytes(self.text_session.committed_bytes());
+            let _ = self.graph.set_str(sig, committed_copy);
+            let _ = self.tree.set_node_text(nid, self.text_session.committed_bytes());
+            self.tree.set_node_selection(nid, self.text_session.sel_anchor_byte, self.text_session.sel_active_byte);
+            self.ime_commit_count += 1u64;
+            self.sync_bindings_after_action();
+            let _ = self.sync_caret_rect(env);
+            let _ = zui_controls.sync_semantics_live(self.tree^, self.a11y_tree~);
+            self.dirty_paint = true;
+        }
+        return st;
     }
 
     // Commit current settings via `zui_core.CmdHistory` atomic transaction!
@@ -460,6 +864,7 @@ impl SettingsWorkbench {
                 let _ = self.graph.set_f64(self.sig_slider_width, f64(saved_w));
                 let _ = self.graph.set_str(self.sig_status_text, str_from_bytes("已撤销至上一事务快照"));
                 self.undo_count += 1u64;
+                self.pending_layout = true;
                 self.dirty_paint = true;
                 return true;
             }
@@ -472,13 +877,15 @@ impl SettingsWorkbench {
     }
 
     // Unified business action dispatcher shared by mouse, keyboard, and a11y!
+    // Immediately runs lightweight post-action binding sync BEFORE returning so same-batch
+    // consecutive clicks/keys ALWAYS see live confirmed `checked`, `disabled`, `text`, and `a11y_tree`!
     pub fn apply_dispatched_action(
         self~,
         act: zui_controls.DispatchedAction,
         timestamp_ns: u64,
     ) -> SettingsActionResult {
         var res = SettingsActionResult.none();
-        if self.unmounted || !zui_controls.action_status_is_ok(act.status) {
+        if !self.mounted || self.unmounted || !zui_controls.action_status_is_ok(act.status) {
             return res;
         }
         res.handled = true;
@@ -489,28 +896,33 @@ impl SettingsWorkbench {
             let next_dark = !self.is_dark_theme();
             let _ = self.graph.set_bool(self.sig_dark_theme, next_dark);
             self.dirty_paint = true;
+            self.sync_bindings_after_action();
             res.needs_redraw = true;
             return res;
         }
         if act.action_id == act_settings_toggle_controlled_opt() {
             let power_locked = self.graph.get_bool(self.sig_power_saver_lock) match { .ok(v) => v, .err(_) => false };
-            if power_locked && act.desired_bool {
+            // Controlled switch reads live confirmed `sig_high_refresh` (synced immediately after every action!)
+            let desired = !self.is_high_refresh_enabled();
+            if power_locked && desired {
                 // External validation policy REJECTS enabling high refresh under power-saver lock!
-                // Leave `sig_high_refresh` unchanged -> `sync_declarative_bindings` rolls back both visual & a11y checked!
+                // Leave `sig_high_refresh` unchanged -> post-action sync rolls back visual & a11y checked immediately!
                 self.validation_rejections += 1u64;
                 let _ = self.graph.set_str(
                     self.sig_status_text,
                     str_from_bytes("校验拒绝：电源省电锁开启，禁止启用高刷新帧限"),
                 );
                 self.dirty_paint = true;
+                self.sync_bindings_after_action();
                 res.rejected_by_policy = true;
                 res.needs_redraw = true;
                 return res;
             }
-            let _ = self.graph.set_bool(self.sig_high_refresh, act.desired_bool);
-            let msg = if act.desired_bool { "已启用高刷新帧限" } else { "已恢复标准刷新率" };
+            let _ = self.graph.set_bool(self.sig_high_refresh, desired);
+            let msg = if desired { "已启用高刷新帧限" } else { "已恢复标准刷新率" };
             let _ = self.graph.set_str(self.sig_status_text, str_from_bytes(msg));
             self.dirty_paint = true;
+            self.sync_bindings_after_action();
             res.needs_redraw = true;
             return res;
         }
@@ -520,6 +932,10 @@ impl SettingsWorkbench {
             let msg = if next_lock { "已开启禁用锁（dis: 样式生效）" } else { "已解除禁用锁" };
             let _ = self.graph.set_str(self.sig_status_text, str_from_bytes(msg));
             self.dirty_paint = true;
+            self.sync_bindings_after_action();
+            if next_lock && self.ime_focused_node_id != 0u64 {
+                self.revoke_active_ime_session();
+            }
             res.needs_redraw = true;
             return res;
         }
@@ -527,6 +943,7 @@ impl SettingsWorkbench {
             let cur = self.graph.get_bool(self.sig_power_saver_lock) match { .ok(v) => v, .err(_) => false };
             let _ = self.graph.set_bool(self.sig_power_saver_lock, !cur);
             self.dirty_paint = true;
+            self.sync_bindings_after_action();
             res.needs_redraw = true;
             return res;
         }
@@ -535,18 +952,21 @@ impl SettingsWorkbench {
             let _ = self.graph.set_bool(self.sig_group_expanded, next_exp);
             let _ = self.tree.set_node_expanded(self.group_toggle_node_id, next_exp);
             let _ = self.tree.set_node_hidden(self.group_body_node_id, !next_exp);
-            self.dirty_layout = true;
+            self.pending_layout = true;
             self.dirty_paint = true;
+            self.sync_bindings_after_action();
             res.needs_redraw = true;
             return res;
         }
         if act.action_id == act_settings_save() {
             let _ = self.commit_save_tx(timestamp_ns);
+            self.sync_bindings_after_action();
             res.needs_redraw = true;
             return res;
         }
         if act.action_id == act_settings_undo() {
             let _ = self.perform_undo();
+            self.sync_bindings_after_action();
             res.needs_redraw = true;
             return res;
         }
@@ -555,11 +975,72 @@ impl SettingsWorkbench {
     }
 
     pub fn handle_pointer_event(self~, pe: zui_abi.PointerEvent, env: zui_abi.LayoutEnv^) -> SettingsActionResult {
-        if self.unmounted { return SettingsActionResult.none(); }
-        if self.dirty_layout {
+        if !self.mounted || self.unmounted { return SettingsActionResult.none(); }
+        if self.pending_layout {
             let _ = self.sync_state(env, true);
         }
+
+        // Genuine PointerPhase.Down -> Move -> Up drag handling on the slider track/bar!
+        let pkey = zui_controls.PointerKey.from_event(pe);
+        let is_down = pe.phase match { zui_abi.PointerPhase.Down => true, _ => false };
+        let is_move = pe.phase match { zui_abi.PointerPhase.Move => true, _ => false };
+        let is_up = pe.phase match { zui_abi.PointerPhase.Up => true, _ => false };
+        let is_cancel = pe.phase match { zui_abi.PointerPhase.Cancel => true, _ => false };
+
+        if is_down {
+            let hit = zui_controls.hit_test_tree(self.tree^, self.focus^, pe.pos);
+            if hit >= 0 {
+                let hnid = self.tree.nodes.as_slice()[hit].node_id;
+                if (hnid == self.slider_track_node_id || hnid == self.slider_bar_node_id)
+                    && !self.tree.is_effectively_disabled(hit)
+                {
+                    let tidx = self.tree.find_index_by_node_id(self.slider_track_node_id);
+                    let origin_x = if tidx >= 0 {
+                        self.tree.nodes.as_slice()[tidx].rect.x
+                    } else {
+                        self.tree.nodes.as_slice()[hit].rect.x
+                    };
+                    self.slider_dragging = true;
+                    self.slider_drag_key = pkey;
+                    self.slider_drag_origin_x = origin_x;
+                    let target_w = pe.pos.x - origin_x;
+                    let _ = self.drag_scale_to(target_w, env);
+                    return SettingsActionResult {
+                        handled: true,
+                        rejected_by_policy: false,
+                        action_id: act_settings_drag_scale(),
+                        needs_redraw: true,
+                    };
+                }
+            }
+        }
+        if is_move && self.slider_dragging && self.slider_drag_key.eq(pkey) {
+            let target_w = pe.pos.x - self.slider_drag_origin_x;
+            let _ = self.drag_scale_to(target_w, env);
+            return SettingsActionResult {
+                handled: true,
+                rejected_by_policy: false,
+                action_id: act_settings_drag_scale(),
+                needs_redraw: true,
+            };
+        }
+        if (is_up || is_cancel) && self.slider_dragging && self.slider_drag_key.eq(pkey) {
+            self.slider_dragging = false;
+            if is_up {
+                let target_w = pe.pos.x - self.slider_drag_origin_x;
+                let _ = self.drag_scale_to(target_w, env);
+            }
+            return SettingsActionResult {
+                handled: true,
+                rejected_by_policy: false,
+                action_id: act_settings_drag_scale(),
+                needs_redraw: true,
+            };
+        }
+
+        let prev_focus = self.focus.focused_node_id;
         let pout = self.arena.process_pointer_event(self.tree~, self.focus~, self.router~, pe);
+        self.sync_ime_on_focus_change(prev_focus, env);
         if pout.activated {
             return self.apply_dispatched_action(pout.action, pe.timestamp_ns);
         }
@@ -567,12 +1048,141 @@ impl SettingsWorkbench {
     }
 
     pub fn handle_key_event(self~, ke: zui_abi.KeyEvent) -> SettingsActionResult {
-        if self.unmounted { return SettingsActionResult.none(); }
-        let act = self.router.dispatch_key_event(self.tree~, self.focus~, ke, false);
+        if !self.mounted || self.unmounted { return SettingsActionResult.none(); }
+        let prev_focus = self.focus.focused_node_id;
+        let has_preedit = self.text_session.active && self.text_session.preedit_active;
+        let act = self.router.dispatch_key_event(self.tree~, self.focus~, ke, has_preedit);
+        if self.focus.focused_node_id != prev_focus && self.ime_focused_node_id != 0u64 && self.focus.focused_node_id != self.ime_focused_node_id {
+            self.revoke_active_ime_session();
+            let _ = zui_controls.sync_semantics_live(self.tree^, self.a11y_tree~);
+        }
         return self.apply_dispatched_action(act, ke.timestamp_ns);
     }
 
-    // Sync declarative bindings, styles, optional layout, and live semantics with zero ZSS re-parse on cached rules!
+    // ========================================================================
+    // W3 Screen Reader (`zui_host.SemanticsTree`) Export & Action Invocation
+    // ========================================================================
+
+    pub fn sync_semantics_tree(self~, env: zui_abi.LayoutEnv^) -> zui_host.SemanticsUpdateSummary {
+        if self.pending_layout {
+            let _ = self.sync_state(env, true);
+        }
+        return zui_controls.sync_semantics_live(self.tree^, self.a11y_tree~);
+    }
+
+    pub fn invoke_semantics_action(
+        self~,
+        req: zui_host.SemanticsActionRequest,
+        set_value_utf8: [u8]^,
+        env: zui_abi.LayoutEnv^,
+        timestamp_ns: u64,
+    ) -> SettingsActionResult {
+        if !self.mounted || self.unmounted {
+            return SettingsActionResult.none();
+        }
+        if self.pending_layout {
+            let _ = self.sync_state(env, true);
+        }
+        let prev_focus = self.focus.focused_node_id;
+        let act = self.router.dispatch_semantics_action(self.tree~, self.focus~, self.a11y_tree^, req);
+        self.sync_ime_on_focus_change(prev_focus, env);
+        if !zui_controls.action_status_is_ok(act.status) {
+            return SettingsActionResult.none();
+        }
+        if (req.action_bit & zui_host.act_set_value()) != 0u32 && self.is_text_input_node(req.node_id) {
+            let sig = self.signal_for_text_input(req.node_id);
+            if sig.is_valid() {
+                let _ = self.graph.set_str(sig, str_from_bytes(set_value_utf8));
+                let _ = self.tree.set_node_text(req.node_id, set_value_utf8);
+                self.tree.set_node_selection(req.node_id, set_value_utf8.len(), set_value_utf8.len());
+                if self.ime_focused_node_id == req.node_id && self.text_session.active {
+                    let _ = self.open_ime_session_for_node(req.node_id, env);
+                }
+                self.action_invocations += 1u64;
+                self.dirty_paint = true;
+                self.sync_bindings_after_action();
+                let _ = zui_controls.sync_semantics_live(self.tree^, self.a11y_tree~);
+                return SettingsActionResult {
+                    handled: true,
+                    rejected_by_policy: false,
+                    action_id: act.action_id,
+                    needs_redraw: true,
+                };
+            }
+        }
+        return self.apply_dispatched_action(act, timestamp_ns);
+    }
+
+    pub fn invoke_semantics_press(
+        self~,
+        node_id: u64,
+        env: zui_abi.LayoutEnv^,
+        timestamp_ns: u64,
+    ) -> SettingsActionResult {
+        if !self.mounted || self.unmounted {
+            return SettingsActionResult.none();
+        }
+        if self.pending_layout {
+            let _ = self.sync_state(env, true);
+        }
+        let s_nodes = self.a11y_tree.nodes.as_slice();
+        var i: i64 = 0;
+        while i < s_nodes.len() {
+            if s_nodes[i].node_id == node_id {
+                let bit = if (s_nodes[i].action_mask & zui_host.act_toggle()) != 0u32 {
+                    zui_host.act_toggle()
+                } else {
+                    zui_host.act_click()
+                };
+                let req = zui_host.SemanticsActionRequest {
+                    root: self.a11y_tree.root,
+                    tree_gen: self.a11y_tree.tree_gen,
+                    node_id: s_nodes[i].node_id,
+                    binding: s_nodes[i].binding,
+                    action_bit: bit,
+                    item_key: s_nodes[i].item_key,
+                };
+                return self.invoke_semantics_action(req, "", env, timestamp_ns);
+            }
+            i += 1;
+        }
+        return SettingsActionResult.none();
+    }
+
+    pub fn invoke_semantics_set_value(
+        self~,
+        node_id: u64,
+        value_utf8: [u8]^,
+        env: zui_abi.LayoutEnv^,
+        timestamp_ns: u64,
+    ) -> SettingsActionResult {
+        if !self.mounted || self.unmounted {
+            return SettingsActionResult.none();
+        }
+        if self.pending_layout {
+            let _ = self.sync_state(env, true);
+        }
+        let s_nodes = self.a11y_tree.nodes.as_slice();
+        var i: i64 = 0;
+        while i < s_nodes.len() {
+            if s_nodes[i].node_id == node_id {
+                let req = zui_host.SemanticsActionRequest {
+                    root: self.a11y_tree.root,
+                    tree_gen: self.a11y_tree.tree_gen,
+                    node_id: s_nodes[i].node_id,
+                    binding: s_nodes[i].binding,
+                    action_bit: zui_host.act_set_value(),
+                    item_key: s_nodes[i].item_key,
+                };
+                return self.invoke_semantics_action(req, value_utf8, env, timestamp_ns);
+            }
+            i += 1;
+        }
+        return SettingsActionResult.none();
+    }
+
+    // Sync declarative bindings, styles, persistent `pending_layout` flush, and live semantics
+    // with ZERO ZSS re-parse on cached rules!
     pub fn sync_state(self~, env: zui_abi.LayoutEnv^, allow_full_layout: bool) -> zui_controls.BindingSyncReport {
         let want_tid: u64 = if self.is_dark_theme() { 1u64 } else { 2u64 };
         let _ = self.themes.set_active_by_id(want_tid);
@@ -585,15 +1195,30 @@ impl SettingsWorkbench {
             self.sig_dark_theme,
             active_theme^,
         );
+        if rep.layout_updates > 0 || rep.needs_layout {
+            self.pending_layout = true;
+        }
 
-        if self.dirty_layout && allow_full_layout {
+        if self.pending_layout && allow_full_layout {
             zui_controls.layout_controls(self.tree~, env, self.styles~, active_theme^, self.fonts~, self.unicode^);
             let _ = zui_controls.sync_semantics(self.tree^, self.a11y_tree~);
+            self.pending_text_relayout_ids.clear();
             self.layout_runs += 1u64;
-            self.dirty_layout = false;
+            self.pending_layout = false;
             self.dirty_paint = true;
+            if self.ime_focused_node_id != 0u64 {
+                let _ = self.sync_caret_rect(env);
+            }
         } else {
             zui_controls.update_styles_for_paint(self.tree~, env, self.styles~, active_theme^);
+            let ptc = self.pending_text_relayout_ids.as_slice();
+            var pti: i64 = 0;
+            while pti < ptc.len() {
+                let _ = zui_controls.relayout_node_paragraph(self.tree~, ptc[pti], env, self.fonts~, self.unicode^);
+                pti += 1;
+            }
+            self.pending_text_relayout_ids.clear();
+
             let tc = rep.text_changed_node_ids.as_slice();
             var ti: i64 = 0;
             while ti < tc.len() {
@@ -603,15 +1228,10 @@ impl SettingsWorkbench {
             if rep.semantics_updates > 0 || rep.needs_layout {
                 let _ = zui_controls.sync_semantics_live(self.tree^, self.a11y_tree~);
             }
-            if rep.needs_layout && allow_full_layout {
-                zui_controls.layout_controls(self.tree~, env, self.styles~, active_theme^, self.fonts~, self.unicode^);
-                let _ = zui_controls.sync_semantics(self.tree^, self.a11y_tree~);
-                self.layout_runs += 1u64;
-            }
         }
 
         let delta_parses = self.styles.zss_parse_count() - parses_before;
-        if self.layout_runs > 0u64 && !self.dirty_layout {
+        if self.layout_runs > 0u64 && !self.pending_layout {
             rep.zss_reparses = i64(delta_parses);
             if self.paint_runs > 0u64 {
                 self.zss_reparses += delta_parses;
@@ -628,7 +1248,7 @@ impl SettingsWorkbench {
 
         var dl = zui_2d.DrawList.new();
         dl.fill_rect(env.viewport, zui_abi.CornerRadiiF.zero(), bg_col);
-        if !self.unmounted {
+        if self.mounted && !self.unmounted {
             zui_controls.paint_controls(
                 self.tree^,
                 self.styles^,
@@ -643,13 +1263,17 @@ impl SettingsWorkbench {
         return dl;
     }
 
-    // Unmount panel scope: revokes all bindings & actions cleanly (`0` updates & `0` invocations afterwards!).
+    // Unmount panel scope: revokes all bindings, actions, slider drag, and IME session cleanly
+    // (`0` updates & `0` invocations afterwards!).
     pub fn unmount_panel(self~) -> i64 {
-        if self.unmounted { return 0; }
+        if self.unmounted || !self.mounted { return 0; }
+        self.slider_dragging = false;
+        self.revoke_active_ime_session();
         let revoked = zui_controls.unmount_scope(self.tree~, self.panel_scope);
         let _ = self.core_root.revoke_scope(self.panel_scope);
         self.focus.clear_focus(self.tree~);
         let _ = zui_controls.sync_semantics_live(self.tree^, self.a11y_tree~);
+        self.mounted = false;
         self.unmounted = true;
         return revoked;
     }

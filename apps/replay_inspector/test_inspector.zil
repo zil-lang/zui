@@ -219,16 +219,16 @@ pub fn test_stage3_520_events_selection_survival_split_drag_async_query_and_time
     }
 
     // 4. Preferences save/restore snapshot roundtrip.
-    app.core.dark_theme = false;
-    app.core.only_diff = true;
+    app.core.set_dark_theme(false);
+    app.core.set_only_diff(true);
     app.core.only_failed = false;
     let saved = app.core.save_prefs();
 
     app.core.split_ratio = 0.3;
-    app.core.dark_theme = true;
-    app.core.only_diff = false;
+    app.core.set_dark_theme(true);
+    app.core.set_only_diff(false);
     app.core.restore_prefs(app.host.driver~, saved);
-    if zui_abi.f64_abs(app.core.split_ratio - 0.6) > 0.01 || app.core.dark_theme || !app.core.only_diff { return fail(9); }
+    if zui_abi.f64_abs(app.core.split_ratio - 0.6) > 0.01 || app.core.is_dark_theme() || !app.core.is_only_diff() { return fail(9); }
     return 0;
 }
 

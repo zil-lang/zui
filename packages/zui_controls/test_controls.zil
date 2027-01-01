@@ -2277,16 +2277,17 @@ pub fn test_w1_declarative_binding_fast_path_dis_precedence_controlled_switch_an
     if styles.zss_parse_count() != parses_cached { return 22; }
     if zui_abi.f64_abs(tree.nodes.as_slice()[bidx].resolved_style.width - 220.0) > 0.01 { return 23; }
 
-    // 6. Strict `dis:` precedence on bound button: even with bg_rgba_sig active + hovered + pressed,
-    //    enabling sig_disabled MUST apply `dis:bg-mut` and `dis:tx-mut`!
+    // 6. Strict `dis:` precedence + readability guard on bound button: even with bg_rgba_sig active + hovered + pressed,
+    //    enabling sig_disabled MUST apply `dis:bg-mut` AND keep disabled text contrast >= 3.0:1!
     tree.nodes.as_mut_slice()[bidx].hovered = true;
     tree.nodes.as_mut_slice()[bidx].pressed = true;
     let _ = graph.set_bool(sig_disabled, true);
     let rep_dis = zui_controls.sync_declarative_bindings_styled(tree~, graph^, sig_dark, light^, styles~, env^);
-    if rep_dis.bindings_evaluated != 2 || rep_dis.layout_updates != 0 || rep_dis.zss_reparses != 0 { return 24; }
+    if rep_dis.bindings_evaluated != 2 || rep_dis.bindings_visited != 2 || rep_dis.linear_node_scans != 0 || rep_dis.layout_updates != 0 || rep_dis.zss_reparses != 0 { return 24; }
     let rs_dis = tree.nodes.as_slice()[bidx].resolved_style;
     if !zui_style.linear_rgba_approx_eq(rs_dis.bg_color, light.muted.default_shade(), 0.001) { return 25; }
-    if !zui_style.linear_rgba_approx_eq(rs_dis.text_color, light.muted.default_shade(), 0.001) { return 26; }
+    if zui_style.linear_rgba_approx_eq(rs_dis.text_color, rs_dis.bg_color, 0.01) { return 26; }
+    if zui_abi.contrast_ratio(rs_dis.text_color, rs_dis.bg_color) < 3.0 { return 26; }
 
     // Disabled blocks mouse AND keyboard activation!
     var focus = zui_controls.FocusManager.new();
@@ -2368,6 +2369,57 @@ pub fn test_w1_declarative_binding_fast_path_dis_precedence_controlled_switch_an
         || router.dispatched_count() != dispatched_before
     {
         return 38;
+    }
+
+    // 9. 50-control scaling proof: O(dirty_readers) bindings_visited == 1 & linear_node_scans == 0!
+    let scale_scope = core_root.create_scope(core_root.root_scope()) match {
+        .ok(s) => s,
+        .err(_) => { return 40; }
+    };
+    let sig_hot = graph.create_sig_bool(false) match { .ok(h) => h, .err(_) => { return 41; } };
+    let sig_cold = graph.create_sig_bool(false) match { .ok(h) => h, .err(_) => { return 42; } };
+    let hot_btn = zui_controls.declare_bound_button(
+        tree~,
+        graph^,
+        scale_scope,
+        root_el.node_id,
+        zui_controls.TextSource.derived1(sig_hot, w1_test_theme_label_resolver),
+        zui_controls.TextSource.same_as_label(),
+        zui_controls.BoolSource.constant(false),
+        "Sec px-8 py-4 dis:bg-dis dis:tx-dis",
+        zui_controls.ZssBinding.static_params(zui_style.DynamicStyleParams.with_size(120.0, 28.0)),
+        9100u32,
+    );
+    if hot_btn == 0u64 { return 43; }
+
+    var k: i64 = 0;
+    while k < 50 {
+        let _ = zui_controls.declare_bound_button(
+            tree~,
+            graph^,
+            scale_scope,
+            root_el.node_id,
+            zui_controls.TextSource.derived1(sig_cold, w1_test_theme_label_resolver),
+            zui_controls.TextSource.same_as_label(),
+            zui_controls.BoolSource.constant(false),
+            "Sec px-8 py-4 dis:bg-dis dis:tx-dis",
+            zui_controls.ZssBinding.static_params(zui_style.DynamicStyleParams.with_size(120.0, 28.0)),
+            9200u32 + u32(k),
+        );
+        k += 1;
+    }
+    if tree.active_binding_count() != 51 { return 44; }
+
+    // Mutate ONLY `sig_hot` -> MUST visit strictly 1 binding (NOT 51!), 0 linear node scans!
+    let _ = graph.set_bool(sig_hot, true);
+    let rep_hot = zui_controls.sync_declarative_bindings(tree~, graph^, zui_core.SigHandle.invalid(), light^);
+    if rep_hot.bindings_visited != 1 || rep_hot.bindings_evaluated != 1 || rep_hot.linear_node_scans != 0 {
+        return 45;
+    }
+    // Second sync with zero changes -> 0 visited, 0 evaluated, 0 linear scans!
+    let rep_zero = zui_controls.sync_declarative_bindings(tree~, graph^, zui_core.SigHandle.invalid(), light^);
+    if rep_zero.bindings_visited != 0 || rep_zero.bindings_evaluated != 0 || rep_zero.linear_node_scans != 0 {
+        return 46;
     }
 
     return 0;

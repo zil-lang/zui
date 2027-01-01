@@ -1177,7 +1177,7 @@ pub fn main() -> i32 {
         app.core.set_search_query(app.host.driver~, query_arg.as_slice());
     }
     if opt_only_diff {
-        app.core.only_diff = true;
+        app.core.set_only_diff(true);
         app.core.run_filter_sync(app.host.driver~);
     }
 
