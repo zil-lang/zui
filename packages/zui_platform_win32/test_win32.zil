@@ -1219,6 +1219,24 @@ pub fn test_r9_win32_utf16_le_encoder() -> i32 {
     if es[0] != 61u8 || es[1] != 216u8 || es[2] != 0u8 || es[3] != 222u8 || es[4] != 0u8 || es[5] != 0u8 {
         return 13;
     }
+
+    // 5. UTF-16LE -> UTF-8 decode roundtrip for Win32 path APIs (GetCurrentDirectoryW / GetFullPathNameW)
+    let dec_path = win32.decode_utf16_le_units(ps, 13);
+    let expected_path = "C:\\测试\\回放.zrec";
+    if dec_path.len() != expected_path.len() { return 14; }
+    var di: i64 = 0;
+    while di < expected_path.len() {
+        if dec_path.as_slice()[di] != expected_path[di] { return 15; }
+        di += 1;
+    }
+    let dec_emoji = win32.decode_utf16_le_units(es, 2);
+    let expected_emoji = "😀";
+    if dec_emoji.len() != expected_emoji.len() { return 16; }
+    var ei: i64 = 0;
+    while ei < expected_emoji.len() {
+        if dec_emoji.as_slice()[ei] != expected_emoji[ei] { return 17; }
+        ei += 1;
+    }
     return 0;
 }
 

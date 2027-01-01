@@ -329,3 +329,162 @@ jobs:
             throw "Expected ZUI_INSPECTOR_WIN32_LIVE_OK in smoke output, got: $out"
           }
           Write-Host "PASS: Native Windows x64 HWND smoke verified (exit=0, ZUI_INSPECTOR_WIN32_LIVE_OK)."
+
+      - name: Run Windows x64 UI-4 output path conflict protection tests
+        shell: pwsh
+        working-directory: zui
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+
+          $exe = (Resolve-Path ".\inspector_win32_live.exe").Path
+          $srcA = (Resolve-Path "examples\recordings\baseline_a.zrec").Path
+          $srcB = (Resolve-Path "examples\recordings\candidate_b_diff42.zrec").Path
+          $tmp = Join-Path $env:RUNNER_TEMP ("zui-ui4-" + [guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+
+          try {
+            $clipPath = Join-Path $tmp "Clip.zrec"
+            $candPath = Join-Path $tmp "CandB.zrec"
+            Copy-Item $srcA $clipPath
+            Copy-Item $srcB $candPath
+
+            $origClipHash = (Get-FileHash -Algorithm SHA256 $clipPath).Hash
+            $origCandHash = (Get-FileHash -Algorithm SHA256 $candPath).Hash
+
+            function Assert-NoTempLeaksAndInputsIntact {
+              param(
+                [string]$CaseName,
+                [string[]]$AllowedNames
+              )
+              $curClipHash = (Get-FileHash -Algorithm SHA256 $clipPath).Hash
+              $curCandHash = (Get-FileHash -Algorithm SHA256 $candPath).Hash
+              if ($curClipHash -ne $origClipHash) {
+                throw "FAIL [$CaseName]: Clip.zrec was modified!"
+              }
+              if ($curCandHash -ne $origCandHash) {
+                throw "FAIL [$CaseName]: CandB.zrec was modified!"
+              }
+              $names = @(Get-ChildItem -Force -Path $tmp | ForEach-Object { $_.Name } | Sort-Object)
+              $expected = @($AllowedNames | Sort-Object)
+              if (($names -join "|") -ne ($expected -join "|")) {
+                throw "FAIL [$CaseName]: unexpected leftover files in temp dir! got=[$($names -join ', ')] expected=[$($expected -join ', ')]"
+              }
+            }
+
+            function Invoke-ConflictCase {
+              param(
+                [string]$CaseName,
+                [string[]]$CliArgs,
+                [string[]]$AllowedNames = @("Clip.zrec", "CandB.zrec")
+              )
+              $out = (& $exe @CliArgs 2>&1 | Out-String)
+              $rc = $LASTEXITCODE
+              Write-Host "[$CaseName] exit=$rc output=$($out.Trim())"
+              if ($rc -ne 5) {
+                throw "FAIL [$CaseName]: expected exit code 5 (PathConflict), got $rc"
+              }
+              Assert-NoTempLeaksAndInputsIntact -CaseName $CaseName -AllowedNames $AllowedNames
+            }
+
+            Push-Location $tmp
+            try {
+              # 1. Case-insensitive relative conflict: --a Clip.zrec --ppm clip.zrec
+              Invoke-ConflictCase -CaseName "case-1-ppm-lowercase" -CliArgs @("--a", "Clip.zrec", "--ppm", "clip.zrec", "--smoke")
+
+              # 2. Relative vs absolute backslash path: --a Clip.zrec --ppm "$tmp\Clip.zrec"
+              Invoke-ConflictCase -CaseName "case-2-ppm-abs-backslash" -CliArgs @("--a", "Clip.zrec", "--ppm", "$tmp\Clip.zrec", "--smoke")
+
+              # 3. Prefs vs --b case-insensitive conflict: --a Clip.zrec --b CandB.zrec --prefs candb.zrec
+              Invoke-ConflictCase -CaseName "case-3-prefs-vs-b-lowercase" -CliArgs @("--a", "Clip.zrec", "--b", "CandB.zrec", "--prefs", "candb.zrec", "--smoke")
+
+              # 4. Prefs vs --a uppercase conflict: --a Clip.zrec --prefs CLIP.ZREC
+              Invoke-ConflictCase -CaseName "case-4-prefs-vs-a-uppercase" -CliArgs @("--a", "Clip.zrec", "--prefs", "CLIP.ZREC", "--smoke")
+
+              # 5. Output-vs-output case conflict: --a Clip.zrec --prefs out.prefs --ppm OUT.PREFS
+              Invoke-ConflictCase -CaseName "case-5-prefs-vs-ppm-case" -CliArgs @("--a", "Clip.zrec", "--prefs", "out.prefs", "--ppm", "OUT.PREFS", "--smoke")
+
+              # 6. Control case: distinct outputs succeed cleanly (exit 0), create safe.prefs & safe.ppm, inputs unchanged
+              $env:ZUI_WIN32_SMOKE = "1"
+              $ctrlOut = (& $exe --a Clip.zrec --b CandB.zrec --prefs safe.prefs --ppm safe.ppm --smoke 2>&1 | Out-String)
+              $ctrlRc = $LASTEXITCODE
+              Write-Host "[case-6-control] exit=$ctrlRc"
+              Write-Host $ctrlOut
+              if ($ctrlRc -ne 0) {
+                throw "FAIL [case-6-control]: expected exit code 0, got $ctrlRc"
+              }
+              if (-not (Test-Path (Join-Path $tmp "safe.prefs")) -or (Get-Item (Join-Path $tmp "safe.prefs")).Length -le 0) {
+                throw "FAIL [case-6-control]: safe.prefs was not created or is empty"
+              }
+              if (-not (Test-Path (Join-Path $tmp "safe.ppm")) -or (Get-Item (Join-Path $tmp "safe.ppm")).Length -le 0) {
+                throw "FAIL [case-6-control]: safe.ppm was not created or is empty"
+              }
+              Assert-NoTempLeaksAndInputsIntact -CaseName "case-6-control" -AllowedNames @("Clip.zrec", "CandB.zrec", "safe.prefs", "safe.ppm")
+              Remove-Item -Force (Join-Path $tmp "safe.prefs"), (Join-Path $tmp "safe.ppm")
+
+              # 7. Missing non-ASCII Cyrillic outputs conflict via Win32 CompareStringOrdinal:
+              #    `Данные.prefs` vs `данные.prefs` -> exit 5, 0 output/temp files created!
+              $cyrUpperPrefs = "`u{0414}`u{0430}`u{043D}`u{043D}`u{044B}`u{0435}.prefs"
+              $cyrLowerPrefs = "`u{0434}`u{0430}`u{043D}`u{043D}`u{044B}`u{0435}.prefs"
+              Invoke-ConflictCase -CaseName "case-7-unicode-cyrillic-missing-conflict" -CliArgs @("--a", "Clip.zrec", "--prefs", $cyrUpperPrefs, "--ppm", $cyrLowerPrefs, "--smoke")
+
+              # 8. Missing non-ASCII Greek outputs conflict via Win32 CompareStringOrdinal:
+              #    `Σ.txt` vs `σ.txt` -> exit 5, 0 output/temp files created!
+              $grkUpperTxt = "`u{03A3}.txt"
+              $grkLowerTxt = "`u{03C3}.txt"
+              Invoke-ConflictCase -CaseName "case-8-unicode-greek-missing-conflict" -CliArgs @("--a", "Clip.zrec", "--prefs", $grkUpperTxt, "--ppm", $grkLowerTxt, "--smoke")
+
+              # 9. Missing output with `sub\..\out.prefs` vs `OUT.PREFS` (with `sub` directory present) -> exit 5, 0 output/temp files!
+              $subDir = Join-Path $tmp "sub"
+              New-Item -ItemType Directory -Path $subDir -Force | Out-Null
+              Invoke-ConflictCase -CaseName "case-9-sub-dotdot-vs-upper" -CliArgs @("--a", "Clip.zrec", "--prefs", "sub\..\out.prefs", "--ppm", "OUT.PREFS", "--smoke") -AllowedNames @("Clip.zrec", "CandB.zrec", "sub")
+              $subChildren = @(Get-ChildItem -Force -Path $subDir)
+              if ($subChildren.Count -ne 0) {
+                throw "FAIL [case-9-sub-dotdot-vs-upper]: unexpected files created inside sub/"
+              }
+              Remove-Item -Force $subDir
+
+              # 10. Unicode control: distinct Cyrillic outputs (`Данные.prefs` vs `Другое.ppm`) succeed cleanly (exit 0), BOTH created!
+              $cyrOtherPpm = "`u{0414}`u{0440}`u{0443}`u{0433}`u{043E}`u{0435}.ppm"
+              $env:ZUI_WIN32_SMOKE = "1"
+              $uCtrlOut = (& $exe --a Clip.zrec --prefs $cyrUpperPrefs --ppm $cyrOtherPpm --smoke 2>&1 | Out-String)
+              $uCtrlRc = $LASTEXITCODE
+              Write-Host "[case-10-unicode-control] exit=$uCtrlRc"
+              Write-Host $uCtrlOut
+              if ($uCtrlRc -ne 0) {
+                throw "FAIL [case-10-unicode-control]: expected exit code 0, got $uCtrlRc"
+              }
+              if (-not (Test-Path (Join-Path $tmp $cyrUpperPrefs)) -or (Get-Item (Join-Path $tmp $cyrUpperPrefs)).Length -le 0) {
+                throw "FAIL [case-10-unicode-control]: $cyrUpperPrefs was not created or is empty"
+              }
+              if (-not (Test-Path (Join-Path $tmp $cyrOtherPpm)) -or (Get-Item (Join-Path $tmp $cyrOtherPpm)).Length -le 0) {
+                throw "FAIL [case-10-unicode-control]: $cyrOtherPpm was not created or is empty"
+              }
+              Assert-NoTempLeaksAndInputsIntact -CaseName "case-10-unicode-control" -AllowedNames @("Clip.zrec", "CandB.zrec", $cyrUpperPrefs, $cyrOtherPpm)
+              Remove-Item -Force (Join-Path $tmp $cyrUpperPrefs), (Join-Path $tmp $cyrOtherPpm)
+
+              # 10b. Same-length distinct Cyrillic control (`Данные.prefs` vs `Другое.prefs`): proves real CompareStringOrdinal distinguishes different words!
+              $cyrOtherPrefs = "`u{0414}`u{0440}`u{0443}`u{0433}`u{043E}`u{0435}.prefs"
+              $env:ZUI_WIN32_SMOKE = "1"
+              $uSameLenOut = (& $exe --a Clip.zrec --prefs $cyrUpperPrefs --ppm $cyrOtherPrefs --smoke 2>&1 | Out-String)
+              $uSameLenRc = $LASTEXITCODE
+              Write-Host "[case-10b-unicode-same-len-distinct] exit=$uSameLenRc"
+              Write-Host $uSameLenOut
+              if ($uSameLenRc -ne 0) {
+                throw "FAIL [case-10b-unicode-same-len-distinct]: expected exit code 0, got $uSameLenRc"
+              }
+              if (-not (Test-Path (Join-Path $tmp $cyrUpperPrefs)) -or (Get-Item (Join-Path $tmp $cyrUpperPrefs)).Length -le 0) {
+                throw "FAIL [case-10b-unicode-same-len-distinct]: $cyrUpperPrefs was not created or is empty"
+              }
+              if (-not (Test-Path (Join-Path $tmp $cyrOtherPrefs)) -or (Get-Item (Join-Path $tmp $cyrOtherPrefs)).Length -le 0) {
+                throw "FAIL [case-10b-unicode-same-len-distinct]: $cyrOtherPrefs was not created or is empty"
+              }
+              Assert-NoTempLeaksAndInputsIntact -CaseName "case-10b-unicode-same-len-distinct" -AllowedNames @("Clip.zrec", "CandB.zrec", $cyrUpperPrefs, $cyrOtherPrefs)
+            } finally {
+              Pop-Location
+            }
+          } finally {
+            Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+          }
+          Write-Host "PASS: All 11 Windows x64 UI-4 output path conflict protection tests verified."

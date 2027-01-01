@@ -18,6 +18,11 @@ import zui_platform_linux;
 import main as inspector;
 
 extern "C" fn exit(code: i32);
+extern "C" fn link(oldpath: u8^&, newpath: u8^&) -> i32;
+extern "C" fn symlink(target: u8^&, linkpath: u8^&) -> i32;
+extern "C" fn mkdir(path: u8^&, mode: u32) -> i32;
+extern "C" fn rmdir(path: u8^&) -> i32;
+extern "C" fn unlink(path: u8^&) -> i32;
 extern "C" fn fork() -> i32;
 extern "C" fn _exit(status: i32);
 extern "C" fn waitpid(pid: i32, status: i32~&, options: i32) -> i32;
@@ -578,6 +583,416 @@ pub fn test_r8_linux_exclusive_create_and_ppm_failure_parity() -> i32 {
     let _ = fs.remove_file(view_legacy);
     let _ = fs.remove_file(shot_p);
     let _ = fs.remove_file(shot_legacy);
+    return 0;
+}
+
+// Stage 8 (Round 10 P0 · UI-4): Real Linux stat(2) OS identity conflict detection.
+// Verifies:
+// 1. Hard link (`link(2)`) -> SAME `(st_dev, st_ino)` -> REJECTED!
+// 2. Symlink (`symlink(2)`) -> SAME `(st_dev, st_ino)` -> REJECTED!
+// 3. Distinct-case sibling (`Clip.zrec` vs `clip.zrec`) on Linux -> ALLOWED!
+// 4. Nonexistent parent dir for `--ppm` -> ALLOWED at conflict guard (passes through to exit code 6)!
+pub fn test_ui4_linux_stat_hardlink_symlink_case_sensitivity_and_missing_parent() -> i32 {
+    let orig = "/tmp/zui_ui4_Clip.zrec";
+    let hlink = "/tmp/zui_ui4_hardlink_out.ppm";
+    let slink = "/tmp/zui_ui4_symlink_out.ppm";
+    let lower_sib = "/tmp/zui_ui4_clip.zrec";
+    let no_parent = "/tmp/zui_ui4_definitely_no_parent_dir_xyz/shot.ppm";
+
+    let _ = fs.remove_file(orig);
+    let _ = fs.remove_file(hlink);
+    let _ = fs.remove_file(slink);
+    let _ = fs.remove_file(lower_sib);
+    let _ = fs.write_bytes(orig, "ZUI_REPLAY_V1\n");
+
+    let c_orig = "/tmp/zui_ui4_Clip.zrec\0";
+    let c_hlink = "/tmp/zui_ui4_hardlink_out.ppm\0";
+    let c_slink = "/tmp/zui_ui4_symlink_out.ppm\0";
+    let lrc = trust { link(c_orig[0].^&, c_hlink[0].^&) };
+    if lrc != 0 { return fail(1); }
+    let src = trust { symlink(c_orig[0].^&, c_slink[0].^&) };
+    if src != 0 { return fail(2); }
+
+    let cwd = "/tmp";
+    let empty_id = zui_inspector_core.ResolvedPathIdentity.empty();
+    let id_orig = inspector.resolve_linux_path_identity(cwd, orig);
+    let id_hl = inspector.resolve_linux_path_identity(cwd, hlink);
+    let id_sl = inspector.resolve_linux_path_identity(cwd, slink);
+    let id_low = inspector.resolve_linux_path_identity(cwd, lower_sib);
+    let id_nop = inspector.resolve_linux_path_identity(cwd, no_parent);
+
+    // 1. Hard link MUST be rejected!
+    let r_hl = zui_inspector_core.check_output_path_conflicts_resolved(
+        cwd,
+        zui_inspector_core.PathMatchPolicy.PosixCaseSensitive,
+        orig,
+        id_orig^,
+        "",
+        empty_id^,
+        "",
+        empty_id^,
+        "",
+        empty_id^,
+        hlink,
+        id_hl^,
+    );
+    if r_hl.ok { return fail(3); }
+
+    // 2. Symlink MUST be rejected!
+    let r_sl = zui_inspector_core.check_output_path_conflicts_resolved(
+        cwd,
+        zui_inspector_core.PathMatchPolicy.PosixCaseSensitive,
+        orig,
+        id_orig^,
+        "",
+        empty_id^,
+        "",
+        empty_id^,
+        "",
+        empty_id^,
+        slink,
+        id_sl^,
+    );
+    if r_sl.ok { return fail(4); }
+
+    // 3. Distinct-case sibling on Linux (`zui_ui4_Clip.zrec` vs `zui_ui4_clip.zrec`) MUST be allowed!
+    let r_low = zui_inspector_core.check_output_path_conflicts_resolved(
+        cwd,
+        zui_inspector_core.PathMatchPolicy.PosixCaseSensitive,
+        orig,
+        id_orig^,
+        "",
+        empty_id^,
+        "",
+        empty_id^,
+        "",
+        empty_id^,
+        lower_sib,
+        id_low^,
+    );
+    if !r_low.ok { return fail(5); }
+
+    // 4. Nonexistent parent dir MUST be allowed at conflict check (so write-time error 6 fires)!
+    let r_nop = zui_inspector_core.check_output_path_conflicts_resolved(
+        cwd,
+        zui_inspector_core.PathMatchPolicy.PosixCaseSensitive,
+        orig,
+        id_orig^,
+        "",
+        empty_id^,
+        "",
+        empty_id^,
+        "",
+        empty_id^,
+        no_parent,
+        id_nop^,
+    );
+    if !r_nop.ok { return fail(6); }
+
+    let _ = fs.remove_file(orig);
+    let _ = fs.remove_file(hlink);
+    let _ = fs.remove_file(slink);
+    return 0;
+}
+
+// Stage 9 (Round 11 P0 · UI-4): Real Linux symlink + `..` parent resolution on missing outputs.
+// Exact GPT-6 counterexample:
+//   `real/dir` + symlink `s -> real/dir` + `--prefs real/out --ppm s/../out`
+// MUST resolve BOTH parents to `real` (same `(st_dev, st_ino)` & canonical `/.../real/out`)
+// and reject as PathConflict (`!ok`), while:
+//   - Control 1: `real/Out` vs `s/../out` on case-sensitive Linux -> ALLOWED (`ok`)
+//   - Control 2: `out` vs `s/../out` (different parent dirs `<cwd>` vs `<cwd>/real`) -> ALLOWED (`ok`)
+//   - Control 3: `/tmp/no_such_dir_ui4_r11/shot.ppm` -> ALLOWED at conflict guard (passes to exit 6)
+pub fn test_ui4_r11_linux_symlink_dotdot_missing_outputs_and_controls() -> i32 {
+    let base = "/tmp/zui_ui4_r11_sym_dotdot";
+    let c_base = "/tmp/zui_ui4_r11_sym_dotdot\0";
+    let c_real = "/tmp/zui_ui4_r11_sym_dotdot/real\0";
+    let c_real_dir = "/tmp/zui_ui4_r11_sym_dotdot/real/dir\0";
+    let c_sym = "/tmp/zui_ui4_r11_sym_dotdot/s\0";
+    let c_sym_target = "real/dir\0";
+
+    // Clean any leftovers from a previous run
+    let _ = fs.remove_file("/tmp/zui_ui4_r11_sym_dotdot/real/out");
+    let _ = fs.remove_file("/tmp/zui_ui4_r11_sym_dotdot/real/Out");
+    let _ = fs.remove_file("/tmp/zui_ui4_r11_sym_dotdot/out");
+    trust {
+        let _ = unlink(c_sym[0].^&);
+        let _ = rmdir(c_real_dir[0].^&);
+        let _ = rmdir(c_real[0].^&);
+        let _ = rmdir(c_base[0].^&);
+    }
+
+    let mk1 = trust { mkdir(c_base[0].^&, 493u32) }; // 0o755
+    if mk1 != 0 { return fail(1); }
+    let mk2 = trust { mkdir(c_real[0].^&, 493u32) };
+    if mk2 != 0 { return fail(2); }
+    let mk3 = trust { mkdir(c_real_dir[0].^&, 493u32) };
+    if mk3 != 0 { return fail(3); }
+    let sym_rc = trust { symlink(c_sym_target[0].^&, c_sym[0].^&) };
+    if sym_rc != 0 { return fail(4); }
+
+    let empty_id = zui_inspector_core.ResolvedPathIdentity.empty();
+    let id_real_out = inspector.resolve_linux_path_identity(base, "real/out");
+    let id_sym_dotdot_out = inspector.resolve_linux_path_identity(base, "s/../out");
+    let id_real_Out = inspector.resolve_linux_path_identity(base, "real/Out");
+    let id_root_out = inspector.resolve_linux_path_identity(base, "out");
+    let id_no_parent = inspector.resolve_linux_path_identity(base, "/tmp/no_such_dir_ui4_r11/shot.ppm");
+
+    // Verify OS parent identity of `real/out` and `s/../out` are identical MissingWithParent!
+    if !id_real_out.kind.eq(zui_inspector_core.PathIdentityKind.MissingWithParent) { return fail(5); }
+    if !id_sym_dotdot_out.kind.eq(zui_inspector_core.PathIdentityKind.MissingWithParent) { return fail(6); }
+    if id_real_out.parent_dev_or_vol != id_sym_dotdot_out.parent_dev_or_vol
+        || id_real_out.parent_id_lo != id_sym_dotdot_out.parent_id_lo
+        || id_real_out.parent_id_lo == 0u64
+    {
+        return fail(7);
+    }
+    if !bytes_eq(id_real_out.canonical_path.as_slice(), id_sym_dotdot_out.canonical_path.as_slice()) {
+        return fail(8);
+    }
+
+    // 1. Exact GPT-6 counterexample: `--prefs real/out --ppm s/../out` MUST conflict!
+    let r_conflict = zui_inspector_core.check_output_path_conflicts_resolved(
+        base,
+        zui_inspector_core.PathMatchPolicy.PosixCaseSensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "real/out", id_real_out^,
+        "s/../out", id_sym_dotdot_out^,
+    );
+    if r_conflict.ok { return fail(9); }
+
+    // 2. Control 1: `--prefs real/Out --ppm s/../out` on case-sensitive Linux MUST be allowed!
+    let r_diff_case = zui_inspector_core.check_output_path_conflicts_resolved(
+        base,
+        zui_inspector_core.PathMatchPolicy.PosixCaseSensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "real/Out", id_real_Out^,
+        "s/../out", id_sym_dotdot_out^,
+    );
+    if !r_diff_case.ok { return fail(10); }
+
+    // 3. Control 2: `--prefs out --ppm s/../out` (different real parent dirs `<base>` vs `<base>/real`) MUST be allowed!
+    let r_diff_parent = zui_inspector_core.check_output_path_conflicts_resolved(
+        base,
+        zui_inspector_core.PathMatchPolicy.PosixCaseSensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "out", id_root_out^,
+        "s/../out", id_sym_dotdot_out^,
+    );
+    if !r_diff_parent.ok { return fail(11); }
+
+    // 4. Control 3: `--ppm /tmp/no_such_dir_ui4_r11/shot.ppm` MUST pass through to exit 6!
+    let r_no_parent = zui_inspector_core.check_output_path_conflicts_resolved(
+        base,
+        zui_inspector_core.PathMatchPolicy.PosixCaseSensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "real/out", id_real_out^,
+        "/tmp/no_such_dir_ui4_r11/shot.ppm", id_no_parent^,
+    );
+    if !r_no_parent.ok { return fail(12); }
+
+    trust {
+        let _ = unlink(c_sym[0].^&);
+        let _ = rmdir(c_real_dir[0].^&);
+        let _ = rmdir(c_real[0].^&);
+        let _ = rmdir(c_base[0].^&);
+    }
+    return 0;
+}
+
+// Stage 8c (Round 12 P0 · UI-4): Real Linux dangling symlink collision detection via lstat(2)+readlink(2).
+// Verifies exact GPT-6 Round-11 counterexamples + symlink chain/loop/unresolvable + controls:
+//   1. `alias -> out` (`out` does not exist):
+//      - `--prefs alias --ppm out` -> REJECTED!
+//      - `--prefs out --ppm alias` -> REJECTED!
+//      - `--prefs alias --ppm alias` -> REJECTED!
+//   2. Two dangling symlinks `alias -> out` & `alias2 -> out`, plus chained `alias3 -> alias`:
+//      - `--prefs alias --ppm alias2` -> REJECTED!
+//      - `--prefs alias3 --ppm out` -> REJECTED!
+//   3. Symlink loop `loop_a -> loop_b`, `loop_b -> loop_a` -> indeterminate -> REJECTED!
+//   4. Dangling symlink to missing parent `bad_alias -> /tmp/zui_ui4_r12_no_parent_xyz/out` -> indeterminate -> REJECTED!
+//   5. Controls:
+//      - Plain missing parent `/tmp/zui_ui4_r12_no_parent_xyz/shot.ppm` -> ALLOWED at guard (passes through to exit 6)!
+//      - Distinct-case POSIX sibling `--prefs alias --ppm Out` and `--prefs Out.prefs --ppm out.ppm` -> ALLOWED!
+pub fn test_ui4_r12_linux_dangling_symlink_collisions_and_controls() -> i32 {
+    let base = "/tmp/zui_ui4_r12_dangling";
+    let p_alias = "/tmp/zui_ui4_r12_dangling/alias";
+    let p_alias2 = "/tmp/zui_ui4_r12_dangling/alias2";
+    let p_alias3 = "/tmp/zui_ui4_r12_dangling/alias3";
+    let p_loop_a = "/tmp/zui_ui4_r12_dangling/loop_a";
+    let p_loop_b = "/tmp/zui_ui4_r12_dangling/loop_b";
+    let p_bad_alias = "/tmp/zui_ui4_r12_dangling/bad_alias";
+
+    var c_base: Vec<u8> = Vec.new();
+    zui_inspector_core.push_bytes(c_base~, base);
+    c_base.push(0u8);
+    var c_alias: Vec<u8> = Vec.new();
+    zui_inspector_core.push_bytes(c_alias~, p_alias);
+    c_alias.push(0u8);
+    var c_alias2: Vec<u8> = Vec.new();
+    zui_inspector_core.push_bytes(c_alias2~, p_alias2);
+    c_alias2.push(0u8);
+    var c_alias3: Vec<u8> = Vec.new();
+    zui_inspector_core.push_bytes(c_alias3~, p_alias3);
+    c_alias3.push(0u8);
+    var c_loop_a: Vec<u8> = Vec.new();
+    zui_inspector_core.push_bytes(c_loop_a~, p_loop_a);
+    c_loop_a.push(0u8);
+    var c_loop_b: Vec<u8> = Vec.new();
+    zui_inspector_core.push_bytes(c_loop_b~, p_loop_b);
+    c_loop_b.push(0u8);
+    var c_bad_alias: Vec<u8> = Vec.new();
+    zui_inspector_core.push_bytes(c_bad_alias~, p_bad_alias);
+    c_bad_alias.push(0u8);
+
+    var c_tgt_out: Vec<u8> = Vec.new();
+    zui_inspector_core.push_bytes(c_tgt_out~, "out");
+    c_tgt_out.push(0u8);
+    var c_tgt_alias: Vec<u8> = Vec.new();
+    zui_inspector_core.push_bytes(c_tgt_alias~, "alias");
+    c_tgt_alias.push(0u8);
+    var c_tgt_loop_a: Vec<u8> = Vec.new();
+    zui_inspector_core.push_bytes(c_tgt_loop_a~, "loop_a");
+    c_tgt_loop_a.push(0u8);
+    var c_tgt_loop_b: Vec<u8> = Vec.new();
+    zui_inspector_core.push_bytes(c_tgt_loop_b~, "loop_b");
+    c_tgt_loop_b.push(0u8);
+    var c_tgt_missing_parent: Vec<u8> = Vec.new();
+    zui_inspector_core.push_bytes(c_tgt_missing_parent~, "/tmp/zui_ui4_r12_no_parent_xyz/out");
+    c_tgt_missing_parent.push(0u8);
+
+    var rc_s1: i32 = -1;
+    var rc_s2: i32 = -1;
+    var rc_s3: i32 = -1;
+    var rc_la: i32 = -1;
+    var rc_lb: i32 = -1;
+    var rc_bad: i32 = -1;
+    trust {
+        let _ = unlink(c_alias[0].^&);
+        let _ = unlink(c_alias2[0].^&);
+        let _ = unlink(c_alias3[0].^&);
+        let _ = unlink(c_loop_a[0].^&);
+        let _ = unlink(c_loop_b[0].^&);
+        let _ = unlink(c_bad_alias[0].^&);
+        let _ = rmdir(c_base[0].^&);
+        let _ = mkdir(c_base[0].^&, 493u32);
+        rc_s1 = symlink(c_tgt_out[0].^&, c_alias[0].^&);
+        rc_s2 = symlink(c_tgt_out[0].^&, c_alias2[0].^&);
+        rc_s3 = symlink(c_tgt_alias[0].^&, c_alias3[0].^&);
+        rc_la = symlink(c_tgt_loop_b[0].^&, c_loop_a[0].^&);
+        rc_lb = symlink(c_tgt_loop_a[0].^&, c_loop_b[0].^&);
+        rc_bad = symlink(c_tgt_missing_parent[0].^&, c_bad_alias[0].^&);
+    }
+    if rc_s1 != 0 || rc_s2 != 0 || rc_s3 != 0 || rc_la != 0 || rc_lb != 0 || rc_bad != 0 {
+        return fail(1);
+    }
+
+    let empty_id = zui_inspector_core.ResolvedPathIdentity.empty();
+    let id_alias = inspector.resolve_linux_path_identity(base, "alias");
+    let id_alias2 = inspector.resolve_linux_path_identity(base, "alias2");
+    let id_alias3 = inspector.resolve_linux_path_identity(base, "alias3");
+    let id_out = inspector.resolve_linux_path_identity(base, "out");
+    let id_upper_out = inspector.resolve_linux_path_identity(base, "Out");
+    let id_loop_a = inspector.resolve_linux_path_identity(base, "loop_a");
+    let id_bad_alias = inspector.resolve_linux_path_identity(base, "bad_alias");
+    let id_no_parent = inspector.resolve_linux_path_identity(base, "/tmp/zui_ui4_r12_no_parent_xyz/shot.ppm");
+    let id_out_prefs = inspector.resolve_linux_path_identity(base, "Out.prefs");
+    let id_out_ppm = inspector.resolve_linux_path_identity(base, "out.ppm");
+
+    // Verify dangling symlink resolved to target `out` in `base`, while loop & bad_alias are indeterminate.
+    if !id_alias.kind.eq(zui_inspector_core.PathIdentityKind.MissingWithParent) { return fail(2); }
+    if !bytes_eq(id_alias.leaf_name.as_slice(), "out") { return fail(3); }
+    if !id_alias3.kind.eq(zui_inspector_core.PathIdentityKind.MissingWithParent) { return fail(4); }
+    if !bytes_eq(id_alias3.leaf_name.as_slice(), "out") { return fail(5); }
+    if !id_loop_a.kind.eq(zui_inspector_core.PathIdentityKind.Unresolvable) || id_loop_a.id_lo == 0u64 {
+        return fail(6);
+    }
+    if !id_bad_alias.kind.eq(zui_inspector_core.PathIdentityKind.Unresolvable) || id_bad_alias.id_lo == 0u64 {
+        return fail(7);
+    }
+    if !id_no_parent.kind.eq(zui_inspector_core.PathIdentityKind.Unresolvable) || id_no_parent.id_lo != 0u64 {
+        return fail(8);
+    }
+
+    // 1. Exact GPT-6 Round-11 counterexamples (both directions!) MUST conflict!
+    if zui_inspector_core.check_output_path_conflicts_resolved(
+        base, zui_inspector_core.PathMatchPolicy.PosixCaseSensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "alias", id_alias^, "out", id_out^,
+    ).ok { return fail(9); }
+
+    if zui_inspector_core.check_output_path_conflicts_resolved(
+        base, zui_inspector_core.PathMatchPolicy.PosixCaseSensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "out", id_out^, "alias", id_alias^,
+    ).ok { return fail(10); }
+
+    if zui_inspector_core.check_output_path_conflicts_resolved(
+        base, zui_inspector_core.PathMatchPolicy.PosixCaseSensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "alias", id_alias^, "alias", id_alias^,
+    ).ok { return fail(11); }
+
+    // 2. Two dangling symlinks to same target + chained symlink -> MUST conflict!
+    if zui_inspector_core.check_output_path_conflicts_resolved(
+        base, zui_inspector_core.PathMatchPolicy.PosixCaseSensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "alias", id_alias^, "alias2", id_alias2^,
+    ).ok { return fail(12); }
+
+    if zui_inspector_core.check_output_path_conflicts_resolved(
+        base, zui_inspector_core.PathMatchPolicy.PosixCaseSensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "alias3", id_alias3^, "out", id_out^,
+    ).ok { return fail(13); }
+
+    // 3. Symlink loop & dangling symlink with missing target parent -> MUST fail closed (exit 5)!
+    if zui_inspector_core.check_output_path_conflicts_resolved(
+        base, zui_inspector_core.PathMatchPolicy.PosixCaseSensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "loop_a", id_loop_a^, "out.ppm", id_out_ppm^,
+    ).ok { return fail(14); }
+
+    if zui_inspector_core.check_output_path_conflicts_resolved(
+        base, zui_inspector_core.PathMatchPolicy.PosixCaseSensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "", empty_id^, "loop_a", id_loop_a^,
+    ).ok { return fail(15); }
+
+    if zui_inspector_core.check_output_path_conflicts_resolved(
+        base, zui_inspector_core.PathMatchPolicy.PosixCaseSensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "bad_alias", id_bad_alias^, "out.ppm", id_out_ppm^,
+    ).ok { return fail(16); }
+
+    // 4. Controls: missing parent passes through to exit 6; distinct-case POSIX siblings allowed!
+    if !zui_inspector_core.check_output_path_conflicts_resolved(
+        base, zui_inspector_core.PathMatchPolicy.PosixCaseSensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "Out.prefs", id_out_prefs^, "/tmp/zui_ui4_r12_no_parent_xyz/shot.ppm", id_no_parent^,
+    ).ok { return fail(17); }
+
+    if !zui_inspector_core.check_output_path_conflicts_resolved(
+        base, zui_inspector_core.PathMatchPolicy.PosixCaseSensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "alias", id_alias^, "Out", id_upper_out^,
+    ).ok { return fail(18); }
+
+    if !zui_inspector_core.check_output_path_conflicts_resolved(
+        base, zui_inspector_core.PathMatchPolicy.PosixCaseSensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "Out.prefs", id_out_prefs^, "out.ppm", id_out_ppm^,
+    ).ok { return fail(19); }
+
+    trust {
+        let _ = unlink(c_alias[0].^&);
+        let _ = unlink(c_alias2[0].^&);
+        let _ = unlink(c_alias3[0].^&);
+        let _ = unlink(c_loop_a[0].^&);
+        let _ = unlink(c_loop_b[0].^&);
+        let _ = unlink(c_bad_alias[0].^&);
+        let _ = rmdir(c_base[0].^&);
+    }
     return 0;
 }
 
