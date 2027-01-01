@@ -5,6 +5,8 @@ import std.string;
 import std.task;
 import std.time;
 import zui_abi;
+import zui_2d;
+import zui_text;
 import zui_host;
 import zui_data;
 import zui_controls;
@@ -2824,4 +2826,111 @@ pub fn test_w1_g911_controlled_only_diff_with_async_search_and_swap() -> i32 {
     let _ = fs.remove_file(pc108);
     return 0;
 }
+
+fn count_bright_pixels_in_band(
+    surf: zui_2d.SoftwareSurface^,
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+) -> i64 {
+    let sx0 = zui_abi.i64_clamp(x0, 0, surf.width);
+    let sy0 = zui_abi.i64_clamp(y0, 0, surf.height);
+    let sx1 = zui_abi.i64_clamp(x1, sx0, surf.width);
+    let sy1 = zui_abi.i64_clamp(y1, sy0, surf.height);
+    var count: i64 = 0;
+    var y = sy0;
+    while y < sy1 {
+        var x = sx0;
+        while x < sx1 {
+            let px = surf.get_srgb8(x, y);
+            if px.r > 160u8 && px.g > 160u8 && px.b > 160u8 {
+                count += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    return count;
+}
+
+struct InspectorHidpiSample {
+    ok: bool,
+    top_bright: i64,
+    timeline_bright: i64,
+    mask_count: i64,
+    cache_entries: i64,
+}
+
+fn render_inspector_hidpi_sample(scale: f64) -> InspectorHidpiSample {
+    var drv = zui_host.HostDriver.new_headless(1u64, 800.0, 480.0, scale);
+    var app = core_mod.InspectorCore.new_with_fonts(drv~, zui_text.FontRegistry.with_default_linux_fonts());
+    var loaded = app.load_external_pair(
+        drv~,
+        "examples/recordings/baseline_a.zrec",
+        "examples/recordings/candidate_c_diff108.zrec",
+    );
+    if !loaded.ok {
+        loaded = app.load_external_pair(
+            drv~,
+            "../../examples/recordings/baseline_a.zrec",
+            "../../examples/recordings/candidate_c_diff108.zrec",
+        );
+    }
+    if !loaded.ok {
+        return InspectorHidpiSample { ok: false, top_bright: 0, timeline_bright: 0, mask_count: 0, cache_entries: 0 };
+    }
+    let bundle = app.render_frame_bundle(drv~, "");
+    let exp_w = zui_abi.snap_edge(800.0, scale);
+    let exp_h = zui_abi.snap_edge(480.0, scale);
+    if bundle.surface.width != exp_w || bundle.surface.height != exp_h {
+        return InspectorHidpiSample { ok: false, top_bright: 0, timeline_bright: 0, mask_count: 0, cache_entries: 0 };
+    }
+
+    let top_h = i64(zui_abi.f64_floor(110.0 * scale));
+    let top_bright = count_bright_pixels_in_band(bundle.surface^, 0, 0, bundle.surface.width, top_h);
+
+    let tl = app.timeline.viewport;
+    let tl_x0 = zui_abi.snap_edge(tl.x, scale);
+    let tl_y0 = zui_abi.snap_edge(tl.y, scale);
+    let tl_x1 = zui_abi.snap_edge(tl.right(), scale);
+    let tl_y1 = zui_abi.snap_edge(tl.bottom(), scale);
+    let tl_bright = count_bright_pixels_in_band(bundle.surface^, tl_x0, tl_y0, tl_x1, tl_y1);
+
+    return InspectorHidpiSample {
+        ok: true,
+        top_bright: top_bright,
+        timeline_bright: tl_bright,
+        mask_count: bundle.metrics.mask_count,
+        cache_entries: app.raster_cache.len(),
+    };
+}
+
+// Test 23 (R15 HiDPI Shared Glyph Preparation):
+// Reproduces and guards against GPT-6 Round-14 HiDPI missing-text counterexample at 100%/125%/200%:
+//   - Bright text pixels (R,G,B > 160) MUST be > 0 in BOTH top header/controls band ([0..floor(110*scale)))
+//     AND scaled timeline viewport (ticks + Chinese track labels) at ALL THREE scales (1.0, 1.25, 2.0).
+//   - Rendered bright text pixel area MUST grow strictly monotonically with DPI:
+//     bright_px(2.0) > bright_px(1.25) > bright_px(1.0) in both bands (proving real physical-size rasterization!).
+pub fn test_hidpi_shared_glyph_preparation_100_125_200() -> i32 {
+    let s100 = render_inspector_hidpi_sample(1.0);
+    if !s100.ok || s100.mask_count <= 0 || s100.cache_entries <= 0 { return fail(1); }
+    if s100.top_bright <= 0 || s100.timeline_bright <= 0 { return fail(2); }
+
+    let s125 = render_inspector_hidpi_sample(1.25);
+    if !s125.ok || s125.mask_count <= 0 || s125.cache_entries <= 0 { return fail(3); }
+    if s125.top_bright <= 0 || s125.timeline_bright <= 0 { return fail(4); }
+
+    let s200 = render_inspector_hidpi_sample(2.0);
+    if !s200.ok || s200.mask_count <= 0 || s200.cache_entries <= 0 { return fail(5); }
+    if s200.top_bright <= 0 || s200.timeline_bright <= 0 { return fail(6); }
+
+    // Monotonic physical scaling in BOTH top controls AND timeline ticks/Chinese labels!
+    if s125.top_bright <= s100.top_bright { return fail(7); }
+    if s200.top_bright <= s125.top_bright { return fail(8); }
+    if s125.timeline_bright <= s100.timeline_bright { return fail(9); }
+    if s200.timeline_bright <= s125.timeline_bright { return fail(10); }
+    return 0;
+}
+
 
