@@ -509,15 +509,27 @@ impl InspectorApp {
         }
 
         // Initial render + Wayland wl_shm frame commit + roundtrip!
-        let _ = self.present_live_wayland_frame(win~);
-        let _ = win.roundtrip();
+        let init_po = self.present_live_wayland_frame(win~);
+        let rt_ok = if init_po.is_accepted() { win.roundtrip() } else { false };
+        if !init_po.is_accepted()
+            || !rt_ok
+            || win.frames_committed_count == 0u64
+            || win.protocol_errors_count > 0u64
+        {
+            let _ = io.println("错误: Wayland 实窗首帧提交失败或合成器断开/协议错误");
+            win.close();
+            return 8;
+        }
         let _ = io.println("WAYLAND_LIVE_WINDOW_READY");
 
         var running = true;
         var close_requested = false;
         var handled: i64 = 0;
-        var smoke_internal_clicks: i64 = 0;
+        var external_pointer_events: i64 = 0;
+        var external_key_events: i64 = 0;
+        var internal_smoke_events: i64 = 0;
         var smoke_failed = false;
+        var smoke_fail_reason: i32 = 0;
         var idle_waits: i64 = 0;
         var smoke_done = false;
         let max_events_per_batch: i64 = 16;
@@ -553,6 +565,7 @@ impl InspectorApp {
                             },
                             zui_platform_linux.WaylandOsEvent.Pointer(pe) => {
                                 handled += 1;
+                                external_pointer_events += 1;
                                 batch_events += 1;
                                 drained_any = true;
                                 let r = self.core.handle_pointer_event(self.host.driver~, pe);
@@ -563,6 +576,7 @@ impl InspectorApp {
                             },
                             zui_platform_linux.WaylandOsEvent.Scroll(_, dy, _, _) => {
                                 handled += 1;
+                                external_pointer_events += 1;
                                 batch_events += 1;
                                 drained_any = true;
                                 if self.core.scroll_list_by(self.host.driver~, dy) {
@@ -571,6 +585,7 @@ impl InspectorApp {
                             },
                             zui_platform_linux.WaylandOsEvent.KeyInput(ki) => {
                                 handled += 1;
+                                external_key_events += 1;
                                 batch_events += 1;
                                 drained_any = true;
                                 let r = self.core.handle_key_and_text(
@@ -596,15 +611,15 @@ impl InspectorApp {
                         }
                     }
 
-                    // Headless compositor smoke mode: dispatch an explicit internal smoke click onto
-                    // "仅看差异" (counted separately from external OS events), sync & boundedly await
-                    // any async background search result, then commit frame 2 and boundedly wait for
-                    // wl_buffer.release before closing!
+                    // Headless compositor smoke mode: dispatch an internal simulated pointer click onto
+                    // "仅看差异" checkbox from live ControlTree (counted separately from external wl_pointer),
+                    // sync & boundedly await any async background search result, verify frame 2 commit,
+                    // wait boundedly on wl_buffer.release (failing closed with exit 8 on timeout/error), and close!
                     if wayland_smoke && !smoke_done && !close_requested {
                         smoke_done = true;
                         let cidx = self.core.tree.find_index_by_node_id(self.core.only_diff_el.node_id);
                         if cidx >= 0 {
-                            let _ = io.println("WAYLAND_SMOKE_INTERNAL_CLICK");
+                            let _ = io.println("WAYLAND_SMOKE_INTERNAL_CLICK: 仅用于无头合成器自检，不等同于外部 wl_pointer 输入");
                             let crect = self.core.tree.nodes.as_slice()[cidx].rect;
                             let cpt = zui_abi.PointF.new(crect.x + crect.w * 0.5, crect.y + crect.h * 0.5);
                             let erev = self.host.driver.env.rev;
@@ -618,7 +633,8 @@ impl InspectorApp {
                                 zui_abi.PointerEvent.mouse(zui_abi.PointerPhase.Up, cpt, erev, 1u64, 2000u64, 0u32),
                             );
                             self.handle_input_result(r_up, 2000u64);
-                            smoke_internal_clicks += 1;
+                            internal_smoke_events += 2;
+                            handled += 2;
 
                             // Sync background worker and boundedly wait (<= 500ms) for async query
                             // result to arrive and commit BEFORE rendering & presenting frame 2!
@@ -630,35 +646,35 @@ impl InspectorApp {
                                     self.host.driver~,
                                     500u64,
                                 );
-                                if !settled {
+                                if !settled || self.core.search_in_flight {
                                     smoke_failed = true;
+                                    smoke_fail_reason = 1;
                                 }
                             }
 
-                            let po2 = self.present_live_wayland_frame(win~);
-                            let _ = win.roundtrip();
-                            if !po2.is_accepted() {
-                                smoke_failed = true;
-                            } else {
-                                let rel_deadline = zui_platform_linux.monotonic_now_ns() +% 500000000u64;
-                                while win.buffers_released_count == 0u64 {
-                                    let _ = win.poll_next_event(self.host.driver.env.rev);
-                                    if win.buffers_released_count > 0u64 {
-                                        break;
-                                    }
-                                    if zui_platform_linux.monotonic_now_ns() >= rel_deadline {
-                                        break;
-                                    }
-                                    let _ = win.wait_for_event(10);
-                                }
-                                if win.buffers_released_count == 0u64 {
+                            if !smoke_failed {
+                                let p2 = self.present_live_wayland_frame(win~);
+                                let rt2_ok = if p2.is_accepted() { win.roundtrip() } else { false };
+                                if !p2.is_accepted() || !rt2_ok || win.protocol_errors_count > 0u64 {
                                     smoke_failed = true;
+                                    smoke_fail_reason = 2;
+                                } else {
+                                    // Bounded event-dispatch loop (<= 500ms, 0% CPU poll(2), no fixed sleep):
+                                    // stops immediately on first wl_buffer.release, protocol error, CloseRequested/EOF, or deadline.
+                                    let rel_ok = win.wait_for_buffer_release_bounded(1u64, 500000000u64, erev);
+                                    if !rel_ok || win.buffers_released_count == 0u64 || win.protocol_errors_count > 0u64 {
+                                        smoke_failed = true;
+                                        smoke_fail_reason = 3;
+                                    }
                                 }
                             }
                         } else {
                             smoke_failed = true;
+                            smoke_fail_reason = 4;
                         }
-                        win.request_close();
+                        if !smoke_failed {
+                            win.request_close();
+                        }
                         close_requested = true;
                         running = false;
                     }
@@ -689,10 +705,14 @@ impl InspectorApp {
                         } else if batch_events < max_events_per_batch {
                             let max_wait_ms: i32 = if self.core.search_in_flight { 1 } else if max_events > 0 { 100 } else { 250 };
                             let got_ev = win.wait_for_event_deadline(after_ns, post_step.earliest_deadline_ns, max_wait_ms);
-                            if !got_ev && max_events > 0 && !self.core.search_in_flight {
-                                idle_waits += 1;
-                                if idle_waits >= 5 {
+                            if !got_ev {
+                                if !win.is_connected() {
                                     running = false;
+                                } else if max_events > 0 && !self.core.search_in_flight {
+                                    idle_waits += 1;
+                                    if idle_waits >= 5 {
+                                        running = false;
+                                    }
                                 }
                             }
                         }
@@ -705,6 +725,20 @@ impl InspectorApp {
             }
         }
 
+        if smoke_failed {
+            if smoke_fail_reason == 1 {
+                let _ = io.println("错误: Wayland 实窗 smoke 异步搜索超时未完成");
+            } else if smoke_fail_reason == 2 {
+                let _ = io.println("错误: Wayland 实窗 smoke 第二帧提交失败或合成器断开/协议错误");
+            } else if smoke_fail_reason == 3 {
+                let _ = io.println("错误: Wayland 实窗 smoke 等待 wl_buffer.release 超时或发生协议错误/断开");
+            } else {
+                let _ = io.println("错误: Wayland 实窗 smoke 未找到“仅看差异”控件或内部自检失败");
+            }
+            win.close();
+            return 8;
+        }
+
         // Write final live screenshot ONLY if --ppm <path> was explicitly requested.
         var ppm_failed = false;
         if write_ppm_path.len() > 0 {
@@ -714,17 +748,21 @@ impl InspectorApp {
             }
         }
 
-        let _ = win.roundtrip();
+        if win.is_connected() {
+            let _ = win.roundtrip();
+        }
         let acks = win.configure_acks_count;
         let committed = win.frames_committed_count;
         let released = win.buffers_released_count;
         let proto_errs = win.protocol_errors_count;
+        let compositor_closes = win.compositor_close_events_count;
         win.close();
 
         print_kv_i64("Wayland 实窗处理事件数: ", handled);
-        if wayland_smoke {
-            print_kv_i64("Wayland 实窗内部自检点击数: ", smoke_internal_clicks);
-        }
+        print_kv_i64("Wayland 实窗外部指针事件数: ", external_pointer_events);
+        print_kv_i64("Wayland 实窗外部键盘事件数: ", external_key_events);
+        print_kv_i64("Wayland 实窗内部模拟事件数(smoke): ", internal_smoke_events);
+        print_kv_u64("Wayland 实窗合成器关闭事件数(xdg_toplevel.close): ", compositor_closes);
         print_kv_u64("Wayland 实窗 configure 应答次数: ", acks);
         print_kv_u64("Wayland 实窗提交帧数: ", committed);
         print_kv_u64("Wayland 实窗 wl_buffer.release 回收次数: ", released);
@@ -738,10 +776,6 @@ impl InspectorApp {
         if proto_errs > 0u64 {
             let _ = io.println("错误: Wayland 合成器报告协议错误");
             return 7;
-        }
-        if smoke_failed {
-            let _ = io.println("错误: Wayland 内部自检未能完成异步搜索结果渲染或 wl_buffer.release 回收");
-            return 8;
         }
         if ppm_failed {
             let _ = io.println("错误: 无法写出 PPM 截图（Wayland 实窗退出路径）");
