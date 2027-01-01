@@ -5588,8 +5588,121 @@ pub fn wl_ti_encode_event_done(buf: Vec<u8>~, ti_id: u32, serial: u32) {
     wl_push_u32_le(buf, serial);
 }
 
+pub fn wl_ti_max_surrounding_bytes() -> i64 { return 4000; }
+
+pub struct SurroundingTextWindow {
+    pub text: string.String,
+    pub cursor: i32,
+    pub anchor: i32,
+    pub window_start_byte: i64,
+    pub window_end_byte: i64,
+    pub truncated: bool,
+}
+
+fn wl_utf8_is_cont(b: u8) -> bool {
+    return (b & 192u8) == 128u8;
+}
+
+fn wl_utf8_floor_boundary(text: [u8]^, idx: i64) -> i64 {
+    let n = text.len();
+    var p = zui_abi.i64_clamp(idx, 0, n);
+    while p > 0 && p < n && wl_utf8_is_cont(text[p]) {
+        p -= 1;
+    }
+    return p;
+}
+
+fn wl_utf8_ceil_boundary(text: [u8]^, idx: i64) -> i64 {
+    let n = text.len();
+    var p = zui_abi.i64_clamp(idx, 0, n);
+    while p < n && wl_utf8_is_cont(text[p]) {
+        p += 1;
+    }
+    return p;
+}
+
+// Per wayland-protocols 1.36 zwp_text_input_v3.set_surrounding_text (L141-L154):
+// Slice UTF-8 surrounding text to at most 4000 bytes on clean UTF-8 character boundaries,
+// centered around the cursor/selection, translating cursor and anchor relative to the window start.
+pub fn slice_surrounding_text_4000(text: [u8]^, cursor: i64, anchor: i64) -> SurroundingTextWindow {
+    let max_b = wl_ti_max_surrounding_bytes();
+    let n = text.len();
+    let c = wl_utf8_floor_boundary(text, cursor);
+    let a = wl_utf8_floor_boundary(text, anchor);
+
+    if n <= max_b {
+        var out_s = string.empty();
+        string.append(out_s~, text, 4096) match { .ok(_) => {} .err(_) => {} };
+        return SurroundingTextWindow {
+            text: out_s,
+            cursor: i32(c),
+            anchor: i32(a),
+            window_start_byte: 0,
+            window_end_byte: n,
+            truncated: false,
+        };
+    }
+
+    let sel_lo = zui_abi.i64_min(c, a);
+    let sel_hi = zui_abi.i64_max(c, a);
+    let half = max_b / 2;
+    let center = if (sel_hi - sel_lo) <= max_b {
+        sel_lo + (sel_hi - sel_lo) / 2
+    } else {
+        c
+    };
+
+    var raw_start = center - half;
+    var raw_end = raw_start + max_b;
+    if raw_start < 0 {
+        raw_start = 0;
+        raw_end = max_b;
+    }
+    if raw_end > n {
+        raw_end = n;
+        raw_start = n - max_b;
+        if raw_start < 0 {
+            raw_start = 0;
+        }
+    }
+
+    let win_start = wl_utf8_ceil_boundary(text, raw_start);
+    var win_end = wl_utf8_floor_boundary(text, raw_end);
+    if win_end < win_start {
+        win_end = win_start;
+    }
+
+    var tmp: Vec<u8> = Vec.new();
+    var i = win_start;
+    while i < win_end {
+        tmp.push(text[i]);
+        i += 1;
+    }
+    var out_s = string.empty();
+    let sl = tmp.as_slice();
+    string.append(out_s~, sl, 4096) match { .ok(_) => {} .err(_) => {} };
+
+    let win_len = sl.len();
+    let rel_c = wl_utf8_floor_boundary(sl, zui_abi.i64_clamp(c - win_start, 0, win_len));
+    let rel_a = wl_utf8_floor_boundary(sl, zui_abi.i64_clamp(a - win_start, 0, win_len));
+
+    return SurroundingTextWindow {
+        text: out_s,
+        cursor: i32(rel_c),
+        anchor: i32(rel_a),
+        window_start_byte: win_start,
+        window_end_byte: win_end,
+        truncated: true,
+    };
+}
+
 pub struct WaylandTextInputTransaction {
     pub serial: u32,
+    pub serial_matched: bool,
+    pub surface_id: u32,
+    pub enable_gen: u64,
+    pub session_id: zui_abi.SessionId,
+    pub binding_id: zui_abi.BindingId,
     pub has_delete: bool,
     pub delete_before: u32,
     pub delete_after: u32,
@@ -5985,11 +6098,25 @@ pub struct WaylandLiveWindow {
     pub text_input_last_done_serial: u32,
     pub text_input_applied_done_count: u64,
     pub text_input_stale_done_rejected_count: u64,
+    pub text_input_serial_mismatch_count: u64,
+    pub text_input_awaiting_serial_sync: bool,
+    pub active_ime_enable_gen: u64,
+    pub active_ime_session_id: zui_abi.SessionId,
+    pub active_ime_binding_id: zui_abi.BindingId,
+    pub active_ime_surface_id: u32,
+    pub active_ime_min_commit_serial: u32,
+    pub dropped_stale_session_events: u64,
     pub text_input_enter_count: u64,
     pub text_input_leave_count: u64,
     pub text_input_last_cursor_rect: zui_abi.RectI,
     pub text_input_last_preedit_cursor_begin: i32,
     pub text_input_last_preedit_cursor_end: i32,
+    active_ime_has_min_serial: bool,
+    ti_needs_activation_commit: bool,
+    ti_pending_surface_id: u32,
+    ti_pending_enable_gen: u64,
+    ti_pending_session_id: zui_abi.SessionId,
+    ti_pending_binding_id: zui_abi.BindingId,
     ti_pending_has_preedit: bool,
     ti_pending_preedit_is_null: bool,
     ti_pending_preedit: string.String,
@@ -6001,6 +6128,8 @@ pub struct WaylandLiveWindow {
     ti_pending_delete_before: u32,
     ti_pending_delete_after: u32,
     ti_pending_leave_count: u64,
+    ti_pending_leave_session_id: zui_abi.SessionId,
+    ti_pending_leave_binding_id: zui_abi.BindingId,
     ti_next_req_seq: u64,
     ti_in_txs: Vec<WaylandTextInputTransaction>,
     ti_out_txs: Vec<WaylandTextInputTransaction>,
@@ -6031,6 +6160,10 @@ impl WaylandLiveWindow {
     }
 
     fn ti_clear_pending(self~) {
+        self.ti_pending_surface_id = 0u32;
+        self.ti_pending_enable_gen = 0u64;
+        self.ti_pending_session_id = zui_abi.SessionId.invalid();
+        self.ti_pending_binding_id = zui_abi.BindingId.invalid();
         self.ti_pending_has_preedit = false;
         self.ti_pending_preedit_is_null = false;
         string.clear(self.ti_pending_preedit~);
@@ -6041,6 +6174,66 @@ impl WaylandLiveWindow {
         self.ti_pending_has_delete = false;
         self.ti_pending_delete_before = 0u32;
         self.ti_pending_delete_after = 0u32;
+    }
+
+    fn ti_stamp_pending_owner(self~) {
+        if self.ti_pending_enable_gen == 0u64 {
+            self.ti_pending_surface_id = self.active_ime_surface_id;
+            self.ti_pending_enable_gen = self.active_ime_enable_gen;
+            self.ti_pending_session_id = self.active_ime_session_id;
+            self.ti_pending_binding_id = self.active_ime_binding_id;
+        }
+    }
+
+    fn ti_discard_queued_txs(self~) {
+        let dropped = u64(self.ti_in_txs.len() + self.ti_out_txs.len());
+        if dropped > 0u64 {
+            self.ti_in_txs.clear();
+            self.ti_out_txs.clear();
+            self.dropped_stale_session_events += dropped;
+            self.text_input_stale_done_rejected_count += dropped;
+        }
+    }
+
+    fn ti_invalidate_active_session(self~) {
+        self.active_ime_enable_gen += 1u64;
+        self.active_ime_session_id = zui_abi.SessionId.invalid();
+        self.active_ime_binding_id = zui_abi.BindingId.invalid();
+        self.active_ime_surface_id = 0u32;
+        self.active_ime_min_commit_serial = 0u32;
+        self.active_ime_has_min_serial = false;
+        self.ti_needs_activation_commit = false;
+        self.text_input_awaiting_serial_sync = false;
+        self.ti_clear_pending();
+        self.ti_discard_queued_txs();
+    }
+
+    fn ti_tx_matches_active_session(
+        self^,
+        tx: WaylandTextInputTransaction^,
+        session_active: bool,
+        session_id: zui_abi.SessionId,
+        binding_id: zui_abi.BindingId
+    ) -> bool {
+        if !session_active || !self.text_input_focused || !self.text_input_enabled {
+            return false;
+        }
+        if self.active_ime_enable_gen == 0u64 || tx.enable_gen != self.active_ime_enable_gen {
+            return false;
+        }
+        if !self.active_ime_session_id.is_valid() || !self.active_ime_binding_id.is_valid() {
+            return false;
+        }
+        if !self.active_ime_session_id.eq(session_id) || !self.active_ime_binding_id.eq(binding_id) {
+            return false;
+        }
+        if !tx.session_id.eq(session_id) || !tx.binding_id.eq(binding_id) {
+            return false;
+        }
+        if self.active_ime_surface_id != 0u32 && tx.surface_id != self.active_ime_surface_id {
+            return false;
+        }
+        return true;
     }
 
     fn ti_try_create_object(self~) -> bool {
@@ -6554,19 +6747,26 @@ impl WaylandLiveWindow {
                         if opcode == 0u32 && payload_len >= 4 {
                             // enter(surface: object)
                             let sid = wl_read_u32_le(self.recv_buf.as_slice(), payload_off);
+                            if self.active_ime_surface_id != 0u32 && self.active_ime_surface_id != sid {
+                                self.text_input_enabled = false;
+                                self.ti_invalidate_active_session();
+                            }
                             self.text_input_entered_surface_id = sid;
+                            self.active_ime_surface_id = sid;
                             self.text_input_focused = sid != 0u32;
                             self.text_input_enter_count += 1u64;
                             self.ti_clear_pending();
                         } else if opcode == 1u32 && payload_len >= 4 {
                             // leave(surface: object)
                             let _ = wl_read_u32_le(self.recv_buf.as_slice(), payload_off);
+                            self.ti_pending_leave_session_id = self.active_ime_session_id;
+                            self.ti_pending_leave_binding_id = self.active_ime_binding_id;
                             self.text_input_focused = false;
                             self.text_input_entered_surface_id = 0u32;
                             self.text_input_enabled = false;
                             self.text_input_leave_count += 1u64;
                             self.ti_pending_leave_count += 1u64;
-                            self.ti_clear_pending();
+                            self.ti_invalidate_active_session();
                         } else if opcode == 2u32 && payload_len >= 12 {
                             // preedit_string(text: string?, cursor_begin: int, cursor_end: int)
                             var is_null = false;
@@ -6584,6 +6784,7 @@ impl WaylandLiveWindow {
                                 }
                             }
                             if ok {
+                                self.ti_stamp_pending_owner();
                                 self.ti_pending_has_preedit = true;
                                 self.ti_pending_preedit_is_null = is_null;
                                 string.clear(self.ti_pending_preedit~);
@@ -6604,6 +6805,7 @@ impl WaylandLiveWindow {
                                 ok = next_off >= 0;
                             }
                             if ok {
+                                self.ti_stamp_pending_owner();
                                 if is_null {
                                     self.ti_pending_has_commit = false;
                                     string.clear(self.ti_pending_commit~);
@@ -6624,15 +6826,44 @@ impl WaylandLiveWindow {
                                 before_len = wl_read_u32_le(rb, payload_off);
                                 after_len = wl_read_u32_le(rb, payload_off + 4);
                             }
+                            self.ti_stamp_pending_owner();
                             self.ti_pending_has_delete = true;
                             self.ti_pending_delete_before = before_len;
                             self.ti_pending_delete_after = after_len;
                         } else if opcode == 5u32 && payload_len >= 4 {
-                            // done(serial: uint): apply double-buffered delete -> commit -> preedit
-                            // ONLY when focused, enabled, and serial == commit_serial (rejecting stale serials!).
+                            // done(serial: uint): per wayland-protocols 1.36 zwp_text_input_v3.done (L422-L433):
+                            //   1. Session/field liveness gate (focused + enabled + active session/binding + matching
+                            //      pending ownership stamp) rejects disabled/left/revoked/cross-field events.
+                            //   2. Protocol serial != commit_serial on the SAME active session MUST STILL apply
+                            //      user text edits, while setting awaiting_serial_sync = true so compositor state
+                            //      re-sync is deferred until a subsequent done(serial == commit_serial) arrives.
                             let serial = wl_read_u32_le(self.recv_buf.as_slice(), payload_off);
                             self.text_input_last_done_serial = serial;
-                            if self.text_input_focused && self.text_input_enabled && serial == self.text_input_commit_serial {
+                            let has_pending_any = self.ti_pending_has_delete
+                                || self.ti_pending_has_commit
+                                || self.ti_pending_has_preedit;
+                            let pending_stamp_ok = !has_pending_any
+                                || (self.ti_pending_enable_gen == self.active_ime_enable_gen
+                                    && self.ti_pending_surface_id == self.active_ime_surface_id
+                                    && self.ti_pending_session_id.eq(self.active_ime_session_id)
+                                    && self.ti_pending_binding_id.eq(self.active_ime_binding_id));
+                            let pre_activation_serial = self.active_ime_has_min_serial
+                                && ((serial -% self.active_ime_min_commit_serial) >= 2147483648u32);
+                            let session_live = self.text_input_focused
+                                && self.text_input_enabled
+                                && self.active_ime_enable_gen != 0u64
+                                && self.active_ime_session_id.is_valid()
+                                && self.active_ime_binding_id.is_valid()
+                                && pending_stamp_ok
+                                && !pre_activation_serial;
+                            if session_live {
+                                let serial_ok = serial == self.text_input_commit_serial;
+                                if !serial_ok {
+                                    self.text_input_serial_mismatch_count += 1u64;
+                                    self.text_input_awaiting_serial_sync = true;
+                                } else {
+                                    self.text_input_awaiting_serial_sync = false;
+                                }
                                 var commit_copy = string.empty();
                                 if self.ti_pending_has_commit {
                                     string.append(commit_copy~, string.as_bytes(self.ti_pending_commit^), 65536) match { .ok(_) => {} .err(_) => {} };
@@ -6645,6 +6876,11 @@ impl WaylandLiveWindow {
                                 self.text_input_last_preedit_cursor_end = self.ti_pending_preedit_cursor_end;
                                 self.ti_enqueue_tx(WaylandTextInputTransaction {
                                     serial: serial,
+                                    serial_matched: serial_ok,
+                                    surface_id: self.active_ime_surface_id,
+                                    enable_gen: self.active_ime_enable_gen,
+                                    session_id: self.active_ime_session_id,
+                                    binding_id: self.active_ime_binding_id,
                                     has_delete: self.ti_pending_has_delete,
                                     delete_before: self.ti_pending_delete_before,
                                     delete_after: self.ti_pending_delete_after,
@@ -6659,6 +6895,7 @@ impl WaylandLiveWindow {
                                 self.text_input_applied_done_count += 1u64;
                             } else {
                                 self.text_input_stale_done_rejected_count += 1u64;
+                                self.dropped_stale_session_events += 1u64;
                             }
                             // Per Wayland zwp_text_input_v3 spec, always reset double-buffered pending state on done.
                             self.ti_clear_pending();
@@ -7001,11 +7238,25 @@ impl WaylandLiveWindow {
             text_input_last_done_serial: 0u32,
             text_input_applied_done_count: 0u64,
             text_input_stale_done_rejected_count: 0u64,
+            text_input_serial_mismatch_count: 0u64,
+            text_input_awaiting_serial_sync: false,
+            active_ime_enable_gen: 0u64,
+            active_ime_session_id: zui_abi.SessionId.invalid(),
+            active_ime_binding_id: zui_abi.BindingId.invalid(),
+            active_ime_surface_id: 0u32,
+            active_ime_min_commit_serial: 0u32,
+            dropped_stale_session_events: 0u64,
             text_input_enter_count: 0u64,
             text_input_leave_count: 0u64,
             text_input_last_cursor_rect: zui_abi.RectI.zero(),
             text_input_last_preedit_cursor_begin: 0,
             text_input_last_preedit_cursor_end: 0,
+            active_ime_has_min_serial: false,
+            ti_needs_activation_commit: false,
+            ti_pending_surface_id: 0u32,
+            ti_pending_enable_gen: 0u64,
+            ti_pending_session_id: zui_abi.SessionId.invalid(),
+            ti_pending_binding_id: zui_abi.BindingId.invalid(),
             ti_pending_has_preedit: false,
             ti_pending_preedit_is_null: false,
             ti_pending_preedit: string.empty(),
@@ -7017,6 +7268,8 @@ impl WaylandLiveWindow {
             ti_pending_delete_before: 0u32,
             ti_pending_delete_after: 0u32,
             ti_pending_leave_count: 0u64,
+            ti_pending_leave_session_id: zui_abi.SessionId.invalid(),
+            ti_pending_leave_binding_id: zui_abi.BindingId.invalid(),
             ti_next_req_seq: 1u64,
             ti_in_txs: Vec.new(),
             ti_out_txs: Vec.new(),
@@ -7224,11 +7477,25 @@ impl WaylandLiveWindow {
             text_input_last_done_serial: 0u32,
             text_input_applied_done_count: 0u64,
             text_input_stale_done_rejected_count: 0u64,
+            text_input_serial_mismatch_count: 0u64,
+            text_input_awaiting_serial_sync: false,
+            active_ime_enable_gen: 0u64,
+            active_ime_session_id: zui_abi.SessionId.invalid(),
+            active_ime_binding_id: zui_abi.BindingId.invalid(),
+            active_ime_surface_id: 0u32,
+            active_ime_min_commit_serial: 0u32,
+            dropped_stale_session_events: 0u64,
             text_input_enter_count: 0u64,
             text_input_leave_count: 0u64,
             text_input_last_cursor_rect: zui_abi.RectI.zero(),
             text_input_last_preedit_cursor_begin: 0,
             text_input_last_preedit_cursor_end: 0,
+            active_ime_has_min_serial: false,
+            ti_needs_activation_commit: false,
+            ti_pending_surface_id: 0u32,
+            ti_pending_enable_gen: 0u64,
+            ti_pending_session_id: zui_abi.SessionId.invalid(),
+            ti_pending_binding_id: zui_abi.BindingId.invalid(),
             ti_pending_has_preedit: false,
             ti_pending_preedit_is_null: false,
             ti_pending_preedit: string.empty(),
@@ -7240,6 +7507,8 @@ impl WaylandLiveWindow {
             ti_pending_delete_before: 0u32,
             ti_pending_delete_after: 0u32,
             ti_pending_leave_count: 0u64,
+            ti_pending_leave_session_id: zui_abi.SessionId.invalid(),
+            ti_pending_leave_binding_id: zui_abi.BindingId.invalid(),
             ti_next_req_seq: 1u64,
             ti_in_txs: Vec.new(),
             ti_out_txs: Vec.new(),
@@ -7335,7 +7604,15 @@ impl WaylandLiveWindow {
             return false;
         }
         wl_ti_encode_enable(self.send_buf~, self.text_input_v3_id);
+        self.ti_invalidate_active_session();
+        self.ti_pending_leave_count = 0u64;
+        self.ti_pending_leave_session_id = zui_abi.SessionId.invalid();
+        self.ti_pending_leave_binding_id = zui_abi.BindingId.invalid();
         self.text_input_enabled = true;
+        self.active_ime_surface_id = self.text_input_entered_surface_id;
+        self.active_ime_min_commit_serial = self.text_input_commit_serial +% 1u32;
+        self.active_ime_has_min_serial = true;
+        self.ti_needs_activation_commit = true;
         return true;
     }
 
@@ -7346,15 +7623,24 @@ impl WaylandLiveWindow {
         }
         wl_ti_encode_disable(self.send_buf~, self.text_input_v3_id);
         self.text_input_enabled = false;
+        self.ti_invalidate_active_session();
         return true;
     }
 
     // zwp_text_input_v3.set_surrounding_text(text, cursor, anchor) (opcode 3)
+    // Enforces wayland-protocols 1.36 4000-byte UTF-8 boundary window limit.
     pub fn text_input_set_surrounding_text(self~, text_utf8: [u8]^, cursor: i32, anchor: i32) -> bool {
         if !self.is_connected() || self.text_input_v3_id == 0u32 {
             return false;
         }
-        wl_ti_encode_set_surrounding_text(self.send_buf~, self.text_input_v3_id, text_utf8, cursor, anchor);
+        let sw = slice_surrounding_text_4000(text_utf8, i64(cursor), i64(anchor));
+        wl_ti_encode_set_surrounding_text(
+            self.send_buf~,
+            self.text_input_v3_id,
+            string.as_bytes(sw.text^),
+            sw.cursor,
+            sw.anchor
+        );
         return true;
     }
 
@@ -7393,6 +7679,11 @@ impl WaylandLiveWindow {
         }
         wl_ti_encode_commit(self.send_buf~, self.text_input_v3_id);
         self.text_input_commit_serial = self.text_input_commit_serial +% 1u32;
+        if self.ti_needs_activation_commit {
+            self.active_ime_min_commit_serial = self.text_input_commit_serial;
+            self.active_ime_has_min_serial = true;
+            self.ti_needs_activation_commit = false;
+        }
         return self.flush_send_buf();
     }
 
@@ -7405,12 +7696,13 @@ impl WaylandLiveWindow {
         self.text_input_v3_id = 0u32;
         self.text_input_focused = false;
         self.text_input_enabled = false;
-        self.ti_clear_pending();
+        self.ti_invalidate_active_session();
         return self.flush_send_buf();
     }
 
-    // High-level session sync: sends surrounding_text (redacted for password fields),
-    // content_type, surface-local cursor_rectangle (if valid), and commit() in one wire burst.
+    // High-level session sync: binds explicit active session ownership, sends 4000-byte UTF-8
+    // bounded surrounding_text (redacted to "", 0, 0 for password fields), content_type,
+    // surface-local cursor_rectangle (if valid), and commit() in one wire burst.
     pub fn text_input_sync_from_session(
         self~,
         session: zui_host.TextSession^,
@@ -7421,17 +7713,49 @@ impl WaylandLiveWindow {
         if !self.has_text_input_v3() || !session.active {
             return false;
         }
+        let had_valid_owner = self.active_ime_session_id.is_valid() || self.active_ime_binding_id.is_valid();
+        let same_session = had_valid_owner
+            && self.active_ime_session_id.eq(session.session)
+            && self.active_ime_binding_id.eq(session.binding);
+        if same_session && self.text_input_awaiting_serial_sync {
+            // Per wayland-protocols 1.36 zwp_text_input_v3.done (L422-L433):
+            // Defer compositor-side state requests until done(serial == commit_serial) arrives.
+            return false;
+        }
+        if had_valid_owner && !same_session {
+            // Switching directly to a different field invalidates prior field's pending/queued IME state!
+            self.ti_invalidate_active_session();
+            self.ti_pending_leave_count = 0u64;
+            self.ti_pending_leave_session_id = zui_abi.SessionId.invalid();
+            self.ti_pending_leave_binding_id = zui_abi.BindingId.invalid();
+            self.active_ime_min_commit_serial = self.text_input_commit_serial +% 1u32;
+            self.active_ime_has_min_serial = true;
+            self.ti_needs_activation_commit = true;
+        }
+        if self.active_ime_enable_gen == 0u64 {
+            self.active_ime_enable_gen = 1u64;
+        }
+        self.active_ime_session_id = session.session;
+        self.active_ime_binding_id = session.binding;
+        self.active_ime_surface_id = self.text_input_entered_surface_id;
+
         let snap = session.snapshot();
         if snap.is_password {
+            let _ = self.text_input_set_surrounding_text("", 0, 0);
             let _ = self.text_input_set_content_type(
                 hint | wl_ti_hint_sensitive_data() | wl_ti_hint_hidden_text(),
                 wl_ti_purpose_password()
             );
         } else {
-            let _ = self.text_input_set_surrounding_text(
+            let sw = slice_surrounding_text_4000(
                 string.as_bytes(snap.surrounding_text^),
-                i32(snap.sel_active_byte),
-                i32(snap.sel_anchor_byte)
+                snap.sel_active_byte,
+                snap.sel_anchor_byte
+            );
+            let _ = self.text_input_set_surrounding_text(
+                string.as_bytes(sw.text^),
+                sw.cursor,
+                sw.anchor
             );
             let _ = self.text_input_set_content_type(hint, purpose);
         }
@@ -7460,6 +7784,10 @@ impl WaylandLiveWindow {
         tx: WaylandTextInputTransaction^,
         session: zui_host.TextSession~
     ) -> zui_host.EditStatus {
+        if !self.ti_tx_matches_active_session(tx, session.active, session.session, session.binding) {
+            self.dropped_stale_session_events += 1u64;
+            return zui_host.EditStatus.SessionRevoked;
+        }
         let sid = session.session;
         let bst = session.begin_batch(sid);
         let bok = bst match { zui_host.EditStatus.Accepted => true, _ => false };
@@ -7531,9 +7859,10 @@ impl WaylandLiveWindow {
         return status;
     }
 
-    // Drain non-blocking Wayland socket events and apply all queued zwp_text_input_v3
+    // Drain non-blocking Wayland socket events and strictly validate/apply queued zwp_text_input_v3
     // transactions (and leave focus revocation without auto-commit) to `session`.
-    // Returns the number of committed/preedit done transactions applied.
+    // Rejects & counts any transaction whose (enable_gen, session_id, binding_id, surface_id)
+    // does not match the live active target `session`.
     pub fn pump_text_input_session(self~, session: zui_host.TextSession~) -> i64 {
         if self.is_open && self.sock_fd >= 0 {
             let _ = self.read_and_dispatch_nonblocking();
@@ -7543,10 +7872,14 @@ impl WaylandLiveWindow {
         while keep {
             self.poll_text_input_transaction() match {
                 Option.Some(tx) => {
-                    let st = self.apply_text_input_transaction(tx^, session);
-                    let ok = st match { zui_host.EditStatus.Accepted => true, _ => false };
-                    if ok {
-                        applied += 1;
+                    if !self.ti_tx_matches_active_session(tx^, session.active, session.session, session.binding) {
+                        self.dropped_stale_session_events += 1u64;
+                    } else {
+                        let st = self.apply_text_input_transaction(tx^, session);
+                        let ok = st match { zui_host.EditStatus.Accepted => true, _ => false };
+                        if ok {
+                            applied += 1;
+                        }
                     }
                 }
                 Option.None() => {
@@ -7555,12 +7888,19 @@ impl WaylandLiveWindow {
             };
         }
         if self.ti_pending_leave_count > 0u64 {
-            self.ti_pending_leave_count = 0u64;
-            // On leave, cancel any unconfirmed preedit WITHOUT auto-committing it into document!
-            if session.preedit_active {
-                let seq = self.ti_next_req_seq;
-                self.ti_next_req_seq += 1u64;
-                let _ = session.cancel_preedit(session.session, seq);
+            let leave_matches = !self.ti_pending_leave_session_id.is_valid()
+                || (self.ti_pending_leave_session_id.eq(session.session)
+                    && self.ti_pending_leave_binding_id.eq(session.binding));
+            if leave_matches {
+                self.ti_pending_leave_count = 0u64;
+                self.ti_pending_leave_session_id = zui_abi.SessionId.invalid();
+                self.ti_pending_leave_binding_id = zui_abi.BindingId.invalid();
+                // On leave, cancel any unconfirmed preedit WITHOUT auto-committing it into document!
+                if session.preedit_active {
+                    let seq = self.ti_next_req_seq;
+                    self.ti_next_req_seq += 1u64;
+                    let _ = session.cancel_preedit(session.session, seq);
+                }
             }
         }
         return applied;
@@ -7866,6 +8206,7 @@ impl WaylandLiveWindow {
             }
             self.text_input_focused = false;
             self.text_input_enabled = false;
+            self.ti_invalidate_active_session();
             if self.pointer_id != 0u32 {
                 if self.seat_version >= 3u32 {
                     self.queue_destroy_obj(self.pointer_id, 1u32);
