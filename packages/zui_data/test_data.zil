@@ -779,3 +779,204 @@ pub fn test_zrec_format_sanitization_comments_crlf_and_unrecognized_header() -> 
     return 0;
 }
 
+pub fn test_checked_recording_loader_statuses_and_empty_v1() -> i32 {
+    let path_missing = "/tmp/zui_test_checked_missing_88888.zrec";
+    let path_v2 = "/tmp/zui_test_checked_v2.zrec";
+    let path_garbage = "/tmp/zui_test_checked_garbage.zrec";
+    let path_empty_v1 = "/tmp/zui_test_checked_empty_v1.zrec";
+    let path_valid_v1 = "/tmp/zui_test_checked_valid_v1.zrec";
+
+    let _ = fs.remove_file(path_missing);
+
+    let ok_v2 = fs.write_bytes(path_v2, "ZUI_REPLAY_V2\n# future format\n") match {
+        .ok(_) => true,
+        .err(_) => false,
+    };
+    if !ok_v2 { return fail(1); }
+
+    let ok_garbage = fs.write_bytes(path_garbage, "NOT_A_RECORDING\ngarbage bytes\n") match {
+        .ok(_) => true,
+        .err(_) => false,
+    };
+    if !ok_garbage { return fail(2); }
+
+    let ok_empty_v1 = fs.write_bytes(path_empty_v1, "ZUI_REPLAY_V1\n# name=空录制-v1\n") match {
+        .ok(_) => true,
+        .err(_) => false,
+    };
+    if !ok_empty_v1 { return fail(3); }
+
+    let orig_valid = zui_data.ReplayDocument.build_chinese_demo(1u64, 1u64, 60);
+    if !zui_data.save_recording_file(path_valid_v1, orig_valid^) { return fail(4); }
+
+    // 1. Missing file -> MissingFile, found_version == 0, !doc.is_present().
+    let r_miss = zui_data.load_recording_file_checked(path_missing, 10u64, 1u64);
+    if r_miss.status.is_ok() || !r_miss.status.eq(zui_data.LoadRecordingStatus.MissingFile) { return fail(5); }
+    if r_miss.found_version != 0u32 || r_miss.doc.is_present() { return fail(6); }
+
+    // 2. ZUI_REPLAY_V2 -> IncompatibleVersion, found_version == 2.
+    let r_v2 = zui_data.load_recording_file_checked(path_v2, 20u64, 1u64);
+    if r_v2.status.is_ok() || !r_v2.status.eq(zui_data.LoadRecordingStatus.IncompatibleVersion) { return fail(7); }
+    if r_v2.found_version != 2u32 || r_v2.doc.format_version != 2u32 { return fail(8); }
+
+    // 3. Garbage file -> UnrecognizedFormat, found_version == 999.
+    let r_garb = zui_data.load_recording_file_checked(path_garbage, 30u64, 1u64);
+    if r_garb.status.is_ok() || !r_garb.status.eq(zui_data.LoadRecordingStatus.UnrecognizedFormat) { return fail(9); }
+    if r_garb.found_version != 999u32 || r_garb.doc.format_version != 999u32 { return fail(10); }
+
+    // 3b. Unparseable / 0 version headers -> UnrecognizedFormat, found_version == 999.
+    let r_v0 = zui_data.decode_recording_v1_checked("ZUI_REPLAY_V0\n", 31u64, 1u64);
+    if r_v0.status.is_ok() || !r_v0.status.eq(zui_data.LoadRecordingStatus.UnrecognizedFormat) || r_v0.found_version != 999u32 {
+        return fail(11);
+    }
+    let r_vbad = zui_data.decode_recording_v1_checked("ZUI_REPLAY_Vabc\n", 32u64, 1u64);
+    if r_vbad.status.is_ok() || !r_vbad.status.eq(zui_data.LoadRecordingStatus.UnrecognizedFormat) || r_vbad.found_version != 999u32 {
+        return fail(12);
+    }
+    let r_empty_bytes = zui_data.decode_recording_v1_checked("", 33u64, 1u64);
+    if r_empty_bytes.status.is_ok() || !r_empty_bytes.status.eq(zui_data.LoadRecordingStatus.UnrecognizedFormat) || r_empty_bytes.found_version != 999u32 {
+        return fail(13);
+    }
+
+    // 4. Header-only ZUI_REPLAY_V1 -> Ok, found_version == 1, doc.is_present() == true, doc.len() == 0!
+    let r_empty_v1 = zui_data.load_recording_file_checked(path_empty_v1, 40u64, 1u64);
+    if !r_empty_v1.status.is_ok() || !r_empty_v1.status.eq(zui_data.LoadRecordingStatus.Ok) { return fail(14); }
+    if r_empty_v1.found_version != 1u32 || !r_empty_v1.doc.is_present() || r_empty_v1.doc.len() != 0 { return fail(15); }
+    if !bytes_eq(string.as_bytes(r_empty_v1.doc.recording_name^), "空录制-v1") { return fail(16); }
+
+    // 5. Valid v1 file -> Ok, found_version == 1, doc.is_present() == true, doc.len() == 60.
+    let r_valid = zui_data.load_recording_file_checked(path_valid_v1, 50u64, 1u64);
+    if !r_valid.status.is_ok() || !r_valid.status.eq(zui_data.LoadRecordingStatus.Ok) { return fail(17); }
+    if r_valid.found_version != 1u32 || !r_valid.doc.is_present() || r_valid.doc.len() != 60 { return fail(18); }
+
+    let _ = fs.remove_file(path_v2);
+    let _ = fs.remove_file(path_garbage);
+    let _ = fs.remove_file(path_empty_v1);
+    let _ = fs.remove_file(path_valid_v1);
+    return 0;
+}
+
+pub fn test_detail_mismatch_and_comparison_scope_description() -> i32 {
+    let scope_desc = zui_data.comparison_scope_description_cn();
+    if !bytes_eq(scope_desc, "比较字段: 业务键/分类/级别/状态哈希/标题/目标/详情（不含时间戳与录制标记）") {
+        return fail(1);
+    }
+
+    let doc_a = zui_data.ReplayDocument.build_chinese_demo(1u64, 1u64, 60);
+    var doc_b = zui_data.ReplayDocument.build_chinese_demo(2u64, 1u64, 60);
+
+    // Modifying ONLY timestamp_us and has_diff remains NoDiff per documented comparison scope.
+    let old_ts5 = doc_b.events.at(5).timestamp_us;
+    let old_diff5 = doc_b.events.at(5).has_diff;
+    doc_b.events.at_mut(5).timestamp_us = old_ts5 + 99999;
+    doc_b.events.at_mut(5).has_diff = !old_diff5;
+    let rep_ignored = zui_data.compare_recordings(doc_a^, doc_b^);
+    if !rep_ignored.is_no_diff() || rep_ignored.total_diff_steps != 0 { return fail(2); }
+
+    // Modifying ONLY step 17's detail MUST produce FirstDiffAt(17, DetailMismatch), NOT NoDiff!
+    doc_b.events.at_mut(17).detail = zui_data.string_from_bytes_lossless("修改后的详情文本-仅步骤17");
+    let rep_detail = zui_data.compare_recordings(doc_a^, doc_b^);
+    if rep_detail.is_no_diff() || rep_detail.total_diff_steps != 1 || rep_detail.first_diff_step() != 17 {
+        return fail(3);
+    }
+    let detail_ok = rep_detail.status match {
+        zui_data.DiffStatus.FirstDiffAt(info) => {
+            info.step_index == 17
+                && info.reason.eq(zui_data.DiffReason.DetailMismatch)
+                && info.key_a.item_id == 18u64
+                && info.key_b.item_id == 18u64
+        },
+        _ => false,
+    };
+    if !detail_ok { return fail(4); }
+
+    // DiffReason.eq distinguishes DetailMismatch from other variants.
+    let r_det = zui_data.DiffReason.DetailMismatch;
+    if !r_det.eq(zui_data.DiffReason.DetailMismatch) { return fail(5); }
+    if r_det.eq(zui_data.DiffReason.TitleMismatch) { return fail(6); }
+    if r_det.eq(zui_data.DiffReason.None) { return fail(7); }
+    return 0;
+}
+
+pub fn test_diff_aware_pair_filtering_and_step_lookup() -> i32 {
+    // Use 520 events where baked-in `ev.has_diff` marks 31 rows and does NOT mark step 108.
+    let doc_a = zui_data.ReplayDocument.build_chinese_demo(1u64, 1u64, 520);
+    let doc_c = zui_data.build_chinese_variant_diff_at(3u64, 1u64, 520, 108, true);
+
+    // Sanity check: single-recording `only_diff` returns 31 baked-in rows (not step 108).
+    let legacy_f = zui_data.QueryFilter.from_bytes("", true, false, zui_data.category_mask_all());
+    let legacy_r = zui_data.filter_replay_document(doc_a^, legacy_f^, 1u64);
+    if legacy_r.matched_indices.len() != 31 { return fail(1); }
+
+    // Compare A vs C -> diff ONLY at step 108 (TitleMismatch).
+    let rep_ac = zui_data.compare_recordings(doc_a^, doc_c^);
+    if rep_ac.total_diff_steps != 1 || rep_ac.first_diff_step() != 108 { return fail(2); }
+    if !zui_data.diff_report_has_step(rep_ac^, 108) { return fail(3); }
+    if zui_data.diff_report_has_step(rep_ac^, 42) || zui_data.diff_report_has_step(rep_ac^, 0) { return fail(4); }
+
+    let found_108 = zui_data.find_step_diff(rep_ac^, 108) match {
+        Option.Some(e) => e.step_index == 108 && e.reason.eq(zui_data.DiffReason.TitleMismatch),
+        Option.None() => false,
+    };
+    if !found_108 { return fail(5); }
+
+    // 1. A vs C with `only_compare_diff = true` yields EXACTLY 1 row ([108]), NOT 31 rows!
+    let opts_cmp = zui_data.PairFilterOptions.from_bytes("", true, false, false, zui_data.category_mask_all());
+    let res_cmp = zui_data.filter_replay_against_diff(doc_a^, rep_ac^, opts_cmp^, 10u64);
+    if res_cmp.matched_indices.len() != 1 || res_cmp.matched_indices.as_slice()[0] != 108 { return fail(6); }
+    if res_cmp.diff_count != 1 || res_cmp.total_scanned != 520 || res_cmp.result_rev != 10u64 { return fail(7); }
+
+    // 2. A vs C with `query = "输入法"` + `only_compare_diff = true` yields [108]!
+    let opts_ime = zui_data.PairFilterOptions.from_bytes("输入法", true, false, false, zui_data.category_mask_all());
+    let res_ime = zui_data.filter_replay_against_diff(doc_a^, rep_ac^, opts_ime^, 11u64);
+    if res_ime.matched_indices.len() != 1 || res_ime.matched_indices.as_slice()[0] != 108 || res_ime.diff_count != 1 {
+        return fail(8);
+    }
+
+    // 3. A vs C with non-matching query `"音频"` + `only_compare_diff = true` yields 0 rows!
+    let opts_miss_q = zui_data.PairFilterOptions.from_bytes("音频", true, false, false, zui_data.category_mask_all());
+    let res_miss_q = zui_data.filter_replay_against_diff(doc_a^, rep_ac^, opts_miss_q^, 12u64);
+    if res_miss_q.matched_indices.len() != 0 || res_miss_q.diff_count != 0 { return fail(9); }
+
+    // 4. `only_recorded_flag = true` stays cleanly separated from comparison diff (31 baked-in rows, 0 compare diffs).
+    let opts_rec = zui_data.PairFilterOptions.from_bytes("", false, true, false, zui_data.category_mask_all());
+    let res_rec = zui_data.filter_replay_against_diff(doc_a^, rep_ac^, opts_rec^, 13u64);
+    if res_rec.matched_indices.len() != 31 || res_rec.diff_count != 0 { return fail(10); }
+
+    // 5. Unfiltered A vs C yields all 520 rows with `diff_count == 1` (step 108).
+    let opts_all = zui_data.PairFilterOptions.from_bytes("", false, false, false, zui_data.category_mask_all());
+    let res_all = zui_data.filter_replay_against_diff(doc_a^, rep_ac^, opts_all^, 14u64);
+    if res_all.matched_indices.len() != 520 || res_all.diff_count != 1 { return fail(11); }
+
+    // 6. A vs A (`NoDiff`): `only_compare_diff = true` yields 0 rows!
+    let rep_aa = zui_data.compare_recordings(doc_a^, doc_a^);
+    if !rep_aa.is_no_diff() { return fail(12); }
+    let res_aa = zui_data.filter_replay_against_diff(doc_a^, rep_aa^, opts_cmp^, 15u64);
+    if res_aa.matched_indices.len() != 0 || res_aa.diff_count != 0 { return fail(13); }
+    let res_aa_all = zui_data.filter_replay_against_diff(doc_a^, rep_aa^, opts_all^, 16u64);
+    if res_aa_all.matched_indices.len() != 520 || res_aa_all.diff_count != 0 { return fail(14); }
+
+    // 7. Single-recording (`MissingRecording`): `diff_count` falls back to `ev.has_diff` (31).
+    let missing = zui_data.ReplayDocument.empty_missing();
+    let rep_miss = zui_data.compare_recordings(doc_a^, missing^);
+    let res_single = zui_data.filter_replay_against_diff(doc_a^, rep_miss^, opts_all^, 17u64);
+    if res_single.matched_indices.len() != 520 || res_single.diff_count != 31 { return fail(15); }
+
+    // 8. Multi-diff binary search accuracy across boundary and interior steps.
+    var doc_multi = doc_a.clone();
+    doc_multi.events.at_mut(0).detail = zui_data.string_from_bytes_lossless("首步详情差异");
+    doc_multi.events.at_mut(17).detail = zui_data.string_from_bytes_lossless("中段详情差异");
+    doc_multi.events.at_mut(108).title = zui_data.string_from_bytes_lossless("中段标题差异");
+    let old_h519 = doc_multi.events.at(519).state_hash;
+    doc_multi.events.at_mut(519).state_hash = old_h519 |^ 77u64;
+    let rep_multi = zui_data.compare_recordings(doc_a^, doc_multi^);
+    if rep_multi.total_diff_steps != 4 { return fail(16); }
+    let res_multi = zui_data.filter_replay_against_diff(doc_a^, rep_multi^, opts_cmp^, 18u64);
+    let mm = res_multi.matched_indices.as_slice();
+    if mm.len() != 4 || mm[0] != 0 || mm[1] != 17 || mm[2] != 108 || mm[3] != 519 || res_multi.diff_count != 4 {
+        return fail(17);
+    }
+    return 0;
+}
+
+

@@ -2794,6 +2794,7 @@ pub enum DiffReason {
     CategoryMismatch,
     TitleMismatch,
     HitTargetMismatch,
+    DetailMismatch,
     KeyMismatch,
     LengthMismatch,
 }
@@ -2807,8 +2808,9 @@ impl DiffReason {
             DiffReason.CategoryMismatch => 3,
             DiffReason.TitleMismatch => 4,
             DiffReason.HitTargetMismatch => 5,
-            DiffReason.KeyMismatch => 6,
-            DiffReason.LengthMismatch => 7,
+            DiffReason.DetailMismatch => 6,
+            DiffReason.KeyMismatch => 7,
+            DiffReason.LengthMismatch => 8,
         };
         let b: i32 = other match {
             DiffReason.None => 0,
@@ -2817,8 +2819,9 @@ impl DiffReason {
             DiffReason.CategoryMismatch => 3,
             DiffReason.TitleMismatch => 4,
             DiffReason.HitTargetMismatch => 5,
-            DiffReason.KeyMismatch => 6,
-            DiffReason.LengthMismatch => 7,
+            DiffReason.DetailMismatch => 6,
+            DiffReason.KeyMismatch => 7,
+            DiffReason.LengthMismatch => 8,
         };
         return a == b;
     }
@@ -2875,6 +2878,10 @@ impl DiffReport {
     }
 }
 
+pub fn comparison_scope_description_cn() -> [u8]^ {
+    return "比较字段: 业务键/分类/级别/状态哈希/标题/目标/详情（不含时间戳与录制标记）";
+}
+
 fn classify_event_diff(a: ReplayEvent^, b: ReplayEvent^) -> DiffReason {
     if a.item_key.item_id != b.item_key.item_id {
         return DiffReason.KeyMismatch;
@@ -2893,6 +2900,9 @@ fn classify_event_diff(a: ReplayEvent^, b: ReplayEvent^) -> DiffReason {
     }
     if string.compare(a.hit_target^, b.hit_target^) != 0 {
         return DiffReason.HitTargetMismatch;
+    }
+    if string.compare(a.detail^, b.detail^) != 0 {
+        return DiffReason.DetailMismatch;
     }
     return DiffReason.None;
 }
@@ -2995,6 +3005,161 @@ pub fn compare_recordings(doc_a: ReplayDocument^, doc_b: ReplayDocument^) -> Dif
         compared_steps: common,
         total_diff_steps: diffs.len(),
         diffs: diffs,
+    };
+}
+
+pub fn find_step_diff(report: DiffReport^, step_index: i64) -> Option<StepDiffEntry> {
+    let entries = report.diffs.as_slice();
+    var lo: i64 = 0;
+    var hi: i64 = entries.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let entry = entries[mid];
+        if entry.step_index == step_index {
+            return Option.<StepDiffEntry>.Some(entry);
+        } else if entry.step_index < step_index {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return Option.<StepDiffEntry>.None();
+}
+
+pub fn diff_report_has_step(report: DiffReport^, step_index: i64) -> bool {
+    return find_step_diff(report, step_index) match {
+        Option.Some(_) => true,
+        Option.None() => false,
+    };
+}
+
+pub struct PairFilterOptions {
+    pub query_text: string.String,
+    pub only_compare_diff: bool,
+    pub only_recorded_flag: bool,
+    pub only_failed: bool,
+    pub category_mask: u32,
+}
+
+impl PairFilterOptions {
+    pub fn empty() -> PairFilterOptions {
+        return PairFilterOptions {
+            query_text: string.empty(),
+            only_compare_diff: false,
+            only_recorded_flag: false,
+            only_failed: false,
+            category_mask: category_mask_all(),
+        };
+    }
+
+    pub fn from_bytes(
+        query: [u8]^,
+        only_compare_diff: bool,
+        only_recorded_flag: bool,
+        only_failed: bool,
+        category_mask: u32,
+    ) -> PairFilterOptions {
+        return PairFilterOptions {
+            query_text: string_from_bytes_lossless(query),
+            only_compare_diff: only_compare_diff,
+            only_recorded_flag: only_recorded_flag,
+            only_failed: only_failed,
+            category_mask: category_mask,
+        };
+    }
+
+    pub fn clone(self^) -> PairFilterOptions {
+        return PairFilterOptions {
+            query_text: clone_string_safe(self.query_text^),
+            only_compare_diff: self.only_compare_diff,
+            only_recorded_flag: self.only_recorded_flag,
+            only_failed: self.only_failed,
+            category_mask: self.category_mask,
+        };
+    }
+
+    pub fn eq(self^, other: PairFilterOptions^) -> bool {
+        return self.only_compare_diff == other.only_compare_diff
+            && self.only_recorded_flag == other.only_recorded_flag
+            && self.only_failed == other.only_failed
+            && self.category_mask == other.category_mask
+            && string.compare(self.query_text^, other.query_text^) == 0;
+    }
+}
+
+pub fn filter_replay_against_diff(
+    doc: ReplayDocument^,
+    report: DiffReport^,
+    opts: PairFilterOptions^,
+    result_rev: u64,
+) -> FilterResult {
+    var matched: Vec<i64> = Vec.new();
+    var diff_count: i64 = 0;
+    var failed_count: i64 = 0;
+    let needle = string.as_bytes(opts.query_text^);
+    let has_needle = needle.len() > 0;
+    let n = doc.events.len();
+    let use_compare_diff_count = report.diffs.len() > 0 || (report.status match {
+        DiffStatus.FirstDiffAt(_) => true,
+        DiffStatus.NoDiff() => true,
+        _ => false,
+    });
+
+    var i: i64 = 0;
+    while i < n {
+        let ev = doc.events.at(i);
+        var pass = true;
+
+        if opts.category_mask != 0u32 && (opts.category_mask & ev.category.mask_bit()) == 0u32 {
+            pass = false;
+        }
+        var in_report_diff = false;
+        var checked_report_diff = false;
+        if pass && opts.only_compare_diff {
+            in_report_diff = diff_report_has_step(report, i);
+            checked_report_diff = true;
+            if !in_report_diff {
+                pass = false;
+            }
+        }
+        if pass && opts.only_recorded_flag && !ev.has_diff {
+            pass = false;
+        }
+        if pass && opts.only_failed && !ev.severity.is_failed() {
+            pass = false;
+        }
+        if pass && has_needle {
+            let in_title = utf8_contains_fold(string.as_bytes(ev.title^), needle);
+            let in_detail = if in_title { true } else { utf8_contains_fold(string.as_bytes(ev.detail^), needle) };
+            let in_target = if in_detail { true } else { utf8_contains_fold(string.as_bytes(ev.hit_target^), needle) };
+            if !in_target {
+                pass = false;
+            }
+        }
+
+        if pass {
+            matched.push(i);
+            if use_compare_diff_count {
+                let is_diff = if checked_report_diff { in_report_diff } else { diff_report_has_step(report, i) };
+                if is_diff {
+                    diff_count += 1;
+                }
+            } else if ev.has_diff {
+                diff_count += 1;
+            }
+            if ev.severity.is_failed() {
+                failed_count += 1;
+            }
+        }
+        i += 1;
+    }
+
+    return FilterResult {
+        matched_indices: matched,
+        result_rev: result_rev,
+        total_scanned: n,
+        diff_count: diff_count,
+        failed_count: failed_count,
     };
 }
 
@@ -3208,14 +3373,52 @@ pub fn encode_recording_v1(doc: ReplayDocument^) -> Vec<u8> {
     return out;
 }
 
-// Decode UTF-8 `.zrec` v1 bytes into a ReplayDocument.
-// - Recognizes `ZUI_REPLAY_V1` header (line 1).
-// - If header is `ZUI_REPLAY_V<other>` (with parsed version != 1 and != 0), returns a present
-//   ReplayDocument with `format_version = <other>` so `compare_recordings` reports
-//   `DiffStatus.IncompatibleFormat(1, <other>)`.
-// - If header is unrecognized or malformed, sets `format_version = 999u32` so `compare_recordings`
-//   cleanly reports `DiffStatus.IncompatibleFormat`.
-pub fn decode_recording_v1(bytes: [u8]^, source_id: u64, source_gen: u64) -> ReplayDocument {
+pub enum LoadRecordingStatus {
+    Ok,
+    MissingFile,
+    IncompatibleVersion,
+    UnrecognizedFormat,
+}
+
+impl LoadRecordingStatus {
+    pub fn eq(self^, other: LoadRecordingStatus) -> bool {
+        let a: i32 = self.* match {
+            LoadRecordingStatus.Ok => 0,
+            LoadRecordingStatus.MissingFile => 1,
+            LoadRecordingStatus.IncompatibleVersion => 2,
+            LoadRecordingStatus.UnrecognizedFormat => 3,
+        };
+        let b: i32 = other match {
+            LoadRecordingStatus.Ok => 0,
+            LoadRecordingStatus.MissingFile => 1,
+            LoadRecordingStatus.IncompatibleVersion => 2,
+            LoadRecordingStatus.UnrecognizedFormat => 3,
+        };
+        return a == b;
+    }
+
+    pub fn is_ok(self^) -> bool {
+        return self.* match {
+            LoadRecordingStatus.Ok => true,
+            _ => false,
+        };
+    }
+}
+
+pub struct LoadRecordingResult {
+    pub status: LoadRecordingStatus,
+    pub found_version: u32,
+    pub doc: ReplayDocument,
+}
+
+// Decode UTF-8 `.zrec` v1 bytes with explicit status reporting.
+// - Header does not start with `ZUI_REPLAY_V` or unparseable/0 version ->
+//   `LoadRecordingStatus.UnrecognizedFormat`, `found_version = 999u32`.
+// - Header `ZUI_REPLAY_V<N>` where `N != 1` ->
+//   `LoadRecordingStatus.IncompatibleVersion`, `found_version = N`.
+// - Valid `ZUI_REPLAY_V1` header (including 0 event lines) ->
+//   `LoadRecordingStatus.Ok`, `found_version = 1u32`, `doc.is_present() == true`.
+pub fn decode_recording_v1_checked(bytes: [u8]^, source_id: u64, source_gen: u64) -> LoadRecordingResult {
     let n = bytes.len();
     var pos: i64 = 0;
 
@@ -3242,19 +3445,35 @@ pub fn decode_recording_v1(bytes: [u8]^, source_id: u64, source_gen: u64) -> Rep
 
     let hdr_prefix = "ZUI_REPLAY_V";
     if !slice_starts_with(bytes, h_start, h_end, hdr_prefix) {
-        return ReplayDocument.new(source_id, source_gen, 999u32, "unrecognized-format");
+        return LoadRecordingResult {
+            status: LoadRecordingStatus.UnrecognizedFormat,
+            found_version: 999u32,
+            doc: ReplayDocument.new(source_id, source_gen, 999u32, "unrecognized-format"),
+        };
     }
 
     let ver_opt = parse_u32_range(bytes, h_start + hdr_prefix.len(), h_end);
+    let parsed_ok = ver_opt match {
+        Option.Some(v) => v != 0u32,
+        Option.None() => false,
+    };
+    if !parsed_ok {
+        return LoadRecordingResult {
+            status: LoadRecordingStatus.UnrecognizedFormat,
+            found_version: 999u32,
+            doc: ReplayDocument.new(source_id, source_gen, 999u32, "unrecognized-format"),
+        };
+    }
     let parsed_ver: u32 = ver_opt match {
         Option.Some(v) => v,
         Option.None() => 999u32,
     };
-    if parsed_ver == 0u32 {
-        return ReplayDocument.new(source_id, source_gen, 999u32, "unrecognized-version");
-    }
     if parsed_ver != replay_format_v1() {
-        return ReplayDocument.new(source_id, source_gen, parsed_ver, "incompatible-version");
+        return LoadRecordingResult {
+            status: LoadRecordingStatus.IncompatibleVersion,
+            found_version: parsed_ver,
+            doc: ReplayDocument.new(source_id, source_gen, parsed_ver, "incompatible-version"),
+        };
     }
 
     var doc = ReplayDocument.new(source_id, source_gen, replay_format_v1(), "外部录制-v1");
@@ -3343,7 +3562,22 @@ pub fn decode_recording_v1(bytes: [u8]^, source_id: u64, source_gen: u64) -> Rep
     }
 
     doc.doc_rev += 1u64;
-    return doc;
+    return LoadRecordingResult {
+        status: LoadRecordingStatus.Ok,
+        found_version: replay_format_v1(),
+        doc: doc,
+    };
+}
+
+// Decode UTF-8 `.zrec` v1 bytes into a ReplayDocument.
+// - Recognizes `ZUI_REPLAY_V1` header (line 1).
+// - If header is `ZUI_REPLAY_V<other>` (with parsed version != 1 and != 0), returns a present
+//   ReplayDocument with `format_version = <other>` so `compare_recordings` reports
+//   `DiffStatus.IncompatibleFormat(1, <other>)`.
+// - If header is unrecognized or malformed, sets `format_version = 999u32` so `compare_recordings`
+//   cleanly reports `DiffStatus.IncompatibleFormat`.
+pub fn decode_recording_v1(bytes: [u8]^, source_id: u64, source_gen: u64) -> ReplayDocument {
+    return decode_recording_v1_checked(bytes, source_id, source_gen).doc;
 }
 
 // Save a ReplayDocument to disk in UTF-8 `.zrec` v1 format.
@@ -3355,14 +3589,23 @@ pub fn save_recording_file(path: [u8]^, doc: ReplayDocument^) -> bool {
     };
 }
 
+// Load a ReplayDocument from disk in UTF-8 `.zrec` v1 format with explicit load status.
+pub fn load_recording_file_checked(path: [u8]^, source_id: u64, source_gen: u64) -> LoadRecordingResult {
+    return fs.read_to_bytes(path) match {
+        .ok(bytes) => decode_recording_v1_checked(bytes.as_slice(), source_id, source_gen),
+        .err(_) => LoadRecordingResult {
+            status: LoadRecordingStatus.MissingFile,
+            found_version: 0u32,
+            doc: ReplayDocument.empty_missing(),
+        },
+    };
+}
+
 // Load a ReplayDocument from disk in UTF-8 `.zrec` v1 format.
 // Returns `ReplayDocument.empty_missing()` if the file does not exist or cannot be read
 // so `compare_recordings` cleanly yields `DiffStatus.MissingRecording()`.
 pub fn load_recording_file(path: [u8]^, source_id: u64, source_gen: u64) -> ReplayDocument {
-    return fs.read_to_bytes(path) match {
-        .ok(bytes) => decode_recording_v1(bytes.as_slice(), source_id, source_gen),
-        .err(_) => ReplayDocument.empty_missing(),
-    };
+    return load_recording_file_checked(path, source_id, source_gen).doc;
 }
 
 // Build a deterministic Chinese replay variant identical to `ReplayDocument.build_chinese_demo`
