@@ -1533,6 +1533,91 @@ pub fn test_17_ui4_r11_unicode_non_ascii_dir_policy_and_host_leaf_cmp() -> i32 {
     return 0;
 }
 
+// 18. UI-4 Round-12: Dangling symlink / reparse point fail-closed semantics vs plain MissingParent.
+pub fn test_ui4_r12_dangling_symlink_and_indeterminate_fail_closed() -> i32 {
+    let empty_id = core_mod.ResolvedPathIdentity.empty();
+    let id_rec = core_mod.ResolvedPathIdentity.existing(
+        100u64, 0u64, 9001u64,
+        100u64, 0u64, 500u64,
+        vec_from_bytes("rec.zrec"),
+        vec_from_bytes("/tmp/work/rec.zrec"),
+    );
+    let id_out = core_mod.ResolvedPathIdentity.missing_with_parent(
+        100u64, 0u64, 500u64,
+        vec_from_bytes("out"),
+        vec_from_bytes("/tmp/work/out"),
+    );
+    // Dangling symlink `alias -> out` resolved to `(parent=500, leaf="out")`
+    let id_alias_to_out = core_mod.ResolvedPathIdentity.missing_with_parent(
+        100u64, 0u64, 500u64,
+        vec_from_bytes("out"),
+        vec_from_bytes("/tmp/work/out"),
+    );
+    // Unresolvable dangling symlink / reparse point / symlink loop (`indeterminate`, id_lo == 1)
+    let id_indet = core_mod.ResolvedPathIdentity.unresolvable_indeterminate(
+        vec_from_bytes("/tmp/work/dangling_link"),
+    );
+    // Plain nonexistent parent (`missing_parent`, id_lo == 0)
+    let id_no_parent = core_mod.ResolvedPathIdentity.missing_parent(
+        vec_from_bytes("shot.ppm"),
+        vec_from_bytes("/tmp/no_such_dir_r12/shot.ppm"),
+    );
+
+    // 1. `--prefs alias --ppm out` and reverse `--prefs out --ppm alias` MUST BOTH conflict!
+    if core_mod.check_output_path_conflicts_resolved(
+        "/tmp/work", core_mod.PathMatchPolicy.PosixCaseSensitive,
+        "rec.zrec", id_rec^, "", empty_id^, "", empty_id^,
+        "alias", id_alias_to_out^, "out", id_out^,
+    ).ok { return fail(1); }
+
+    if core_mod.check_output_path_conflicts_resolved(
+        "/tmp/work", core_mod.PathMatchPolicy.PosixCaseSensitive,
+        "rec.zrec", id_rec^, "", empty_id^, "", empty_id^,
+        "out", id_out^, "alias", id_alias_to_out^,
+    ).ok { return fail(2); }
+
+    // 2. Indeterminate output (e.g. Win32 dangling reparse point or Linux symlink loop) MUST fail closed
+    //    both when paired with another output AND when passed standalone!
+    if core_mod.check_output_path_conflicts_resolved(
+        "/tmp/work", core_mod.PathMatchPolicy.PosixCaseSensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "dangling_link", id_indet^, "out", id_out^,
+    ).ok { return fail(3); }
+
+    if core_mod.check_output_path_conflicts_resolved(
+        "/tmp/work", core_mod.PathMatchPolicy.PosixCaseSensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "out", id_out^, "dangling_link", id_indet^,
+    ).ok { return fail(4); }
+
+    if core_mod.check_output_path_conflicts_resolved(
+        "C:\\work", core_mod.PathMatchPolicy.WindowsCaseInsensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "", empty_id^, "dangling_link", id_indet^,
+    ).ok { return fail(5); }
+
+    if core_mod.check_output_path_conflicts_resolved(
+        "C:\\work", core_mod.PathMatchPolicy.WindowsCaseInsensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "dangling_link", id_indet^, "", empty_id^,
+    ).ok { return fail(6); }
+
+    // 3. Control: Plain missing parent (`id_lo == 0`) MUST still pass through to exit 6!
+    if !core_mod.check_output_path_conflicts_resolved(
+        "/tmp/work", core_mod.PathMatchPolicy.PosixCaseSensitive,
+        "rec.zrec", id_rec^, "", empty_id^, "", empty_id^,
+        "out", id_out^, "/tmp/no_such_dir_r12/shot.ppm", id_no_parent^,
+    ).ok { return fail(7); }
+
+    if !core_mod.check_output_path_conflicts_resolved(
+        "/tmp/work", core_mod.PathMatchPolicy.PosixCaseSensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "", empty_id^, "/tmp/no_such_dir_r12/shot.ppm", id_no_parent^,
+    ).ok { return fail(8); }
+
+    return 0;
+}
+
 
 
 

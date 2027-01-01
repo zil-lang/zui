@@ -1934,6 +1934,23 @@ fn make_conflict_err(role1: [u8]^, p1: [u8]^, role2: [u8]^, p2: [u8]^) -> PathCo
     };
 }
 
+fn identity_is_indeterminate(id: ResolvedPathIdentity^) -> bool {
+    return id.kind.tag() == 3u32 && identity_has_file_id(id);
+}
+
+fn make_indeterminate_err(role: [u8]^, p: [u8]^) -> PathConflictReport {
+    var buf: Vec<u8> = Vec.new();
+    push_bytes(buf~, "错误: 输出路径无法证明独立性 — ");
+    push_bytes(buf~, role);
+    push_bytes(buf~, " [");
+    push_bytes(buf~, p);
+    push_bytes(buf~, "] 为不可解析路径或悬空/循环符号链接，保守拒绝写入并保留现有目录项");
+    return PathConflictReport {
+        ok: false,
+        message: zui_data.string_from_bytes_lossless(buf.as_slice()),
+    };
+}
+
 // Centralized path-conflict validator with explicit host `PathMatchPolicy` (lexical normalization).
 pub fn check_output_path_conflicts_with_policy(
     cwd: [u8]^,
@@ -2016,6 +2033,12 @@ pub fn check_output_path_conflicts_resolved_with_leaf_cmp(
     leaf_conflict_fn: fn([u8]^, [u8]^, PathMatchPolicy) -> bool,
 ) -> PathConflictReport {
     let eff = resolve_path_policy_for_set(policy, cwd, path_a, path_b, swap_b, prefs_path, ppm_path);
+    if prefs_path.len() > 0 && identity_is_indeterminate(id_prefs) {
+        return make_indeterminate_err("--prefs", prefs_path);
+    }
+    if ppm_path.len() > 0 && identity_is_indeterminate(id_ppm) {
+        return make_indeterminate_err("--ppm", ppm_path);
+    }
     if prefs_path.len() > 0 {
         if resolved_paths_conflict_with_leaf_cmp(cwd, prefs_path, id_prefs, path_a, id_a, eff, leaf_conflict_fn) {
             return make_conflict_err("--prefs", prefs_path, "只读录制 --a", path_a);

@@ -206,6 +206,7 @@ extern "C" fn CompareStringOrdinal(
     cch_count2: i32,
     b_ignore_case: i32,
 ) -> i32;
+extern "C" fn GetFileAttributesW(file_name: u8^&) -> u32;
 
 // Real Win32 OS leaf-name equivalence comparator using kernel32 `CompareStringOrdinal`
 // (handles full NTFS/Unicode case-folding including Cyrillic, Greek, etc., while respecting
@@ -362,6 +363,18 @@ fn win32_query_handle_identity(path: [u8]^, query_case_sens: bool) -> (i32, u64,
     }
     if handle == -1 || handle == 0 {
         if err == 2u32 || err == 3u32 || err == 123u32 || err == 267u32 {
+            // Distinguish a dangling symlink / reparse point from a genuinely missing file:
+            // CreateFileW(OPEN_EXISTING) follows reparse points and reports not-found when the
+            // target is missing, whereas GetFileAttributesW inspects the link entry itself.
+            // INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF (4294967295u32),
+            // FILE_ATTRIBUTE_REPARSE_POINT = 0x0400 (1024u32).
+            var attrs: u32 = 4294967295u32;
+            trust {
+                attrs = GetFileAttributesW(wslice[0]^);
+            }
+            if attrs != 4294967295u32 && (attrs & 1024u32) != 0u32 {
+                return (2, 0u64, 0u64, 0u64, -1);
+            }
             return (1, 0u64, 0u64, 0u64, -1);
         }
         return (2, 0u64, 0u64, 0u64, -1);

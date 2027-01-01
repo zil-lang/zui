@@ -18,6 +18,8 @@ import zui_platform_linux;
 
 extern "C" fn realpath(path: u8^&, resolved: u8~&) -> usize;
 extern "C" fn stat(path: u8^&, buf: u8~&) -> i32;
+extern "C" fn lstat(path: u8^&, buf: u8~&) -> i32;
+extern "C" fn readlink(path: u8^&, buf: u8~&, bufsiz: usize) -> i64;
 extern "C" fn openat(dirfd: i32, path: u8^&, flags: i32, mode: u32) -> i32;
 extern "C" fn write(fd: i32, buf: u8^&, count: usize) -> i64;
 extern "C" fn close(fd: i32) -> i32;
@@ -91,6 +93,13 @@ pub fn linux_exclusive_create_file(tmp_path: [u8]^, data: [u8]^) -> i32 {
     return 0;
 }
 
+fn read_u32_le(buf: [u8]^, off: i64) -> u32 {
+    return u32(buf[off])
+        | (u32(buf[off + 1]) << 8u32)
+        | (u32(buf[off + 2]) << 16u32)
+        | (u32(buf[off + 3]) << 24u32);
+}
+
 fn read_u64_le(buf: [u8]^, off: i64) -> u64 {
     return u64(buf[off])
         | (u64(buf[off + 1]) << 8u64)
@@ -102,20 +111,22 @@ fn read_u64_le(buf: [u8]^, off: i64) -> u64 {
         | (u64(buf[off + 7]) << 56u64);
 }
 
-// Linux x86_64 stat(2): sizeof(struct stat)=144, offsetof(st_dev)=0 (u64), offsetof(st_ino)=8 (u64).
-// Returns `(status, st_dev, st_ino)`:
-//   0 => exists and stat succeeded
+// Linux x86_64 stat(2)/lstat(2): sizeof(struct stat)=144,
+// offsetof(st_dev)=0 (u64), offsetof(st_ino)=8 (u64), offsetof(st_mode)=24 (u32).
+// S_IFMT = 0o170000 = 61440u32, S_IFDIR = 0o040000 = 16384u32, S_IFLNK = 0o120000 = 40960u32.
+// Returns `(status, st_dev, st_ino, st_mode)`:
+//   0 => exists and stat/lstat succeeded
 //   1 => ENOENT (2) or ENOTDIR (20)
-//   2 => other stat error (e.g. EACCES, ELOOP, EIO -> indeterminate / fail-closed)
-fn linux_stat_dev_ino(path: [u8]^) -> (i32, u64, u64) {
+//   2 => other error (e.g. EACCES, ELOOP, EIO -> indeterminate / fail-closed)
+fn linux_stat_impl(path: [u8]^, follow_links: bool) -> (i32, u64, u64, u32) {
     if path.len() == 0 {
-        return (1, 0u64, 0u64);
+        return (1, 0u64, 0u64, 0u32);
     }
     var c_path: Vec<u8> = Vec.new();
     var i: i64 = 0;
     while i < path.len() {
         if path[i] == 0u8 {
-            return (2, 0u64, 0u64);
+            return (2, 0u64, 0u64, 0u32);
         }
         c_path.push(path[i]);
         i += 1;
@@ -127,7 +138,11 @@ fn linux_stat_dev_ino(path: [u8]^) -> (i32, u64, u64) {
     var err: i32 = 0;
     trust {
         let _ = zil_glibc_errno_exchange(0);
-        rc = stat(ps[0].^&, st_buf[0].~&);
+        if follow_links {
+            rc = stat(ps[0].^&, st_buf[0].~&);
+        } else {
+            rc = lstat(ps[0].^&, st_buf[0].~&);
+        }
         if rc != 0 {
             err = zil_glibc_errno_exchange(0);
         }
@@ -135,12 +150,70 @@ fn linux_stat_dev_ino(path: [u8]^) -> (i32, u64, u64) {
     if rc == 0 {
         let dev = read_u64_le(st_buf[0..144], 0);
         let ino = read_u64_le(st_buf[0..144], 8);
-        return (0, dev, ino);
+        let mode = read_u32_le(st_buf[0..144], 24);
+        return (0, dev, ino, mode);
     }
     if err == 2 || err == 20 {
-        return (1, 0u64, 0u64);
+        return (1, 0u64, 0u64, 0u32);
     }
-    return (2, 0u64, 0u64);
+    return (2, 0u64, 0u64, 0u32);
+}
+
+fn linux_stat_dev_ino(path: [u8]^) -> (i32, u64, u64) {
+    let (rc, dev, ino, _) = linux_stat_impl(path, true);
+    return (rc, dev, ino);
+}
+
+fn linux_stat_dev_ino_mode(path: [u8]^) -> (i32, u64, u64, u32) {
+    return linux_stat_impl(path, true);
+}
+
+fn linux_lstat_info(path: [u8]^) -> (i32, u64, u64, u32) {
+    return linux_stat_impl(path, false);
+}
+
+fn linux_readlink_bytes(path: [u8]^) -> Option<Vec<u8>> {
+    if path.len() == 0 {
+        return Option.None();
+    }
+    var c_path: Vec<u8> = Vec.new();
+    var i: i64 = 0;
+    while i < path.len() {
+        if path[i] == 0u8 {
+            return Option.None();
+        }
+        c_path.push(path[i]);
+        i += 1;
+    }
+    c_path.push(0u8);
+    let ps = c_path.as_slice();
+    var buf: [u8; 4096] = [0u8; 4096];
+    var n: i64 = -1;
+    trust {
+        n = readlink(ps[0].^&, buf[0].~&, 4095usize);
+    }
+    if n <= 0 || n >= 4095 {
+        return Option.None();
+    }
+    var res: Vec<u8> = Vec.new();
+    var j: i64 = 0;
+    while j < n {
+        res.push(buf[j]);
+        j += 1;
+    }
+    return Option.Some(res);
+}
+
+fn strip_trailing_slashes_posix(path: [u8]^) -> Vec<u8> {
+    var end = path.len();
+    while end > 1 && path[end - 1] == 47u8 {
+        end -= 1;
+    }
+    var out: Vec<u8> = Vec.new();
+    if end > 0 {
+        zui_inspector_core.push_bytes(out~, path[0..end]);
+    }
+    return out;
 }
 
 fn try_realpath_bytes(raw: [u8]^) -> Option<Vec<u8>> {
@@ -271,6 +344,44 @@ fn canonicalize_linux_path(cwd: [u8]^, raw: [u8]^) -> Vec<u8> {
     );
 }
 
+fn resolve_linux_existing_identity(
+    cwd: [u8]^,
+    raw: [u8]^,
+    os_path: [u8]^,
+    f_dev: u64,
+    f_ino: u64,
+) -> zui_inspector_core.ResolvedPathIdentity {
+    let canonical = try_realpath_bytes(os_path) match {
+        Option.Some(rp) => rp,
+        Option.None() => zui_inspector_core.normalize_path_lexical_with_policy(
+            cwd,
+            raw,
+            zui_inspector_core.PathMatchPolicy.PosixCaseSensitive,
+        ),
+    };
+    let (parent_dir, leaf_name) = zui_inspector_core.split_parent_and_leaf(
+        canonical.as_slice(),
+        zui_inspector_core.PathMatchPolicy.PosixCaseSensitive,
+    );
+    let (p_rc, p_dev, p_ino) = if parent_dir.len() > 0 {
+        linux_stat_dev_ino(parent_dir.as_slice())
+    } else {
+        (1, 0u64, 0u64)
+    };
+    let eff_p_dev = if p_rc == 0 { p_dev } else { 0u64 };
+    let eff_p_ino = if p_rc == 0 { p_ino } else { 0u64 };
+    return zui_inspector_core.ResolvedPathIdentity.existing(
+        f_dev,
+        0u64,
+        f_ino,
+        eff_p_dev,
+        0u64,
+        eff_p_ino,
+        leaf_name,
+        canonical,
+    );
+}
+
 pub fn resolve_linux_path_identity(cwd: [u8]^, raw: [u8]^) -> zui_inspector_core.ResolvedPathIdentity {
     if raw.len() == 0 {
         return zui_inspector_core.ResolvedPathIdentity.empty();
@@ -278,42 +389,106 @@ pub fn resolve_linux_path_identity(cwd: [u8]^, raw: [u8]^) -> zui_inspector_core
     let os_raw = join_linux_cwd_raw(cwd, raw);
     let (f_rc, f_dev, f_ino) = linux_stat_dev_ino(os_raw.as_slice());
     if f_rc == 0 {
-        let canonical = try_realpath_bytes(os_raw.as_slice()) match {
-            Option.Some(rp) => rp,
-            Option.None() => zui_inspector_core.normalize_path_lexical_with_policy(
-                cwd,
-                raw,
-                zui_inspector_core.PathMatchPolicy.PosixCaseSensitive,
-            ),
-        };
-        let (parent_dir, leaf_name) = zui_inspector_core.split_parent_and_leaf(
-            canonical.as_slice(),
-            zui_inspector_core.PathMatchPolicy.PosixCaseSensitive,
-        );
-        let (p_rc, p_dev, p_ino) = if parent_dir.len() > 0 {
-            linux_stat_dev_ino(parent_dir.as_slice())
-        } else {
-            (1, 0u64, 0u64)
-        };
-        let eff_p_dev = if p_rc == 0 { p_dev } else { 0u64 };
-        let eff_p_ino = if p_rc == 0 { p_ino } else { 0u64 };
-        return zui_inspector_core.ResolvedPathIdentity.existing(
-            f_dev,
-            0u64,
-            f_ino,
-            eff_p_dev,
-            0u64,
-            eff_p_ino,
-            leaf_name,
-            canonical,
-        );
+        return resolve_linux_existing_identity(cwd, raw, os_raw.as_slice(), f_dev, f_ino);
     }
     if f_rc == 2 {
         return zui_inspector_core.ResolvedPathIdentity.unresolvable_indeterminate(os_raw);
     }
 
-    // Target does not exist (ENOENT/ENOTDIR): split WITHOUT collapsing `..` first so the kernel
-    // resolves symlinks before `..` (e.g. `s/../out` where `s -> real/dir` -> parent `real`).
+    // stat(2) returned ENOENT/ENOTDIR: distinguish a dangling symlink from a regular missing leaf
+    // via lstat(2) + iterative readlink(2) (max depth 40, matching Linux SYMLOOP_MAX).
+    let lstat_probe = strip_trailing_slashes_posix(os_raw.as_slice());
+    let (l_rc, _, _, l_mode) = linux_lstat_info(lstat_probe.as_slice());
+    if l_rc == 2 {
+        return zui_inspector_core.ResolvedPathIdentity.unresolvable_indeterminate(os_raw);
+    }
+    if l_rc == 0 {
+        if (l_mode & 61440u32) != 40960u32 {
+            // Entry exists according to lstat (non-symlink) despite stat ENOENT/ENOTDIR -> fail-closed!
+            return zui_inspector_core.ResolvedPathIdentity.unresolvable_indeterminate(os_raw);
+        }
+        // Dangling symlink: follow symlink chain iteratively to resolve the final missing target.
+        var cur_path = lstat_probe;
+        var depth: i32 = 0;
+        var reached_missing = false;
+        while depth < 40 {
+            let target_opt = linux_readlink_bytes(cur_path.as_slice());
+            let target = target_opt match {
+                Option.Some(t) => t,
+                Option.None() => {
+                    return zui_inspector_core.ResolvedPathIdentity.unresolvable_indeterminate(os_raw);
+                },
+            };
+            if target.len() == 0 {
+                return zui_inspector_core.ResolvedPathIdentity.unresolvable_indeterminate(os_raw);
+            }
+            let ts = target.as_slice();
+            if ts[ts.len() - 1] == 47u8 {
+                // Dangling directory-intent symlink target (trailing '/') -> cannot prove safe file target; fail-closed!
+                return zui_inspector_core.ResolvedPathIdentity.unresolvable_indeterminate(os_raw);
+            }
+            var next_path: Vec<u8> = Vec.new();
+            if ts[0] == 47u8 {
+                zui_inspector_core.push_bytes(next_path~, ts);
+            } else {
+                let (cur_parent, _) = split_linux_raw_parent_and_leaf(cur_path.as_slice());
+                let resolved_base = try_realpath_bytes(cur_parent.as_slice()) match {
+                    Option.Some(rp) => rp,
+                    Option.None() => cur_parent,
+                };
+                next_path = join_parent_and_leaf_posix(resolved_base.as_slice(), ts);
+            }
+
+            let (nl_rc, _, _, nl_mode) = linux_lstat_info(next_path.as_slice());
+            if nl_rc == 0 {
+                if (nl_mode & 61440u32) == 40960u32 {
+                    cur_path = next_path;
+                    depth += 1;
+                    continue;
+                }
+                let (ns_rc, ns_dev, ns_ino) = linux_stat_dev_ino(next_path.as_slice());
+                if ns_rc == 0 {
+                    return resolve_linux_existing_identity(cwd, raw, next_path.as_slice(), ns_dev, ns_ino);
+                }
+                return zui_inspector_core.ResolvedPathIdentity.unresolvable_indeterminate(os_raw);
+            }
+            if nl_rc == 1 {
+                cur_path = next_path;
+                reached_missing = true;
+                break;
+            }
+            return zui_inspector_core.ResolvedPathIdentity.unresolvable_indeterminate(os_raw);
+        }
+        if !reached_missing {
+            // Symlink loop or chain > 40 hops -> fail-closed (exit 5), preserving symlink entries!
+            return zui_inspector_core.ResolvedPathIdentity.unresolvable_indeterminate(os_raw);
+        }
+
+        // Resolve final non-existent target's raw parent without collapsing `..` in userspace.
+        let (t_parent, t_leaf) = split_linux_raw_parent_and_leaf(cur_path.as_slice());
+        if t_leaf.len() == 0 || is_dot_or_dotdot(t_leaf.as_slice()) {
+            return zui_inspector_core.ResolvedPathIdentity.unresolvable_indeterminate(os_raw);
+        }
+        let (tp_rc, tp_dev, tp_ino, tp_mode) = linux_stat_dev_ino_mode(t_parent.as_slice());
+        if tp_rc == 0 && (tp_mode & 61440u32) == 16384u32 {
+            let canonical = try_realpath_bytes(t_parent.as_slice()) match {
+                Option.Some(rp) => join_parent_and_leaf_posix(rp.as_slice(), t_leaf.as_slice()),
+                Option.None() => join_parent_and_leaf_posix(t_parent.as_slice(), t_leaf.as_slice()),
+            };
+            return zui_inspector_core.ResolvedPathIdentity.missing_with_parent(
+                tp_dev,
+                0u64,
+                tp_ino,
+                t_leaf,
+                canonical,
+            );
+        }
+        // Dangling symlink whose target parent is missing/non-dir/inaccessible: fail-closed (exit 5)!
+        return zui_inspector_core.ResolvedPathIdentity.unresolvable_indeterminate(os_raw);
+    }
+
+    // Regular missing path (lstat confirmed NOT a symlink): split WITHOUT collapsing `..` first so
+    // the kernel resolves symlinks before `..` (e.g. `s/../out` where `s -> real/dir` -> parent `real`).
     let (raw_parent, raw_leaf) = split_linux_raw_parent_and_leaf(os_raw.as_slice());
     if raw_leaf.len() == 0 || is_dot_or_dotdot(raw_leaf.as_slice()) {
         let fallback = zui_inspector_core.normalize_path_lexical_with_policy(

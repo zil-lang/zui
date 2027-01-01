@@ -236,7 +236,7 @@ verify_win64_target() {
 verify_win64_target "apps/inspector_win32"
 
 if [[ -f "$ROOT/apps/inspector_win32_live/Zil.toml" ]]; then
-  verify_win64_target "apps/inspector_win32_live" CreateWindowExW StretchDIBits GetFileInformationByHandle GetFullPathNameW CompareStringOrdinal
+  verify_win64_target "apps/inspector_win32_live" CreateWindowExW StretchDIBits GetFileInformationByHandle GetFullPathNameW CompareStringOrdinal GetFileAttributesW
 else
   echo "--- Win64 Cross-Check (apps/inspector_win32_live): skipped (apps/inspector_win32_live/Zil.toml not present) ---"
 fi
