@@ -1382,5 +1382,347 @@ pub fn test_independent_live_semantics_sync_without_layout() -> i32 {
     return 0;
 }
 
+// Test 17 (R5 P0 #2): Two visible ListItem rows sharing identical ItemKey (item_id=1) with occurrence=0 and occurrence=1
+// mount onto distinct slots; Pointer click, Keyboard Space, and SemanticsAction on the 2nd row all return
+// DispatchedAction.instance_key.occurrence == 1u32 (NEVER 0!), and SemanticsNode.instance_key.occurrence == 1u32!
+pub fn test_duplicate_item_key_instances_pointer_space_and_semantics_action() -> i32 {
+    let root = zui_abi.RootId.new(1u64, 1u64);
+    var u = zui_controls.UiBuilder.begin(root, 1u64);
 
+    let shared_key = zui_abi.ItemKey.new(1u64, 1u64, 1u64, 1u64);
+    let inst0 = zui_abi.InstanceKey.new(1u32, 10u64, shared_key, 0u32);
+    let inst1 = zui_abi.InstanceKey.new(1u32, 10u64, shared_key, 1u32);
 
+    let r0 = u.list_item_instance("w-240 h-28", inst0, false, "重复事件 #1 (第一次)", 1701u32);
+    let r1 = u.list_item_instance("w-240 h-28", inst1, false, "重复事件 #1 (第二次)", 1701u32);
+    let list_col = u.col2("p-4 gap-4", r0, r1);
+
+    var tree = u.finish_build(list_col) match {
+        .ok(t) => t,
+        .err(_) => { return 1; }
+    };
+
+    if r0.node_id == r1.node_id { return 2; }
+
+    let env = zui_abi.LayoutEnv.desktop(320.0, 160.0, 1.0, 1u64);
+    var styles = zui_style.StyleRegistry.new();
+    let theme = zui_style.Theme.dark();
+    var fonts = zui_text.FontRegistry.with_default_linux_fonts();
+    let provider = zui_text.UnicodeProvider.builtin();
+    zui_controls.layout_controls(tree~, env^, styles~, theme^, fonts~, provider^);
+
+    // Verify SemanticsNode carries exact instance_key for both occurrences via sync_semantics & sync_semantics_live
+    var a11y = zui_host.SemanticsTree.new(root);
+    let _ = zui_controls.sync_semantics(tree^, a11y~);
+    let _ = zui_controls.sync_semantics_live(tree^, a11y~);
+
+    var saw_occ0 = false;
+    var saw_occ1 = false;
+    var i: i64 = 0;
+    while i < a11y.nodes.len() {
+        let sn = a11y.nodes.as_slice()[i]^;
+        if sn.node_id == r0.node_id {
+            if !sn.instance_key.eq(inst0) || sn.instance_key.occurrence != 0u32 { return 3; }
+            saw_occ0 = true;
+        } else if sn.node_id == r1.node_id {
+            if !sn.instance_key.eq(inst1) || sn.instance_key.occurrence != 1u32 { return 4; }
+            saw_occ1 = true;
+        }
+        i += 1;
+    }
+    if !saw_occ0 || !saw_occ1 { return 5; }
+
+    var focus = zui_controls.FocusManager.new();
+    var router = zui_controls.ActionRouter.new();
+    var arena = zui_controls.GestureArena.new();
+
+    // 1. Pointer click on 2nd row (occurrence=1) -> DispatchedAction.instance_key.occurrence == 1u32
+    let i_r1 = tree.find_index_by_node_id(r1.node_id);
+    if i_r1 < 0 { return 6; }
+    let r1_rect = tree.nodes.as_slice()[i_r1].rect;
+    let p_r1 = zui_abi.PointF.new(r1_rect.x + r1_rect.w * 0.5, r1_rect.y + r1_rect.h * 0.5);
+
+    let _ = arena.process_pointer_event(tree~, focus~, router~, zui_abi.PointerEvent.mouse(zui_abi.PointerPhase.Down, p_r1, 1u64, 1u64, 100u64, 1u32));
+    let up1 = arena.process_pointer_event(tree~, focus~, router~, zui_abi.PointerEvent.mouse(zui_abi.PointerPhase.Up, p_r1, 1u64, 1u64, 150u64, 0u32));
+    if !up1.activated || up1.action.node_id != r1.node_id { return 7; }
+    if !up1.action.item_key.eq(shared_key) { return 8; }
+    if !up1.action.instance_key.eq(inst1) || up1.action.instance_key.occurrence != 1u32 { return 9; }
+    if focus.focused_node_id != r1.node_id || !focus.focused_instance_key.eq(inst1) { return 10; }
+
+    // 2. Keyboard Space on focused 2nd row -> DispatchedAction.instance_key.occurrence == 1u32
+    let space_ev = zui_abi.KeyEvent {
+        intent: zui_abi.KeyIntent.Space,
+        physical_key: 32u32,
+        pressed: true,
+        repeat: false,
+        modifiers: zui_abi.Modifiers.none(),
+        timestamp_ns: 200u64,
+    };
+    let k_act = router.dispatch_key_event(tree~, focus~, space_ev, false);
+    if !zui_controls.action_status_is_ok(k_act.status) || k_act.node_id != r1.node_id { return 11; }
+    if !k_act.instance_key.eq(inst1) || k_act.instance_key.occurrence != 1u32 { return 12; }
+
+    // 3. Accessibility SemanticsAction click on 2nd row -> DispatchedAction.instance_key.occurrence == 1u32
+    let a11y_req = zui_host.SemanticsActionRequest {
+        root: root,
+        tree_gen: a11y.tree_gen,
+        node_id: r1.node_id,
+        binding: r1.binding,
+        action_bit: zui_host.act_click(),
+        item_key: shared_key,
+    };
+    let a_act = router.dispatch_semantics_action(tree~, focus~, a11y^, a11y_req);
+    if !zui_controls.action_status_is_ok(a_act.status) || a_act.node_id != r1.node_id { return 13; }
+    if !a_act.instance_key.eq(inst1) || a_act.instance_key.occurrence != 1u32 { return 14; }
+
+    // 4. set_node_instance_key preserves binding when unchanged, and bumps binding_gen when occurrence changes!
+    let b_before = tree.nodes.as_slice()[i_r1].binding;
+    if tree.set_node_instance_key(r1.node_id, inst1) { return 15; }
+    if !tree.nodes.as_slice()[i_r1].binding.eq(b_before) { return 16; }
+
+    let inst2 = zui_abi.InstanceKey.new(1u32, 10u64, shared_key, 2u32);
+    if !tree.set_node_instance_key(r1.node_id, inst2) { return 17; }
+    let b_after = tree.nodes.as_slice()[i_r1].binding;
+    if b_after.eq(b_before) || b_after.binding_gen <= b_before.binding_gen { return 18; }
+    if !tree.nodes.as_slice()[i_r1].instance_key.eq(inst2) { return 19; }
+
+    // Old binding rejected as stale!
+    let stale_act = router.dispatch_control_activation(tree^, focus^, r1.node_id, b_before, zui_controls.ActionSource.Pointer);
+    let was_stale = stale_act.status match { zui_controls.ActionStatus.RejectedStaleBinding => true, _ => false };
+    if !was_stale { return 20; }
+
+    return 0;
+}
+
+// Test 18 (R5 P0 #2 & #3): Reconciling virtual list instances after filtering out occurrence=0
+// preserves occurrence=1's exact node_id, BindingId, and FocusManager focus (never colliding on shared ItemKey!).
+pub fn test_reconcile_virtual_list_instances_preserves_second_occurrence_and_focus() -> i32 {
+    let root = zui_abi.RootId.new(1u64, 1u64);
+    var u = zui_controls.UiBuilder.begin(root, 1u64);
+
+    let shared_key = zui_abi.ItemKey.new(1u64, 1u64, 1u64, 1u64);
+    let other_key = zui_abi.ItemKey.new(1u64, 1u64, 2u64, 1u64);
+    let inst0 = zui_abi.InstanceKey.new(1u32, 20u64, shared_key, 0u32);
+    let inst1 = zui_abi.InstanceKey.new(1u32, 20u64, shared_key, 1u32);
+    let inst_other = zui_abi.InstanceKey.new(1u32, 20u64, other_key, 0u32);
+
+    let r0 = u.list_item_instance("w-240 h-28", inst0, false, "事件 #1 [occ=0]", 1801u32);
+    let r1 = u.list_item_instance("w-240 h-28", inst1, false, "事件 #1 [occ=1]", 1801u32);
+    let r2 = u.list_item_instance("w-240 h-28", inst_other, false, "事件 #2 [occ=0]", 1801u32);
+    let list_col = u.col3("p-4 gap-2", r0, r1, r2);
+
+    var tree = u.finish_build(list_col) match {
+        .ok(t) => t,
+        .err(_) => { return 1; }
+    };
+
+    let i_r0 = tree.find_index_by_node_id(r0.node_id);
+    let i_r1 = tree.find_index_by_node_id(r1.node_id);
+    let b_r0_before = tree.nodes.as_slice()[i_r0].binding;
+    let b_r1_before = tree.nodes.as_slice()[i_r1].binding;
+
+    // Focus occurrence=1 strictly by InstanceKey
+    var focus = zui_controls.FocusManager.new();
+    if !focus.focus_by_instance_key(tree~, inst1) { return 2; }
+    if focus.focused_node_id != r1.node_id || !focus.focused_instance_key.eq(inst1) { return 3; }
+
+    // Filter out occurrence=0 -> desired_instances becomes [inst1, inst_other]!
+    let slot_ids: [u64; 3] = [r0.node_id, r1.node_id, r2.node_id];
+    let empty_trailing: [u64; 0] = [];
+    let desired_after_filter: [zui_abi.InstanceKey; 2] = [inst1, inst_other];
+
+    let rec = tree.reconcile_virtual_list_instances(
+        list_col.node_id,
+        slot_ids[0..3]^,
+        empty_trailing[0..0]^,
+        desired_after_filter[0..2]^,
+    );
+
+    // inst1 and inst_other MUST both be reused in-place with ZERO rebind!
+    if rec.reused_count != 2 || rec.rebound_count != 0 { return 4; }
+    if rec.mounted_node_ids.len() != 2 { return 5; }
+    if rec.mounted_node_ids.as_slice()[0] != r1.node_id { return 6; }
+    if rec.mounted_node_ids.as_slice()[1] != r2.node_id { return 7; }
+
+    // occurrence=1 MUST keep exact same node_id and exact same BindingId!
+    if !tree.nodes.as_slice()[i_r1].binding.eq(b_r1_before) { return 8; }
+    if !tree.nodes.as_slice()[i_r1].instance_key.eq(inst1) { return 9; }
+
+    // Evicted occurrence=0 slot MUST have its old BindingId revoked, hidden=true, and keys cleared!
+    if rec.revoked_bindings.len() != 1 || !rec.revoked_bindings.as_slice()[0].eq(b_r0_before) { return 10; }
+    if !tree.nodes.as_slice()[i_r0].hidden { return 11; }
+    if tree.nodes.as_slice()[i_r0].binding.eq(b_r0_before) { return 12; }
+    if tree.nodes.as_slice()[i_r0].instance_key.is_valid() || tree.nodes.as_slice()[i_r0].item_key.is_valid() { return 13; }
+
+    // Focus reconciliation MUST preserve focus on occurrence=1's exact node_id & BindingId!
+    focus.reconcile_after_rebuild(tree~);
+    if focus.focused_node_id != r1.node_id { return 14; }
+    if !focus.focused_binding.eq(b_r1_before) { return 15; }
+    if !focus.focused_instance_key.eq(inst1) { return 16; }
+    if !tree.nodes.as_slice()[i_r1].focused || tree.nodes.as_slice()[i_r0].focused { return 17; }
+
+    // Pressing Space activates occurrence=1!
+    var router = zui_controls.ActionRouter.new();
+    let space_ev = zui_abi.KeyEvent {
+        intent: zui_abi.KeyIntent.Space,
+        physical_key: 32u32,
+        pressed: true,
+        repeat: false,
+        modifiers: zui_abi.Modifiers.none(),
+        timestamp_ns: 300u64,
+    };
+    let act = router.dispatch_key_event(tree~, focus~, space_ev, false);
+    if !zui_controls.action_status_is_ok(act.status) || !act.instance_key.eq(inst1) || act.instance_key.occurrence != 1u32 {
+        return 18;
+    }
+
+    // Now filter out occurrence=1 as well (leaving only inst_other) -> reconcile_after_rebuild MUST clear focus cleanly!
+    let desired_only_other: [zui_abi.InstanceKey; 1] = [inst_other];
+    let _ = tree.reconcile_virtual_list_instances(
+        list_col.node_id,
+        slot_ids[0..3]^,
+        empty_trailing[0..0]^,
+        desired_only_other[0..1]^,
+    );
+    focus.reconcile_after_rebuild(tree~);
+    if focus.focused_node_id != 0u64 || focus.focused_instance_key.is_valid() || focus.focused_binding.is_valid() {
+        return 19;
+    }
+
+    return 0;
+}
+
+// Test 19 (R5 P0 #3): restore_focus_checked for a dynamic row filtered out while its old node_id was rebound
+// to a DIFFERENT row (#11) NEVER restores focus to #11 — instead lands on fallback_selected_instance (#1)!
+// Also verifies first-visible-ListItem fallback, empty-list static fallback, and static binding check.
+pub fn test_restore_focus_checked_dynamic_rebound_slot_and_static_binding() -> i32 {
+    let root = zui_abi.RootId.new(1u64, 1u64);
+    var u = zui_controls.UiBuilder.begin(root, 1u64);
+
+    let k1 = zui_abi.ItemKey.new(1u64, 1u64, 1u64, 1u64);
+    let k5 = zui_abi.ItemKey.new(1u64, 1u64, 5u64, 1u64);
+    let k6 = zui_abi.ItemKey.new(1u64, 1u64, 6u64, 1u64);
+    let k11 = zui_abi.ItemKey.new(1u64, 1u64, 11u64, 1u64);
+    let k99 = zui_abi.ItemKey.new(1u64, 1u64, 99u64, 1u64);
+
+    let inst1 = zui_abi.InstanceKey.new(1u32, 30u64, k1, 0u32);
+    let inst5 = zui_abi.InstanceKey.new(1u32, 30u64, k5, 0u32);
+    let inst6 = zui_abi.InstanceKey.new(1u32, 30u64, k6, 0u32);
+    let inst11 = zui_abi.InstanceKey.new(1u32, 30u64, k11, 0u32);
+    let inst99 = zui_abi.InstanceKey.new(1u32, 30u64, k99, 0u32);
+
+    let search_in = u.inp("Ctl w-200 h-32", "", "搜索", 1901u32);
+    let static_btn = u.btn("Sec w-100 h-32", "操作", 1902u32);
+    let r0 = u.list_item_instance("w-240 h-28", inst1, true, "事件 #1", 1903u32);
+    let r1 = u.list_item_instance("w-240 h-28", inst5, false, "事件 #5", 1903u32);
+    let r2 = u.list_item_instance("w-240 h-28", inst6, false, "事件 #6", 1903u32);
+    let list_col = u.col3("gap-2", r0, r1, r2);
+    let root_el = u.col3("p-4 gap-4", search_in, static_btn, list_col);
+
+    var tree = u.finish_build(root_el) match {
+        .ok(t) => t,
+        .err(_) => { return 1; }
+    };
+
+    var focus = zui_controls.FocusManager.new();
+
+    // Focus dynamic row #5 (r1), capture its old node_id and binding before filtering
+    if !focus.focus_by_instance_key(tree~, inst5) { return 2; }
+    let old_r1_nid = focus.focused_node_id;
+    let old_r1_binding = focus.focused_binding;
+    if old_r1_nid != r1.node_id { return 3; }
+
+    // Filter out #5 and introduce #11 -> slot r1 (old_r1_nid!) gets rebound to #11!
+    let slot_ids: [u64; 3] = [r0.node_id, r1.node_id, r2.node_id];
+    let empty_trailing: [u64; 0] = [];
+    let desired1: [zui_abi.InstanceKey; 3] = [inst1, inst11, inst6];
+    let rec1 = tree.reconcile_virtual_list_instances(
+        list_col.node_id,
+        slot_ids[0..3]^,
+        empty_trailing[0..0]^,
+        desired1[0..3]^,
+    );
+    if rec1.reused_count != 2 || rec1.rebound_count != 1 { return 4; }
+    let i_r1 = tree.find_index_by_node_id(old_r1_nid);
+    if !tree.nodes.as_slice()[i_r1].instance_key.eq(inst11) { return 5; }
+
+    // Simulate focus temporarily moving to search_in, then restoring back to the dynamic row (#5):
+    let _ = focus.focus_node(tree~, search_in.node_id);
+    let restored1 = focus.restore_focus_checked(
+        tree~,
+        true,
+        inst5,
+        inst1,
+        old_r1_nid,
+        old_r1_binding,
+        search_in.node_id,
+    );
+    if !restored1 { return 6; }
+    // MUST NOT focus old_r1_nid (#11) — MUST land on fallback_selected_instance (#1 -> r0)!
+    if focus.focused_node_id == old_r1_nid || focus.focused_instance_key.eq(inst11) { return 7; }
+    if focus.focused_node_id != r0.node_id || !focus.focused_instance_key.eq(inst1) { return 8; }
+
+    // Fallback step 3: if both target (inst5) and fallback_selected (inst99) are absent, lands on first visible ListItem (inst1)
+    let _ = focus.focus_node(tree~, search_in.node_id);
+    let restored2 = focus.restore_focus_checked(
+        tree~,
+        true,
+        inst5,
+        inst99,
+        old_r1_nid,
+        old_r1_binding,
+        search_in.node_id,
+    );
+    if !restored2 || focus.focused_node_id != r0.node_id || !focus.focused_instance_key.eq(inst1) { return 9; }
+
+    // Fallback step 4: when list becomes completely empty, lands on fallback_static_node_id (search_in)
+    let empty_desired: [zui_abi.InstanceKey; 0] = [];
+    let _ = tree.reconcile_virtual_list_instances(
+        list_col.node_id,
+        slot_ids[0..3]^,
+        empty_trailing[0..0]^,
+        empty_desired[0..0]^,
+    );
+    focus.clear_focus(tree~);
+    let restored3 = focus.restore_focus_checked(
+        tree~,
+        true,
+        inst5,
+        inst1,
+        old_r1_nid,
+        old_r1_binding,
+        search_in.node_id,
+    );
+    if !restored3 || focus.focused_node_id != search_in.node_id { return 10; }
+
+    // Static restore (`is_dynamic == false`): matching BindingId restores static_btn; stale BindingId falls back to search_in!
+    let i_sbtn = tree.find_index_by_node_id(static_btn.node_id);
+    let b_sbtn_live = tree.nodes.as_slice()[i_sbtn].binding;
+    focus.clear_focus(tree~);
+    let restored_static_ok = focus.restore_focus_checked(
+        tree~,
+        false,
+        zui_abi.InstanceKey.invalid(),
+        zui_abi.InstanceKey.invalid(),
+        static_btn.node_id,
+        b_sbtn_live,
+        search_in.node_id,
+    );
+    if !restored_static_ok || focus.focused_node_id != static_btn.node_id { return 11; }
+
+    // Rebind static_btn -> old binding MUST be rejected and fall back to search_in!
+    let _ = tree.rebind_node(static_btn.node_id);
+    focus.clear_focus(tree~);
+    let restored_static_stale = focus.restore_focus_checked(
+        tree~,
+        false,
+        zui_abi.InstanceKey.invalid(),
+        zui_abi.InstanceKey.invalid(),
+        static_btn.node_id,
+        b_sbtn_live,
+        search_in.node_id,
+    );
+    if !restored_static_stale || focus.focused_node_id != search_in.node_id { return 12; }
+
+    return 0;
+}

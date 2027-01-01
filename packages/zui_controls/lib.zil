@@ -230,6 +230,7 @@ pub struct ControlNode {
     pub a11y_name: Vec<u8>,
     pub action_id: u32,
     pub item_key: zui_abi.ItemKey,
+    pub instance_key: zui_abi.InstanceKey,
     pub checked: bool,
     pub selected: bool,
     pub expanded: bool,
@@ -514,6 +515,22 @@ impl ControlTree {
             return false;
         }
         self.nodes.as_mut_slice()[idx].item_key = key;
+        self.nodes.as_mut_slice()[idx].instance_key = zui_abi.InstanceKey.new(0u32, 0u64, key, 0u32);
+        let _ = self.rebind_node(node_id);
+        return true;
+    }
+
+    // Per-instance recycled list row binding update:
+    // Updates both `item_key` and `instance_key`, bumping `binding_gen` via `rebind_node` if `!old_inst.eq(inst)`.
+    pub fn set_node_instance_key(self~, node_id: u64, inst: zui_abi.InstanceKey) -> bool {
+        let idx = self.find_index_by_node_id(node_id);
+        if idx < 0 { return false; }
+        let old_inst = self.nodes.as_slice()[idx].instance_key;
+        if old_inst.eq(inst) {
+            return false;
+        }
+        self.nodes.as_mut_slice()[idx].item_key = inst.item;
+        self.nodes.as_mut_slice()[idx].instance_key = inst;
         let _ = self.rebind_node(node_id);
         return true;
     }
@@ -547,16 +564,17 @@ impl ControlTree {
         return changed;
     }
 
-    // Key-stable virtual list slot reconciliation:
-    // Preserves exact `node_id` and `BindingId` for visible items whose `ItemKey` stays in `desired_keys`,
-    // revokes old bindings on departing slots, assigns free slots to newly entering keys, and reorders
-    // `parent.children` in-place to match `desired_keys` order followed by hidden unused slots and `trailing_child_ids`.
-    pub fn reconcile_virtual_list_slots(
+    // Instance-stable virtual list slot reconciliation:
+    // Matches mounted slots strictly by `nd.instance_key.eq(desired_instances[k])` (NOT `ItemKey.eq` alone!),
+    // so duplicate business keys with distinct occurrences never collide or steal each other's slot.
+    // Matching mounted slots keep their exact `node_id` and `BindingId` untouched; unmatched slots are evicted
+    // with old `BindingId` recorded in `revoked_bindings` and `binding_gen` bumped via `rebind_node`.
+    pub fn reconcile_virtual_list_instances(
         self~,
         parent_node_id: u64,
         slot_node_ids: [u64]^,
         trailing_child_ids: [u64]^,
-        desired_keys: [zui_abi.ItemKey]^,
+        desired_instances: [zui_abi.InstanceKey]^,
     ) -> ReconciledListResult {
         var res = ReconciledListResult {
             mounted_node_ids: Vec.new(),
@@ -588,7 +606,7 @@ impl ControlTree {
             s += 1;
         }
 
-        let dcount = zui_abi.i64_min(desired_keys.len(), valid_slot_count);
+        let dcount = zui_abi.i64_min(desired_instances.len(), valid_slot_count);
         var desired_slot: Vec<i64> = Vec.new();
         var k: i64 = 0;
         while k < dcount {
@@ -596,17 +614,17 @@ impl ControlTree {
             k += 1;
         }
 
-        // Pass 1: Keep every slot that ALREADY holds a valid ItemKey present in desired_keys
+        // Pass 1: Keep every slot that ALREADY holds a valid InstanceKey present in desired_instances
         // with its exact node_id and exact BindingId untouched (ZERO rebind_node!).
         s = 0;
         while s < scount {
             let sidx = slot_indices.as_slice()[s];
             if sidx >= 0 {
-                let cur_key = self.nodes.as_slice()[sidx].item_key;
-                if cur_key.is_valid() {
+                let cur_inst = self.nodes.as_slice()[sidx].instance_key;
+                if cur_inst.is_valid() {
                     k = 0;
                     while k < dcount {
-                        if desired_slot.as_slice()[k] < 0 && cur_key.eq(desired_keys[k]) {
+                        if desired_slot.as_slice()[k] < 0 && cur_inst.eq(desired_instances[k]) {
                             desired_slot.as_mut_slice()[k] = s;
                             slot_used.as_mut_slice()[s] = true;
                             self.nodes.as_mut_slice()[sidx].hidden = false;
@@ -620,15 +638,16 @@ impl ControlTree {
             s += 1;
         }
 
-        // Pass 2: Collect free slots; for any that held a valid ItemKey before,
+        // Pass 2: Collect free slots; for any that held a valid InstanceKey or ItemKey before,
         // record old BindingId in revoked_bindings and call rebind_node once!
         var free_slots: Vec<i64> = Vec.new();
         s = 0;
         while s < scount {
             let sidx = slot_indices.as_slice()[s];
             if sidx >= 0 && !slot_used.as_slice()[s] {
+                let cur_inst = self.nodes.as_slice()[sidx].instance_key;
                 let cur_key = self.nodes.as_slice()[sidx].item_key;
-                if cur_key.is_valid() {
+                if cur_inst.is_valid() || cur_key.is_valid() {
                     let old_b = self.nodes.as_slice()[sidx].binding;
                     res.revoked_bindings.push(old_b);
                     let _ = self.rebind_node(slot_node_ids[s]);
@@ -639,7 +658,7 @@ impl ControlTree {
             s += 1;
         }
 
-        // Pass 3: Assign free slots to newly entering desired_keys[k].
+        // Pass 3: Assign free slots to newly entering desired_instances[k].
         var free_cursor: i64 = 0;
         k = 0;
         while k < dcount {
@@ -654,7 +673,8 @@ impl ControlTree {
                     let _ = self.rebind_node(snid);
                     slot_revoked.as_mut_slice()[fs] = true;
                 }
-                self.nodes.as_mut_slice()[sidx].item_key = desired_keys[k];
+                self.nodes.as_mut_slice()[sidx].item_key = desired_instances[k].item;
+                self.nodes.as_mut_slice()[sidx].instance_key = desired_instances[k];
                 self.nodes.as_mut_slice()[sidx].hidden = false;
                 self.nodes.as_mut_slice()[sidx].selected = false;
                 desired_slot.as_mut_slice()[k] = fs;
@@ -664,7 +684,7 @@ impl ControlTree {
             k += 1;
         }
 
-        // Hide any remaining unused free slots and clear stale item_key/selection.
+        // Hide any remaining unused free slots and clear stale item_key/instance_key/selection.
         while free_cursor < free_slots.len() {
             let fs = free_slots.as_slice()[free_cursor];
             free_cursor += 1;
@@ -673,10 +693,11 @@ impl ControlTree {
             self.nodes.as_mut_slice()[sidx].selected = false;
             self.nodes.as_mut_slice()[sidx].pressed = false;
             self.nodes.as_mut_slice()[sidx].item_key = zui_abi.ItemKey.invalid();
+            self.nodes.as_mut_slice()[sidx].instance_key = zui_abi.InstanceKey.invalid();
         }
 
-        // Pass 4: Populate mounted_node_ids aligned 1:1 with desired_keys and reorder parent.children in-place:
-        // [mounted_node_ids in desired_keys order ..., hidden unused slot indices ..., trailing_child_ids ...]
+        // Pass 4: Populate mounted_node_ids aligned 1:1 with desired_instances and reorder parent.children in-place:
+        // [mounted_node_ids in desired_instances order ..., hidden unused slot indices ..., trailing_child_ids ...]
         var new_children: Vec<i64> = Vec.new();
 
         k = 0;
@@ -724,6 +745,29 @@ impl ControlTree {
 
         self.nodes.as_mut_slice()[parent_idx].children = new_children;
         return res;
+    }
+
+    // Backwards-compatible key-stable virtual list slot reconciliation:
+    // Delegates to `reconcile_virtual_list_instances` with default `(0, 0, key, 0)` InstanceKeys.
+    pub fn reconcile_virtual_list_slots(
+        self~,
+        parent_node_id: u64,
+        slot_node_ids: [u64]^,
+        trailing_child_ids: [u64]^,
+        desired_keys: [zui_abi.ItemKey]^,
+    ) -> ReconciledListResult {
+        var desired_insts: Vec<zui_abi.InstanceKey> = Vec.new();
+        var i: i64 = 0;
+        while i < desired_keys.len() {
+            desired_insts.push(zui_abi.InstanceKey.new(0u32, 0u64, desired_keys[i], 0u32));
+            i += 1;
+        }
+        return self.reconcile_virtual_list_instances(
+            parent_node_id,
+            slot_node_ids,
+            trailing_child_ids,
+            desired_insts.as_slice(),
+        );
     }
 }
 
@@ -798,6 +842,7 @@ impl UiBuilder {
             a11y_name: Vec.new(),
             action_id: action_id,
             item_key: zui_abi.ItemKey.invalid(),
+            instance_key: zui_abi.InstanceKey.invalid(),
             checked: false,
             selected: false,
             expanded: false,
@@ -1023,6 +1068,15 @@ impl UiBuilder {
     pub fn list_item(self~, style_tokens: [u8]^, key: zui_abi.ItemKey, selected: bool, label: [u8]^, activate_action: u32) -> El {
         let idx = self.alloc_node(ControlKind.ListItem, style_tokens, label, "", activate_action, true);
         self.nodes.as_mut_slice()[idx].item_key = key;
+        self.nodes.as_mut_slice()[idx].instance_key = zui_abi.InstanceKey.new(0u32, 0u64, key, 0u32);
+        self.nodes.as_mut_slice()[idx].selected = selected;
+        return self.el_for_index(idx);
+    }
+
+    pub fn list_item_instance(self~, style_tokens: [u8]^, inst: zui_abi.InstanceKey, selected: bool, label: [u8]^, activate_action: u32) -> El {
+        let idx = self.alloc_node(ControlKind.ListItem, style_tokens, label, "", activate_action, true);
+        self.nodes.as_mut_slice()[idx].item_key = inst.item;
+        self.nodes.as_mut_slice()[idx].instance_key = inst;
         self.nodes.as_mut_slice()[idx].selected = selected;
         return self.el_for_index(idx);
     }
@@ -1251,6 +1305,7 @@ pub struct DispatchedAction {
     pub node_id: u64,
     pub binding: zui_abi.BindingId,
     pub item_key: zui_abi.ItemKey,
+    pub instance_key: zui_abi.InstanceKey,
     pub seen_bool: bool,
     pub desired_bool: bool,
     pub optimistic_op_seq: u64,
@@ -1266,6 +1321,7 @@ impl DispatchedAction {
             node_id: 0u64,
             binding: zui_abi.BindingId.invalid(),
             item_key: zui_abi.ItemKey.invalid(),
+            instance_key: zui_abi.InstanceKey.invalid(),
             seen_bool: false,
             desired_bool: false,
             optimistic_op_seq: 0u64,
@@ -1279,12 +1335,14 @@ pub struct ModalEntry {
     pub restore_focus_node_id: u64,
     pub restore_focus_binding: zui_abi.BindingId,
     pub restore_focus_item_key: zui_abi.ItemKey,
+    pub restore_focus_instance_key: zui_abi.InstanceKey,
 }
 
 pub struct FocusManager {
     pub focused_node_id: u64,
     pub focused_binding: zui_abi.BindingId,
     pub focused_item_key: zui_abi.ItemKey,
+    pub focused_instance_key: zui_abi.InstanceKey,
     pub modal_stack: Vec<ModalEntry>,
 }
 
@@ -1294,6 +1352,7 @@ impl FocusManager {
             focused_node_id: 0u64,
             focused_binding: zui_abi.BindingId.invalid(),
             focused_item_key: zui_abi.ItemKey.invalid(),
+            focused_instance_key: zui_abi.InstanceKey.invalid(),
             modal_stack: Vec.new(),
         };
     }
@@ -1324,6 +1383,7 @@ impl FocusManager {
     pub fn can_focus(self^, tree: ControlTree^, node_idx: i64) -> bool {
         if node_idx < 0 || node_idx >= tree.nodes.len() { return false; }
         let n = tree.nodes.as_slice()[node_idx]^;
+        if node_idx != tree.root_idx && !n.mounted { return false; }
         if !n.focusable { return false; }
         if tree.is_effectively_hidden(node_idx) { return false; }
         if tree.is_effectively_disabled(node_idx) { return false; }
@@ -1345,6 +1405,7 @@ impl FocusManager {
         self.focused_node_id = 0u64;
         self.focused_binding = zui_abi.BindingId.invalid();
         self.focused_item_key = zui_abi.ItemKey.invalid();
+        self.focused_instance_key = zui_abi.InstanceKey.invalid();
         self.apply_focus_flags(tree);
     }
 
@@ -1356,6 +1417,7 @@ impl FocusManager {
         self.focused_node_id = node_id;
         self.focused_binding = tree.nodes.as_slice()[idx].binding;
         self.focused_item_key = tree.nodes.as_slice()[idx].item_key;
+        self.focused_instance_key = tree.nodes.as_slice()[idx].instance_key;
         self.apply_focus_flags(tree);
         return true;
     }
@@ -1366,6 +1428,20 @@ impl FocusManager {
         var i: i64 = 0;
         while i < ncount {
             if tree.nodes.as_slice()[i].item_key.eq(key) && self.can_focus(tree.*^, i) {
+                let nid = tree.nodes.as_slice()[i].node_id;
+                return self.focus_node(tree, nid);
+            }
+            i += 1;
+        }
+        return false;
+    }
+
+    pub fn focus_by_instance_key(self~, tree: ControlTree~, inst: zui_abi.InstanceKey) -> bool {
+        if !inst.is_valid() { return false; }
+        let ncount = tree.nodes.len();
+        var i: i64 = 0;
+        while i < ncount {
+            if tree.nodes.as_slice()[i].instance_key.eq(inst) && self.can_focus(tree.*^, i) {
                 let nid = tree.nodes.as_slice()[i].node_id;
                 return self.focus_node(tree, nid);
             }
@@ -1429,6 +1505,7 @@ impl FocusManager {
         self.focused_node_id = target_id;
         self.focused_binding = tree.nodes.as_slice()[target_idx].binding;
         self.focused_item_key = tree.nodes.as_slice()[target_idx].item_key;
+        self.focused_instance_key = tree.nodes.as_slice()[target_idx].instance_key;
         self.apply_focus_flags(tree);
         return target_id;
     }
@@ -1440,6 +1517,7 @@ impl FocusManager {
             restore_focus_node_id: self.focused_node_id,
             restore_focus_binding: self.focused_binding,
             restore_focus_item_key: self.focused_item_key,
+            restore_focus_instance_key: self.focused_instance_key,
         });
         let midx = tree.find_index_by_node_id(modal_node_id);
         if midx >= 0 {
@@ -1450,6 +1528,7 @@ impl FocusManager {
         self.focused_node_id = 0u64;
         self.focused_binding = zui_abi.BindingId.invalid();
         self.focused_item_key = zui_abi.ItemKey.invalid();
+        self.focused_instance_key = zui_abi.InstanceKey.invalid();
         let _ = self.move_focus(tree, true);
     }
 
@@ -1478,8 +1557,23 @@ impl FocusManager {
             tree.active_modal_idx = -1;
         }
 
-        // Restore focus to still-live trigger node (verifying live BindingId and ItemKey!)
-        if entry.restore_focus_item_key.is_valid() {
+        // Restore focus to still-live trigger node (verifying live BindingId and InstanceKey/ItemKey!)
+        if entry.restore_focus_instance_key.is_valid() {
+            if entry.restore_focus_node_id != 0u64 {
+                let tidx = tree.find_index_by_node_id(entry.restore_focus_node_id);
+                if tidx >= 0
+                    && tree.nodes.as_slice()[tidx].binding.eq(entry.restore_focus_binding)
+                    && tree.nodes.as_slice()[tidx].instance_key.eq(entry.restore_focus_instance_key)
+                    && self.can_focus(tree.*^, tidx)
+                {
+                    let _ = self.focus_node(tree, entry.restore_focus_node_id);
+                    return true;
+                }
+            }
+            if self.focus_by_instance_key(tree, entry.restore_focus_instance_key) {
+                return true;
+            }
+        } else if entry.restore_focus_item_key.is_valid() {
             if entry.restore_focus_node_id != 0u64 {
                 let tidx = tree.find_index_by_node_id(entry.restore_focus_node_id);
                 if tidx >= 0
@@ -1499,6 +1593,7 @@ impl FocusManager {
             if tidx >= 0
                 && tree.nodes.as_slice()[tidx].binding.eq(entry.restore_focus_binding)
                 && !tree.nodes.as_slice()[tidx].item_key.is_valid()
+                && !tree.nodes.as_slice()[tidx].instance_key.is_valid()
                 && self.can_focus(tree.*^, tidx)
             {
                 let _ = self.focus_node(tree, entry.restore_focus_node_id);
@@ -1511,7 +1606,43 @@ impl FocusManager {
     }
 
     pub fn reconcile_after_rebuild(self~, tree: ControlTree~) {
-        if self.focused_item_key.is_valid() {
+        if self.focused_instance_key.is_valid() {
+            // Preserve focus strictly by InstanceKey identity; NEVER adopt another row/occurrence occupying the old node_id!
+            var found_idx: i64 = -1;
+            if self.focused_node_id != 0u64 {
+                let cur_idx = tree.find_index_by_node_id(self.focused_node_id);
+                if cur_idx >= 0
+                    && tree.nodes.as_slice()[cur_idx].instance_key.eq(self.focused_instance_key)
+                    && self.can_focus(tree.*^, cur_idx)
+                {
+                    found_idx = cur_idx;
+                }
+            }
+            if found_idx < 0 {
+                let ncount = tree.nodes.len();
+                var i: i64 = 0;
+                while i < ncount {
+                    if tree.nodes.as_slice()[i].instance_key.eq(self.focused_instance_key)
+                        && self.can_focus(tree.*^, i)
+                    {
+                        found_idx = i;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            if found_idx >= 0 {
+                self.focused_node_id = tree.nodes.as_slice()[found_idx].node_id;
+                self.focused_binding = tree.nodes.as_slice()[found_idx].binding;
+                self.focused_item_key = tree.nodes.as_slice()[found_idx].item_key;
+                self.focused_instance_key = tree.nodes.as_slice()[found_idx].instance_key;
+            } else {
+                self.focused_node_id = 0u64;
+                self.focused_binding = zui_abi.BindingId.invalid();
+                self.focused_item_key = zui_abi.ItemKey.invalid();
+                self.focused_instance_key = zui_abi.InstanceKey.invalid();
+            }
+        } else if self.focused_item_key.is_valid() {
             // Preserve focus strictly by ItemKey identity; NEVER adopt an unrelated item reusing the old slot!
             var found_idx: i64 = -1;
             if self.focused_node_id != 0u64 {
@@ -1539,10 +1670,12 @@ impl FocusManager {
             if found_idx >= 0 {
                 self.focused_node_id = tree.nodes.as_slice()[found_idx].node_id;
                 self.focused_binding = tree.nodes.as_slice()[found_idx].binding;
+                self.focused_instance_key = tree.nodes.as_slice()[found_idx].instance_key;
             } else {
                 self.focused_node_id = 0u64;
                 self.focused_binding = zui_abi.BindingId.invalid();
                 self.focused_item_key = zui_abi.ItemKey.invalid();
+                self.focused_instance_key = zui_abi.InstanceKey.invalid();
             }
         } else if self.focused_node_id != 0u64 {
             let idx = tree.find_index_by_node_id(self.focused_node_id);
@@ -1553,9 +1686,75 @@ impl FocusManager {
                 self.focused_node_id = 0u64;
                 self.focused_binding = zui_abi.BindingId.invalid();
                 self.focused_item_key = zui_abi.ItemKey.invalid();
+                self.focused_instance_key = zui_abi.InstanceKey.invalid();
             }
         }
         self.apply_focus_flags(tree);
+    }
+
+    // Safe checked focus restoration for dynamic list instances vs static controls:
+    // - Dynamic row (`is_dynamic == true`): tries `target_instance` -> `fallback_selected_instance`
+    //   -> first mounted visible focusable `ListItem` -> `fallback_static_node_id`.
+    //   NEVER tries `static_node_id` so a recycled slot rebound to a different row can NEVER hijack focus!
+    // - Static control (`is_dynamic == false`): restores `static_node_id` ONLY if live, focusable,
+    //   and `nd.binding.eq(static_binding)`; otherwise falls back to `fallback_static_node_id`.
+    pub fn restore_focus_checked(
+        self~,
+        tree: ControlTree~,
+        is_dynamic: bool,
+        target_instance: zui_abi.InstanceKey,
+        fallback_selected_instance: zui_abi.InstanceKey,
+        static_node_id: u64,
+        static_binding: zui_abi.BindingId,
+        fallback_static_node_id: u64,
+    ) -> bool {
+        if is_dynamic {
+            if self.focus_by_instance_key(tree, target_instance) {
+                return true;
+            }
+            if self.focus_by_instance_key(tree, fallback_selected_instance) {
+                return true;
+            }
+            // Find first mounted, non-hidden, non-disabled, focusable ListItem in live tree order
+            var order: Vec<i64> = Vec.new();
+            var scope_root = tree.root_idx;
+            if self.modal_stack.len() > 0 {
+                let midx = tree.find_index_by_node_id(self.active_modal_node_id());
+                if midx >= 0 { scope_root = midx; }
+            } else if tree.active_modal_idx >= 0 {
+                scope_root = tree.active_modal_idx;
+            }
+            self.collect_focusable_order(tree.*^, scope_root, order~);
+            var i: i64 = 0;
+            while i < order.len() {
+                let nidx = order.as_slice()[i];
+                if control_kind_tag(tree.nodes.as_slice()[nidx].kind) == 8 {
+                    let nid = tree.nodes.as_slice()[nidx].node_id;
+                    if self.focus_node(tree, nid) {
+                        return true;
+                    }
+                }
+                i += 1;
+            }
+            if fallback_static_node_id != 0u64 {
+                return self.focus_node(tree, fallback_static_node_id);
+            }
+            return false;
+        }
+
+        if static_node_id != 0u64 && static_binding.is_valid() {
+            let tidx = tree.find_index_by_node_id(static_node_id);
+            if tidx >= 0
+                && tree.nodes.as_slice()[tidx].binding.eq(static_binding)
+                && self.can_focus(tree.*^, tidx)
+            {
+                return self.focus_node(tree, static_node_id);
+            }
+        }
+        if fallback_static_node_id != 0u64 {
+            return self.focus_node(tree, fallback_static_node_id);
+        }
+        return false;
     }
 }
 
@@ -1645,6 +1844,7 @@ impl ActionRouter {
             node_id: n.node_id,
             binding: n.binding,
             item_key: n.item_key,
+            instance_key: n.instance_key,
             seen_bool: seen_b,
             desired_bool: desired_b,
             optimistic_op_seq: opt_seq,
@@ -1720,6 +1920,7 @@ impl ActionRouter {
                     node_id: focus.focused_node_id,
                     binding: focus.focused_binding,
                     item_key: zui_abi.ItemKey.invalid(),
+                    instance_key: zui_abi.InstanceKey.invalid(),
                     seen_bool: false,
                     desired_bool: false,
                     optimistic_op_seq: 0u64,
@@ -3365,6 +3566,7 @@ fn sync_semantics_recursive(tree: ControlTree^, node_idx: i64, a11y_tree: zui_ho
     snode.bounds = n.rect;
     snode.has_bounds = !n.rect.is_empty();
     snode.item_key = n.item_key;
+    snode.instance_key = n.instance_key;
 
     a11y_tree.push_node(snode);
 
