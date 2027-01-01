@@ -28,6 +28,7 @@ extern "C" fn memcpy(dst: c_handle, src: u8^&, n: usize) -> c_handle;
 extern "C" fn poll(fds: u8~&, nfds: u64, timeout: i32) -> i32;
 extern "C" fn clock_gettime(clk_id: i32, tp: i64~&) -> i32;
 extern "C" fn socket(domain: i32, sock_type: i32, protocol: i32) -> i32;
+extern "C" fn socketpair(domain: i32, sock_type: i32, protocol: i32, sv: i32~&) -> i32;
 extern "C" fn connect(sockfd: i32, addr: u8^&, addrlen: u32) -> i32;
 extern "C" fn close(fd: i32) -> i32;
 extern "C" fn sendmsg(sockfd: i32, msg: u64^&, flags: i32) -> i64;
@@ -3884,6 +3885,46 @@ fn wl_push_header(buf: Vec<u8>~, obj_id: u32, size: u32, opcode: u32) {
     wl_push_u32_le(buf, (size << 16u32) | (opcode & 65535u32));
 }
 
+pub fn wl_encode_wire_header(buf: Vec<u8>~, obj_id: u32, size: u32, opcode: u32) {
+    wl_push_header(buf, obj_id, size, opcode);
+}
+
+pub fn wl_encode_u32_le(buf: Vec<u8>~, v: u32) {
+    wl_push_u32_le(buf, v);
+}
+
+pub fn wl_create_unix_socketpair() -> (i32, i32) {
+    var fds: [i32; 2] = [-1, -1];
+    var rc: i32 = -1;
+    // AF_UNIX = 1, SOCK_STREAM | SOCK_CLOEXEC = 524289
+    trust { rc = socketpair(1, 524289, 0, fds[0].~&); }
+    if rc != 0 {
+        return (-1, -1);
+    }
+    return (fds[0], fds[1]);
+}
+
+pub fn wl_send_wire_packet(fd: i32, packet: [u8]^) -> bool {
+    if fd < 0 || packet.len() <= 0 {
+        return false;
+    }
+    var sent_total: i64 = 0;
+    while sent_total < packet.len() {
+        let n = wl_send_raw(fd, packet, sent_total, packet.len() - sent_total, -1);
+        if n <= 0 {
+            return false;
+        }
+        sent_total += n;
+    }
+    return true;
+}
+
+pub fn wl_close_fd(fd: i32) {
+    if fd >= 0 {
+        trust { let _ = close(fd); }
+    }
+}
+
 fn wl_str_wire_len(s: [u8]^) -> i64 {
     let n = s.len() + 1;
     let rem = n % 4;
@@ -4256,6 +4297,7 @@ pub struct WaylandLiveWindow {
     pub height: i64,
     pub is_open: bool,
     pub close_requested: bool,
+    pub compositor_close_events_count: u64,
     pub configure_acks_count: u64,
     pub frames_committed_count: u64,
     pub buffers_released_count: u64,
@@ -4530,6 +4572,7 @@ impl WaylandLiveWindow {
                                 self.pending_configure_h = ch;
                             }
                         } else if opcode == 1u32 {
+                            self.compositor_close_events_count += 1u64;
                             self.close_requested = true;
                             self.enqueue_event(WaylandOsEvent.CloseRequested);
                         }
@@ -5054,6 +5097,7 @@ impl WaylandLiveWindow {
             height: eff_h,
             is_open: true,
             close_requested: false,
+            compositor_close_events_count: 0u64,
             configure_acks_count: 0u64,
             frames_committed_count: 0u64,
             buffers_released_count: 0u64,
@@ -5166,10 +5210,106 @@ impl WaylandLiveWindow {
         return self.sock_fd;
     }
 
+    pub fn xdg_toplevel_object_id(self^) -> u32 {
+        return self.xdg_toplevel_id;
+    }
+
+    // Bind a WaylandLiveWindow to an already-connected AF_UNIX socket fd (e.g. from socketpair)
+    // for deterministic wire-protocol unit testing (xdg_toplevel.close, EOF, wl_display.error).
+    pub fn attach_connected_socket_for_wire_test(
+        sock_fd: i32,
+        shm_id: u32,
+        surface_id: u32,
+        xdg_surface_id: u32,
+        xdg_toplevel_id: u32,
+        width: i64,
+        height: i64,
+    ) -> WaylandLiveWindow {
+        let eff_w = zui_abi.i64_max(1, width);
+        let eff_h = zui_abi.i64_max(1, height);
+        var recv_tmp: Vec<u8> = Vec.new();
+        let _ = recv_tmp.reserve(4096);
+        var i: i64 = 0;
+        while i < 4096 {
+            recv_tmp.push(0u8);
+            i += 1;
+        }
+        var poll_buf: Vec<u8> = Vec.new();
+        let _ = poll_buf.reserve(8);
+        i = 0;
+        while i < 8 {
+            poll_buf.push(0u8);
+            i += 1;
+        }
+        return WaylandLiveWindow {
+            sock_fd: sock_fd,
+            sym_errno: wl_resolve_errno_sym(),
+            next_obj_id: 10u32,
+            compositor_id: 3u32,
+            shm_id: shm_id,
+            xdg_wm_base_id: 0u32,
+            seat_id: 0u32,
+            seat_version: 0u32,
+            surface_id: surface_id,
+            xdg_surface_id: xdg_surface_id,
+            xdg_toplevel_id: xdg_toplevel_id,
+            pointer_id: 0u32,
+            keyboard_id: 0u32,
+            shm_pool_id: 0u32,
+            buf_ids: [0u32, 0u32],
+            shm_fd: -1,
+            shm_addr: 0u64,
+            shm_slot_bytes: 0,
+            shm_pool_bytes: 0,
+            pool_width: 0,
+            pool_height: 0,
+            width: eff_w,
+            height: eff_h,
+            is_open: sock_fd >= 0,
+            close_requested: false,
+            compositor_close_events_count: 0u64,
+            configure_acks_count: 1u64,
+            frames_committed_count: 0u64,
+            buffers_released_count: 0u64,
+            protocol_errors_count: 0u64,
+            last_error_object_id: 0u32,
+            last_error_code: 0u32,
+            slot_busy: [false, false],
+            pointer_tracker: X11PointerTracker.new(),
+            pending_configure_w: 0,
+            pending_configure_h: 0,
+            pointer_x: 0.0,
+            pointer_y: 0.0,
+            pointer_buttons: 0u32,
+            modifiers: zui_abi.Modifiers.none(),
+            current_env_rev: 1u64,
+            sync_cb_id: 0u32,
+            sync_done: false,
+            init_complete: true,
+            send_buf: Vec.new(),
+            recv_buf: Vec.new(),
+            recv_pos: 0,
+            recv_tmp: recv_tmp,
+            poll_buf: poll_buf,
+            in_events: Vec.new(),
+            out_events: Vec.new(),
+        };
+    }
+
+    // Feed raw Wayland wire bytes directly into the protocol dispatcher (useful for deterministic parser tests).
+    pub fn feed_wire_bytes(self~, data: [u8]^) {
+        var i: i64 = 0;
+        while i < data.len() {
+            self.recv_buf.push(data[i]);
+            i += 1;
+        }
+        self.dispatch_parsed_messages();
+    }
+
     // Present a zui_2d SoftwareSurface into a double-buffered wl_shm pool with strict
     // wl_buffer.release tracking: NEVER overwrites a buffer still held by the compositor!
     pub fn present_surface_checked(self~, surf: zui_2d.SoftwareSurface^) -> zui_host.PresentOutcome {
-        if !self.is_open || self.sock_fd < 0 || self.surface_id == 0u32 {
+        if !self.is_open || self.sock_fd < 0 || self.surface_id == 0u32 || self.protocol_errors_count > 0u64 {
             return zui_host.PresentOutcome.RejectedStaleSurface;
         }
         if surf.width <= 0 || surf.height <= 0
@@ -5179,7 +5319,7 @@ impl WaylandLiveWindow {
         }
 
         // Process any already-pending wl_buffer.release / ping / configure events first.
-        if !self.read_and_dispatch_nonblocking() {
+        if !self.read_and_dispatch_nonblocking() || self.protocol_errors_count > 0u64 {
             return zui_host.PresentOutcome.RejectedStaleSurface;
         }
 

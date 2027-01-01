@@ -1913,6 +1913,153 @@ pub fn test_r9_wayland_live_window_weston_shm_configure_and_buffer_release() -> 
     return 0;
 }
 
+pub fn test_r10_wayland_xdg_toplevel_close_over_socketpair() -> i32 {
+    // 1. Create a real Linux kernel AF_UNIX SOCK_STREAM socketpair to simulate compositor -> client wire I/O.
+    let (client_fd, server_fd) = zlinux.wl_create_unix_socketpair();
+    if client_fd < 0 || server_fd < 0 { return 1; }
 
+    var win = zlinux.WaylandLiveWindow.attach_connected_socket_for_wire_test(
+        client_fd,
+        4u32,
+        5u32,
+        6u32,
+        7u32,
+        640,
+        480,
+    );
+    if !win.is_open || win.connection_fd() != client_fd {
+        zlinux.wl_close_fd(server_fd);
+        return 2;
+    }
+    if win.xdg_toplevel_object_id() != 7u32 {
+        zlinux.wl_close_fd(server_fd);
+        return 3;
+    }
+    if win.compositor_close_events_count != 0u64 || win.close_requested {
+        zlinux.wl_close_fd(server_fd);
+        return 4;
+    }
 
+    // 2. Encode & send a real 8-byte Wayland wire packet for xdg_toplevel.close:
+    //    sender = xdg_toplevel_id (7), size = 8, opcode = 1.
+    var close_pkt: Vec<u8> = Vec.new();
+    zlinux.wl_encode_wire_header(close_pkt~, win.xdg_toplevel_object_id(), 8u32, 1u32);
+    if close_pkt.len() != 8 {
+        zlinux.wl_close_fd(server_fd);
+        return 5;
+    }
+    if !zlinux.wl_send_wire_packet(server_fd, close_pkt.as_slice()) {
+        zlinux.wl_close_fd(server_fd);
+        return 6;
+    }
 
+    // 3. Kernel poll(2) wakes up and poll_next_event() reads, parses, counts, and emits CloseRequested!
+    if !win.wait_for_event(50) {
+        zlinux.wl_close_fd(server_fd);
+        return 7;
+    }
+    let ev1 = win.poll_next_event(1u64);
+    let got_close = ev1 match {
+        zlinux.WaylandOsEvent.CloseRequested => true,
+        _ => false,
+    };
+    if !got_close {
+        zlinux.wl_close_fd(server_fd);
+        return 8;
+    }
+    if !win.close_requested || win.compositor_close_events_count != 1u64 {
+        zlinux.wl_close_fd(server_fd);
+        return 9;
+    }
+    if win.protocol_errors_count != 0u64 {
+        zlinux.wl_close_fd(server_fd);
+        return 10;
+    }
+
+    // 4. Subsequent poll yields None cleanly; close() tears down with 0 protocol errors.
+    let ev2 = win.poll_next_event(1u64);
+    let got_none = ev2 match {
+        zlinux.WaylandOsEvent.None => true,
+        _ => false,
+    };
+    if !got_none {
+        zlinux.wl_close_fd(server_fd);
+        return 11;
+    }
+
+    win.close();
+    zlinux.wl_close_fd(server_fd);
+    if win.is_open || win.connection_fd() != -1 { return 12; }
+    if win.protocol_errors_count != 0u64 { return 13; }
+    return 0;
+}
+
+pub fn test_r10_wayland_present_failure_does_not_increment_frames() -> i32 {
+    let sid = zui_abi.SurfaceId.new(1u64, 1u64);
+    var surf_ok = zui_2d.SoftwareSurface.new(64, 64, 1.0, sid);
+    surf_ok.clear(zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(20u8, 40u8, 80u8)));
+
+    // 1. Compositor socket closed (peer EOF) -> present_surface_checked MUST reject without incrementing frames_committed_count!
+    let (c_fd1, s_fd1) = zlinux.wl_create_unix_socketpair();
+    if c_fd1 < 0 || s_fd1 < 0 { return 1; }
+    var win1 = zlinux.WaylandLiveWindow.attach_connected_socket_for_wire_test(c_fd1, 4u32, 5u32, 6u32, 7u32, 64, 64);
+    zlinux.wl_close_fd(s_fd1);
+
+    let po_eof = win1.present_surface_checked(surf_ok^);
+    if po_eof.is_accepted() || !po_eof.eq(zui_host.PresentOutcome.RejectedStaleSurface) { return 2; }
+    if win1.frames_committed_count != 0u64 { return 3; }
+    if win1.roundtrip() { return 4; }
+    win1.close();
+
+    // 2. Invalid surface dimensions / truncated pixel buffer on open socket -> rejected, frames_committed_count stays 0!
+    let (c_fd2, s_fd2) = zlinux.wl_create_unix_socketpair();
+    if c_fd2 < 0 || s_fd2 < 0 { return 5; }
+    var win2 = zlinux.WaylandLiveWindow.attach_connected_socket_for_wire_test(c_fd2, 4u32, 5u32, 6u32, 7u32, 64, 64);
+
+    var surf_bad = zui_2d.SoftwareSurface.new(64, 64, 1.0, sid);
+    surf_bad.linear_pixels.clear();
+    let po_bad = win2.present_surface_checked(surf_bad^);
+    if po_bad.is_accepted() || !po_bad.eq(zui_host.PresentOutcome.RejectedStaleSurface) {
+        win2.close();
+        zlinux.wl_close_fd(s_fd2);
+        return 6;
+    }
+    if win2.frames_committed_count != 0u64 {
+        win2.close();
+        zlinux.wl_close_fd(s_fd2);
+        return 7;
+    }
+
+    // 3. Compositor sends wl_display(1).error(object_id=5, code=1, message="") -> present_surface_checked MUST reject!
+    var err_pkt: Vec<u8> = Vec.new();
+    zlinux.wl_encode_wire_header(err_pkt~, 1u32, 20u32, 0u32);
+    zlinux.wl_encode_u32_le(err_pkt~, 5u32);
+    zlinux.wl_encode_u32_le(err_pkt~, 1u32);
+    zlinux.wl_encode_u32_le(err_pkt~, 1u32);
+    zlinux.wl_encode_u32_le(err_pkt~, 0u32);
+    if !zlinux.wl_send_wire_packet(s_fd2, err_pkt.as_slice()) {
+        win2.close();
+        zlinux.wl_close_fd(s_fd2);
+        return 8;
+    }
+    let po_err = win2.present_surface_checked(surf_ok^);
+    if po_err.is_accepted() {
+        win2.close();
+        zlinux.wl_close_fd(s_fd2);
+        return 9;
+    }
+    if win2.protocol_errors_count != 1u64 || win2.last_error_object_id != 5u32 || win2.last_error_code != 1u32 {
+        win2.close();
+        zlinux.wl_close_fd(s_fd2);
+        return 10;
+    }
+    if win2.frames_committed_count != 0u64 {
+        win2.close();
+        zlinux.wl_close_fd(s_fd2);
+        return 11;
+    }
+
+    win2.close();
+    zlinux.wl_close_fd(s_fd2);
+    return 0;
+}

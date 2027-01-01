@@ -576,3 +576,54 @@ pub fn test_r8_linux_exclusive_create_and_ppm_failure_parity() -> i32 {
     return 0;
 }
 
+// Stage 8 (Round 10 UI-5):
+// Verify run_live_wayland_window fails closed with exit code 8 when initial frame commit
+// fails due to compositor disconnect (EOF) or protocol error (wl_display.error).
+pub fn test_r10_wayland_first_frame_failure_returns_exit_8() -> i32 {
+    // 1. Compositor disconnects before initial frame commit -> MUST return exit code 8!
+    let (c_fd1, s_fd1) = zui_platform_linux.wl_create_unix_socketpair();
+    if c_fd1 < 0 || s_fd1 < 0 { return fail(1); }
+    zui_platform_linux.wl_close_fd(s_fd1);
+
+    let win1 = zui_platform_linux.WaylandLiveWindow.attach_connected_socket_for_wire_test(
+        c_fd1,
+        4u32,
+        5u32,
+        6u32,
+        7u32,
+        320,
+        240,
+    );
+    var app1 = inspector.InspectorApp.new(320.0, 240.0, 1.0);
+    let rc1 = app1.run_live_wayland_window(win1, 0, "", false);
+    if rc1 != 8 { return fail(2); }
+
+    // 2. Compositor injects wl_display.error before initial frame commit -> MUST return exit code 8!
+    let (c_fd2, s_fd2) = zui_platform_linux.wl_create_unix_socketpair();
+    if c_fd2 < 0 || s_fd2 < 0 { return fail(3); }
+    var err_pkt: Vec<u8> = Vec.new();
+    zui_platform_linux.wl_encode_wire_header(err_pkt~, 1u32, 20u32, 0u32);
+    zui_platform_linux.wl_encode_u32_le(err_pkt~, 5u32);
+    zui_platform_linux.wl_encode_u32_le(err_pkt~, 1u32);
+    zui_platform_linux.wl_encode_u32_le(err_pkt~, 1u32);
+    zui_platform_linux.wl_encode_u32_le(err_pkt~, 0u32);
+    if !zui_platform_linux.wl_send_wire_packet(s_fd2, err_pkt.as_slice()) {
+        zui_platform_linux.wl_close_fd(c_fd2);
+        zui_platform_linux.wl_close_fd(s_fd2);
+        return fail(4);
+    }
+    let win2 = zui_platform_linux.WaylandLiveWindow.attach_connected_socket_for_wire_test(
+        c_fd2,
+        4u32,
+        5u32,
+        6u32,
+        7u32,
+        320,
+        240,
+    );
+    var app2 = inspector.InspectorApp.new(320.0, 240.0, 1.0);
+    let rc2 = app2.run_live_wayland_window(win2, 0, "", false);
+    zui_platform_linux.wl_close_fd(s_fd2);
+    if rc2 != 8 { return fail(5); }
+    return 0;
+}
