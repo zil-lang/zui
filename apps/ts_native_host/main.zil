@@ -496,6 +496,29 @@ pub struct TsNativeHost {
     pub next_req_seq: u64,
     pub total_commits: u64,
     pub total_renders: u64,
+    pub tree_rebuilds: u64,
+    pub incremental_updates: u64,
+}
+
+fn utf8_char_index_at_byte(s: [u8]^, byte_off: i64) -> i64 {
+    var limit = byte_off;
+    if limit < 0 { limit = 0; }
+    if limit > s.len() { limit = s.len(); }
+    var chars: i64 = 0;
+    var i: i64 = 0;
+    while i < limit {
+        if (s[i] & 0xC0u8) != 0x80u8 {
+            chars += 1;
+        }
+        i += 1;
+    }
+    return chars;
+}
+
+fn clamp_caret_byte(val: i64, max_len: i64) -> i64 {
+    if val < 0 { return 0; }
+    if val > max_len { return max_len; }
+    return val;
 }
 
 impl TsNativeHost {
@@ -525,6 +548,8 @@ impl TsNativeHost {
             next_req_seq: 1u64,
             total_commits: 0u64,
             total_renders: 0u64,
+            tree_rebuilds: 0u64,
+            incremental_updates: 0u64,
         };
     }
 
@@ -545,122 +570,230 @@ impl TsNativeHost {
         };
     }
 
-    // Project committed `TsBridgeRoot` into a REAL `zui_controls.ControlTree`, run REAL
-    // `zui_controls.layout_controls` (FreeType + HarfBuzz CJK) and REAL `zui_controls.sync_semantics`.
-    pub fn project_and_layout(self~) {
-        var new_tree = zui_controls.ControlTree.empty(self.root_id);
-        new_tree.round = self.bridge.published_rev + 1u64;
+    fn can_update_tree_in_place(self^, root_idx: i64) -> bool {
+        let bnodes = self.bridge.nodes.as_slice();
+        let tnodes = self.tree.nodes.as_slice();
+        let n = bnodes.len();
+        if n == 0 || tnodes.len() != n || self.tree.root_idx != root_idx {
+            return false;
+        }
+        var i: i64 = 0;
+        while i < n {
+            let bn = bnodes[i]^;
+            let cn = tnodes[i]^;
+            if bn.node_id != cn.node_id || bn.parent_id != cn.parent_id {
+                return false;
+            }
+            let expected_kind = TsNativeHost.bridge_tag_to_control_kind(bn.tag, bn.zss_tokens.as_slice());
+            if zui_controls.control_kind_tag(expected_kind) != zui_controls.control_kind_tag(cn.kind) {
+                return false;
+            }
+            let bkids = bn.children.as_slice();
+            let ckids = cn.children.as_slice();
+            if bkids.len() != ckids.len() {
+                return false;
+            }
+            var k: i64 = 0;
+            while k < bkids.len() {
+                let cidx = ckids[k];
+                if cidx < 0 || cidx >= n || tnodes[cidx].node_id != bkids[k] {
+                    return false;
+                }
+                k += 1;
+            }
+            i += 1;
+        }
+        return true;
+    }
 
+    // Reconcile committed `TsBridgeRoot` into `zui_controls.ControlTree` IN PLACE on prop-only updates
+    // (preserving `FocusManager` focus, `TextInput` caret/selection, and node identity with ZERO destructive
+    // tree rebuilds!), then run `zui_controls.layout_controls` (FreeType + HarfBuzz CJK) and `sync_semantics`.
+    pub fn project_and_layout(self~) {
         let bnodes = self.bridge.nodes.as_slice();
         let n = bnodes.len();
         var i: i64 = 0;
         var root_idx: i64 = -1;
         while i < n {
             let bn = bnodes[i]^;
-            let kind = TsNativeHost.bridge_tag_to_control_kind(bn.tag, bn.zss_tokens.as_slice());
-            let is_input = bn.tag match {
-                zui_ts_bridge.PortableTag.Input => { true }
-                _ => { false }
-            };
-            let is_focusable = bn.tag match {
-                zui_ts_bridge.PortableTag.Button => { true }
-                zui_ts_bridge.PortableTag.Switch => { true }
-                zui_ts_bridge.PortableTag.Input => { true }
-                _ => { false }
-            };
-
-            var dyn_params = zui_style.DynamicStyleParams.none();
-            if bn.width_px > 0.0 {
-                dyn_params.has_width = true;
-                dyn_params.width = bn.width_px;
-            }
-            if bn.height_px > 0.0 {
-                dyn_params.has_height = true;
-                dyn_params.height = bn.height_px;
-            }
-
-            let txt_vec = if is_input {
-                clone_bytes(bn.value_text.as_slice())
-            } else {
-                clone_bytes(bn.text_content.as_slice())
-            };
-
             if bn.node_id == self.root_bridge_node_id || (root_idx < 0 && bn.parent_id == 0u64) {
                 root_idx = i;
             }
-
-            new_tree.nodes.push(zui_controls.ControlNode {
-                node_id: bn.node_id,
-                slot: u32(i + 1),
-                binding: bn.binding,
-                scope: zui_core.ScopeHandle.invalid(),
-                parent_id: bn.parent_id,
-                kind: kind,
-                style_tokens: clone_bytes(bn.zss_tokens.as_slice()),
-                dynamic_style: dyn_params,
-                text: txt_vec,
-                placeholder: clone_bytes(bn.placeholder_text.as_slice()),
-                a11y_name: clone_bytes(bn.aria_label.as_slice()),
-                action_id: u32(bn.click_handler_id),
-                item_key: zui_abi.ItemKey.invalid(),
-                instance_key: zui_abi.InstanceKey.invalid(),
-                checked: bn.checked,
-                is_controlled: true,
-                selected: false,
-                expanded: bn.aria_expanded,
-                disabled: bn.disabled,
-                hidden: bn.hidden,
-                password: false,
-                incomplete_content: false,
-                modal: false,
-                owner_node_id: 0u64,
-                popup_anchor: zui_abi.PopupAnchor.below(zui_abi.RectF.zero()),
-                split_ratio: bn.split_ratio,
-                split_min_a: bn.split_min_first,
-                split_min_b: bn.split_min_second,
-                active_tab_key: 0u32,
-                is_active_tab: false,
-                tab_keys: Vec.new(),
-                tab_titles: Vec.new(),
-                hovered: false,
-                pressed: false,
-                focused: false,
-                focusable: is_focusable,
-                children: Vec.new(),
-                mounted: true,
-                rect: zui_abi.RectF.zero(),
-                resolved_style: bn.resolved_style,
-                has_caret: false,
-                caret_rect: zui_abi.RectF.zero(),
-                sel_start_byte: 0,
-                sel_end_byte: 0,
-            });
             i += 1;
         }
 
-        // Resolve child index vectors from BridgeNode.children
-        i = 0;
-        while i < n {
-            let bkids = bnodes[i].children.as_slice();
-            var c_indices: Vec<i64> = Vec.new();
-            var k: i64 = 0;
-            while k < bkids.len() {
-                let cidx = new_tree.find_index_by_node_id(bkids[k]);
-                if cidx >= 0 {
-                    c_indices.push(cidx);
+        if self.can_update_tree_in_place(root_idx) {
+            // Fast incremental in-place prop reconciliation — NO destructive ControlTree rebuild!
+            self.tree.round = self.bridge.published_rev + 1u64;
+            i = 0;
+            while i < n {
+                let bn = bnodes[i]^;
+                let is_input = bn.tag match {
+                    zui_ts_bridge.PortableTag.Input => { true }
+                    _ => { false }
+                };
+                var dyn_params = zui_style.DynamicStyleParams.none();
+                if bn.width_px > 0.0 {
+                    dyn_params.has_width = true;
+                    dyn_params.width = bn.width_px;
                 }
-                k += 1;
+                if bn.height_px > 0.0 {
+                    dyn_params.has_height = true;
+                    dyn_params.height = bn.height_px;
+                }
+                let next_txt = if is_input {
+                    bn.value_text.as_slice()
+                } else {
+                    bn.text_content.as_slice()
+                };
+
+                let tnodes_mut = self.tree.nodes.as_mut_slice();
+                tnodes_mut[i].binding = bn.binding;
+                tnodes_mut[i].style_tokens = clone_bytes(bn.zss_tokens.as_slice());
+                tnodes_mut[i].dynamic_style = dyn_params;
+                if !bytes_eq(tnodes_mut[i].text.as_slice(), next_txt) {
+                    tnodes_mut[i].text = clone_bytes(next_txt);
+                    let max_b = tnodes_mut[i].text.len();
+                    tnodes_mut[i].sel_start_byte = clamp_caret_byte(tnodes_mut[i].sel_start_byte, max_b);
+                    tnodes_mut[i].sel_end_byte = clamp_caret_byte(tnodes_mut[i].sel_end_byte, max_b);
+                }
+                tnodes_mut[i].placeholder = clone_bytes(bn.placeholder_text.as_slice());
+                tnodes_mut[i].a11y_name = clone_bytes(bn.aria_label.as_slice());
+                tnodes_mut[i].action_id = u32(bn.click_handler_id);
+                tnodes_mut[i].checked = bn.checked;
+                tnodes_mut[i].expanded = bn.aria_expanded;
+                tnodes_mut[i].disabled = bn.disabled;
+                tnodes_mut[i].hidden = bn.hidden;
+                tnodes_mut[i].split_ratio = bn.split_ratio;
+                tnodes_mut[i].split_min_a = bn.split_min_first;
+                tnodes_mut[i].split_min_b = bn.split_min_second;
+                tnodes_mut[i].resolved_style = bn.resolved_style;
+                i += 1;
             }
-            new_tree.nodes.as_mut_slice()[i].children = c_indices;
-            i += 1;
+            self.incremental_updates += 1u64;
+        } else {
+            // Structural mount / topology change: rebuild ControlTree while preserving surviving caret/selection
+            var new_tree = zui_controls.ControlTree.empty(self.root_id);
+            new_tree.round = self.bridge.published_rev + 1u64;
+
+            i = 0;
+            while i < n {
+                let bn = bnodes[i]^;
+                let kind = TsNativeHost.bridge_tag_to_control_kind(bn.tag, bn.zss_tokens.as_slice());
+                let is_input = bn.tag match {
+                    zui_ts_bridge.PortableTag.Input => { true }
+                    _ => { false }
+                };
+                let is_focusable = bn.tag match {
+                    zui_ts_bridge.PortableTag.Button => { true }
+                    zui_ts_bridge.PortableTag.Switch => { true }
+                    zui_ts_bridge.PortableTag.Input => { true }
+                    _ => { false }
+                };
+
+                var dyn_params = zui_style.DynamicStyleParams.none();
+                if bn.width_px > 0.0 {
+                    dyn_params.has_width = true;
+                    dyn_params.width = bn.width_px;
+                }
+                if bn.height_px > 0.0 {
+                    dyn_params.has_height = true;
+                    dyn_params.height = bn.height_px;
+                }
+
+                let txt_vec = if is_input {
+                    clone_bytes(bn.value_text.as_slice())
+                } else {
+                    clone_bytes(bn.text_content.as_slice())
+                };
+
+                var preserved_sel_start: i64 = 0;
+                var preserved_sel_end: i64 = 0;
+                let prev_idx = self.tree.find_index_by_node_id(bn.node_id);
+                if prev_idx >= 0 {
+                    let prev_nd = self.tree.nodes.as_slice()[prev_idx]^;
+                    preserved_sel_start = clamp_caret_byte(prev_nd.sel_start_byte, txt_vec.len());
+                    preserved_sel_end = clamp_caret_byte(prev_nd.sel_end_byte, txt_vec.len());
+                }
+
+                new_tree.nodes.push(zui_controls.ControlNode {
+                    node_id: bn.node_id,
+                    slot: u32(i + 1),
+                    binding: bn.binding,
+                    scope: zui_core.ScopeHandle.invalid(),
+                    parent_id: bn.parent_id,
+                    kind: kind,
+                    style_tokens: clone_bytes(bn.zss_tokens.as_slice()),
+                    dynamic_style: dyn_params,
+                    text: txt_vec,
+                    placeholder: clone_bytes(bn.placeholder_text.as_slice()),
+                    a11y_name: clone_bytes(bn.aria_label.as_slice()),
+                    action_id: u32(bn.click_handler_id),
+                    item_key: zui_abi.ItemKey.invalid(),
+                    instance_key: zui_abi.InstanceKey.invalid(),
+                    checked: bn.checked,
+                    is_controlled: true,
+                    selected: false,
+                    expanded: bn.aria_expanded,
+                    disabled: bn.disabled,
+                    hidden: bn.hidden,
+                    password: false,
+                    incomplete_content: false,
+                    modal: false,
+                    owner_node_id: 0u64,
+                    popup_anchor: zui_abi.PopupAnchor.below(zui_abi.RectF.zero()),
+                    split_ratio: bn.split_ratio,
+                    split_min_a: bn.split_min_first,
+                    split_min_b: bn.split_min_second,
+                    active_tab_key: 0u32,
+                    is_active_tab: false,
+                    tab_keys: Vec.new(),
+                    tab_titles: Vec.new(),
+                    hovered: false,
+                    pressed: false,
+                    focused: false,
+                    focusable: is_focusable,
+                    children: Vec.new(),
+                    mounted: true,
+                    rect: zui_abi.RectF.zero(),
+                    resolved_style: bn.resolved_style,
+                    has_caret: false,
+                    caret_rect: zui_abi.RectF.zero(),
+                    sel_start_byte: preserved_sel_start,
+                    sel_end_byte: preserved_sel_end,
+                });
+                i += 1;
+            }
+
+            // Resolve child index vectors from BridgeNode.children
+            i = 0;
+            while i < n {
+                let bkids = bnodes[i].children.as_slice();
+                var c_indices: Vec<i64> = Vec.new();
+                var k: i64 = 0;
+                while k < bkids.len() {
+                    let cidx = new_tree.find_index_by_node_id(bkids[k]);
+                    if cidx >= 0 {
+                        c_indices.push(cidx);
+                    }
+                    k += 1;
+                }
+                new_tree.nodes.as_mut_slice()[i].children = c_indices;
+                i += 1;
+            }
+
+            new_tree.root_idx = root_idx;
+            new_tree.next_node_id = u64(n + 100);
+            new_tree.next_slot = u32(n + 1);
+            self.tree = new_tree;
+            self.tree_rebuilds += 1u64;
         }
 
-        new_tree.root_idx = root_idx;
-        new_tree.next_node_id = u64(n + 100);
-        new_tree.next_slot = u32(n + 1);
-        self.tree = new_tree;
+        // Reconcile FocusManager: preserve focus if focused node remains live/visible/enabled,
+        // and cleanly revoke focus if it became disabled, hidden, or unmounted!
+        self.focus.reconcile_after_rebuild(self.tree~);
 
-        // Run REAL native ZUI layout engine (with real Linux FreeType + HarfBuzz CJK shaping!)
+        // Run REAL native ZUI layout engine (with real Linux FreeType + HarfBuzz CJK shaping + caret_rect!)
         zui_controls.layout_controls(
             self.tree~,
             self.env^,
@@ -833,6 +966,54 @@ impl TsNativeHost {
         }
         out.push(125u8);
 
+        // Incremental reconciliation & focus/caret telemetry
+        push_bytes(out~, ",\"tree_rebuilds\":");
+        push_u64_dec(out~, self.tree_rebuilds);
+        push_bytes(out~, ",\"incremental_updates\":");
+        push_u64_dec(out~, self.incremental_updates);
+        push_bytes(out~, ",\"focused_key\":");
+        var focused_has_caret = false;
+        if self.focus.focused_node_id != 0u64 {
+            let fk = self.key_bytes_for_node(self.focus.focused_node_id);
+            json_push_str(out~, fk.as_slice());
+            let fidx = self.tree.find_index_by_node_id(self.focus.focused_node_id);
+            if fidx >= 0 {
+                focused_has_caret = self.tree.nodes.as_slice()[fidx].has_caret;
+            }
+        } else {
+            push_bytes(out~, "\"\"");
+        }
+        push_bytes(out~, ",\"focused_has_caret\":");
+        push_bytes(out~, if focused_has_caret { "true" } else { "false" });
+
+        // selections (for all TextInput nodes: UTF-8 byte offsets + Unicode scalar char indices)
+        push_bytes(out~, ",\"selections\":{");
+        var first_sel = true;
+        let tnodes = self.tree.nodes.as_slice();
+        i = 0;
+        while i < tnodes.len() {
+            let cn = tnodes[i]^;
+            if zui_controls.control_kind_tag(cn.kind) == 7 {
+                if !first_sel { out.push(44u8); }
+                first_sel = false;
+                let k = self.key_bytes_for_node(cn.node_id);
+                json_push_str(out~, k.as_slice());
+                push_bytes(out~, ":{\"start_byte\":");
+                push_i64_dec(out~, cn.sel_start_byte);
+                push_bytes(out~, ",\"end_byte\":");
+                push_i64_dec(out~, cn.sel_end_byte);
+                push_bytes(out~, ",\"char_start\":");
+                push_i64_dec(out~, utf8_char_index_at_byte(cn.text.as_slice(), cn.sel_start_byte));
+                push_bytes(out~, ",\"char_end\":");
+                push_i64_dec(out~, utf8_char_index_at_byte(cn.text.as_slice(), cn.sel_end_byte));
+                push_bytes(out~, ",\"has_caret\":");
+                push_bytes(out~, if cn.has_caret { "true" } else { "false" });
+                out.push(125u8);
+            }
+            i += 1;
+        }
+        out.push(125u8);
+
         out.push(125u8);
         return out;
     }
@@ -983,6 +1164,10 @@ impl TsNativeHost {
             push_u64_dec(out~, u64(receipt.diag.line));
             push_bytes(out~, ",\"col\":");
             push_u64_dec(out~, u64(receipt.diag.col));
+            push_bytes(out~, ",\"tree_rebuilds\":");
+            push_u64_dec(out~, self.tree_rebuilds);
+            push_bytes(out~, ",\"incremental_updates\":");
+            push_u64_dec(out~, self.incremental_updates);
             out.push(125u8);
             return (true, out);
         }
@@ -1038,9 +1223,97 @@ impl TsNativeHost {
             return (true, out);
         }
 
+        if bytes_eq(cmd, "FOCUS") {
+            let (_, key_vec) = json_get_string(line, "key");
+            let nid = self.bridge.find_node_by_key(key_vec.as_slice());
+            if nid == 0u64 {
+                return (true, clone_bytes("{\"ok\":true,\"event\":\"focus\",\"accepted\":false,\"reason\":\"not_found\"}"));
+            }
+            let focused_ok = self.focus.focus_node(self.tree~, nid);
+            if !focused_ok {
+                var out: Vec<u8> = Vec.new();
+                push_bytes(out~, "{\"ok\":true,\"event\":\"focus\",\"key\":");
+                json_push_str(out~, key_vec.as_slice());
+                push_bytes(out~, ",\"accepted\":false,\"reason\":\"disabled\"}");
+                return (true, out);
+            }
+            zui_controls.layout_controls(
+                self.tree~,
+                self.env^,
+                self.styles~,
+                self.theme^,
+                self.fonts~,
+                self.unicode^,
+            );
+            let _ = zui_controls.sync_semantics_live(self.tree^, self.a11y_tree~);
+            let tidx = self.tree.find_index_by_node_id(nid);
+            var sb: i64 = 0;
+            var eb: i64 = 0;
+            if tidx >= 0 {
+                sb = self.tree.nodes.as_slice()[tidx].sel_start_byte;
+                eb = self.tree.nodes.as_slice()[tidx].sel_end_byte;
+            }
+            var out: Vec<u8> = Vec.new();
+            push_bytes(out~, "{\"ok\":true,\"event\":\"focus\",\"key\":");
+            json_push_str(out~, key_vec.as_slice());
+            push_bytes(out~, ",\"accepted\":true,\"reason\":\"ok\",\"sel_start_byte\":");
+            push_i64_dec(out~, sb);
+            push_bytes(out~, ",\"sel_end_byte\":");
+            push_i64_dec(out~, eb);
+            out.push(125u8);
+            return (true, out);
+        }
+
+        if bytes_eq(cmd, "SET_SELECTION") {
+            let (_, key_vec) = json_get_string(line, "key");
+            let (_, raw_start) = json_get_i64(line, "start_byte");
+            let (_, raw_end) = json_get_i64(line, "end_byte");
+            let nid = self.bridge.find_node_by_key(key_vec.as_slice());
+            if nid == 0u64 {
+                return (true, clone_bytes("{\"ok\":true,\"event\":\"set_selection\",\"accepted\":false,\"reason\":\"not_found\"}"));
+            }
+            let tidx = self.tree.find_index_by_node_id(nid);
+            if tidx < 0 || self.tree.is_effectively_disabled(tidx) {
+                var out: Vec<u8> = Vec.new();
+                push_bytes(out~, "{\"ok\":true,\"event\":\"set_selection\",\"key\":");
+                json_push_str(out~, key_vec.as_slice());
+                push_bytes(out~, ",\"accepted\":false,\"reason\":\"disabled\"}");
+                return (true, out);
+            }
+            let max_b = self.tree.nodes.as_slice()[tidx].text.len();
+            let sb = clamp_caret_byte(raw_start, max_b);
+            let eb = clamp_caret_byte(raw_end, max_b);
+            self.tree.nodes.as_mut_slice()[tidx].sel_start_byte = sb;
+            self.tree.nodes.as_mut_slice()[tidx].sel_end_byte = eb;
+            zui_controls.layout_controls(
+                self.tree~,
+                self.env^,
+                self.styles~,
+                self.theme^,
+                self.fonts~,
+                self.unicode^,
+            );
+            let cs = utf8_char_index_at_byte(self.tree.nodes.as_slice()[tidx].text.as_slice(), sb);
+            let ce = utf8_char_index_at_byte(self.tree.nodes.as_slice()[tidx].text.as_slice(), eb);
+            var out: Vec<u8> = Vec.new();
+            push_bytes(out~, "{\"ok\":true,\"event\":\"set_selection\",\"key\":");
+            json_push_str(out~, key_vec.as_slice());
+            push_bytes(out~, ",\"accepted\":true,\"reason\":\"ok\",\"start_byte\":");
+            push_i64_dec(out~, sb);
+            push_bytes(out~, ",\"end_byte\":");
+            push_i64_dec(out~, eb);
+            push_bytes(out~, ",\"char_start\":");
+            push_i64_dec(out~, cs);
+            push_bytes(out~, ",\"char_end\":");
+            push_i64_dec(out~, ce);
+            out.push(125u8);
+            return (true, out);
+        }
+
         if bytes_eq(cmd, "POINTER_CLICK_XY") {
             let (_, px) = json_get_f64(line, "x");
             let (_, py) = json_get_f64(line, "y");
+            let (has_pf, preserve_focus) = json_get_bool(line, "preserve_focus");
             let hit_idx = zui_controls.hit_test_tree(self.tree^, self.focus^, zui_abi.PointF.new(px, py));
             if hit_idx < 0 {
                 return (true, clone_bytes("{\"ok\":true,\"event\":\"click\",\"accepted\":false,\"reason\":\"miss\",\"hit_node_id\":0,\"key\":\"\",\"handler_id\":0}"));
@@ -1058,6 +1331,10 @@ impl TsNativeHost {
             if is_dis {
                 push_bytes(out~, ",\"accepted\":false,\"reason\":\"disabled\",\"handler_id\":0}");
                 return (true, out);
+            }
+            if !(has_pf && preserve_focus) && self.tree.nodes.as_slice()[hit_idx].focusable {
+                let _ = self.focus.focus_node(self.tree~, hit_nid);
+                let _ = zui_controls.sync_semantics_live(self.tree^, self.a11y_tree~);
             }
             if hid == 0u64 {
                 push_bytes(out~, ",\"accepted\":false,\"reason\":\"no_handler\",\"handler_id\":0}");
@@ -1091,7 +1368,8 @@ impl TsNativeHost {
                 return (true, clone_bytes("{\"ok\":true,\"event\":\"input\",\"accepted\":false,\"reason\":\"no_handler\",\"handler_id\":0}"));
             }
 
-            // Route real UTF-8 text commit through `zui_ts_bridge.ControlledSearchInput`
+            // Focus target input & route real UTF-8 text commit through `zui_ts_bridge.ControlledSearchInput`
+            let _ = self.focus.focus_node(self.tree~, nid);
             if self.search_input_node_id != nid {
                 let bidx = self.bridge.find_node_index(nid);
                 let bnd = self.bridge.nodes.as_slice()[bidx].binding;
@@ -1109,6 +1387,9 @@ impl TsNativeHost {
             let _ = self.search_input.on_native_commit(self.search_session_id, rseq, text_vec.as_slice());
             let edit_seq = self.search_input.current_edit_seq();
             let committed = clone_bytes(self.search_input.visible_committed_bytes());
+            // Advance caret to end of committed UTF-8 text (survives subsequent in-place COMMIT_BATCH)
+            self.tree.nodes.as_mut_slice()[tidx].sel_start_byte = committed.len();
+            self.tree.nodes.as_mut_slice()[tidx].sel_end_byte = committed.len();
 
             var out: Vec<u8> = Vec.new();
             push_bytes(out~, "{\"ok\":true,\"event\":\"input\",\"hit_node_id\":");

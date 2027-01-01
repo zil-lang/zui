@@ -1,17 +1,17 @@
 #!/usr/bin/env node
 // ZUI Workstream W5 Dual-Target Parity Verifier (`tools/ts_dual_target/verify_dual_target.mjs`)
 //
-// Proves real same-source TypeScript consumption across:
-//   Target 1: Web DOM Target (semantic HTML + compiled ZSS CSS)
-//   Target 2: Native ZUI Desktop Target (compiled `apps/ts_native_host` ZIL binary, ZERO WebView!)
-//
-// Asserts:
-//   - SupportLevel v0.6.2 §6.4 audit rejects Web-only APIs (`document.querySelector`, `window.alert`,
-//     `innerHTML`, `getBoundingClientRect`, target forks `isWeb`, `<iframe>`, arbitrary CSS selectors)
-//   - Native `zui_ts_bridge.TsBridgeRoot` rejects `DomInnerHtml` atomically with rollback
-//   - 100% step-by-step parity between Web DOM and Native ZUI on roles, labels, checked, disabled,
-//     UTF-8 Chinese text values, disabled-lock click/input rejection, and derived status
-//   - Real Linux FreeType + HarfBuzz CJK glyph rendering and non-zero pixel diffs across native PPM frames
+// Proves real same-source TypeScript consumption (`examples/ts_same_source/settings_card.ts`) across
+// three clearly separated verification layers:
+//   Layer 1: In-Memory DOM Model Fast-Check (`dom_target.mjs` — fast Node-only structural/CSS model, NOT a browser)
+//   Layer 2: Real Headless Google Chrome / Chromium Browser DOM (`browser_dom_adapter.mjs` + `verify_real_browser_dom.mjs`)
+//            — serves the exact same `settings_card.ts` over local HTTP, mounts real DOM nodes + ZSS CSS +
+//              real `style.width`/`style.height`, drives real CDP mouse/keyboard/UTF-8 input, measures real
+//              `getBoundingClientRect().width`, and verifies live `document.activeElement` + `selectionStart/End`!
+//   Layer 3: Zero-WebView Native ZUI Desktop (`apps/ts_native_host` + `native_target.mjs`)
+//            — compiled native ZIL desktop binary with incremental in-place `ControlTree` reconciliation,
+//              `FocusManager` focus/caret preservation, Linux FreeType/HarfBuzz CJK rendering, `SoftwareSurface` PPM,
+//              and atomic `TsBridgeRoot` wire rollback!
 
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -28,6 +28,7 @@ import {
   PortableSupportError,
 } from './portable_runtime.mjs';
 import { runDomTargetScript } from './dom_target.mjs';
+import { findChromeBinary, runRealBrowserDomScript } from './verify_real_browser_dom.mjs';
 import { runNativeZuiTargetScript } from './native_target.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -73,7 +74,6 @@ function parsePpmP6(filePath) {
   const height = Number(readToken());
   const maxval = Number(readToken());
   assert.equal(maxval, 255, `Expected maxval 255 in ${filePath}`);
-  // Skip single whitespace byte after maxval
   offset += 1;
   const pixels = buf.subarray(offset);
   assert.equal(pixels.length, width * height * 3, `PPM pixel payload length mismatch in ${filePath}`);
@@ -108,7 +108,6 @@ function diffPpmPixels(a, b) {
 }
 
 function runNegativeSupportLevelAuditTests() {
-  // 1. Source-level Web-only API rejections
   const badSamples = [
     { name: 'document.querySelector', src: 'const el = document.querySelector(".foo");' },
     { name: 'window.alert', src: 'window.alert("nope");' },
@@ -123,7 +122,6 @@ function runNegativeSupportLevelAuditTests() {
     assert.equal(res.diagnostics[0].level, SupportLevel.UnsupportedWebOnly);
   }
 
-  // 2. Runtime VNode tag & prop rejections
   assert.throws(
     () => h('iframe', { key: 'bad_frame' }),
     (err) => err instanceof PortableSupportError && err.level === SupportLevel.UnsupportedWebOnly,
@@ -146,41 +144,54 @@ function runNegativeSupportLevelAuditTests() {
   );
 }
 
-// Exact same interaction script executed on BOTH Web DOM and Native ZUI Desktop!
+// Exact same 10-step interaction script executed on ALL THREE layers:
+//   (1) In-memory DOM model fast-check
+//   (2) Real headless Google Chrome / Chromium browser DOM
+//   (3) Zero-WebView Native ZUI Desktop (`apps/ts_native_host`)
 const SHARED_INTERACTION_STEPS = [
-  { name: 'step_0_initial', action: 'observe', ppmName: 'frame_0_initial.ppm' },
+  { name: 'step_0_initial', action: 'observe', ppmName: 'frame_0_initial.ppm', pngName: 'chrome_0_initial.png' },
   { name: 'step_1_toggle_high_refresh', action: 'click', key: 'high_refresh_switch' },
   { name: 'step_2_type_chinese_query', action: 'input', key: 'filter_input', text: '渲染' },
-  { name: 'step_3_enable_power_lock', action: 'click', key: 'power_lock_switch', ppmName: 'frame_3_locked.ppm' },
-  { name: 'step_4_locked_click_rejected', action: 'click', key: 'high_refresh_switch' },
-  { name: 'step_5_locked_input_rejected', action: 'input', key: 'filter_input', text: '非法修改' },
-  { name: 'step_6_unlock_power_lock', action: 'click', key: 'power_lock_switch' },
-  { name: 'step_7_stepper_inc_1', action: 'click', key: 'stepper_inc' },
-  { name: 'step_8_stepper_inc_2_final', action: 'click', key: 'stepper_inc', ppmName: 'frame_8_final.ppm' },
+  { name: 'step_3_move_caret_mid_cjk', action: 'set_caret', key: 'filter_input', charIndex: 1 },
+  { name: 'step_4_unrelated_stepper_preserves_focus_caret', action: 'click_preserve_focus', key: 'stepper_inc' },
+  { name: 'step_5_enable_power_lock_revokes_focus', action: 'click_preserve_focus', key: 'power_lock_switch', ppmName: 'frame_5_locked.ppm', pngName: 'chrome_5_locked.png' },
+  { name: 'step_6_locked_click_rejected', action: 'click', key: 'high_refresh_switch' },
+  { name: 'step_7_locked_input_rejected', action: 'input', key: 'filter_input', text: '非法修改' },
+  { name: 'step_8_unlock_power_lock', action: 'click', key: 'power_lock_switch' },
+  { name: 'step_9_stepper_inc_final', action: 'click', key: 'stepper_inc', ppmName: 'frame_9_final.ppm', pngName: 'chrome_9_final.png' },
 ];
 
 async function main() {
   const args = process.argv.slice(2);
   let keepArtifactsDir = null;
+  let requireBrowser = false;
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--keep-artifacts' && i + 1 < args.length) {
       keepArtifactsDir = path.resolve(args[i + 1]);
       i += 1;
+    } else if (args[i] === '--require-browser') {
+      requireBrowser = true;
     }
   }
 
   const zilBin = resolveZilCompiler();
+  const chromeBin = findChromeBinary();
   const componentPath = path.join(REPO_ROOT, 'examples/ts_same_source/settings_card.ts');
   const hostPkgDir = path.join(REPO_ROOT, 'apps/ts_native_host');
 
-  console.log('=== ZUI W5 Dual-Target Same-Source TypeScript Verification (ZERO WebView) ===');
+  console.log('=== ZUI W5 Same-Source TypeScript Dual-Target Verification ===');
   console.log(`Component: ${path.relative(REPO_ROOT, componentPath)}`);
   console.log(`Compiler:  ${zilBin}`);
   console.log(`Node.js:   ${process.version}`);
+  console.log(`Browser:   ${chromeBin || '(not installed)'}`);
+
+  if (requireBrowser && !chromeBin) {
+    throw new Error('--require-browser was passed, but no Google Chrome / Chromium binary was found');
+  }
 
   // 1. Negative SupportLevel v0.6.2 §6.4 audit tests
   runNegativeSupportLevelAuditTests();
-  console.log('PASS [1/4]: v0.6.2 §6.4 SupportLevel audit rejected all Web-only APIs (document.querySelector, window.alert, innerHTML, getBoundingClientRect, isWeb, <iframe>, raw CSS).');
+  console.log('PASS [1/5]: v0.6.2 §6.4 SupportLevel audit rejected all Web-only APIs (document.querySelector, window.alert, innerHTML, getBoundingClientRect, isWeb, <iframe>, raw CSS).');
 
   // 2. Compile Native ZUI Desktop Host binary (`apps/ts_native_host`)
   const tmpDir = keepArtifactsDir || fs.mkdtempSync(path.join(os.tmpdir(), 'zui-w5-dual-'));
@@ -191,74 +202,181 @@ async function main() {
     execFileSync(zilBin, ['lock', hostPkgDir], { stdio: 'pipe' });
     execFileSync(zilBin, ['build', hostPkgDir, '-o', hostBin], { stdio: 'pipe' });
     assert.ok(fs.existsSync(hostBin), 'Expected compiled ts_native_host binary to exist');
-    console.log('PASS [2/4]: Compiled native ZUI desktop host (apps/ts_native_host) cleanly.');
+    console.log('PASS [2/5]: Compiled native ZUI desktop host (apps/ts_native_host) cleanly.');
 
-    // 3. Run EXACT SAME `.ts` component & interaction script on BOTH targets
-    const domRes = await runDomTargetScript(componentPath, SHARED_INTERACTION_STEPS);
+    // 3. Run EXACT SAME `.ts` component & 10-step interaction script across:
+    //    (a) Layer 1: In-memory DOM model fast-check
+    //    (b) Layer 2: Real headless Google Chrome / Chromium Browser DOM (when available)
+    //    (c) Layer 3: Zero-WebView Native ZUI Desktop Host
+    const modelRes = await runDomTargetScript(componentPath, SHARED_INTERACTION_STEPS);
     const nativeRes = await runNativeZuiTargetScript(hostBin, componentPath, SHARED_INTERACTION_STEPS, {
       ppmDir: tmpDir,
     });
+    const browserRes = chromeBin
+      ? await runRealBrowserDomScript(componentPath, SHARED_INTERACTION_STEPS, {
+          screenshotDir: tmpDir,
+          chromePath: chromeBin,
+        })
+      : null;
 
-    // Save HTML + CSS artifacts if keeping artifacts
     if (keepArtifactsDir) {
-      fs.writeFileSync(path.join(tmpDir, 'web_dom_output.html'), domRes.html + '\n', 'utf8');
-      fs.writeFileSync(path.join(tmpDir, 'web_dom_output.css'), domRes.css + '\n', 'utf8');
-      fs.writeFileSync(path.join(tmpDir, 'dom_trace.json'), JSON.stringify(domRes.trace, null, 2), 'utf8');
+      fs.writeFileSync(path.join(tmpDir, 'dom_model_output.html'), modelRes.html + '\n', 'utf8');
+      fs.writeFileSync(path.join(tmpDir, 'dom_model_output.css'), modelRes.css + '\n', 'utf8');
+      fs.writeFileSync(path.join(tmpDir, 'dom_model_trace.json'), JSON.stringify(modelRes.trace, null, 2), 'utf8');
       fs.writeFileSync(path.join(tmpDir, 'native_trace.json'), JSON.stringify(nativeRes.trace, null, 2), 'utf8');
+      if (browserRes) {
+        fs.writeFileSync(path.join(tmpDir, 'real_browser_trace.json'), JSON.stringify(browserRes.trace, null, 2), 'utf8');
+      }
     }
 
-    // Verify rendered HTML & CSS from Web DOM target
-    assert.ok(domRes.html.includes('渲染与语言设置'), 'DOM HTML must contain Chinese title');
-    assert.ok(domRes.html.includes('value="渲染"'), 'DOM HTML must contain Chinese input value');
-    assert.ok(domRes.css.includes('.Panel'), 'DOM CSS must include compiled ZSS .Panel rule');
+    // Verify Layer 1 in-memory DOM model HTML/CSS output (including real CSS width/height px!)
+    assert.equal(modelRes.target, 'dom_model_in_memory');
+    assert.ok(modelRes.html.includes('渲染与语言设置'), 'DOM model HTML must contain Chinese title');
+    assert.ok(modelRes.html.includes('value="渲染"'), 'DOM model HTML must contain Chinese input value');
+    assert.ok(modelRes.html.includes('width: 240px; height: 24px;'), 'DOM model HTML must emit real CSS width/height px on stepper_bar');
+    assert.ok(modelRes.css.includes('.Panel'), 'DOM model CSS must include compiled ZSS .Panel rule');
 
     // Verify native wire-level UnsupportedWebOnly rollback proof
     assert.equal(nativeRes.wire_rollback_proof.status, 'RejectedUnsupportedProp');
     assert.equal(nativeRes.wire_rollback_proof.prop_code, 900);
     assert.equal(nativeRes.wire_rollback_proof.rev_preserved, true);
 
-    // 4. Assert 100% step-by-step parity between Web DOM and Native ZUI Desktop!
-    assert.equal(domRes.trace.length, SHARED_INTERACTION_STEPS.length);
+    // 4. Assert 100% step-by-step parity: Layer 1 (In-memory DOM model) === Layer 3 (Native ZUI)
+    assert.equal(modelRes.trace.length, SHARED_INTERACTION_STEPS.length);
     assert.equal(nativeRes.trace.length, SHARED_INTERACTION_STEPS.length);
 
     for (let i = 0; i < SHARED_INTERACTION_STEPS.length; i++) {
-      const d = domRes.trace[i];
+      const m = modelRes.trace[i];
       const n = nativeRes.trace[i];
-      assert.equal(n.step, d.step);
-      assert.equal(n.event_result.accepted, d.event_result.accepted, `Step ${d.step}: accepted mismatch`);
-      assert.equal(n.event_result.reason, d.event_result.reason, `Step ${d.step}: reason mismatch`);
-      assert.deepEqual(n.snapshot, d.snapshot, `Step ${d.step}: canonical semantics snapshot mismatch!`);
+      assert.equal(n.step, m.step);
+      assert.equal(n.event_result.accepted, m.event_result.accepted, `Model vs Native step ${m.step}: accepted mismatch`);
+      assert.equal(n.event_result.reason, m.event_result.reason, `Model vs Native step ${m.step}: reason mismatch`);
+      assert.deepEqual(n.snapshot, m.snapshot, `Model vs Native step ${m.step}: canonical semantics mismatch`);
+      assert.equal(n.focused_key, m.focused_key, `Model vs Native step ${m.step}: focused_key mismatch`);
+      assert.equal(
+        n.selections.filter_input.char_start,
+        m.selections.filter_input.char_start,
+        `Model vs Native step ${m.step}: caret char_start mismatch`,
+      );
+      assert.equal(
+        n.selections.filter_input.char_end,
+        m.selections.filter_input.char_end,
+        `Model vs Native step ${m.step}: caret char_end mismatch`,
+      );
     }
 
-    // Verify critical behavioral assertions explicitly
+    // Verify critical Native ZUI behavioral & incremental reconciliation assertions
     assert.equal(nativeRes.trace[0].snapshot.derived_status, '状态: 60Hz | 关键字=无 | 宽度=200px | 锁定=否');
     assert.equal(nativeRes.trace[1].snapshot.checked.high_refresh_switch, true);
     assert.equal(nativeRes.trace[2].snapshot.text_values.filter_input, '渲染');
-    assert.equal(nativeRes.trace[3].snapshot.checked.power_lock_switch, true);
-    assert.equal(nativeRes.trace[3].snapshot.disabled.high_refresh_switch, true);
-    assert.equal(nativeRes.trace[3].snapshot.disabled.filter_input, true);
-    assert.equal(nativeRes.trace[3].snapshot.disabled.stepper_inc, true);
-    assert.equal(nativeRes.trace[4].event_result.accepted, false);
-    assert.equal(nativeRes.trace[4].event_result.reason, 'disabled');
-    assert.equal(nativeRes.trace[4].snapshot.checked.high_refresh_switch, true);
-    assert.equal(nativeRes.trace[5].event_result.accepted, false);
-    assert.equal(nativeRes.trace[5].event_result.reason, 'disabled');
-    assert.equal(nativeRes.trace[5].snapshot.text_values.filter_input, '渲染');
-    assert.equal(nativeRes.trace[6].snapshot.checked.power_lock_switch, false);
-    assert.equal(nativeRes.trace[6].snapshot.disabled.stepper_inc, false);
-    assert.equal(nativeRes.trace[8].snapshot.derived_status, '状态: 120Hz | 关键字=渲染 | 宽度=240px | 锁定=否');
+    assert.equal(nativeRes.trace[2].focused_key, 'filter_input');
+    assert.equal(nativeRes.trace[2].selections.filter_input.start_byte, 6);
+    assert.equal(nativeRes.trace[2].selections.filter_input.char_start, 2);
+    assert.equal(nativeRes.trace[3].selections.filter_input.start_byte, 3);
+    assert.equal(nativeRes.trace[3].selections.filter_input.char_start, 1);
 
-    // Verify native stepper_bar layout rect grew from 200px to 240px!
+    // Step 4: Unrelated stepper_inc update MUST preserve focus & caret with ZERO ControlTree rebuild!
+    assert.equal(nativeRes.trace[4].tree_rebuilds, 1, 'Native ControlTree must NOT destructively rebuild on prop-only update!');
+    assert.ok(nativeRes.trace[4].incremental_updates >= 3, 'Expected incremental in-place updates on prop-only commits');
+    assert.equal(nativeRes.trace[4].focused_key, 'filter_input', 'Native focus must stay on filter_input across unrelated update');
+    assert.equal(nativeRes.trace[4].focused_has_caret, true, 'Native caret must stay active on filter_input');
+    assert.equal(nativeRes.trace[4].selections.filter_input.start_byte, 3, 'Native caret UTF-8 byte offset must stay at 3');
+    assert.equal(nativeRes.trace[4].selections.filter_input.end_byte, 3, 'Native caret UTF-8 byte end must stay at 3');
+    assert.equal(nativeRes.trace[4].selections.filter_input.char_start, 1, 'Native caret char index must stay at 1');
+    assert.equal(nativeRes.trace[4].snapshot.text_values.filter_input, '渲染');
+
+    // Step 5: Disabling filter_input via power_lock_switch MUST cleanly revoke focus!
+    assert.equal(nativeRes.trace[5].snapshot.checked.power_lock_switch, true);
+    assert.equal(nativeRes.trace[5].snapshot.disabled.high_refresh_switch, true);
+    assert.equal(nativeRes.trace[5].snapshot.disabled.filter_input, true);
+    assert.equal(nativeRes.trace[5].snapshot.disabled.stepper_inc, true);
+    assert.equal(nativeRes.trace[5].focused_key, '', 'Native focus must be revoked when filter_input becomes disabled');
+    assert.equal(nativeRes.trace[5].focused_has_caret, false, 'Native caret must be cleared when disabled');
+
+    // Steps 6-9: Disabled rejection, unlock, final 240px width, ZERO extra tree rebuilds!
+    assert.equal(nativeRes.trace[6].event_result.accepted, false);
+    assert.equal(nativeRes.trace[6].event_result.reason, 'disabled');
+    assert.equal(nativeRes.trace[6].snapshot.checked.high_refresh_switch, true);
+    assert.equal(nativeRes.trace[7].event_result.accepted, false);
+    assert.equal(nativeRes.trace[7].event_result.reason, 'disabled');
+    assert.equal(nativeRes.trace[7].snapshot.text_values.filter_input, '渲染');
+    assert.equal(nativeRes.trace[8].snapshot.checked.power_lock_switch, false);
+    assert.equal(nativeRes.trace[8].snapshot.disabled.stepper_inc, false);
+    assert.equal(nativeRes.trace[9].snapshot.derived_status, '状态: 120Hz | 关键字=渲染 | 宽度=240px | 锁定=否');
+    assert.equal(nativeRes.trace[9].tree_rebuilds, 1, 'Native ControlTree must have exactly 1 mount build and 0 destructive rebuilds across entire session!');
+
     const initBarW = nativeRes.trace[0].rects.stepper_bar.w;
-    const finalBarW = nativeRes.trace[8].rects.stepper_bar.w;
-    assert.ok(Math.abs(initBarW - 200) < 0.5, `Expected initial stepper_bar width ~200, got ${initBarW}`);
-    assert.ok(Math.abs(finalBarW - 240) < 0.5, `Expected final stepper_bar width ~240, got ${finalBarW}`);
+    const midBarW = nativeRes.trace[4].rects.stepper_bar.w;
+    const finalBarW = nativeRes.trace[9].rects.stepper_bar.w;
+    assert.ok(Math.abs(initBarW - 200) < 0.5, `Expected initial native stepper_bar width ~200, got ${initBarW}`);
+    assert.ok(Math.abs(midBarW - 220) < 0.5, `Expected mid native stepper_bar width ~220, got ${midBarW}`);
+    assert.ok(Math.abs(finalBarW - 240) < 0.5, `Expected final native stepper_bar width ~240, got ${finalBarW}`);
 
     console.log(
-      `PASS [3/4]: 100% dual-target parity verified across all ${SHARED_INTERACTION_STEPS.length} interaction steps (DOM === Native ZUI ZERO-WebView).`,
+      `PASS [3/5]: Layer 1 (In-memory DOM model fast-check) === Layer 3 (Native ZUI) across all ${SHARED_INTERACTION_STEPS.length} steps (native tree_rebuilds=${nativeRes.trace[9].tree_rebuilds}, incremental_updates=${nativeRes.trace[9].incremental_updates}).`,
     );
 
-    // 5. Inspect real native FreeType/HarfBuzz + SoftwareSurface PPM renders & pixel diffs
+    // 5. Assert 100% step-by-step parity: Layer 2 (REAL Headless Google Chrome DOM) === Layer 3 (Native ZUI)!
+    if (browserRes) {
+      assert.equal(browserRes.trace.length, SHARED_INTERACTION_STEPS.length);
+      for (let i = 0; i < SHARED_INTERACTION_STEPS.length; i++) {
+        const b = browserRes.trace[i];
+        const n = nativeRes.trace[i];
+        assert.equal(b.step, n.step);
+        assert.equal(b.event_result.accepted, n.event_result.accepted, `Real Chrome vs Native step ${b.step}: accepted mismatch`);
+        assert.equal(b.event_result.reason, n.event_result.reason, `Real Chrome vs Native step ${b.step}: reason mismatch`);
+        assert.deepEqual(b.snapshot, n.snapshot, `Real Chrome vs Native step ${b.step}: canonical semantics mismatch`);
+        assert.equal(b.focused_key, n.focused_key, `Real Chrome vs Native step ${b.step}: focused_key mismatch`);
+        assert.equal(
+          b.selections.filter_input.char_start,
+          n.selections.filter_input.char_start,
+          `Real Chrome vs Native step ${b.step}: selectionStart/char_start mismatch`,
+        );
+        assert.equal(
+          b.selections.filter_input.char_end,
+          n.selections.filter_input.char_end,
+          `Real Chrome vs Native step ${b.step}: selectionEnd/char_end mismatch`,
+        );
+      }
+
+      // Real Chrome getBoundingClientRect().width MUST match Native ZUI layout rect (200 -> 220 -> 240)!
+      const chromeInitW = browserRes.trace[0].rects.stepper_bar.w;
+      const chromeMidW = browserRes.trace[4].rects.stepper_bar.w;
+      const chromeFinalW = browserRes.trace[9].rects.stepper_bar.w;
+      assert.ok(Math.abs(chromeInitW - 200) < 0.5, `Expected Chrome initial getBoundingClientRect().width ~200, got ${chromeInitW}`);
+      assert.ok(Math.abs(chromeMidW - 220) < 0.5, `Expected Chrome mid getBoundingClientRect().width ~220, got ${chromeMidW}`);
+      assert.ok(Math.abs(chromeFinalW - 240) < 0.5, `Expected Chrome final getBoundingClientRect().width ~240, got ${chromeFinalW}`);
+      assert.ok(Math.abs(chromeInitW - initBarW) < 0.5, 'Chrome vs Native initial stepper_bar width mismatch');
+      assert.ok(Math.abs(chromeFinalW - finalBarW) < 0.5, 'Chrome vs Native final stepper_bar width mismatch');
+
+      // Real Chrome incremental DOM patching MUST NOT recreate DOM nodes on prop-only updates!
+      assert.equal(
+        browserRes.trace[0].dom_creates,
+        browserRes.trace[9].dom_creates,
+        `Expected Chrome dom_creates to remain constant (${browserRes.trace[0].dom_creates}), got ${browserRes.trace[9].dom_creates}`,
+      );
+      assert.equal(browserRes.screenshots.length, 3, 'Expected 3 real Chrome PNG screenshots');
+
+      console.log(
+        `PASS [4/5]: Layer 2 (REAL ${browserRes.browser_version} DOM) === Layer 3 (Native ZUI) across all ${SHARED_INTERACTION_STEPS.length} steps:`,
+      );
+      console.log(
+        `  - Real Chrome stepper_bar.getBoundingClientRect().width: ${chromeInitW}px -> ${chromeMidW}px -> ${chromeFinalW}px (Native ZUI: ${initBarW}px -> ${midBarW}px -> ${finalBarW}px)`,
+      );
+      console.log(
+        `  - Unrelated update (step 4): Chrome activeElement=${browserRes.trace[4].focused_key} sel=${browserRes.trace[4].selections.filter_input.char_start}..${browserRes.trace[4].selections.filter_input.char_end} (dom_creates=${browserRes.trace[0].dom_creates}->${browserRes.trace[4].dom_creates}) === Native focused_key=${nativeRes.trace[4].focused_key} bytes=${nativeRes.trace[4].selections.filter_input.start_byte}..${nativeRes.trace[4].selections.filter_input.end_byte} char=${nativeRes.trace[4].selections.filter_input.char_start}..${nativeRes.trace[4].selections.filter_input.char_end} (tree_rebuilds=${nativeRes.trace[4].tree_rebuilds})`,
+      );
+      console.log(
+        `  - Disable while focused (step 5): Chrome activeElement="${browserRes.trace[5].focused_key}" === Native focused_key="${nativeRes.trace[5].focused_key}" (cleanly revoked!)`,
+      );
+      console.log(
+        `  - Real Chrome PNG screenshots: ${browserRes.screenshots.map((s) => `${path.basename(s.png_path)}(${s.bytes} B)`).join(', ')}`,
+      );
+    } else {
+      console.log('SKIP [4/5]: Real Chrome/Chromium binary not found on host (pass --require-browser to fail when absent).');
+    }
+
+    // 6. Inspect real native FreeType/HarfBuzz + SoftwareSurface PPM renders & pixel diffs
     assert.equal(nativeRes.renders.length, 3);
     const parsedPpms = nativeRes.renders.map((r) => {
       assert.equal(r.ppm_written, true, `Expected PPM written at ${r.ppm_path}`);
@@ -282,7 +400,7 @@ async function main() {
     assert.notEqual(parsedPpms[1].meta.checksum, parsedPpms[2].meta.checksum);
     assert.notEqual(parsedPpms[0].meta.checksum, parsedPpms[2].meta.checksum);
 
-    console.log('PASS [4/4]: Real native FreeType/HarfBuzz CJK + SoftwareSurface PPM renders & pixel diffs verified:');
+    console.log('PASS [5/5]: Real native FreeType/HarfBuzz CJK + SoftwareSurface PPM renders & pixel diffs verified:');
     for (const p of parsedPpms) {
       console.log(
         `  - ${p.meta.step}: ${p.img.width}x${p.img.height} (${p.img.fileBytes} B), glyphs=${p.meta.glyphs}, masks=${p.meta.masks}, colors=${p.img.distinctColors}, checksum=${p.meta.checksum}`,
@@ -297,11 +415,14 @@ async function main() {
     console.log(
       `  - Pixel diff initial -> final:  ${diffInitToFinal.changedPixels}/${diffInitToFinal.totalPixels} px (${diffInitToFinal.changedPct}%)`,
     );
-    console.log(`  - Native stepper_bar layout width: ${initBarW}px -> ${finalBarW}px`);
     console.log(
       `  - Native TsBridgeRoot wire rollback proof: DomInnerHtml -> ${nativeRes.wire_rollback_proof.status} (code=${nativeRes.wire_rollback_proof.prop_code}, rev_preserved=${nativeRes.wire_rollback_proof.rev_preserved})`,
     );
-    console.log('=== W5 DUAL-TARGET PARITY PASSED (100% DOM === NATIVE ZUI, ZERO WEBVIEW) ===');
+    console.log(
+      browserRes
+        ? '=== W5 DUAL-TARGET PARITY PASSED (DOM MODEL === REAL CHROME DOM === NATIVE ZUI ZERO-WEBVIEW) ==='
+        : '=== W5 DUAL-TARGET PARITY PASSED (DOM MODEL === NATIVE ZUI ZERO-WEBVIEW; real Chrome skipped) ===',
+    );
   } finally {
     if (!keepArtifactsDir) {
       fs.rmSync(tmpDir, { recursive: true, force: true });

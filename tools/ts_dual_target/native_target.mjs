@@ -92,8 +92,16 @@ export class NativeZuiHostClient {
     return this.sendJson({ cmd: 'RENDER', ppm: ppmPath });
   }
 
-  async pointerClickXY(x, y) {
-    return this.sendJson({ cmd: 'POINTER_CLICK_XY', x, y });
+  async pointerClickXY(x, y, { preserveFocus = false } = {}) {
+    return this.sendJson({ cmd: 'POINTER_CLICK_XY', x, y, preserve_focus: preserveFocus });
+  }
+
+  async focusKey(key) {
+    return this.sendJson({ cmd: 'FOCUS', key });
+  }
+
+  async setSelection(key, startByte, endByte) {
+    return this.sendJson({ cmd: 'SET_SELECTION', key, start_byte: startByte, end_byte: endByte });
   }
 
   async textInput(key, text) {
@@ -152,7 +160,7 @@ export async function runNativeZuiTargetScript(binaryPath, tsComponentPath, step
     for (const step of steps) {
       let eventResult = { accepted: true, reason: 'ok' };
 
-      if (step.action === 'click') {
+      if (step.action === 'click' || step.action === 'click_preserve_focus') {
         const rect = currentRawSnap.rects && currentRawSnap.rects[step.key];
         if (!rect || rect.w <= 0 || rect.h <= 0) {
           throw new Error(`Native ZUI Target: missing valid layout rect for "${step.key}": ${JSON.stringify(rect)}`);
@@ -160,7 +168,9 @@ export async function runNativeZuiTargetScript(binaryPath, tsComponentPath, step
         // Real coordinate click at the center of the native-computed layout box!
         const cx = rect.x + rect.w * 0.5;
         const cy = rect.y + rect.h * 0.5;
-        const nativeEvt = await client.pointerClickXY(cx, cy);
+        const nativeEvt = await client.pointerClickXY(cx, cy, {
+          preserveFocus: step.action === 'click_preserve_focus',
+        });
 
         if (nativeEvt.key !== step.key) {
           throw new Error(
@@ -198,6 +208,21 @@ export async function runNativeZuiTargetScript(binaryPath, tsComponentPath, step
             edit_seq: nativeEvt.edit_seq,
           };
         }
+      } else if (step.action === 'set_caret') {
+        const curText = (currentRawSnap.text_values && currentRawSnap.text_values[step.key]) || '';
+        const byteOff = Buffer.byteLength(curText.slice(0, step.charIndex), 'utf8');
+        const nativeEvt = await client.setSelection(step.key, byteOff, byteOff);
+        if (!nativeEvt.accepted) {
+          eventResult = { accepted: false, reason: nativeEvt.reason, key: step.key };
+        } else {
+          eventResult = {
+            accepted: true,
+            reason: 'ok',
+            key: step.key,
+            char_index: nativeEvt.char_start,
+            byte_offset: nativeEvt.start_byte,
+          };
+        }
       }
 
       currentRawSnap = await client.snapshot();
@@ -217,6 +242,11 @@ export async function runNativeZuiTargetScript(binaryPath, tsComponentPath, step
         event_result: eventResult,
         snapshot: stripRectsForCanonicalSnapshot(currentRawSnap),
         rects: currentRawSnap.rects,
+        focused_key: currentRawSnap.focused_key,
+        focused_has_caret: currentRawSnap.focused_has_caret,
+        selections: currentRawSnap.selections,
+        tree_rebuilds: currentRawSnap.tree_rebuilds,
+        incremental_updates: currentRawSnap.incremental_updates,
         render: renderInfo,
       });
     }

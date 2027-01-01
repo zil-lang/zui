@@ -1,11 +1,9 @@
 // ZUI Shared Portable Runtime & v0.6.2 §6.4 SupportLevel Checker (`tools/ts_dual_target/portable_runtime.mjs`)
 //
-// Zero external dependencies. Runs real TypeScript components (Node 22 native type stripping)
-// identically across Web DOM and Native ZUI Desktop (ZERO WebView) via typed `zui_ts_bridge` wire batches.
-
-import fs from 'node:fs';
-import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+// Zero external dependencies. Isomorphic ES module: executes real TypeScript components identically in:
+//   1. Real Web Browsers (Google Chrome / Chromium DOM via `browser_dom_adapter.mjs`)
+//   2. Node.js 22 in-memory DOM model fast-check (`dom_target.mjs`)
+//   3. Native ZUI Desktop Host, ZERO WebView (`apps/ts_native_host` + `native_target.mjs`)
 
 // ============================================================================
 // 1. v0.6.2 §6.4 SupportLevel Classification (mirrors packages/zui_ts_bridge/lib.zil)
@@ -161,6 +159,11 @@ export function auditPortableSource(sourceText, filePath = '<inline.ts>') {
 }
 
 export async function loadPortableComponentFile(tsFilePath) {
+  const [{ default: fs }, { default: path }, { pathToFileURL }] = await Promise.all([
+    import('node:fs'),
+    import('node:path'),
+    import('node:url'),
+  ]);
   const absPath = path.resolve(tsFilePath);
   const src = fs.readFileSync(absPath, 'utf8');
   const audit = auditPortableSource(src, absPath);

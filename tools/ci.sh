@@ -123,7 +123,7 @@ python3 "$ROOT/tools/verify_ci_tests.py" \
   apps/inspector_win32 \
   apps/ts_native_host
 
-# 2b. Workstream W5: Same-source TypeScript dual-target parity (DOM vs zero-WebView Native ZUI)
+# 2b. Workstream W5: Same-source TypeScript dual-target parity (In-memory DOM model + Real Chrome DOM + Zero-WebView Native ZUI)
 if [[ -f "$ROOT/tools/ts_dual_target/verify_dual_target.mjs" ]]; then
   echo "--- W5 Same-Source TypeScript Dual-Target Parity Check ---"
   if command -v node >/dev/null 2>&1; then
@@ -131,7 +131,11 @@ if [[ -f "$ROOT/tools/ts_dual_target/verify_dual_target.mjs" ]]; then
     NODE_MAJOR="${NODE_VER#v}"
     NODE_MAJOR="${NODE_MAJOR%%.*}"
     if [[ "$NODE_MAJOR" =~ ^[0-9]+$ ]] && (( NODE_MAJOR >= 22 )); then
-      ZIL="$ZIL" node --experimental-strip-types "$ROOT/tools/ts_dual_target/verify_dual_target.mjs"
+      W5_EXTRA_ARGS=()
+      if [[ -x "/usr/bin/google-chrome" ]] || command -v google-chrome >/dev/null 2>&1 || command -v chromium >/dev/null 2>&1 || command -v chromium-browser >/dev/null 2>&1; then
+        W5_EXTRA_ARGS+=("--require-browser")
+      fi
+      ZIL="$ZIL" node --experimental-strip-types "$ROOT/tools/ts_dual_target/verify_dual_target.mjs" "${W5_EXTRA_ARGS[@]}"
     else
       echo "SKIP: W5 dual-target TS runner requires Node.js >= 22 (found '${NODE_VER:-unknown}'); apps/ts_native_host ZIL tests already passed above."
     fi

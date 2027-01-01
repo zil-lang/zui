@@ -1,6 +1,9 @@
-// Target 1: Real Web DOM Target (`tools/ts_dual_target/dom_target.mjs`)
-// Mounts a portable ZUI TypeScript component into a real semantic DOM/HTML tree + compiled ZSS CSS,
-// executes an interactive event script, and emits rendered HTML, CSS, and canonical semantics trace.
+// Layer 1 (Fast Model Check): In-Memory DOM Model (`tools/ts_dual_target/dom_target.mjs`)
+//
+// NOTE: This module is a fast, Node.js-only in-memory DOM/HTML/CSS model check (NOT a real browser).
+// For REAL browser DOM execution (headless Google Chrome/Chromium mounting the exact same
+// `settings_card.ts` with real DOM events, `document.activeElement`, `selectionStart`/`selectionEnd`,
+// and real `getBoundingClientRect()`), see `browser_dom_adapter.mjs` and `verify_real_browser_dom.mjs`.
 
 import {
   loadPortableComponentFile,
@@ -15,8 +18,8 @@ function escapeHtml(str) {
     .replace(/"/g, '&quot;');
 }
 
-// Compile portable ZSS tokens into real CSS rules for Web DOM output.
-const ZSS_CSS_MAP = Object.freeze({
+// Compile portable ZSS tokens into real CSS rules (shared by in-memory model & real browser adapter).
+export const ZSS_CSS_MAP = Object.freeze({
   Panel: 'padding: 16px; border-radius: 8px; background: #1e2430; border: 1px solid #384152;',
   Act: 'background: #3b82f6; color: #f8fafc; border-radius: 6px; padding: 8px 12px; border: none;',
   Sec: 'background: #273040; color: #e2e8f0; border: 1px solid #475569; border-radius: 6px; padding: 6px 12px;',
@@ -48,7 +51,7 @@ const ZSS_CSS_MAP = Object.freeze({
   'bd-line': 'border-color: #475569;',
 });
 
-const ZSS_DISABLED_CSS_MAP = Object.freeze({
+export const ZSS_DISABLED_CSS_MAP = Object.freeze({
   'dis:bg-dis': 'background: #334155;',
   'dis:tx-dis': 'color: #94a3b8;',
   'dis:bd-dis': 'border-color: #475569;',
@@ -60,8 +63,14 @@ function cssEscapeClass(tok) {
 
 export function compileZssStylesheet(usedTokens) {
   const lines = [
-    '/* Auto-compiled ZSS portable subset CSS (Target 1: Web DOM) */',
-    '.zui-root { font-family: system-ui, "Noto Sans CJK SC", sans-serif; box-sizing: border-box; }',
+    '/* Auto-compiled ZSS portable subset CSS */',
+    '.zui-root, .zui-root *, .zui-root *::before, .zui-root *::after { box-sizing: border-box; }',
+    '.zui-root { font-family: system-ui, "Noto Sans CJK SC", "WenQuanYi Zen Hei", sans-serif; }',
+    '.zui-sized { display: inline-flex; align-items: center; flex-shrink: 0; }',
+    '.zui-sized.col { display: flex; flex-direction: column; align-items: flex-start; }',
+    'label.zui-switch { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; flex-shrink: 0; }',
+    'button.zui-sized { justify-content: center; cursor: pointer; }',
+    'input.zui-sized { display: block; flex-shrink: 0; }',
   ];
   const sorted = Array.from(usedTokens).sort();
   for (const tok of sorted) {
@@ -95,7 +104,7 @@ function bridgeTagToDomSpec(bridgeTag) {
   }
 }
 
-class DomNode {
+class DomModelNode {
   constructor(nodeId, bridgeTag) {
     const spec = bridgeTagToDomSpec(bridgeTag);
     this.nodeId = nodeId;
@@ -119,35 +128,39 @@ class DomNode {
     this.clickHandlerId = 0;
     this.inputHandlerId = 0;
     this.childrenIds = [];
+    this.selectionStart = 0;
+    this.selectionEnd = 0;
   }
 }
 
-export class WebDomTarget {
+export class InMemoryDomModelTarget {
   constructor() {
     this.nodes = new Map();
     this.rootNodeId = 0;
     this.publishedRev = 0;
     this.editSeq = 0;
     this.usedZssTokens = new Set();
+    this.focusedNodeId = 0;
   }
 
   commitBatch(batch) {
     if (batch.base_rev !== this.publishedRev) {
-      throw new Error(`DOM Target base_rev mismatch: expected ${this.publishedRev}, got ${batch.base_rev}`);
+      throw new Error(`DOM Model base_rev mismatch: expected ${this.publishedRev}, got ${batch.base_rev}`);
     }
     this.rootNodeId = batch.root_node_id || this.rootNodeId;
 
     for (const op of batch.ops) {
       switch (op.op) {
         case 'CreateNode':
-          this.nodes.set(op.node_id, new DomNode(op.node_id, op.tag));
+          this.nodes.set(op.node_id, new DomModelNode(op.node_id, op.tag));
           break;
         case 'RemoveNode':
+          if (this.focusedNodeId === op.node_id) this.focusedNodeId = 0;
           this.nodes.delete(op.node_id);
           break;
         case 'SetProp': {
           const nd = this.nodes.get(op.node_id);
-          if (!nd) throw new Error(`DOM SetProp missing node ${op.node_id}`);
+          if (!nd) throw new Error(`DOM Model SetProp missing node ${op.node_id}`);
           switch (op.prop) {
             case 'ClassZss':
               nd.zssClass = op.s || '';
@@ -161,17 +174,30 @@ export class WebDomTarget {
             case 'AriaLabel':
               nd.ariaLabel = op.s || '';
               break;
-            case 'Value':
-              nd.value = op.s || '';
+            case 'Value': {
+              const nextVal = op.s || '';
+              if (nd.value !== nextVal) {
+                nd.value = nextVal;
+                const maxLen = nextVal.length;
+                if (nd.selectionStart > maxLen) nd.selectionStart = maxLen;
+                if (nd.selectionEnd > maxLen) nd.selectionEnd = maxLen;
+              }
               break;
+            }
             case 'Placeholder':
               nd.placeholder = op.s || '';
               break;
             case 'Disabled':
               nd.disabled = Boolean(op.b);
+              if (nd.disabled && this.focusedNodeId === nd.nodeId) {
+                this.focusedNodeId = 0;
+              }
               break;
             case 'Hidden':
               nd.hidden = Boolean(op.b);
+              if (nd.hidden && this.focusedNodeId === nd.nodeId) {
+                this.focusedNodeId = 0;
+              }
               break;
             case 'Checked':
               nd.checked = Boolean(op.b);
@@ -191,7 +217,7 @@ export class WebDomTarget {
             case 'EditSeqAck':
               break;
             default:
-              throw new Error(`DOM SetProp unsupported prop "${op.prop}"`);
+              throw new Error(`DOM Model SetProp unsupported prop "${op.prop}"`);
           }
           break;
         }
@@ -207,13 +233,13 @@ export class WebDomTarget {
         }
         case 'SetChildren': {
           const nd = this.nodes.get(op.node_id);
-          if (!nd) throw new Error(`DOM SetChildren missing node ${op.node_id}`);
+          if (!nd) throw new Error(`DOM Model SetChildren missing node ${op.node_id}`);
           nd.childrenIds = op.children.slice();
           break;
         }
         case 'BindHandler': {
           const nd = this.nodes.get(op.node_id);
-          if (!nd) throw new Error(`DOM BindHandler missing node ${op.node_id}`);
+          if (!nd) throw new Error(`DOM Model BindHandler missing node ${op.node_id}`);
           if (op.event === 'Click' || op.event === 'Toggle') {
             nd.clickHandlerId = op.handler_id;
           } else if (op.event === 'Input') {
@@ -222,7 +248,7 @@ export class WebDomTarget {
           break;
         }
         default:
-          throw new Error(`DOM unsupported op "${op.op}"`);
+          throw new Error(`DOM Model unsupported op "${op.op}"`);
       }
     }
 
@@ -242,10 +268,23 @@ export class WebDomTarget {
     const pad = '  '.repeat(indent);
     const attrs = [];
     if (nd.nodeKey) attrs.push(`data-key="${escapeHtml(nd.nodeKey)}"`);
-    const cls = nodeId === this.rootNodeId ? `zui-root ${nd.zssClass}`.trim() : nd.zssClass;
+    const extraCls = [];
+    if (nodeId === this.rootNodeId) extraCls.push('zui-root');
+    if (nd.isSwitch) extraCls.push('zui-switch');
+    if (nd.widthPx > 0 || nd.heightPx > 0) extraCls.push('zui-sized');
+    if (nd.zssClass) extraCls.push(nd.zssClass);
+    const cls = extraCls.join(' ').trim();
     if (cls) attrs.push(`class="${escapeHtml(cls)}"`);
     if (nd.ariaLabel) attrs.push(`aria-label="${escapeHtml(nd.ariaLabel)}"`);
     if (nd.disabled) attrs.push('disabled aria-disabled="true"');
+
+    // Emit real CSS width/height from WidthPx/HeightPx bridge props!
+    const styleParts = [];
+    if (nd.widthPx > 0) styleParts.push(`width: ${nd.widthPx}px`);
+    if (nd.heightPx > 0) styleParts.push(`height: ${nd.heightPx}px`);
+    if (styleParts.length > 0) {
+      attrs.push(`style="${styleParts.join('; ')};"`);
+    }
 
     if (nd.isInput) {
       attrs.push('type="text"');
@@ -280,7 +319,7 @@ export class WebDomTarget {
     return compileZssStylesheet(this.usedZssTokens);
   }
 
-  // Canonical state & semantics JSON trace matching Native ZUI Target 1:1.
+  // Canonical state & semantics JSON trace matching Real Chrome DOM & Native ZUI Target 1:1.
   snapshotCanonical() {
     const roles = {};
     const labels = {};
@@ -328,12 +367,33 @@ export class WebDomTarget {
       derived_status,
     };
   }
+
+  snapshotFocusAndWidths() {
+    const focusedNd = this.focusedNodeId ? this.nodes.get(this.focusedNodeId) : null;
+    const widths = {};
+    const selections = {};
+    for (const nd of this.nodes.values()) {
+      const key = nd.nodeKey || `node_${nd.nodeId}`;
+      if (nd.widthPx > 0) widths[key] = nd.widthPx;
+      if (nd.isInput) {
+        selections[key] = { char_start: nd.selectionStart, char_end: nd.selectionEnd };
+      }
+    }
+    return {
+      focused_key: focusedNd ? focusedNd.nodeKey : '',
+      selections,
+      widths,
+    };
+  }
 }
+
+// Backwards-compatible alias
+export { InMemoryDomModelTarget as WebDomTarget };
 
 export async function runDomTargetScript(tsComponentPath, steps) {
   const { component, audit } = await loadPortableComponentFile(tsComponentPath);
   const session = createPortableSession(component);
-  const dom = new WebDomTarget();
+  const dom = new InMemoryDomModelTarget();
 
   const mountBatch = session.mount();
   dom.commitBatch(mountBatch);
@@ -341,14 +401,17 @@ export async function runDomTargetScript(tsComponentPath, steps) {
   const trace = [];
   for (const step of steps) {
     let eventResult = { accepted: true, reason: 'ok' };
-    if (step.action === 'click') {
+    if (step.action === 'click' || step.action === 'click_preserve_focus') {
       const nd = dom.findNodeByKey(step.key);
       if (!nd) {
-        throw new Error(`DOM Target: node key "${step.key}" not found`);
+        throw new Error(`DOM Model: node key "${step.key}" not found`);
       }
       if (nd.disabled) {
         eventResult = { accepted: false, reason: 'disabled', key: step.key };
       } else if (nd.clickHandlerId) {
+        if (step.action !== 'click_preserve_focus') {
+          dom.focusedNodeId = nd.nodeId;
+        }
         const nextBatch = session.invokeHandler(nd.clickHandlerId);
         dom.commitBatch(nextBatch);
         eventResult = { accepted: true, reason: 'ok', key: step.key };
@@ -358,11 +421,14 @@ export async function runDomTargetScript(tsComponentPath, steps) {
     } else if (step.action === 'input') {
       const nd = dom.findNodeByKey(step.key);
       if (!nd) {
-        throw new Error(`DOM Target: node key "${step.key}" not found`);
+        throw new Error(`DOM Model: node key "${step.key}" not found`);
       }
       if (nd.disabled) {
         eventResult = { accepted: false, reason: 'disabled', key: step.key };
       } else if (nd.inputHandlerId) {
+        dom.focusedNodeId = nd.nodeId;
+        nd.selectionStart = step.text.length;
+        nd.selectionEnd = step.text.length;
         dom.editSeq += 1;
         const nextBatch = session.invokeHandler(nd.inputHandlerId, {
           value: step.text,
@@ -373,18 +439,31 @@ export async function runDomTargetScript(tsComponentPath, steps) {
       } else {
         eventResult = { accepted: false, reason: 'no_handler', key: step.key };
       }
+    } else if (step.action === 'set_caret') {
+      const nd = dom.findNodeByKey(step.key);
+      if (!nd || nd.disabled) {
+        eventResult = { accepted: false, reason: nd ? 'disabled' : 'not_found', key: step.key };
+      } else {
+        nd.selectionStart = step.charIndex;
+        nd.selectionEnd = step.charIndex;
+        eventResult = { accepted: true, reason: 'ok', key: step.key, char_index: step.charIndex };
+      }
     }
 
+    const aux = dom.snapshotFocusAndWidths();
     trace.push({
       step: step.name,
       action: step.action,
       event_result: eventResult,
       snapshot: dom.snapshotCanonical(),
+      focused_key: aux.focused_key,
+      selections: aux.selections,
+      widths: aux.widths,
     });
   }
 
   return {
-    target: 'web_dom',
+    target: 'dom_model_in_memory',
     audit,
     html: dom.renderHtml(),
     css: dom.renderCss(),
