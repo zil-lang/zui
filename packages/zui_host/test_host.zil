@@ -336,3 +336,61 @@ pub fn test_present_receipt_stale_env_and_partial_dirty_coverage() -> i32 {
     return 0;
 }
 
+pub fn test_r6_monotonic_receipt_order_and_late_rejection_isolation() -> i32 {
+    var host = zui_host.HostDriver.new_headless(1u64, 640.0, 480.0, 1.0);
+    // Capture env_rev=1 candidate before resize.
+    let cand_rev1 = zui_host.PresentCandidate.capture(host^, 1u64);
+
+    // Resize -> env_rev = 2.
+    host.on_viewport_changed(900.0, 600.0, 1.0);
+    // Old env_rev=1 candidate MUST fail pre-submit validation!
+    if !host.validate_present_candidate(cand_rev1).eq(zui_host.PresentOutcome.RejectedStaleEnv) {
+        return 1;
+    }
+
+    // Build seq 11 accepted receipt, mark paint dirty, then build seq 12 accepted receipt.
+    let r11 = zui_host.PresentReceipt.accepted(
+        host.surface, host.device, 2u64, 11u64, host.layout_dirty_rev, host.paint_dirty_rev
+    );
+    host.mark_paint_dirty();
+    let r12 = zui_host.PresentReceipt.accepted(
+        host.surface, host.device, 2u64, 12u64, host.layout_dirty_rev, host.paint_dirty_rev
+    );
+
+    // Deliver seq 12 FIRST -> accepted, clears all dirty flags, watermark becomes 12!
+    if !host.on_present_receipt(r12) { return 2; }
+    if host.dirty_layout || host.dirty_paint || host.pending_wake { return 3; }
+    if host.last_presented_output_seq != 12u64 { return 4; }
+
+    // Deliver out-of-order seq 11 AFTER seq 12 -> MUST return false, MUST NOT regress watermark to 11!
+    if host.on_present_receipt(r11) { return 5; }
+    if host.last_presented_output_seq != 12u64 { return 6; }
+    if host.dirty_layout || host.dirty_paint || host.pending_wake { return 7; }
+    if host.late_present_receipts != 1u64 { return 8; }
+
+    // Deliver duplicate seq 12 -> MUST return false and keep clean state!
+    if host.on_present_receipt(r12) { return 9; }
+    if host.last_presented_output_seq != 12u64 || host.late_present_receipts != 2u64 { return 10; }
+
+    // Deliver late rev 1 rejection AFTER rev 2 is clean -> MUST NOT re-dirty rev 2's dirty_paint!
+    let late_rej_rev1 = cand_rev1.into_receipt(zui_host.PresentOutcome.RejectedStaleEnv);
+    if host.on_present_receipt(late_rej_rev1) { return 11; }
+    if host.dirty_paint || host.dirty_layout || host.pending_wake { return 12; }
+    if host.late_present_receipts != 3u64 { return 13; }
+
+    // Deliver late rev 1 DeferredBackpressure -> STILL belongs to old env_rev 1, MUST NOT re-dirty rev 2!
+    let late_bp_rev1 = cand_rev1.into_receipt(zui_host.PresentOutcome.DeferredBackpressure);
+    if host.on_present_receipt(late_bp_rev1) { return 14; }
+    if host.dirty_paint || host.dirty_layout || host.pending_wake { return 15; }
+    if host.late_present_receipts != 4u64 { return 16; }
+
+    // Current env_rev=2 strictly newer seq 13 DeferredBackpressure DOES arm retry cleanly.
+    let cur_bp = zui_host.PresentReceipt.rejected(
+        host.surface, host.device, 2u64, 13u64, zui_host.PresentOutcome.DeferredBackpressure
+    );
+    if host.on_present_receipt(cur_bp) { return 17; }
+    if !host.dirty_paint || !host.pending_wake { return 18; }
+    return 0;
+}
+
+

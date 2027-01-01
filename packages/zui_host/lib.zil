@@ -1028,6 +1028,57 @@ impl PresentReceipt {
     }
 }
 
+// Unified presentation candidate metadata shared by ALL Linux/Win32/GPU exits.
+// Validated against active target BEFORE touching the platform surface;
+// confirmed via `HostDriver.on_present_receipt` ONLY after the real exit accepts.
+pub struct PresentCandidate {
+    pub surface: zui_abi.SurfaceId,
+    pub device: zui_abi.DeviceId,
+    pub env_rev: u64,
+    pub output_seq: u64,
+    pub covered_layout_rev: u64,
+    pub covered_paint_rev: u64,
+    pub width_px: i64,
+    pub height_px: i64,
+}
+
+impl PresentCandidate {
+    pub fn capture(driver: HostDriver^, output_seq: u64) -> PresentCandidate {
+        let w_px = zui_abi.snap_edge(driver.env.viewport.w, driver.env.scale);
+        let h_px = zui_abi.snap_edge(driver.env.viewport.h, driver.env.scale);
+        return PresentCandidate {
+            surface: driver.surface,
+            device: driver.device,
+            env_rev: driver.env.rev,
+            output_seq: output_seq,
+            covered_layout_rev: driver.layout_dirty_rev,
+            covered_paint_rev: driver.paint_dirty_rev,
+            width_px: w_px,
+            height_px: h_px,
+        };
+    }
+
+    pub fn into_receipt(self^, outcome: PresentOutcome) -> PresentReceipt {
+        if outcome.is_accepted() {
+            return PresentReceipt.accepted(
+                self.surface,
+                self.device,
+                self.env_rev,
+                self.output_seq,
+                self.covered_layout_rev,
+                self.covered_paint_rev,
+            );
+        }
+        return PresentReceipt.rejected(
+            self.surface,
+            self.device,
+            self.env_rev,
+            self.output_seq,
+            outcome,
+        );
+    }
+}
+
 pub struct PopupRequest {
     pub popup_id: u64,
     pub owner_binding: zui_abi.BindingId,
@@ -1066,6 +1117,8 @@ pub struct HostDriver {
     pub dirty_layout: bool,
     pub layout_dirty_rev: u64,
     pub paint_dirty_rev: u64,
+    pub last_presented_surface: zui_abi.SurfaceId,
+    pub last_presented_device: zui_abi.DeviceId,
     pub last_presented_env_rev: u64,
     pub last_presented_output_seq: u64,
     pub late_present_receipts: u64,
@@ -1104,6 +1157,8 @@ impl HostDriver {
             dirty_layout: true,
             layout_dirty_rev: 1u64,
             paint_dirty_rev: 1u64,
+            last_presented_surface: zui_abi.SurfaceId.invalid(),
+            last_presented_device: zui_abi.DeviceId.invalid(),
             last_presented_env_rev: 0u64,
             last_presented_output_seq: 0u64,
             late_present_receipts: 0u64,
@@ -1480,19 +1535,62 @@ impl HostDriver {
         };
     }
 
-    // Coverage-checked present receipt (Round 5):
-    // Rejects stale surface, mismatched device, or stale env_rev without clearing newer dirty flags.
-    // Even on matching env_rev, only clears dirty_layout / dirty_paint when covered revisions catch up!
+    // Unified pre-submit candidate validation shared by ALL platform presentation exits.
+    // Call BEFORE touching any OS surface / DIB / SwapChain!
+    pub fn validate_present_candidate(self^, cand: PresentCandidate) -> PresentOutcome {
+        if !self.device_ready || !cand.device.eq(self.device) {
+            return PresentOutcome.RejectedDeviceLost;
+        }
+        if !self.surface_attached || !cand.surface.eq(self.surface) {
+            return PresentOutcome.RejectedStaleSurface;
+        }
+        if cand.env_rev != self.env.rev {
+            return PresentOutcome.RejectedStaleEnv;
+        }
+        if cand.width_px > 0 && cand.height_px > 0 {
+            let exp_w = zui_abi.snap_edge(self.env.viewport.w, self.env.scale);
+            let exp_h = zui_abi.snap_edge(self.env.viewport.h, self.env.scale);
+            if cand.width_px != exp_w || cand.height_px != exp_h {
+                return PresentOutcome.RejectedStaleEnv;
+            }
+        }
+        return PresentOutcome.Accepted;
+    }
+
+    // Coverage-checked, target-scoped, monotonic present receipt (Round 6):
+    // 1. Receipts for any old/mismatched (surface, device, env_rev) are strictly stale —
+    //    whether Accepted OR Rejected, they increment `late_present_receipts` and NEVER
+    //    clear or re-dirty the newer active target!
+    // 2. For the active (surface, device, env_rev), `output_seq` MUST be strictly monotonic:
+    //    out-of-order or duplicate receipts (`output_seq <= last_presented_output_seq`) are
+    //    rejected as late and NEVER regress `last_presented_output_seq` or dirty state!
+    // 3. Valid partial coverage clears only covered layout/paint revisions without wiping newer work.
     pub fn on_present_receipt(self~, receipt: PresentReceipt) -> bool {
+        let target_matches = self.surface_attached
+            && self.device_ready
+            && receipt.surface.eq(self.surface)
+            && receipt.device.eq(self.device)
+            && receipt.env_rev == self.env.rev;
+
+        if !target_matches {
+            self.late_present_receipts += 1u64;
+            return false;
+        }
+
+        let same_presented_target = self.last_presented_surface.eq(self.surface)
+            && self.last_presented_device.eq(self.device)
+            && self.last_presented_env_rev == self.env.rev;
+        if same_presented_target && receipt.output_seq <= self.last_presented_output_seq {
+            self.late_present_receipts += 1u64;
+            return false;
+        }
+
         if !receipt.outcome.is_accepted() {
-            let is_stale_outcome = receipt.outcome.eq(PresentOutcome.RejectedStaleEnv)
-                || receipt.outcome.eq(PresentOutcome.RejectedStaleSurface);
-            let is_stale_meta = !self.surface_attached
-                || !receipt.surface.eq(self.surface)
-                || !receipt.device.eq(self.device)
-                || receipt.env_rev < self.env.rev;
-            if is_stale_outcome || is_stale_meta {
+            if receipt.outcome.eq(PresentOutcome.RejectedStaleEnv)
+                || receipt.outcome.eq(PresentOutcome.RejectedStaleSurface)
+            {
                 self.late_present_receipts += 1u64;
+                return false;
             }
             if receipt.outcome.eq(PresentOutcome.DeferredBackpressure) {
                 self.pending_wake = true;
@@ -1500,14 +1598,7 @@ impl HostDriver {
             self.dirty_paint = true;
             return false;
         }
-        if !self.surface_attached || !receipt.surface.eq(self.surface) || !receipt.device.eq(self.device) {
-            self.late_present_receipts += 1u64;
-            return false;
-        }
-        if receipt.env_rev < self.env.rev || receipt.env_rev != self.env.rev {
-            self.late_present_receipts += 1u64;
-            return false;
-        }
+
         if receipt.covered_layout_rev >= self.layout_dirty_rev {
             self.dirty_layout = false;
         }
@@ -1517,6 +1608,8 @@ impl HostDriver {
         if !self.dirty_layout && !self.dirty_paint {
             self.pending_wake = false;
         }
+        self.last_presented_surface = receipt.surface;
+        self.last_presented_device = receipt.device;
         self.last_presented_env_rev = receipt.env_rev;
         self.last_presented_output_seq = receipt.output_seq;
         return true;
