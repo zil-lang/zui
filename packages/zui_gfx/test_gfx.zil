@@ -945,14 +945,14 @@ pub fn test_gpu_packed_instance_abi_and_manifest_verification() -> i32 {
     if zui_gfx.read_packed_u32_le(rs, 52) != 7u32 { return 21; }
     if zui_gfx.read_packed_u32_le(rs, 56) != 0u32 || zui_gfx.read_packed_u32_le(rs, 60) != 0u32 { return 22; }
 
-    // 3. Verify exact 64-byte serialization offsets (0, 16, 32, 48) for GlyphInstanceV1 + degraded fallback.
+    // 3. Verify exact 64-byte serialization offsets (0, 16, 32, 48, 52, 56..64) for GlyphInstanceV1 + degraded fallback.
     let tint = zui_abi.LinearRgba.from_straight(0.8f32, 1.0f32, 0.4f32, 0.5f32);
     let ginst = zui_gfx.GpuGlyphInstanceV1.new(
         zui_abi.RectF.new(30.0, 40.0, 14.0, 18.0),
         0.125f32, 0.25f32, 0.375f32, 0.5f32,
         tint,
         2u32,
-        0u32
+        3u32
     );
     var gbytes: Vec<u8> = Vec.new();
     zui_gfx.pack_glyph_instance_bytes(ginst, gbytes~);
@@ -962,8 +962,106 @@ pub fn test_gpu_packed_instance_abi_and_manifest_verification() -> i32 {
     if zui_gfx.read_packed_f32_le(gs, 16) != 0.125f32 || zui_gfx.read_packed_f32_le(gs, 28) != 0.5f32 { return 25; }
     if zui_gfx.read_packed_f32_le(gs, 32) != 0.4f32 || zui_gfx.read_packed_f32_le(gs, 44) != 0.5f32 { return 26; }
     if zui_gfx.read_packed_u32_le(gs, 48) != 2u32 { return 27; }
+    if zui_gfx.read_packed_u32_le(gs, 52) != 3u32 { return 28; }
+    if zui_gfx.read_packed_u32_le(gs, 56) != 0u32 || zui_gfx.read_packed_u32_le(gs, 60) != 0u32 { return 29; }
 
     let fallback = zui_gfx.GpuGlyphInstanceV1.degraded_fallback(zui_abi.RectF.new(10.0, 20.0, 12.0, 16.0), tint);
-    if fallback.atlas_page != zui_gfx.gpu_glyph_degraded_atlas_page() { return 28; }
+    if fallback.atlas_page != zui_gfx.gpu_glyph_degraded_atlas_page() || fallback.flags != 1u32 { return 30; }
     return 0;
 }
+
+pub fn test_shared_prepare_gpu_batches_clipping_ordering_and_overflow() -> i32 {
+    let white = zui_abi.LinearRgba.from_straight(1.0f32, 1.0f32, 1.0f32, 1.0f32);
+    let semi = zui_abi.LinearRgba.from_straight(0.9f32, 0.2f32, 0.4f32, 0.5f32);
+
+    // 1. Painter's order, scissor clip splitting/merging, off-screen culling, and transform stack.
+    var dl = zui_2d.DrawList.new();
+    // Two consecutive rects with same viewport clip -> merge into 1 RectSdf batch (count=2)
+    dl.fill_rect(zui_abi.RectF.new(10.0, 10.0, 30.0, 20.0), zui_abi.CornerRadiiF.zero(), white);
+    dl.stroke_rect(zui_abi.RectF.new(50.0, 10.0, 30.0, 20.0), zui_abi.CornerRadiiF.zero(), 2.0, semi);
+    // One off-screen rect -> culled!
+    dl.fill_rect(zui_abi.RectF.new(500.0, 500.0, 20.0, 20.0), zui_abi.CornerRadiiF.zero(), white);
+    // Clipped rect -> separate batch with intersected scissor!
+    dl.push_clip(zui_abi.RectF.new(20.0, 40.0, 60.0, 50.0), zui_abi.CornerRadiiF.zero());
+    dl.fill_rect(zui_abi.RectF.new(0.0, 0.0, 120.0, 120.0), zui_abi.CornerRadiiF.zero(), semi);
+    dl.pop_clip();
+    // Glyph run in viewport -> separate GlyphQuad batch
+    var gs: Vec<zui_abi.PlacedGlyph> = Vec.new();
+    gs.push(zui_abi.PlacedGlyph {
+        font: zui_abi.FontFaceId.new(1u64, 1u64),
+        glyph_id: 90u32,
+        codepoint: 90u32, // 'Z'
+        x: 0.0,
+        y: 0.0,
+        advance: 12.0,
+        byte_start: 0,
+        byte_end: 1,
+        font_size_px: 18.0f32,
+    });
+    dl.append_glyph_run(zui_abi.PointF.new(30.0, 120.0), gs.as_slice(), white);
+
+    let pb = zui_gfx.prepare_gpu_batches_from_draw_list(dl^, 256.0, 256.0, 1.0, 4096u64, 4096u64);
+    if !pb.valid || !zui_gfx.gpu_prepare_status_eq(pb.status, zui_gfx.GpuPrepareStatus.Ready) { return 1; }
+    if pb.culled_ops != 1 || pb.total_draw_ops != 5 { return 2; }
+    if pb.rect_instances.len() != 3 || pb.glyph_requests.len() != 1 { return 3; }
+    let bs = pb.batches.as_slice();
+    if bs.len() != 3 { return 4; }
+    if !zui_gfx.gpu_batch_shader_kind_eq(bs[0].shader, zui_gfx.GpuBatchShaderKind.RectSdf) || bs[0].instance_count != 2u32 {
+        return 5;
+    }
+    if bs[1].clip_px.x != 20 || bs[1].clip_px.y != 40 || bs[1].clip_px.w != 60 || bs[1].clip_px.h != 50 {
+        return 6;
+    }
+    if !zui_gfx.gpu_batch_shader_kind_eq(bs[2].shader, zui_gfx.GpuBatchShaderKind.GlyphQuad) || bs[2].instance_count != 1u32 {
+        return 7;
+    }
+
+    // 2. Exact 4,096 visible rects passes; 4,097 visible rects fails closed with CapacityExceeded (NO silent truncation!).
+    var dl_4096 = zui_2d.DrawList.new();
+    var r: i64 = 0;
+    while r < 4096 {
+        dl_4096.fill_rect(zui_abi.RectF.new(4.0, 4.0, 20.0, 20.0), zui_abi.CornerRadiiF.zero(), semi);
+        r += 1;
+    }
+    let ok_4096 = zui_gfx.prepare_gpu_batches_from_draw_list(dl_4096^, 256.0, 256.0, 1.0, 4096u64, 4096u64);
+    if !ok_4096.valid || !zui_gfx.gpu_prepare_status_eq(ok_4096.status, zui_gfx.GpuPrepareStatus.Ready) { return 8; }
+    if ok_4096.rect_instances.len() != 4096 || ok_4096.culled_ops != 0 { return 9; }
+
+    dl_4096.fill_rect(zui_abi.RectF.new(4.0, 4.0, 20.0, 20.0), zui_abi.CornerRadiiF.zero(), semi);
+    let fail_4097 = zui_gfx.prepare_gpu_batches_from_draw_list(dl_4096^, 256.0, 256.0, 1.0, 4096u64, 4096u64);
+    if fail_4097.valid || !zui_gfx.gpu_prepare_status_eq(fail_4097.status, zui_gfx.GpuPrepareStatus.CapacityExceeded) {
+        return 10;
+    }
+    if fail_4097.required_rect_instances != 4097u64 || fail_4097.rect_instances.len() != 0 || fail_4097.batches.len() != 0 {
+        return 11;
+    }
+
+    // 3. Glyph overflow follows the exact same fail-closed CapacityExceeded principle!
+    var dl_glyphs = zui_2d.DrawList.new();
+    var many_g: Vec<zui_abi.PlacedGlyph> = Vec.new();
+    var gi: i64 = 0;
+    while gi < 9 {
+        many_g.push(zui_abi.PlacedGlyph {
+            font: zui_abi.FontFaceId.new(1u64, 1u64),
+            glyph_id: 90u32,
+            codepoint: 90u32,
+            x: f64(gi) * 10.0,
+            y: 0.0,
+            advance: 10.0,
+            byte_start: gi,
+            byte_end: gi + 1,
+            font_size_px: 18.0f32,
+        });
+        gi += 1;
+    }
+    dl_glyphs.append_glyph_run(zui_abi.PointF.new(10.0, 30.0), many_g.as_slice(), white);
+    let fail_g = zui_gfx.prepare_gpu_batches_from_draw_list(dl_glyphs^, 256.0, 256.0, 1.0, 4096u64, 8u64);
+    if fail_g.valid || !zui_gfx.gpu_prepare_status_eq(fail_g.status, zui_gfx.GpuPrepareStatus.CapacityExceeded) {
+        return 12;
+    }
+    if fail_g.required_glyph_instances != 9u64 || fail_g.glyph_requests.len() != 0 || fail_g.batches.len() != 0 {
+        return 13;
+    }
+    return 0;
+}
+

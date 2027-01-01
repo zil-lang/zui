@@ -10,12 +10,13 @@ layout(set = 0, binding = 0) uniform sampler2D u_glyph_atlas;
 layout(location = 0) in vec2 v_uv;
 layout(location = 1) in vec4 v_color;
 layout(location = 2) flat in uint v_atlas_page;
+layout(location = 3) flat in uint v_flags;
 
 layout(location = 0) out vec4 out_color;
 
 void main() {
     float cov = 0.0;
-    if (v_atlas_page == 0xFFFFFFFFu) {
+    if (v_atlas_page == 0xFFFFFFFFu || (v_flags & 1u) != 0u) {
         vec2 edge = min(v_uv, vec2(1.0) - v_uv);
         float border = min(edge.x, edge.y);
         cov = (border < 0.22) ? 0.95 : 0.20;

@@ -709,6 +709,9 @@ fn create_shader_module_from_file(dt: VkZuiDeviceTable^, dev: c_handle, path: [u
 
 // ============================================================================
 // Part 4: R8_UNORM Prepared Glyph Atlas (Shelf Packer + Real Linux FreeType)
+//   Strictly separates CPU packing (`cpu_packed`) from GPU device readiness
+//   (`gpu_uploaded` / `gpu_ready_rev`). Entries ONLY become GPU-ready after a
+//   real pre-pass `vkCmdCopyBufferToImage` + barrier on a non-null command buffer!
 // ============================================================================
 
 pub struct AtlasGlyphEntry {
@@ -724,6 +727,10 @@ pub struct AtlasGlyphEntry {
     pub v0: f32,
     pub u1: f32,
     pub v1: f32,
+    pub cpu_packed: bool,
+    pub cpu_gen: u64,
+    pub gpu_uploaded: bool,
+    pub gpu_ready_rev: u64,
 }
 
 pub struct GlyphAtlasCpu {
@@ -736,6 +743,7 @@ pub struct GlyphAtlasCpu {
     pub row_height: i64,
     pub dirty: bool,
     pub generation: u64,
+    pub gpu_uploaded_rev: u64,
 }
 
 impl GlyphAtlasCpu {
@@ -758,6 +766,7 @@ impl GlyphAtlasCpu {
             row_height: 0,
             dirty: false,
             generation: 0u64,
+            gpu_uploaded_rev: 0u64,
         };
     }
 
@@ -771,6 +780,56 @@ impl GlyphAtlasCpu {
             i += 1;
         }
         return -1;
+    }
+
+    // Returns entry index ONLY when the glyph has actually been uploaded to GPU atlas image.
+    pub fn find_gpu_ready_glyph(self^, font: zui_abi.FontFaceId, glyph_id: u32) -> i64 {
+        let es = self.entries.as_slice();
+        var i: i64 = 0;
+        while i < es.len() {
+            if es[i].font.eq(font)
+                && es[i].glyph_id == glyph_id
+                && es[i].gpu_uploaded
+                && es[i].gpu_ready_rev > 0u64
+            {
+                return i;
+            }
+            i += 1;
+        }
+        return -1;
+    }
+
+    // Marks all CPU-packed glyphs not yet uploaded as GPU-ready for `upload_rev`.
+    pub fn mark_pending_gpu_uploaded(self~, upload_rev: u64) {
+        let es = self.entries.as_mut_slice();
+        var i: i64 = 0;
+        while i < es.len() {
+            if !es[i].gpu_uploaded {
+                es[i].gpu_uploaded = true;
+                es[i].gpu_ready_rev = upload_rev;
+            }
+            i += 1;
+        }
+        self.dirty = false;
+        self.gpu_uploaded_rev = upload_rev;
+    }
+
+    // Reverts GPU readiness for entries tagged with an unsubmitted/cancelled `upload_rev`.
+    pub fn revert_gpu_upload_rev(self~, upload_rev: u64) {
+        let es = self.entries.as_mut_slice();
+        var reverted_any = false;
+        var i: i64 = 0;
+        while i < es.len() {
+            if es[i].gpu_uploaded && es[i].gpu_ready_rev == upload_rev {
+                es[i].gpu_uploaded = false;
+                es[i].gpu_ready_rev = 0u64;
+                reverted_any = true;
+            }
+            i += 1;
+        }
+        if reverted_any {
+            self.dirty = true;
+        }
     }
 
     pub fn insert_mask(self~, mask: zui_abi.GlyphMask^) -> bool {
@@ -808,6 +867,7 @@ impl GlyphAtlasCpu {
         }
         let inv_w = 1.0f32 / f32(self.width);
         let inv_h = 1.0f32 / f32(self.height);
+        self.generation += 1u64;
         self.entries.push(AtlasGlyphEntry {
             font: mask.font,
             glyph_id: mask.glyph_id,
@@ -821,9 +881,12 @@ impl GlyphAtlasCpu {
             v0: f32(gy) * inv_h,
             u1: f32(gx + mask.width) * inv_w,
             v1: f32(gy + mask.height) * inv_h,
+            cpu_packed: true,
+            cpu_gen: self.generation,
+            gpu_uploaded: false,
+            gpu_ready_rev: 0u64,
         });
         self.dirty = true;
-        self.generation += 1u64;
         return true;
     }
 }
@@ -935,52 +998,88 @@ pub fn append_shaped_text_to_draw_list(
 // ============================================================================
 // Part 5: `ZuiVulkanRenderer` — Borrowed-Device / Borrowed-Pass UI Renderer
 //   NEVER owns VkDevice, window, event loop, vkQueueSubmit, or vkCmdEndRenderPass!
+//   Consumes single-authority `zui_gfx.PreparedGpuBatches` (ZERO duplicate DrawList traversal!).
 // ============================================================================
 
-pub enum GpuBatchShader {
-    RectSdf,
-    GlyphQuad,
+pub struct GpuFrameLease {
+    pub device_id: u64,
+    pub ticket_id: u64,
+    pub generation: u64,
+    pub slot_index: i64,
 }
 
-pub struct GpuRecordedBatch {
-    pub shader: GpuBatchShader,
-    pub clip_px: zui_abi.RectI,
-    pub first_instance: u32,
-    pub instance_count: u32,
+impl GpuFrameLease {
+    pub fn empty() -> GpuFrameLease {
+        return GpuFrameLease {
+            device_id: 0u64,
+            ticket_id: 0u64,
+            generation: 0u64,
+            slot_index: -1,
+        };
+    }
+
+    pub fn is_valid(self^) -> bool {
+        return self.device_id != 0u64
+            && self.ticket_id != 0u64
+            && self.generation != 0u64
+            && self.slot_index >= 0;
+    }
+
+    pub fn eq(self^, other: GpuFrameLease) -> bool {
+        return self.device_id == other.device_id
+            && self.ticket_id == other.ticket_id
+            && self.generation == other.generation
+            && self.slot_index == other.slot_index;
+    }
 }
 
 pub struct PreparedGpuFrame {
     pub valid: bool,
+    pub status: zui_gfx.GpuPrepareStatus,
+    pub lease: GpuFrameLease,
     pub slot_index: i64,
     pub ticket_id: u64,
-    pub batches: Vec<GpuRecordedBatch>,
+    pub batches: Vec<zui_gfx.GpuBatchSlice>,
     pub rect_instance_count: u32,
     pub glyph_instance_count: u32,
+    pub gpu_ready_glyphs: u32,
     pub culled_ops: i64,
     pub prepass_uploads_this_frame: u64,
     pub degraded_missing_glyphs: u64,
 }
 
 impl PreparedGpuFrame {
-    pub fn empty() -> PreparedGpuFrame {
+    pub fn failed(status: zui_gfx.GpuPrepareStatus) -> PreparedGpuFrame {
         return PreparedGpuFrame {
             valid: false,
+            status: status,
+            lease: GpuFrameLease.empty(),
             slot_index: -1,
             ticket_id: 0u64,
             batches: Vec.new(),
             rect_instance_count: 0u32,
             glyph_instance_count: 0u32,
+            gpu_ready_glyphs: 0u32,
             culled_ops: 0,
             prepass_uploads_this_frame: 0u64,
             degraded_missing_glyphs: 0u64,
         };
     }
+
+    pub fn empty() -> PreparedGpuFrame {
+        return PreparedGpuFrame.failed(zui_gfx.GpuPrepareStatus.InvalidState);
+    }
 }
 
 struct UploadRingSlot {
-    // 0 = Free, 1 = Prepared (CPU written, awaiting host submit), 2 = InFlight (submitted, awaiting fence)
+    // 0 = Free, 1 = Reserved/Prepared (CPU written, awaiting host submit), 2 = InFlight (submitted, awaiting fence)
     state: u32,
+    device_id: u64,
     ticket_id: u64,
+    lease_gen: u64,
+    holds_atlas_staging: bool,
+    atlas_upload_rev: u64,
+    prev_atlas_gpu_initialized: bool,
     rect_buf: VkBufferAlloc,
     glyph_buf: VkBufferAlloc,
 }
@@ -989,7 +1088,12 @@ impl UploadRingSlot {
     fn empty() -> UploadRingSlot {
         return UploadRingSlot {
             state: 0u32,
+            device_id: 0u64,
             ticket_id: 0u64,
+            lease_gen: 0u64,
+            holds_atlas_staging: false,
+            atlas_upload_rev: 0u64,
+            prev_atlas_gpu_initialized: false,
             rect_buf: VkBufferAlloc.empty(),
             glyph_buf: VkBufferAlloc.empty(),
         };
@@ -999,6 +1103,7 @@ impl UploadRingSlot {
 pub struct ZuiVulkanRenderer {
     pub initialized: bool,
     pub color_format: u32,
+    pub device_id: u64,
     // Borrowed host handles (NEVER destroyed or submitted by ZUI!)
     borrowed_device: c_handle,
     borrowed_render_pass: u64,
@@ -1014,7 +1119,7 @@ pub struct ZuiVulkanRenderer {
     glyph_pipeline_layout: u64,
     glyph_pipeline: u64,
 
-    // ZUI-owned R8_UNORM glyph atlas image + staging buffer
+    // ZUI-owned R8_UNORM glyph atlas image + shared staging buffer with in-flight lock
     atlas_cpu: GlyphAtlasCpu,
     atlas_image: u64,
     atlas_mem: u64,
@@ -1022,10 +1127,19 @@ pub struct ZuiVulkanRenderer {
     atlas_sampler: u64,
     atlas_staging: VkBufferAlloc,
     atlas_gpu_initialized: bool,
+    atlas_staging_in_flight: bool,
+    atlas_staging_owner_ticket: u64,
+    atlas_staging_owner_gen: u64,
+    atlas_staging_owner_slot: i64,
+    atlas_upload_rev: u64,
 
-    // Triple-buffered ticket-owned GPU instance upload slots (strictly separated submitted/completed/reclaimed)
+    // Triple-buffered lease-owned GPU instance upload slots (strictly separated reserved/submitted/completed/reclaimed)
     slots: Vec<UploadRingSlot>,
-    max_instances_per_slot: u64,
+    next_lease_gen: u64,
+    pub max_rect_instances_per_slot: u64,
+    pub max_glyph_instances_per_slot: u64,
+    device_idle_failed: bool,
+    pub destroy_skipped_in_flight: bool,
 
     // Verifiable invariant & timing telemetry
     pub cold_pipeline_create_us: u64,
@@ -1042,6 +1156,8 @@ pub struct ZuiVulkanRenderer {
     pub submitted_frames: u64,
     pub completed_frames: u64,
     pub reclaimed_slots: u64,
+    pub cancelled_frames: u64,
+    pub submit_failed_frames: u64,
 }
 
 fn build_rect_sdf_pipeline(
@@ -1262,17 +1378,23 @@ fn build_glyph_quad_pipeline(
     w_u32(vbind[0..2]~, 4, zui_gfx.gpu_glyph_instance_stride());
     w_u32(vbind[0..2]~, 8, 1u32);
 
-    // 4 vertex attributes matching `manifest_glyph_quad()` EXACTLY (4 * 16B = 64B = 8 u64s)
-    var vattrs: [u64; 8] = [0u64; 8];
-    w_u32(vattrs[0..8]~, 0, 0u32); w_u32(vattrs[0..8]~, 4, 0u32); w_u32(vattrs[0..8]~, 8, vk_format_r32g32b32a32_sfloat()); w_u32(vattrs[0..8]~, 12, 0u32);
-    w_u32(vattrs[0..8]~, 16, 1u32); w_u32(vattrs[0..8]~, 20, 0u32); w_u32(vattrs[0..8]~, 24, vk_format_r32g32b32a32_sfloat()); w_u32(vattrs[0..8]~, 28, 16u32);
-    w_u32(vattrs[0..8]~, 32, 2u32); w_u32(vattrs[0..8]~, 36, 0u32); w_u32(vattrs[0..8]~, 40, vk_format_r32g32b32a32_sfloat()); w_u32(vattrs[0..8]~, 44, 32u32);
-    w_u32(vattrs[0..8]~, 48, 3u32); w_u32(vattrs[0..8]~, 52, 0u32); w_u32(vattrs[0..8]~, 56, vk_format_r32_uint()); w_u32(vattrs[0..8]~, 60, 48u32);
+    // 5 vertex attributes matching `manifest_glyph_quad()` & `zui_glyph_quad.vert` EXACTLY (5 * 16B = 80B = 10 u64s)
+    var vattrs: [u64; 10] = [0u64; 10];
+    // loc 0: dst_rect vec4 @ 0
+    w_u32(vattrs[0..10]~, 0, 0u32); w_u32(vattrs[0..10]~, 4, 0u32); w_u32(vattrs[0..10]~, 8, vk_format_r32g32b32a32_sfloat()); w_u32(vattrs[0..10]~, 12, 0u32);
+    // loc 1: uv_rect vec4 @ 16
+    w_u32(vattrs[0..10]~, 16, 1u32); w_u32(vattrs[0..10]~, 20, 0u32); w_u32(vattrs[0..10]~, 24, vk_format_r32g32b32a32_sfloat()); w_u32(vattrs[0..10]~, 28, 16u32);
+    // loc 2: color vec4 @ 32
+    w_u32(vattrs[0..10]~, 32, 2u32); w_u32(vattrs[0..10]~, 36, 0u32); w_u32(vattrs[0..10]~, 40, vk_format_r32g32b32a32_sfloat()); w_u32(vattrs[0..10]~, 44, 32u32);
+    // loc 3: atlas_page uint @ 48
+    w_u32(vattrs[0..10]~, 48, 3u32); w_u32(vattrs[0..10]~, 52, 0u32); w_u32(vattrs[0..10]~, 56, vk_format_r32_uint()); w_u32(vattrs[0..10]~, 60, 48u32);
+    // loc 4: flags uint @ 52
+    w_u32(vattrs[0..10]~, 64, 4u32); w_u32(vattrs[0..10]~, 68, 0u32); w_u32(vattrs[0..10]~, 72, vk_format_r32_uint()); w_u32(vattrs[0..10]~, 76, 52u32);
 
     var vi: [u64; 6] = [0u64; 6];
     w_u32(vi[0..6]~, 0, 19u32);
     w_u32(vi[0..6]~, 20, 1u32); w_u64(vi[0..6]~, 24, u64_buf_addr(vbind[0..2]^));
-    w_u32(vi[0..6]~, 32, 4u32); w_u64(vi[0..6]~, 40, u64_buf_addr(vattrs[0..8]^));
+    w_u32(vi[0..6]~, 32, 5u32); w_u64(vi[0..6]~, 40, u64_buf_addr(vattrs[0..10]^));
 
     var ia: [u64; 4] = [0u64; 4];
     w_u32(ia[0..4]~, 0, 20u32); w_u32(ia[0..4]~, 20, 3u32);
@@ -1338,9 +1460,12 @@ impl ZuiVulkanRenderer {
         shader_dir: [u8]^
     ) -> ZuiVulkanRenderer {
         let dt = VkZuiDeviceTable.load(p_get_dev_proc, borrowed_device);
+        let dev_id_raw = c_handle_to_u64(borrowed_device);
+        let dev_id = if dev_id_raw != 0u64 { dev_id_raw } else { 1u64 };
         var r = ZuiVulkanRenderer {
             initialized: false,
             color_format: color_format,
+            device_id: dev_id,
             borrowed_device: borrowed_device,
             borrowed_render_pass: borrowed_render_pass,
             dt: dt,
@@ -1359,8 +1484,17 @@ impl ZuiVulkanRenderer {
             atlas_sampler: 0u64,
             atlas_staging: VkBufferAlloc.empty(),
             atlas_gpu_initialized: false,
+            atlas_staging_in_flight: false,
+            atlas_staging_owner_ticket: 0u64,
+            atlas_staging_owner_gen: 0u64,
+            atlas_staging_owner_slot: -1,
+            atlas_upload_rev: 0u64,
             slots: Vec.new(),
-            max_instances_per_slot: 4096u64,
+            next_lease_gen: 1u64,
+            max_rect_instances_per_slot: 4096u64,
+            max_glyph_instances_per_slot: 4096u64,
+            device_idle_failed: false,
+            destroy_skipped_in_flight: false,
             cold_pipeline_create_us: 0u64,
             pipelines_created_count: 0u64,
             pipeline_cache_hits: 0u64,
@@ -1375,6 +1509,8 @@ impl ZuiVulkanRenderer {
             submitted_frames: 0u64,
             completed_frames: 0u64,
             reclaimed_slots: 0u64,
+            cancelled_frames: 0u64,
+            submit_failed_frames: 0u64,
         };
         if !r.dt.is_valid() || borrowed_device == c_null() || borrowed_render_pass == 0u64 {
             return r;
@@ -1515,12 +1651,13 @@ impl ZuiVulkanRenderer {
         w_u64(wds[0..8]~, 40, u64_buf_addr(dii[0..3]^));
         vk_call_update_desc_sets(r.dt.p_update_desc_sets, borrowed_device, 1u32, wds[0..8]^);
 
-        // 3. Create triple-buffered ticket-owned GPU upload slots (each holds 4096 rects + 4096 glyphs)
-        let buf_bytes = r.max_instances_per_slot * 64u64;
+        // 3. Create triple-buffered lease-owned GPU upload slots (each holds 4096 rects + 4096 glyphs)
+        let rect_buf_bytes = r.max_rect_instances_per_slot * 64u64;
+        let glyph_buf_bytes = r.max_glyph_instances_per_slot * 64u64;
         var si: i64 = 0;
         while si < 3 {
-            let rb = create_host_visible_buffer(r.dt^, borrowed_device, r.mem_props^, buf_bytes, 128u32); // VERTEX_BUFFER
-            let gb = create_host_visible_buffer(r.dt^, borrowed_device, r.mem_props^, buf_bytes, 128u32);
+            let rb = create_host_visible_buffer(r.dt^, borrowed_device, r.mem_props^, rect_buf_bytes, 128u32); // VERTEX_BUFFER
+            let gb = create_host_visible_buffer(r.dt^, borrowed_device, r.mem_props^, glyph_buf_bytes, 128u32);
             if rb.buf == 0u64 || gb.buf == 0u64 {
                 var trb = rb;
                 var tgb = gb;
@@ -1531,7 +1668,12 @@ impl ZuiVulkanRenderer {
             }
             r.slots.push(UploadRingSlot {
                 state: 0u32,
+                device_id: 0u64,
                 ticket_id: 0u64,
+                lease_gen: 0u64,
+                holds_atlas_staging: false,
+                atlas_upload_rev: 0u64,
+                prev_atlas_gpu_initialized: false,
                 rect_buf: rb,
                 glyph_buf: gb,
             });
@@ -1570,6 +1712,17 @@ impl ZuiVulkanRenderer {
         return n;
     }
 
+    pub fn reserved_slot_count(self^) -> i64 {
+        let ss = self.slots.as_slice();
+        var n: i64 = 0;
+        var i: i64 = 0;
+        while i < ss.len() {
+            if ss[i].state == 1u32 { n += 1; }
+            i += 1;
+        }
+        return n;
+    }
+
     pub fn in_flight_slot_count(self^) -> i64 {
         let ss = self.slots.as_slice();
         var n: i64 = 0;
@@ -1579,6 +1732,34 @@ impl ZuiVulkanRenderer {
             i += 1;
         }
         return n;
+    }
+
+    pub fn occupied_slot_count(self^) -> i64 {
+        let ss = self.slots.as_slice();
+        var n: i64 = 0;
+        var i: i64 = 0;
+        while i < ss.len() {
+            if ss[i].state != 0u32 { n += 1; }
+            i += 1;
+        }
+        return n;
+    }
+
+    pub fn is_atlas_staging_in_flight(self^) -> bool {
+        return self.atlas_staging_in_flight;
+    }
+
+    pub fn has_active_ticket(self^, ticket_id: u64) -> bool {
+        if ticket_id == 0u64 { return false; }
+        let ss = self.slots.as_slice();
+        var i: i64 = 0;
+        while i < ss.len() {
+            if ss[i].state != 0u32 && ss[i].ticket_id == ticket_id {
+                return true;
+            }
+            i += 1;
+        }
+        return false;
     }
 
     fn find_free_slot(self^) -> i64 {
@@ -1591,12 +1772,290 @@ impl ZuiVulkanRenderer {
         return -1;
     }
 
-    // Called by host strictly BEFORE `vkCmdBeginRenderPass`!
-    // Uploads prepared glyph atlas masks (when `allow_atlas_upload == true`) and packs
-    // `DrawList` ops into a Free ring-buffer upload slot bound to `ticket_id`.
-    // When a glyph is missing from the prepared atlas (e.g. `allow_atlas_upload == false` or
-    // missing mask), records `degraded_missing_glyphs += 1` and emits a visible fallback box
-    // instead of illegally uploading inside the render pass!
+    // Core pre-pass preparation consuming single-authority `zui_gfx.PreparedGpuBatches`!
+    // ZERO duplicate `DrawList` traversal inside `zui_vulkan_backend`.
+    // Validates ALL preconditions BEFORE reserving/occupying any ring slot or mutating atlas state:
+    //   1. Renderer initialized & non-zero ticket_id
+    //   2. `gpu_batches.valid` and within `max_rect_instances_per_slot` & `max_glyph_instances_per_slot`
+    //      (otherwise fail-closed `CapacityExceeded` with 0 slots occupied!)
+    //   3. No duplicate active (Reserved or InFlight) slot already holding `ticket_id`
+    //      (otherwise `DuplicateActiveTicket` with 0 slots occupied!)
+    //   4. Strict CPU vs GPU atlas readiness separation:
+    //      - If `allow_atlas_upload == true` and `prepass_cmd == c_null()` while any requested
+    //        glyph/mask is not GPU-ready -> `NeedsUpload` (0 slots occupied, 0 uploads, 0 glyphs!)
+    //      - If `allow_atlas_upload == true` and `prepass_cmd != c_null()` and an upload is needed
+    //        while the shared atlas staging buffer is already in-flight -> `StagingBusy` (0 slots!)
+    //      - If `allow_atlas_upload == false` (borrowed-pass degrade mode) -> NEVER uploads; any
+    //        glyph not yet GPU-uploaded cleanly emits a visible degraded fallback box!
+    //   5. Free triple-buffered upload slot available (otherwise `NoFreeSlot`).
+    pub fn prepare_prepared_batches_before_pass(
+        self~,
+        prepass_cmd: c_handle,
+        gpu_batches: zui_gfx.PreparedGpuBatches^,
+        masks: [zui_abi.GlyphMask]^,
+        ticket_id: u64,
+        allow_atlas_upload: bool
+    ) -> PreparedGpuFrame {
+        if !self.initialized || ticket_id == 0u64 {
+            return PreparedGpuFrame.failed(zui_gfx.GpuPrepareStatus.InvalidState);
+        }
+        if !gpu_batches.valid {
+            return PreparedGpuFrame.failed(gpu_batches.status);
+        }
+
+        let rects = gpu_batches.rect_instances.as_slice();
+        let greqs = gpu_batches.glyph_requests.as_slice();
+        if u64(rects.len()) > self.max_rect_instances_per_slot
+            || u64(greqs.len()) > self.max_glyph_instances_per_slot
+        {
+            return PreparedGpuFrame.failed(zui_gfx.GpuPrepareStatus.CapacityExceeded);
+        }
+
+        // Reject duplicate active ticket BEFORE reserving a second upload slot!
+        if self.has_active_ticket(ticket_id) {
+            return PreparedGpuFrame.failed(zui_gfx.GpuPrepareStatus.DuplicateActiveTicket);
+        }
+
+        // Check GPU atlas readiness BEFORE occupying any slot or mutating CPU atlas state.
+        var has_unready_requested_glyph = false;
+        var gi_chk: i64 = 0;
+        while gi_chk < greqs.len() {
+            if !self.atlas_gpu_initialized
+                || self.atlas_cpu.find_gpu_ready_glyph(greqs[gi_chk].font, greqs[gi_chk].glyph_id) < 0
+            {
+                has_unready_requested_glyph = true;
+                break;
+            }
+            gi_chk += 1;
+        }
+
+        var has_unready_mask = false;
+        if allow_atlas_upload {
+            var mi_chk: i64 = 0;
+            while mi_chk < masks.len() {
+                let m = masks[mi_chk]^;
+                if m.width > 0 && m.height > 0 && m.pixels.len() >= m.width * m.height {
+                    if !self.atlas_gpu_initialized
+                        || self.atlas_cpu.find_gpu_ready_glyph(m.font, m.glyph_id) < 0
+                    {
+                        has_unready_mask = true;
+                        break;
+                    }
+                }
+                mi_chk += 1;
+            }
+        }
+
+        var will_upload_atlas = false;
+        if allow_atlas_upload {
+            if prepass_cmd == c_null() {
+                // Caller requested upload without a pre-pass command buffer while glyphs/atlas are not GPU-ready!
+                if has_unready_requested_glyph || has_unready_mask || self.atlas_cpu.dirty {
+                    return PreparedGpuFrame.failed(zui_gfx.GpuPrepareStatus.NeedsUpload);
+                }
+            } else {
+                will_upload_atlas = has_unready_mask
+                    || self.atlas_cpu.dirty
+                    || (!self.atlas_gpu_initialized && (greqs.len() > 0 || masks.len() > 0));
+                if will_upload_atlas && self.atlas_staging_in_flight {
+                    // Shared atlas staging buffer is still owned by an uncompleted in-flight frame!
+                    return PreparedGpuFrame.failed(zui_gfx.GpuPrepareStatus.StagingBusy);
+                }
+            }
+        }
+
+        let slot_idx = self.find_free_slot();
+        if slot_idx < 0 {
+            return PreparedGpuFrame.failed(zui_gfx.GpuPrepareStatus.NoFreeSlot);
+        }
+
+        let lease_gen = self.next_lease_gen;
+        self.next_lease_gen += 1u64;
+        var prepass_uploads: u64 = 0u64;
+        var holds_staging = false;
+        var slot_upload_rev: u64 = 0u64;
+        let prev_gpu_init = self.atlas_gpu_initialized;
+
+        // 1. Pre-pass glyph atlas upload strictly OUTSIDE render pass (only when prepass_cmd != null & staging free)
+        if will_upload_atlas {
+            var m: i64 = 0;
+            while m < masks.len() {
+                let _ = self.atlas_cpu.insert_mask(masks[m]^);
+                m += 1;
+            }
+            if self.atlas_cpu.dirty || !self.atlas_gpu_initialized {
+                copy_bytes_to_mapped(self.atlas_staging.mapped, 0usize, self.atlas_cpu.pixels.as_slice());
+
+                // Barrier 1: oldLayout (UNDEFINED or SHADER_READ_ONLY) -> TRANSFER_DST_OPTIMAL
+                var b1: [u64; 9] = [0u64; 9]; // VkImageMemoryBarrier = 72B
+                w_u32(b1[0..9]~, 0, 45u32);   // VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER
+                w_u32(b1[0..9]~, 16, if self.atlas_gpu_initialized { 32u32 } else { 0u32 }); // srcAccess
+                w_u32(b1[0..9]~, 20, 4096u32); // dstAccess = TRANSFER_WRITE
+                w_u32(b1[0..9]~, 24, if self.atlas_gpu_initialized { 5u32 } else { 0u32 });  // oldLayout
+                w_u32(b1[0..9]~, 28, 7u32);    // newLayout = TRANSFER_DST_OPTIMAL
+                w_u32(b1[0..9]~, 32, 4294967295u32); // VK_QUEUE_FAMILY_IGNORED
+                w_u32(b1[0..9]~, 36, 4294967295u32);
+                w_u64(b1[0..9]~, 40, self.atlas_image);
+                w_u32(b1[0..9]~, 48, 1u32);    // aspect COLOR
+                w_u32(b1[0..9]~, 56, 1u32);    // levelCount = 1
+                w_u32(b1[0..9]~, 64, 1u32);    // layerCount = 1
+                vk_call_cmd_pipeline_barrier_img(
+                    self.dt.p_cmd_pipeline_barrier,
+                    prepass_cmd,
+                    if self.atlas_gpu_initialized { 128u32 } else { 1u32 }, // FRAGMENT_SHADER or TOP_OF_PIPE
+                    4096u32, // TRANSFER
+                    b1[0..9]^
+                );
+
+                var region: [u64; 7] = [0u64; 7]; // VkBufferImageCopy = 56B
+                w_u64(region[0..7]~, 0, 0u64);
+                w_u32(region[0..7]~, 16, 1u32); // aspect COLOR
+                w_u32(region[0..7]~, 28, 1u32); // layerCount = 1
+                w_u32(region[0..7]~, 44, u32(self.atlas_cpu.width));
+                w_u32(region[0..7]~, 48, u32(self.atlas_cpu.height));
+                w_u32(region[0..7]~, 52, 1u32);
+                vk_call_cmd_copy_buf_to_img(
+                    self.dt.p_cmd_copy_buf_to_img,
+                    prepass_cmd,
+                    self.atlas_staging.buf,
+                    self.atlas_image,
+                    7u32, // TRANSFER_DST_OPTIMAL
+                    region[0..7]^
+                );
+
+                // Barrier 2: TRANSFER_DST_OPTIMAL -> SHADER_READ_ONLY_OPTIMAL
+                var b2: [u64; 9] = [0u64; 9];
+                w_u32(b2[0..9]~, 0, 45u32);
+                w_u32(b2[0..9]~, 16, 4096u32); // TRANSFER_WRITE
+                w_u32(b2[0..9]~, 20, 32u32);   // SHADER_READ
+                w_u32(b2[0..9]~, 24, 7u32);    // TRANSFER_DST_OPTIMAL
+                w_u32(b2[0..9]~, 28, 5u32);    // SHADER_READ_ONLY_OPTIMAL
+                w_u32(b2[0..9]~, 32, 4294967295u32);
+                w_u32(b2[0..9]~, 36, 4294967295u32);
+                w_u64(b2[0..9]~, 40, self.atlas_image);
+                w_u32(b2[0..9]~, 48, 1u32);
+                w_u32(b2[0..9]~, 56, 1u32);
+                w_u32(b2[0..9]~, 64, 1u32);
+                vk_call_cmd_pipeline_barrier_img(
+                    self.dt.p_cmd_pipeline_barrier,
+                    prepass_cmd,
+                    4096u32, // TRANSFER
+                    128u32,  // FRAGMENT_SHADER
+                    b2[0..9]^
+                );
+
+                self.atlas_upload_rev += 1u64;
+                slot_upload_rev = self.atlas_upload_rev;
+                self.atlas_cpu.mark_pending_gpu_uploaded(slot_upload_rev);
+                self.atlas_gpu_initialized = true;
+                self.atlas_staging_in_flight = true;
+                self.atlas_staging_owner_ticket = ticket_id;
+                self.atlas_staging_owner_gen = lease_gen;
+                self.atlas_staging_owner_slot = slot_idx;
+                holds_staging = true;
+                prepass_uploads += 1u64;
+                self.prepass_uploads_count += 1u64;
+            }
+        }
+
+        // 2. Serialize `PreparedGpuBatches.rect_instances` into 64B packed vertex bytes
+        var rect_bytes: Vec<u8> = Vec.new();
+        let _ = rect_bytes.reserve(rects.len() * 64);
+        var ri: i64 = 0;
+        while ri < rects.len() {
+            zui_gfx.pack_rect_instance_bytes(rects[ri], rect_bytes~);
+            ri += 1;
+        }
+
+        // 3. Resolve `PreparedGpuBatches.glyph_requests` strictly against GPU-ready atlas entries
+        var glyph_bytes: Vec<u8> = Vec.new();
+        let _ = glyph_bytes.reserve(greqs.len() * 64);
+        var gpu_ready_glyphs: u32 = 0u32;
+        var degraded: u64 = 0u64;
+        var gi: i64 = 0;
+        while gi < greqs.len() {
+            let req = greqs[gi];
+            let atlas_idx = if self.atlas_gpu_initialized {
+                self.atlas_cpu.find_gpu_ready_glyph(req.font, req.glyph_id)
+            } else {
+                -1
+            };
+            if atlas_idx >= 0 {
+                let ae = self.atlas_cpu.entries.as_slice()[atlas_idx];
+                let gx = req.baseline_x_px + f64(ae.bearing_x);
+                let gy = req.baseline_y_px - f64(ae.bearing_y);
+                let dst_r = zui_abi.RectF.new(gx, gy, f64(ae.w), f64(ae.h));
+                let ginst = zui_gfx.GpuGlyphInstanceV1.new(
+                    dst_r, ae.u0, ae.v0, ae.u1, ae.v1, req.color, 0u32, 0u32
+                );
+                zui_gfx.pack_glyph_instance_bytes(ginst, glyph_bytes~);
+                gpu_ready_glyphs += 1u32;
+            } else {
+                // Not GPU-uploaded (e.g. borrowed-pass degrade mode or missing mask) -> visible fallback box
+                let fsz = zui_abi.f64_max(8.0, req.font_size_px);
+                let gw = zui_abi.f64_max(6.0, fsz * 0.55);
+                let gh = zui_abi.f64_max(8.0, fsz * 0.78);
+                let dst_r = zui_abi.RectF.new(
+                    req.baseline_x_px,
+                    req.baseline_y_px - gh,
+                    gw,
+                    gh
+                );
+                let fallback = zui_gfx.GpuGlyphInstanceV1.degraded_fallback(dst_r, req.color);
+                zui_gfx.pack_glyph_instance_bytes(fallback, glyph_bytes~);
+                degraded += 1u64;
+                self.degraded_missing_glyphs_total += 1u64;
+            }
+            gi += 1;
+        }
+
+        // 4. Copy authoritative ordered batch slices from `zui_gfx.PreparedGpuBatches`
+        let src_batches = gpu_batches.batches.as_slice();
+        var batches: Vec<zui_gfx.GpuBatchSlice> = Vec.new();
+        let _ = batches.reserve(src_batches.len());
+        var bi: i64 = 0;
+        while bi < src_batches.len() {
+            batches.push(src_batches[bi]);
+            bi += 1;
+        }
+
+        // 5. Upload packed instance bytes into the Reserved lease-owned ring slot
+        let slot_sl = self.slots.as_mut_slice();
+        copy_bytes_to_mapped(slot_sl[slot_idx].rect_buf.mapped, 0usize, rect_bytes.as_slice());
+        copy_bytes_to_mapped(slot_sl[slot_idx].glyph_buf.mapped, 0usize, glyph_bytes.as_slice());
+        slot_sl[slot_idx].state = 1u32; // Reserved / Prepared
+        slot_sl[slot_idx].device_id = self.device_id;
+        slot_sl[slot_idx].ticket_id = ticket_id;
+        slot_sl[slot_idx].lease_gen = lease_gen;
+        slot_sl[slot_idx].holds_atlas_staging = holds_staging;
+        slot_sl[slot_idx].atlas_upload_rev = slot_upload_rev;
+        slot_sl[slot_idx].prev_atlas_gpu_initialized = prev_gpu_init;
+
+        let lease = GpuFrameLease {
+            device_id: self.device_id,
+            ticket_id: ticket_id,
+            generation: lease_gen,
+            slot_index: slot_idx,
+        };
+
+        return PreparedGpuFrame {
+            valid: true,
+            status: zui_gfx.GpuPrepareStatus.Ready,
+            lease: lease,
+            slot_index: slot_idx,
+            ticket_id: ticket_id,
+            batches: batches,
+            rect_instance_count: u32(rects.len()),
+            glyph_instance_count: u32(greqs.len()),
+            gpu_ready_glyphs: gpu_ready_glyphs,
+            culled_ops: gpu_batches.culled_ops,
+            prepass_uploads_this_frame: prepass_uploads,
+            degraded_missing_glyphs: degraded,
+        };
+    }
+
+    // Convenience wrapper that delegates batching/clipping/ordering to `zui_gfx.prepare_gpu_batches_from_draw_list`
+    // and then packs into a Vulkan upload slot via `prepare_prepared_batches_before_pass`.
     pub fn prepare_frame_before_pass(
         self~,
         prepass_cmd: c_handle,
@@ -1607,259 +2066,21 @@ impl ZuiVulkanRenderer {
         ticket_id: u64,
         allow_atlas_upload: bool
     ) -> PreparedGpuFrame {
-        if !self.initialized { return PreparedGpuFrame.empty(); }
-        let slot_idx = self.find_free_slot();
-        if slot_idx < 0 { return PreparedGpuFrame.empty(); }
-
-        let eff_scale = if scale > 0.0 { scale } else { 1.0 };
-        var prepass_uploads: u64 = 0u64;
-
-        // 1. Pack all glyph masks from DrawList into CPU R8 atlas if uploads are permitted pre-pass
-        if allow_atlas_upload {
-            let ms = list.masks.as_slice();
-            var m: i64 = 0;
-            while m < ms.len() {
-                let _ = self.atlas_cpu.insert_mask(ms[m]^);
-                m += 1;
-            }
-        }
-
-        // 2. Upload R8 atlas to GPU image via staging buffer + barriers strictly OUTSIDE render pass
-        if prepass_cmd != c_null() && ((allow_atlas_upload && self.atlas_cpu.dirty) || !self.atlas_gpu_initialized) {
-            copy_bytes_to_mapped(self.atlas_staging.mapped, 0usize, self.atlas_cpu.pixels.as_slice());
-
-            // Barrier 1: oldLayout (UNDEFINED or SHADER_READ_ONLY) -> TRANSFER_DST_OPTIMAL
-            var b1: [u64; 9] = [0u64; 9]; // VkImageMemoryBarrier = 72B
-            w_u32(b1[0..9]~, 0, 45u32);   // VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER
-            w_u32(b1[0..9]~, 16, if self.atlas_gpu_initialized { 32u32 } else { 0u32 }); // srcAccess
-            w_u32(b1[0..9]~, 20, 4096u32); // dstAccess = TRANSFER_WRITE
-            w_u32(b1[0..9]~, 24, if self.atlas_gpu_initialized { 5u32 } else { 0u32 });  // oldLayout
-            w_u32(b1[0..9]~, 28, 7u32);    // newLayout = TRANSFER_DST_OPTIMAL
-            w_u32(b1[0..9]~, 32, 4294967295u32); // VK_QUEUE_FAMILY_IGNORED
-            w_u32(b1[0..9]~, 36, 4294967295u32);
-            w_u64(b1[0..9]~, 40, self.atlas_image);
-            w_u32(b1[0..9]~, 48, 1u32);    // aspect COLOR
-            w_u32(b1[0..9]~, 56, 1u32);    // levelCount = 1
-            w_u32(b1[0..9]~, 64, 1u32);    // layerCount = 1
-            vk_call_cmd_pipeline_barrier_img(
-                self.dt.p_cmd_pipeline_barrier,
-                prepass_cmd,
-                if self.atlas_gpu_initialized { 128u32 } else { 1u32 }, // FRAGMENT_SHADER or TOP_OF_PIPE
-                4096u32, // TRANSFER
-                b1[0..9]^
-            );
-
-            var region: [u64; 7] = [0u64; 7]; // VkBufferImageCopy = 56B
-            w_u64(region[0..7]~, 0, 0u64);
-            w_u32(region[0..7]~, 16, 1u32); // aspect COLOR
-            w_u32(region[0..7]~, 28, 1u32); // layerCount = 1
-            w_u32(region[0..7]~, 44, u32(self.atlas_cpu.width));
-            w_u32(region[0..7]~, 48, u32(self.atlas_cpu.height));
-            w_u32(region[0..7]~, 52, 1u32);
-            vk_call_cmd_copy_buf_to_img(
-                self.dt.p_cmd_copy_buf_to_img,
-                prepass_cmd,
-                self.atlas_staging.buf,
-                self.atlas_image,
-                7u32, // TRANSFER_DST_OPTIMAL
-                region[0..7]^
-            );
-
-            // Barrier 2: TRANSFER_DST_OPTIMAL -> SHADER_READ_ONLY_OPTIMAL
-            var b2: [u64; 9] = [0u64; 9];
-            w_u32(b2[0..9]~, 0, 45u32);
-            w_u32(b2[0..9]~, 16, 4096u32); // TRANSFER_WRITE
-            w_u32(b2[0..9]~, 20, 32u32);   // SHADER_READ
-            w_u32(b2[0..9]~, 24, 7u32);    // TRANSFER_DST_OPTIMAL
-            w_u32(b2[0..9]~, 28, 5u32);    // SHADER_READ_ONLY_OPTIMAL
-            w_u32(b2[0..9]~, 32, 4294967295u32);
-            w_u32(b2[0..9]~, 36, 4294967295u32);
-            w_u64(b2[0..9]~, 40, self.atlas_image);
-            w_u32(b2[0..9]~, 48, 1u32);
-            w_u32(b2[0..9]~, 56, 1u32);
-            w_u32(b2[0..9]~, 64, 1u32);
-            vk_call_cmd_pipeline_barrier_img(
-                self.dt.p_cmd_pipeline_barrier,
-                prepass_cmd,
-                4096u32, // TRANSFER
-                128u32,  // FRAGMENT_SHADER
-                b2[0..9]^
-            );
-
-            self.atlas_cpu.dirty = false;
-            self.atlas_gpu_initialized = true;
-            prepass_uploads += 1u64;
-            self.prepass_uploads_count += 1u64;
-        }
-
-        // 3. Walk `DrawList` ops in strict painter's order, packing 64B GPU instances & merging consecutive batches
-        let vp_world = zui_abi.RectF.new(0.0, 0.0, viewport_w, viewport_h);
-        let vp_px = zui_abi.snap_rect_physical(vp_world, eff_scale);
-
-        var clip_world_stack: Vec<zui_abi.RectF> = Vec.new();
-        clip_world_stack.push(vp_world);
-        var clip_px_stack: Vec<zui_abi.RectI> = Vec.new();
-        clip_px_stack.push(vp_px);
-        var tx_stack: Vec<zui_abi.Transform2D> = Vec.new();
-        tx_stack.push(zui_abi.Transform2D.identity());
-
-        var rect_bytes: Vec<u8> = Vec.new();
-        var glyph_bytes: Vec<u8> = Vec.new();
-        var rect_count: u32 = 0u32;
-        var glyph_count: u32 = 0u32;
-        var culled: i64 = 0;
-        var degraded: u64 = 0u64;
-        var batches: Vec<GpuRecordedBatch> = Vec.new();
-
-        let ops = list.ops.as_slice();
-        let glyphs = list.glyphs.as_slice();
-        var i: i64 = 0;
-        while i < ops.len() {
-            let active_clip_world = clip_world_stack.as_slice()[clip_world_stack.len() - 1];
-            let active_clip_px = clip_px_stack.as_slice()[clip_px_stack.len() - 1];
-            let active_tx = tx_stack.as_slice()[tx_stack.len() - 1];
-            let op = ops[i];
-
-            op match {
-                zui_2d.DrawOp.FillRect(fop) => {
-                    let wb = active_tx.apply_rect_bounds(fop.rect);
-                    if wb.intersect(active_clip_world).is_empty() || active_clip_px.is_empty() {
-                        culled += 1;
-                    } else if u64(rect_count) < self.max_instances_per_slot {
-                        let px_r = zui_abi.RectF.new(
-                            wb.x * eff_scale, wb.y * eff_scale, wb.w * eff_scale, wb.h * eff_scale
-                        );
-                        let px_rad = zui_abi.CornerRadiiF {
-                            tl: fop.radii.tl * eff_scale,
-                            tr: fop.radii.tr * eff_scale,
-                            br: fop.radii.br * eff_scale,
-                            bl: fop.radii.bl * eff_scale,
-                        };
-                        let inst = zui_gfx.GpuRectInstanceV1.from_rect(px_r, px_rad, fop.color, 0.0f32, 0u32);
-                        zui_gfx.pack_rect_instance_bytes(inst, rect_bytes~);
-                        append_or_merge_gpu_batch(batches~, GpuBatchShader.RectSdf, active_clip_px, rect_count, 1u32);
-                        rect_count += 1u32;
-                    }
-                }
-                zui_2d.DrawOp.StrokeRect(sop) => {
-                    let wb = active_tx.apply_rect_bounds(sop.rect);
-                    if wb.intersect(active_clip_world).is_empty() || active_clip_px.is_empty() {
-                        culled += 1;
-                    } else if u64(rect_count) < self.max_instances_per_slot {
-                        let px_r = zui_abi.RectF.new(
-                            wb.x * eff_scale, wb.y * eff_scale, wb.w * eff_scale, wb.h * eff_scale
-                        );
-                        let px_rad = zui_abi.CornerRadiiF {
-                            tl: sop.radii.tl * eff_scale,
-                            tr: sop.radii.tr * eff_scale,
-                            br: sop.radii.br * eff_scale,
-                            bl: sop.radii.bl * eff_scale,
-                        };
-                        let sw = f32(zui_abi.f64_max(1.0, sop.width * eff_scale));
-                        let inst = zui_gfx.GpuRectInstanceV1.from_rect(px_r, px_rad, sop.color, sw, 1u32);
-                        zui_gfx.pack_rect_instance_bytes(inst, rect_bytes~);
-                        append_or_merge_gpu_batch(batches~, GpuBatchShader.RectSdf, active_clip_px, rect_count, 1u32);
-                        rect_count += 1u32;
-                    }
-                }
-                zui_2d.DrawOp.GlyphRun(gop) => {
-                    let start = zui_abi.i64_max(0, gop.glyph_start);
-                    let end = zui_abi.i64_min(glyphs.len(), gop.glyph_start + gop.glyph_count);
-                    if start >= end || active_clip_px.is_empty() {
-                        culled += 1;
-                    } else {
-                        let batch_first = glyph_count;
-                        var added: u32 = 0u32;
-                        var gi = start;
-                        while gi < end && u64(glyph_count) < self.max_instances_per_slot {
-                            let pg = glyphs[gi];
-                            // Skip pure whitespace scalars
-                            if pg.codepoint != 32u32 && pg.codepoint != 9u32 && pg.codepoint != 10u32 && pg.codepoint != 13u32 {
-                                let base_pt = active_tx.apply_point(zui_abi.PointF.new(
-                                    gop.origin.x + pg.x, gop.origin.y + pg.y
-                                ));
-                                let atlas_idx = self.atlas_cpu.find_glyph(pg.font, pg.glyph_id);
-                                if atlas_idx >= 0 {
-                                    let ae = self.atlas_cpu.entries.as_slice()[atlas_idx];
-                                    let gx = base_pt.x * eff_scale + f64(ae.bearing_x);
-                                    let gy = base_pt.y * eff_scale - f64(ae.bearing_y);
-                                    let dst_r = zui_abi.RectF.new(gx, gy, f64(ae.w), f64(ae.h));
-                                    let ginst = zui_gfx.GpuGlyphInstanceV1.new(
-                                        dst_r, ae.u0, ae.v0, ae.u1, ae.v1, gop.color, 0u32, 0u32
-                                    );
-                                    zui_gfx.pack_glyph_instance_bytes(ginst, glyph_bytes~);
-                                    glyph_count += 1u32;
-                                    added += 1u32;
-                                } else {
-                                    // Missing glyph in prepared atlas -> explicit degradation (NO illegal in-pass upload!)
-                                    let fsz = zui_abi.f64_max(8.0, f64(pg.font_size_px)) * eff_scale;
-                                    let gw = zui_abi.f64_max(6.0, fsz * 0.55);
-                                    let gh = zui_abi.f64_max(8.0, fsz * 0.78);
-                                    let dst_r = zui_abi.RectF.new(
-                                        base_pt.x * eff_scale,
-                                        base_pt.y * eff_scale - gh,
-                                        gw,
-                                        gh
-                                    );
-                                    let fallback = zui_gfx.GpuGlyphInstanceV1.degraded_fallback(dst_r, gop.color);
-                                    zui_gfx.pack_glyph_instance_bytes(fallback, glyph_bytes~);
-                                    glyph_count += 1u32;
-                                    added += 1u32;
-                                    degraded += 1u64;
-                                    self.degraded_missing_glyphs_total += 1u64;
-                                }
-                            }
-                            gi += 1;
-                        }
-                        if added > 0u32 {
-                            append_or_merge_gpu_batch(batches~, GpuBatchShader.GlyphQuad, active_clip_px, batch_first, added);
-                        }
-                    }
-                }
-                zui_2d.DrawOp.PushClip(cop) => {
-                    let wc = active_tx.apply_rect_bounds(cop.rect);
-                    let next_w = active_clip_world.intersect(wc);
-                    let next_px = active_clip_px.intersect(zui_abi.snap_rect_physical(wc, eff_scale));
-                    clip_world_stack.push(next_w);
-                    clip_px_stack.push(next_px);
-                }
-                zui_2d.DrawOp.PopClip() => {
-                    if clip_world_stack.len() > 1 {
-                        let _ = clip_world_stack.pop();
-                        let _ = clip_px_stack.pop();
-                    }
-                }
-                zui_2d.DrawOp.PushTransform(t) => {
-                    tx_stack.push(active_tx.mul(t));
-                }
-                zui_2d.DrawOp.PopTransform() => {
-                    if tx_stack.len() > 1 {
-                        let _ = tx_stack.pop();
-                    }
-                }
-                _ => {}
-            };
-            i += 1;
-        }
-
-        // 4. Copy packed instance bytes into the Free ticket-owned upload slot
-        let slot_sl = self.slots.as_mut_slice();
-        copy_bytes_to_mapped(slot_sl[slot_idx].rect_buf.mapped, 0usize, rect_bytes.as_slice());
-        copy_bytes_to_mapped(slot_sl[slot_idx].glyph_buf.mapped, 0usize, glyph_bytes.as_slice());
-        slot_sl[slot_idx].state = 1u32; // Prepared
-        slot_sl[slot_idx].ticket_id = ticket_id;
-
-        return PreparedGpuFrame {
-            valid: true,
-            slot_index: slot_idx,
-            ticket_id: ticket_id,
-            batches: batches,
-            rect_instance_count: rect_count,
-            glyph_instance_count: glyph_count,
-            culled_ops: culled,
-            prepass_uploads_this_frame: prepass_uploads,
-            degraded_missing_glyphs: degraded,
-        };
+        let gpu_batches = zui_gfx.prepare_gpu_batches_from_draw_list(
+            list,
+            viewport_w,
+            viewport_h,
+            scale,
+            self.max_rect_instances_per_slot,
+            self.max_glyph_instances_per_slot
+        );
+        return self.prepare_prepared_batches_before_pass(
+            prepass_cmd,
+            gpu_batches^,
+            list.masks.as_slice(),
+            ticket_id,
+            allow_atlas_upload
+        );
     }
 
     // Called by host INSIDE its already-open `VkRenderPass`!
@@ -1876,11 +2097,17 @@ impl ZuiVulkanRenderer {
         if !self.initialized || !prepared.valid || cmd_buf == c_null() {
             return false;
         }
-        if prepared.slot_index < 0 || prepared.slot_index >= self.slots.len() {
+        let lease = prepared.lease;
+        if !lease.is_valid() || lease.slot_index != prepared.slot_index || lease.slot_index >= self.slots.len() {
             return false;
         }
-        let slot = self.slots.as_slice()[prepared.slot_index];
-        if slot.state != 1u32 || slot.ticket_id != prepared.ticket_id {
+        let slot = self.slots.as_slice()[lease.slot_index];
+        if slot.state != 1u32
+            || slot.device_id != self.device_id
+            || slot.device_id != lease.device_id
+            || slot.ticket_id != lease.ticket_id
+            || slot.lease_gen != lease.generation
+        {
             return false;
         }
 
@@ -1918,13 +2145,13 @@ impl ZuiVulkanRenderer {
                 vk_call_cmd_set_scissor(self.dt.p_cmd_set_scissor, cmd_buf, sc[0..2]^);
 
                 b.shader match {
-                    GpuBatchShader.RectSdf => {
+                    zui_gfx.GpuBatchShaderKind.RectSdf => {
                         vk_call_cmd_bind_pipeline(self.dt.p_cmd_bind_pipeline, cmd_buf, 0u32, self.rect_pipeline);
                         vk_call_cmd_push_constants(self.dt.p_cmd_push_constants, cmd_buf, self.rect_pipeline_layout, 17u32, 0u32, 16u32, pc[0..2]^);
                         vk_call_cmd_bind_vertex_buf(self.dt.p_cmd_bind_vertex_bufs, cmd_buf, slot.rect_buf.buf, 0u64);
                         vk_call_cmd_draw(self.dt.p_cmd_draw, cmd_buf, 6u32, b.instance_count, 0u32, b.first_instance);
                     }
-                    GpuBatchShader.GlyphQuad => {
+                    zui_gfx.GpuBatchShaderKind.GlyphQuad => {
                         vk_call_cmd_bind_pipeline(self.dt.p_cmd_bind_pipeline, cmd_buf, 0u32, self.glyph_pipeline);
                         vk_call_cmd_push_constants(self.dt.p_cmd_push_constants, cmd_buf, self.glyph_pipeline_layout, 17u32, 0u32, 16u32, pc[0..2]^);
                         vk_call_cmd_bind_desc_set(self.dt.p_cmd_bind_desc_sets, cmd_buf, self.glyph_pipeline_layout, self.glyph_desc_set);
@@ -1940,9 +2167,92 @@ impl ZuiVulkanRenderer {
         return true;
     }
 
-    // Lifecycle step 1: Host notifies ZUI that the command buffer using `ticket_id` was submitted.
+    fn release_atlas_staging_lock(self~, revert_unsubmitted: bool, upload_rev: u64, prev_gpu_init: bool) {
+        self.atlas_staging_in_flight = false;
+        self.atlas_staging_owner_ticket = 0u64;
+        self.atlas_staging_owner_gen = 0u64;
+        self.atlas_staging_owner_slot = -1;
+        if revert_unsubmitted {
+            if upload_rev > 0u64 {
+                self.atlas_cpu.revert_gpu_upload_rev(upload_rev);
+            }
+            self.atlas_gpu_initialized = prev_gpu_init;
+        }
+    }
+
+    fn release_reserved_slot_with_lease(self~, lease: GpuFrameLease) -> bool {
+        if !lease.is_valid() || lease.slot_index < 0 || lease.slot_index >= self.slots.len() {
+            return false;
+        }
+        let idx = lease.slot_index;
+        let snap = self.slots.as_slice()[idx];
+        if snap.state != 1u32
+            || snap.device_id != self.device_id
+            || snap.device_id != lease.device_id
+            || snap.ticket_id != lease.ticket_id
+            || snap.lease_gen != lease.generation
+        {
+            return false;
+        }
+        if snap.holds_atlas_staging {
+            self.release_atlas_staging_lock(true, snap.atlas_upload_rev, snap.prev_atlas_gpu_initialized);
+        }
+        let ss = self.slots.as_mut_slice();
+        ss[idx].state = 0u32;
+        ss[idx].device_id = 0u64;
+        ss[idx].ticket_id = 0u64;
+        ss[idx].lease_gen = 0u64;
+        ss[idx].holds_atlas_staging = false;
+        ss[idx].atlas_upload_rev = 0u64;
+        ss[idx].prev_atlas_gpu_initialized = false;
+        self.reclaimed_slots += 1u64;
+        return true;
+    }
+
+    // Lifecycle abort 1: Host cancels a prepared frame BEFORE `vkQueueSubmit`!
+    // Immediately reclaims the Reserved upload slot and releases/reverts any unsubmitted atlas staging lock.
+    pub fn cancel_prepared_frame(self~, lease: GpuFrameLease) -> bool {
+        if !self.release_reserved_slot_with_lease(lease) {
+            return false;
+        }
+        self.cancelled_frames += 1u64;
+        return true;
+    }
+
+    // Lifecycle abort 2: Host notifies ZUI that `vkQueueSubmit` failed!
+    // Immediately reclaims the Reserved upload slot and releases/reverts any unsubmitted atlas staging lock.
+    pub fn on_submit_failed(self~, lease: GpuFrameLease) -> bool {
+        if !self.release_reserved_slot_with_lease(lease) {
+            return false;
+        }
+        self.submit_failed_frames += 1u64;
+        return true;
+    }
+
+    // Lifecycle step 1 (exact lease): Call ONLY AFTER `vkQueueSubmit` succeeds!
+    // Transitions slot from Reserved/Prepared (1) -> InFlight (2).
+    pub fn mark_frame_submitted_lease(self~, lease: GpuFrameLease) -> bool {
+        if !lease.is_valid() || lease.slot_index < 0 || lease.slot_index >= self.slots.len() {
+            return false;
+        }
+        let ss = self.slots.as_mut_slice();
+        let idx = lease.slot_index;
+        if ss[idx].state != 1u32
+            || ss[idx].device_id != self.device_id
+            || ss[idx].device_id != lease.device_id
+            || ss[idx].ticket_id != lease.ticket_id
+            || ss[idx].lease_gen != lease.generation
+        {
+            return false;
+        }
+        ss[idx].state = 2u32; // InFlight
+        self.submitted_frames += 1u64;
+        return true;
+    }
+
+    // Convenience overload when caller tracks `(slot_index, ticket_id)` directly.
     pub fn mark_frame_submitted(self~, slot_index: i64, ticket_id: u64) -> bool {
-        if slot_index < 0 || slot_index >= self.slots.len() { return false; }
+        if slot_index < 0 || slot_index >= self.slots.len() || ticket_id == 0u64 { return false; }
         let ss = self.slots.as_mut_slice();
         if ss[slot_index].state != 1u32 || ss[slot_index].ticket_id != ticket_id {
             return false;
@@ -1952,26 +2262,75 @@ impl ZuiVulkanRenderer {
         return true;
     }
 
-    // Lifecycle step 2: Host notifies ZUI AFTER `vkWaitForFences` completes, safely reclaiming the upload slot!
-    pub fn on_host_fence_completed(self~, ticket_id: u64) -> bool {
+    // Lifecycle step 2 (exact lease): Host notifies ZUI AFTER `vkWaitForFences` completes!
+    // Verifies exact `(device_id, ticket_id, generation, slot_index)`, releases staging lock if held,
+    // and safely reclaims the upload slot.
+    pub fn on_host_fence_completed_lease(self~, lease: GpuFrameLease) -> bool {
+        if !lease.is_valid() || lease.slot_index < 0 || lease.slot_index >= self.slots.len() {
+            return false;
+        }
+        let idx = lease.slot_index;
+        let snap = self.slots.as_slice()[idx];
+        if snap.state != 2u32
+            || snap.device_id != self.device_id
+            || snap.device_id != lease.device_id
+            || snap.ticket_id != lease.ticket_id
+            || snap.lease_gen != lease.generation
+        {
+            return false;
+        }
+        if snap.holds_atlas_staging {
+            self.release_atlas_staging_lock(false, 0u64, true);
+        }
         let ss = self.slots.as_mut_slice();
+        ss[idx].state = 0u32; // Free & reclaimed
+        ss[idx].device_id = 0u64;
+        ss[idx].ticket_id = 0u64;
+        ss[idx].lease_gen = 0u64;
+        ss[idx].holds_atlas_staging = false;
+        ss[idx].atlas_upload_rev = 0u64;
+        ss[idx].prev_atlas_gpu_initialized = false;
+        self.completed_frames += 1u64;
+        self.reclaimed_slots += 1u64;
+        return true;
+    }
+
+    // Lifecycle step 2 (ticket_id lookup): safe because duplicate active tickets are rejected at prepare time.
+    pub fn on_host_fence_completed(self~, ticket_id: u64) -> bool {
+        if ticket_id == 0u64 { return false; }
+        let len = self.slots.len();
         var i: i64 = 0;
-        while i < ss.len() {
-            if ss[i].state == 2u32 && ss[i].ticket_id == ticket_id {
-                ss[i].state = 0u32; // Free & reclaimed
-                ss[i].ticket_id = 0u64;
-                self.completed_frames += 1u64;
-                self.reclaimed_slots += 1u64;
-                return true;
+        while i < len {
+            let snap = self.slots.as_slice()[i];
+            if snap.state == 2u32 && snap.ticket_id == ticket_id {
+                let lease = GpuFrameLease {
+                    device_id: snap.device_id,
+                    ticket_id: snap.ticket_id,
+                    generation: snap.lease_gen,
+                    slot_index: i,
+                };
+                return self.on_host_fence_completed_lease(lease);
             }
             i += 1;
         }
         return false;
     }
 
+    // Called by host if both `vkWaitForFences` and `vkDeviceWaitIdle` fail so `destroy()`
+    // refuses to free GPU-referenced buffers/images still potentially in use by the device!
+    pub fn mark_device_wait_failed(self~) {
+        self.device_idle_failed = true;
+    }
+
     // Frees ONLY ZUI-owned resources; NEVER destroys borrowed host VkDevice or VkRenderPass!
+    // Refuses to destroy in-use buffers/images if host failed to confirm device idle while slots are in-flight.
     pub fn destroy(self~) {
         if self.borrowed_device == c_null() { return; }
+        if self.device_idle_failed && self.in_flight_slot_count() > 0 {
+            self.destroy_skipped_in_flight = true;
+            self.initialized = false;
+            return;
+        }
         let dev = self.borrowed_device;
         var i: i64 = 0;
         while i < self.slots.len() {
@@ -2003,43 +2362,9 @@ impl ZuiVulkanRenderer {
         self.atlas_image = 0u64;
         vk_call_destroy_obj(self.dt.p_free_memory, dev, self.atlas_mem);
         self.atlas_mem = 0u64;
+        self.atlas_staging_in_flight = false;
         self.initialized = false;
     }
-}
-
-fn gpu_batch_shader_eq(a: GpuBatchShader, b: GpuBatchShader) -> bool {
-    let ta = a match { GpuBatchShader.RectSdf => 1u32, GpuBatchShader.GlyphQuad => 2u32 };
-    let tb = b match { GpuBatchShader.RectSdf => 1u32, GpuBatchShader.GlyphQuad => 2u32 };
-    return ta == tb;
-}
-
-fn append_or_merge_gpu_batch(
-    batches: Vec<GpuRecordedBatch>~,
-    shader: GpuBatchShader,
-    clip_px: zui_abi.RectI,
-    first_instance: u32,
-    count: u32
-) {
-    if batches.len() > 0 {
-        let last_idx = batches.len() - 1;
-        let bs = batches.as_mut_slice();
-        if gpu_batch_shader_eq(bs[last_idx].shader, shader)
-            && bs[last_idx].clip_px.x == clip_px.x
-            && bs[last_idx].clip_px.y == clip_px.y
-            && bs[last_idx].clip_px.w == clip_px.w
-            && bs[last_idx].clip_px.h == clip_px.h
-            && bs[last_idx].first_instance + bs[last_idx].instance_count == first_instance
-        {
-            bs[last_idx].instance_count += count;
-            return;
-        }
-    }
-    batches.push(GpuRecordedBatch {
-        shader: shader,
-        clip_px: clip_px,
-        first_instance: first_instance,
-        instance_count: count,
-    });
 }
 
 // ============================================================================
@@ -2157,6 +2482,8 @@ pub struct VulkanHostHarness {
     pub color_format: u32,
     pub adapter: VulkanAdapterInfo,
     pub host_queue_submits: u64,
+    pub device_idle_failed: bool,
+    pub destroy_skipped_in_flight: bool,
 
     vk_lib: c_handle,
     p_get_inst_proc: c_handle,
@@ -2336,6 +2663,8 @@ impl VulkanHostHarness {
             color_format: vk_format_r8g8b8a8_unorm(),
             adapter: VulkanAdapterInfo.empty(),
             host_queue_submits: 0u64,
+            device_idle_failed: false,
+            destroy_skipped_in_flight: false,
             vk_lib: c_null(),
             p_get_inst_proc: c_null(),
             p_get_dev_proc: c_null(),
@@ -2767,6 +3096,56 @@ impl VulkanHostHarness {
         );
     }
 
+    pub fn begin_prepass_cmd_buf(self~) -> c_handle {
+        if !self.ready || !self.begin_cmd() {
+            return c_null();
+        }
+        return self.cmd_buf;
+    }
+
+    pub fn end_prepass_cmd_buf(self~) -> bool {
+        if !self.ready || self.cmd_buf == c_null() || self.p_end_cmd_buf == c_null() {
+            return false;
+        }
+        var p_ec = self.p_end_cmd_buf;
+        var rc: i32 = -1;
+        trust {
+            let f = (p_ec.^&.cast.<fn(c_handle) -> i32>()).*;
+            rc = f(self.cmd_buf);
+        }
+        return rc == 0;
+    }
+
+    pub fn wait_device_idle(self~) -> bool {
+        if self.device == c_null() || self.p_device_wait_idle == c_null() {
+            return false;
+        }
+        var p_wi = self.p_device_wait_idle;
+        var rc: i32 = -1;
+        trust {
+            let f = (p_wi.^&.cast.<fn(c_handle) -> i32>()).*;
+            rc = f(self.device);
+        }
+        return rc == 0;
+    }
+
+    // Handles `vkWaitForFences` failure safely: calls `vkDeviceWaitIdle` before allowing
+    // any GPU buffer reclamation or destruction; if `vkDeviceWaitIdle` fails, marks both
+    // renderer and host so in-use buffers/images are NOT destroyed while still device-referenced.
+    pub fn handle_wait_for_fences_failure(
+        self~,
+        zui: ZuiVulkanRenderer~,
+        lease: GpuFrameLease
+    ) -> bool {
+        if self.wait_device_idle() {
+            let _ = zui.on_host_fence_completed_lease(lease);
+            return true;
+        }
+        zui.mark_device_wait_failed();
+        self.device_idle_failed = true;
+        return false;
+    }
+
     fn begin_cmd(self~) -> bool {
         var p_rc = self.p_reset_cmd_buf;
         var rc: i32 = -1;
@@ -2837,7 +3216,7 @@ impl VulkanHostHarness {
         vk_call_cmd_draw(self.dt.p_cmd_draw, self.cmd_buf, vertex_count, 1u32, first_vertex, 0u32);
     }
 
-    fn end_pass_copy_submit_and_wait(self~, zui: ZuiVulkanRenderer~, slot_idx: i64, ticket_id: u64) -> bool {
+    fn end_pass_copy_submit_and_wait(self~, zui: ZuiVulkanRenderer~, lease: GpuFrameLease) -> bool {
         var p_erp = self.p_cmd_end_render_pass;
         trust {
             let f = (p_erp.^&.cast.<fn(c_handle) -> ()>()).*;
@@ -2867,7 +3246,10 @@ impl VulkanHostHarness {
             let f = (p_ec.^&.cast.<fn(c_handle) -> i32>()).*;
             rc = f(self.cmd_buf);
         }
-        if rc != 0 { return false; }
+        if rc != 0 {
+            let _ = zui.on_submit_failed(lease);
+            return false;
+        }
 
         // Reset fence
         var fen: u64 = self.fence;
@@ -2876,14 +3258,12 @@ impl VulkanHostHarness {
             let f = (p_rf.^&.cast.<fn(c_handle, u32, u64^&) -> i32>()).*;
             rc = f(self.device, 1u32, fen.^&);
         }
-        if rc != 0 { return false; }
-
-        // Notify ZUI that frame is submitted BEFORE vkQueueSubmit (moves upload slot Prepared -> InFlight)
-        if !zui.mark_frame_submitted(slot_idx, ticket_id) {
+        if rc != 0 {
+            let _ = zui.on_submit_failed(lease);
             return false;
         }
 
-        // Host performs the SINGLE vkQueueSubmit!
+        // Host performs the SINGLE vkQueueSubmit FIRST; ONLY transition slot Reserved -> InFlight on VK_SUCCESS!
         var cb_arr: [u64; 1] = [c_handle_to_u64(self.cmd_buf)];
         var si: [u64; 9] = [0u64; 9]; // VkSubmitInfo = 72B
         w_u32(si[0..9]~, 0, 4u32);    // VK_STRUCTURE_TYPE_SUBMIT_INFO
@@ -2895,8 +3275,17 @@ impl VulkanHostHarness {
             let f = (p_qs.^&.cast.<fn(c_handle, u32, u64^&, u64) -> i32>()).*;
             rc = f(self.queue, 1u32, si[0..9][0].^&, self.fence);
         }
-        if rc != 0 { return false; }
+        if rc != 0 {
+            let _ = zui.on_submit_failed(lease);
+            return false;
+        }
         self.host_queue_submits += 1u64;
+
+        // Notify ZUI ONLY AFTER vkQueueSubmit succeeds (moves upload slot Reserved -> InFlight)
+        if !zui.mark_frame_submitted_lease(lease) {
+            let _ = self.handle_wait_for_fences_failure(zui, lease);
+            return false;
+        }
 
         // Wait for real GPU fence completion (timeout = 10 seconds)
         var p_wf = self.p_wait_for_fences;
@@ -2904,10 +3293,13 @@ impl VulkanHostHarness {
             let f = (p_wf.^&.cast.<fn(c_handle, u32, u64^&, u32, u64) -> i32>()).*;
             rc = f(self.device, 1u32, fen.^&, 1u32, 10000000000u64);
         }
-        if rc != 0 { return false; }
+        if rc != 0 {
+            let _ = self.handle_wait_for_fences_failure(zui, lease);
+            return false;
+        }
 
-        // Notify ZUI AFTER GPU fence completes -> reclaims upload buffer slot safely!
-        return zui.on_host_fence_completed(ticket_id);
+        // Notify ZUI AFTER GPU fence completes -> reclaims upload buffer slot & atlas staging lock safely!
+        return zui.on_host_fence_completed_lease(lease);
     }
 
     pub fn readback_rgba(self^) -> Vec<u8> {
@@ -2916,14 +3308,14 @@ impl VulkanHostHarness {
     }
 
     pub fn destroy(self~) {
-        if self.device != c_null() && self.p_device_wait_idle != c_null() {
-            var p_wi = self.p_device_wait_idle;
-            trust {
-                let f = (p_wi.^&.cast.<fn(c_handle) -> i32>()).*;
-                let _ = f(self.device);
-            }
-        }
         if self.device != c_null() {
+            if self.device_idle_failed || !self.wait_device_idle() {
+                // Device idle could not be confirmed: refuse to destroy potentially in-use GPU buffers/images!
+                self.device_idle_failed = true;
+                self.destroy_skipped_in_flight = true;
+                self.ready = false;
+                return;
+            }
             destroy_buffer_alloc(self.dt^, self.device, self.host_3d_vbuf~);
             destroy_buffer_alloc(self.dt^, self.device, self.readback_buf~);
             vk_call_destroy_obj(self.dt.p_destroy_pipeline, self.device, self.host_3d_pipeline);
@@ -3093,21 +3485,39 @@ pub fn run_standalone_batch_draw(shader_dir: [u8]^, width: u32, height: u32) -> 
         return GpuRenderResult.failed(3);
     }
 
+    let gpu_batches = zui_gfx.prepare_gpu_batches_from_draw_list(
+        dl^,
+        f64(width),
+        f64(height),
+        1.0,
+        zui.max_rect_instances_per_slot,
+        zui.max_glyph_instances_per_slot
+    );
+    if !gpu_batches.valid {
+        zui.destroy();
+        host.destroy();
+        return GpuRenderResult.failed(2);
+    }
+
     let t1 = dev_state.begin_plan_ticket(pf.passes^, 1u64) match {
         .ok(t) => { t.ticket_id }
         .err(_) => { zui.destroy(); host.destroy(); return GpuRenderResult.failed(4); }
     };
     if !host.begin_cmd() { zui.destroy(); host.destroy(); return GpuRenderResult.failed(5); }
-    let prep1 = zui.prepare_frame_before_pass(host.cmd_buf, dl^, f64(width), f64(height), 1.0, t1, true);
+    let prep1 = zui.prepare_prepared_batches_before_pass(host.cmd_buf, gpu_batches^, dl.masks.as_slice(), t1, true);
     if !prep1.valid { zui.destroy(); host.destroy(); return GpuRenderResult.failed(6); }
 
     // Deep navy clear background: rgba(15, 23, 42, 255)
     host.begin_render_pass(15.0f32 / 255.0f32, 23.0f32 / 255.0f32, 42.0f32 / 255.0f32, 1.0f32);
     if !zui.record_into_borrowed_render_pass(host.cmd_buf, width, height, prep1^) {
+        let _ = zui.cancel_prepared_frame(prep1.lease);
         zui.destroy(); host.destroy(); return GpuRenderResult.failed(7);
     }
-    if !dev_state.submit_ticket(t1) { zui.destroy(); host.destroy(); return GpuRenderResult.failed(8); }
-    if !host.end_pass_copy_submit_and_wait(zui~, prep1.slot_index, t1) {
+    if !dev_state.submit_ticket(t1) {
+        let _ = zui.cancel_prepared_frame(prep1.lease);
+        zui.destroy(); host.destroy(); return GpuRenderResult.failed(8);
+    }
+    if !host.end_pass_copy_submit_and_wait(zui~, prep1.lease) {
         zui.destroy(); host.destroy(); return GpuRenderResult.failed(9);
     }
     let _ = dev_state.complete_ticket(t1);
@@ -3120,15 +3530,19 @@ pub fn run_standalone_batch_draw(shader_dir: [u8]^, width: u32, height: u32) -> 
         .err(_) => { zui.destroy(); host.destroy(); return GpuRenderResult.failed(10); }
     };
     if !host.begin_cmd() { zui.destroy(); host.destroy(); return GpuRenderResult.failed(11); }
-    let prep2 = zui.prepare_frame_before_pass(host.cmd_buf, dl^, f64(width), f64(height), 1.0, t2, false);
+    let prep2 = zui.prepare_prepared_batches_before_pass(host.cmd_buf, gpu_batches^, dl.masks.as_slice(), t2, false);
     if !prep2.valid { zui.destroy(); host.destroy(); return GpuRenderResult.failed(12); }
 
     host.begin_render_pass(15.0f32 / 255.0f32, 23.0f32 / 255.0f32, 42.0f32 / 255.0f32, 1.0f32);
     if !zui.record_into_borrowed_render_pass(host.cmd_buf, width, height, prep2^) {
+        let _ = zui.cancel_prepared_frame(prep2.lease);
         zui.destroy(); host.destroy(); return GpuRenderResult.failed(13);
     }
-    if !dev_state.submit_ticket(t2) { zui.destroy(); host.destroy(); return GpuRenderResult.failed(14); }
-    if !host.end_pass_copy_submit_and_wait(zui~, prep2.slot_index, t2) {
+    if !dev_state.submit_ticket(t2) {
+        let _ = zui.cancel_prepared_frame(prep2.lease);
+        zui.destroy(); host.destroy(); return GpuRenderResult.failed(14);
+    }
+    if !host.end_pass_copy_submit_and_wait(zui~, prep2.lease) {
         zui.destroy(); host.destroy(); return GpuRenderResult.failed(15);
     }
     let _ = dev_state.complete_ticket(t2);
@@ -3209,12 +3623,24 @@ pub fn run_borrowed_pass_3d_hud(shader_dir: [u8]^, width: u32, height: u32) -> G
         zui.destroy(); host.destroy(); return GpuRenderResult.failed(3);
     }
 
+    let hud_batches = zui_gfx.prepare_gpu_batches_from_draw_list(
+        hud_dl^,
+        f64(width),
+        f64(height),
+        1.0,
+        zui.max_rect_instances_per_slot,
+        zui.max_glyph_instances_per_slot
+    );
+    if !hud_batches.valid {
+        zui.destroy(); host.destroy(); return GpuRenderResult.failed(2);
+    }
+
     let t1 = dev_state.begin_plan_ticket(pf.passes^, 1u64) match {
         .ok(t) => { t.ticket_id }
         .err(_) => { zui.destroy(); host.destroy(); return GpuRenderResult.failed(4); }
     };
     if !host.begin_cmd() { zui.destroy(); host.destroy(); return GpuRenderResult.failed(5); }
-    let prep1 = zui.prepare_frame_before_pass(host.cmd_buf, hud_dl^, f64(width), f64(height), 1.0, t1, true);
+    let prep1 = zui.prepare_prepared_batches_before_pass(host.cmd_buf, hud_batches^, hud_dl.masks.as_slice(), t1, true);
     if !prep1.valid { zui.destroy(); host.destroy(); return GpuRenderResult.failed(6); }
 
     // Host opens ONE render pass: clear dark 3D sky rgba(18, 24, 48, 255)
@@ -3223,13 +3649,17 @@ pub fn run_borrowed_pass_3d_hud(shader_dir: [u8]^, width: u32, height: u32) -> G
     host.draw_host_3d_range(0u32, 9u32);
     // 2) ZUI borrows the SAME open render pass to overlay HUD
     if !zui.record_into_borrowed_render_pass(host.cmd_buf, width, height, prep1^) {
+        let _ = zui.cancel_prepared_frame(prep1.lease);
         zui.destroy(); host.destroy(); return GpuRenderResult.failed(7);
     }
     // 3) Host resumes in the SAME render pass and draws foreground 3D gold marker (vertices 9..12)!
     host.draw_host_3d_range(9u32, 3u32);
 
-    if !dev_state.submit_ticket(t1) { zui.destroy(); host.destroy(); return GpuRenderResult.failed(8); }
-    if !host.end_pass_copy_submit_and_wait(zui~, prep1.slot_index, t1) {
+    if !dev_state.submit_ticket(t1) {
+        let _ = zui.cancel_prepared_frame(prep1.lease);
+        zui.destroy(); host.destroy(); return GpuRenderResult.failed(8);
+    }
+    if !host.end_pass_copy_submit_and_wait(zui~, prep1.lease) {
         zui.destroy(); host.destroy(); return GpuRenderResult.failed(9);
     }
     let _ = dev_state.complete_ticket(t1);
@@ -3242,18 +3672,22 @@ pub fn run_borrowed_pass_3d_hud(shader_dir: [u8]^, width: u32, height: u32) -> G
         .err(_) => { zui.destroy(); host.destroy(); return GpuRenderResult.failed(10); }
     };
     if !host.begin_cmd() { zui.destroy(); host.destroy(); return GpuRenderResult.failed(11); }
-    let prep2 = zui.prepare_frame_before_pass(host.cmd_buf, hud_dl^, f64(width), f64(height), 1.0, t2, false);
+    let prep2 = zui.prepare_prepared_batches_before_pass(host.cmd_buf, hud_batches^, hud_dl.masks.as_slice(), t2, false);
     if !prep2.valid { zui.destroy(); host.destroy(); return GpuRenderResult.failed(12); }
 
     host.begin_render_pass(18.0f32 / 255.0f32, 24.0f32 / 255.0f32, 48.0f32 / 255.0f32, 1.0f32);
     host.draw_host_3d_range(0u32, 9u32);
     if !zui.record_into_borrowed_render_pass(host.cmd_buf, width, height, prep2^) {
+        let _ = zui.cancel_prepared_frame(prep2.lease);
         zui.destroy(); host.destroy(); return GpuRenderResult.failed(13);
     }
     host.draw_host_3d_range(9u32, 3u32);
 
-    if !dev_state.submit_ticket(t2) { zui.destroy(); host.destroy(); return GpuRenderResult.failed(14); }
-    if !host.end_pass_copy_submit_and_wait(zui~, prep2.slot_index, t2) {
+    if !dev_state.submit_ticket(t2) {
+        let _ = zui.cancel_prepared_frame(prep2.lease);
+        zui.destroy(); host.destroy(); return GpuRenderResult.failed(14);
+    }
+    if !host.end_pass_copy_submit_and_wait(zui~, prep2.lease) {
         zui.destroy(); host.destroy(); return GpuRenderResult.failed(15);
     }
     let _ = dev_state.complete_ticket(t2);
