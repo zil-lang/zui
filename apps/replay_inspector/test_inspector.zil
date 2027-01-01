@@ -36,15 +36,15 @@ fn bytes_eq(a: [u8]^, b: [u8]^) -> bool {
 // Stage 1: Windowless Linux Host + Real CJK Software Render + Single-Path Checksum Parity +
 // 1.25x Fractional DPI + Surface Detach/Rebind + Idle Quiescence.
 pub fn test_stage1_windowless_host_cjk_render_dpi125_and_surface_rebind() -> i32 {
-    var app = inspector.InspectorApp.new(960.0, 540.0, 1.0);
+    var app = inspector.InspectorApp.new(480.0, 270.0, 1.0);
     let _ = app.core.locate_first_diff(app.host.driver~);
 
-    // 1. Render at 960x540 (1.0x) with real FreeType/HarfBuzz Chinese fonts and export PPM.
-    let out1 = app.render_frame("/tmp/zui_replay_inspector.ppm");
-    if out1.width_px != 960 || out1.height_px != 540 { return fail(1); }
+    // 1. Render at 480x270 (1.0x) with real Chinese fonts and export PPM via O_CREAT|O_EXCL atomic writer.
+    let out1 = app.render_frame("/tmp/zui_replay_inspector_stage1.ppm");
+    if out1.width_px != 480 || out1.height_px != 270 { return fail(1); }
     if out1.glyph_count < 40 || out1.mask_count < 15 { return fail(2); }
     if out1.vulkan_passes < 1 || out1.atspi_nodes < 10 { return fail(3); }
-    if out1.checksum_u64 == 0u64 || !out1.ppm_written || out1.ppm_bytes < 1000000 { return fail(4); }
+    if out1.checksum_u64 == 0u64 || !out1.ppm_written || out1.ppm_bytes < 350000 { return fail(4); }
 
     // 1b. Single unified render path: render_to_surface("") MUST match render_frame checksum & metrics identically!
     let (_, surf_out) = app.render_to_surface("");
@@ -53,15 +53,15 @@ pub fn test_stage1_windowless_host_cjk_render_dpi125_and_surface_rebind() -> i32
     if surf_out.ppm_written || surf_out.ppm_bytes != 0 { return fail(17); }
     if surf_out.tree_rebuilds != out1.tree_rebuilds || surf_out.layout_runs != out1.layout_runs { return fail(18); }
 
-    // 2. Idle quiescence: after mark_frame_presented(), host.driver.step().needs_frame MUST be false!
+    // 2. Idle quiescence: after coverage-checked present receipt, host.driver.step().needs_frame MUST be false!
     let step_idle = app.host.driver.step(100000u64, 16);
     if step_idle.needs_frame { return fail(5); }
 
-    // 3. Fractional DPI 1.25x (wp-fractional-scale-v1 150/120 = 1.25) -> 1200x675 physical pixels!
+    // 3. Fractional DPI 1.25x (wp-fractional-scale-v1 150/120 = 1.25) -> 600x338 physical pixels!
     let sc = app.host.on_fractional_scale_preferred(150u32);
     if sc < 1.249 || sc > 1.251 { return fail(6); }
     let out125 = app.render_frame("");
-    if out125.width_px != 1200 || out125.height_px != 675 || out125.checksum_u64 == 0u64 { return fail(7); }
+    if out125.width_px != 600 || out125.height_px != 338 || out125.checksum_u64 == 0u64 { return fail(7); }
 
     // 4. Preserve Root, Chinese search draft, selection, and TextSession across Surface detach/rebind!
     let root_before = app.host.driver.root;
@@ -78,7 +78,7 @@ pub fn test_stage1_windowless_host_cjk_render_dpi125_and_surface_rebind() -> i32
     if app.core.selected_step != 17 || !app.core.selection.is_selected(sel_key_before) { return fail(11); }
 
     // Reattach surface at 1.0x and re-render cleanly!
-    let new_surf = app.host.driver.attach_surface(960.0, 540.0, 1.0);
+    let new_surf = app.host.driver.attach_surface(480.0, 270.0, 1.0);
     if !new_surf.is_valid() { return fail(12); }
     app.vulkan.device_state.attach_surface(new_surf);
     let out_rebind = app.render_frame("");

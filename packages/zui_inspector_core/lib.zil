@@ -510,8 +510,226 @@ pub fn load_prefs_file_checked(path: [u8]^) -> PrefsLoadResult {
 // 1. Initializes ONLY when target does not exist, OR updates ONLY when existing file is valid ZUI_PREFS_V1.
 // 2. Refuses overwriting any unknown format (e.g. ZUI_REPLAY_V1), incompatible version (e.g. ZUI_PREFS_V2),
 //    malformed file, unreadable file, or directory target — leaving original bytes 100% untouched!
-// 3. Writes complete payload to sibling temporary file `<path>.zui_prefs_tmp` first, then atomically renames!
-pub fn save_prefs_file_checked(path: [u8]^, p: InspectorPrefs) -> PrefsSaveResult {
+// 3. Uses unified exclusive-create atomic file writer (no fixed `.zui_prefs_tmp` path!).
+// ============================================================================
+// Unified Exclusive-Create Atomic File Writer (Shared by Prefs & PPM Export)
+// Never uses fixed `.zui_prefs_tmp`/`.zui_ppm_tmp` filenames; generates unique
+// same-directory candidates, exclusively creates a fresh temp file via OS hook
+// (e.g. POSIX O_CREAT|O_EXCL) or existence-checked fallback, never touches/moves
+// pre-existing files, and cleans up ONLY the file this call exclusively created.
+// ============================================================================
+
+pub enum AtomicWriteStatus {
+    Written,
+    EmptyPath,
+    TargetIsDirectory,
+    ParentUnwritable,
+    ExclusiveCollision,
+    RenameFailed,
+}
+
+impl AtomicWriteStatus {
+    pub fn eq(self^, other: AtomicWriteStatus) -> bool {
+        let a = self.* match {
+            AtomicWriteStatus.Written => 0,
+            AtomicWriteStatus.EmptyPath => 1,
+            AtomicWriteStatus.TargetIsDirectory => 2,
+            AtomicWriteStatus.ParentUnwritable => 3,
+            AtomicWriteStatus.ExclusiveCollision => 4,
+            AtomicWriteStatus.RenameFailed => 5,
+        };
+        let b = other match {
+            AtomicWriteStatus.Written => 0,
+            AtomicWriteStatus.EmptyPath => 1,
+            AtomicWriteStatus.TargetIsDirectory => 2,
+            AtomicWriteStatus.ParentUnwritable => 3,
+            AtomicWriteStatus.ExclusiveCollision => 4,
+            AtomicWriteStatus.RenameFailed => 5,
+        };
+        return a == b;
+    }
+}
+
+pub struct AtomicWriteResult {
+    pub status: AtomicWriteStatus,
+    pub message: string.String,
+}
+
+impl AtomicWriteResult {
+    pub fn is_ok(self^) -> bool {
+        return self.status.eq(AtomicWriteStatus.Written);
+    }
+}
+
+fn fnv1a_bytes(data: [u8]^) -> u64 {
+    var h: u64 = 2166136261u64;
+    var i: i64 = 0;
+    while i < data.len() {
+        h = ((h |^ u64(data[i])) % 4294967291u64) * 16777619u64 + 1315423911u64;
+        i += 1;
+    }
+    return h;
+}
+
+fn push_hex_u64(dst: Vec<u8>~, v: u64) {
+    let hex = "0123456789abcdef";
+    var shift: u64 = 60u64;
+    var step: i32 = 0;
+    while step < 16 {
+        let nib = i64((v >> shift) & 15u64);
+        dst.push(hex[nib]);
+        if shift >= 4u64 {
+            shift -= 4u64;
+        }
+        step += 1;
+    }
+}
+
+// Builds a unique same-directory temp candidate `<dir>.zui_atomic.<tag>.<base>.<hash16>.<attempt>`.
+// Never collides with fixed `.zui_prefs_tmp`/`.zui_ppm_tmp` names; kept in the same directory
+// so rename(2) stays atomic on the same filesystem.
+pub fn build_exclusive_temp_candidate(
+    target_path: [u8]^,
+    tag: [u8]^,
+    salt: u64,
+    attempt: i64,
+) -> Vec<u8> {
+    var last_sep: i64 = -1;
+    var i: i64 = 0;
+    while i < target_path.len() {
+        if target_path[i] == 47u8 || target_path[i] == 92u8 {
+            last_sep = i;
+        }
+        i += 1;
+    }
+    var out: Vec<u8> = Vec.new();
+    if last_sep >= 0 {
+        var j: i64 = 0;
+        while j <= last_sep {
+            out.push(target_path[j]);
+            j += 1;
+        }
+    }
+    push_bytes(out~, ".zui_atomic.");
+    push_bytes(out~, tag);
+    push_bytes(out~, ".");
+    var base_start = last_sep + 1;
+    var base_end = target_path.len();
+    // Clamp base component so temp filename never exceeds filesystem NAME_MAX (255 bytes).
+    if base_end - base_start > 96 {
+        base_end = base_start + 96;
+    }
+    var k = base_start;
+    while k < base_end {
+        let ch = target_path[k];
+        if ch != 0u8 && ch != 47u8 && ch != 92u8 {
+            out.push(ch);
+        }
+        k += 1;
+    }
+    push_bytes(out~, ".");
+    let step_mix = u64((attempt + 1) % 1048576) * 2654435761u64;
+    let mixed = salt |^ step_mix;
+    push_hex_u64(out~, mixed);
+    push_bytes(out~, ".");
+    push_i64(out~, attempt);
+    return out;
+}
+
+// Exclusive-create contract for OS hooks:
+//   0 => brand-new file exclusively created and all bytes written
+//   1 => file/symlink already exists at path (untouched; caller MUST retry next candidate)
+//   2 => unrecoverable I/O error (e.g. parent dir missing/unwritable; nothing left behind)
+pub fn default_exclusive_create_file(tmp_path: [u8]^, data: [u8]^) -> i32 {
+    if fs.exists(tmp_path) {
+        return 1;
+    }
+    return fs.write_bytes(tmp_path, data) match {
+        .ok(_) => 0,
+        .err(_) => {
+            if fs.exists(tmp_path) {
+                let _ = fs.remove_file(tmp_path);
+            }
+            2
+        },
+    };
+}
+
+pub fn write_file_atomic_exclusive_with(
+    target_path: [u8]^,
+    data: [u8]^,
+    tag: [u8]^,
+    create_excl_fn: fn([u8]^, [u8]^) -> i32,
+) -> AtomicWriteResult {
+    if target_path.len() == 0 {
+        return AtomicWriteResult {
+            status: AtomicWriteStatus.EmptyPath,
+            message: zui_data.string_from_bytes_lossless("原子写入失败: 目标路径为空"),
+        };
+    }
+    if fs.is_dir(target_path) {
+        return AtomicWriteResult {
+            status: AtomicWriteStatus.TargetIsDirectory,
+            message: make_prefs_diag("原子写入失败: 目标路径是目录", target_path, ""),
+        };
+    }
+
+    let tag_h = (fnv1a_bytes(tag) % 4294967291u64) * 2654435761u64;
+    let len_h = u64(data.len() % 4294967291) * 40503u64;
+    let base_salt = fnv1a_bytes(target_path) |^ tag_h |^ len_h;
+    var owned_tmp: Vec<u8> = Vec.new();
+    var created = false;
+    var attempt: i64 = 0;
+    while attempt < 64 {
+        let cand = build_exclusive_temp_candidate(target_path, tag, base_salt, attempt);
+        let rc = create_excl_fn(cand.as_slice(), data);
+        if rc == 0 {
+            owned_tmp = cand;
+            created = true;
+            break;
+        }
+        if rc == 1 {
+            // Candidate already exists: NEVER touch or unlink it; try another unique name!
+            attempt += 1;
+            continue;
+        }
+        return AtomicWriteResult {
+            status: AtomicWriteStatus.ParentUnwritable,
+            message: make_prefs_diag("原子写入失败: 无法在目标目录独占创建临时文件（请确认父目录存在且可写）", target_path, ""),
+        };
+    }
+
+    if !created {
+        return AtomicWriteResult {
+            status: AtomicWriteStatus.ExclusiveCollision,
+            message: make_prefs_diag("原子写入失败: 同目录临时文件命名冲突次数超限，原文件保持不变", target_path, ""),
+        };
+    }
+
+    let renamed = fs.rename(owned_tmp.as_slice(), target_path) match {
+        .ok(_) => true,
+        .err(_) => false,
+    };
+    if !renamed {
+        // ONLY remove the exact temp file exclusively created by THIS invocation!
+        let _ = fs.remove_file(owned_tmp.as_slice());
+        return AtomicWriteResult {
+            status: AtomicWriteStatus.RenameFailed,
+            message: make_prefs_diag("原子写入失败: 原子替换目标文件失败（原文件未改动）", target_path, ""),
+        };
+    }
+
+    return AtomicWriteResult {
+        status: AtomicWriteStatus.Written,
+        message: string.empty(),
+    };
+}
+
+pub fn save_prefs_file_checked_with(
+    path: [u8]^,
+    p: InspectorPrefs,
+    create_excl_fn: fn([u8]^, [u8]^) -> i32,
+) -> PrefsSaveResult {
     if path.len() == 0 {
         return PrefsSaveResult {
             status: PrefsSaveStatus.WriteTempFailed,
@@ -541,37 +759,27 @@ pub fn save_prefs_file_checked(path: [u8]^, p: InspectorPrefs) -> PrefsSaveResul
     }
 
     let buf = encode_prefs_v1(p);
-    var tmp_path: Vec<u8> = Vec.new();
-    push_bytes(tmp_path~, path);
-    push_bytes(tmp_path~, ".zui_prefs_tmp");
-
-    let wrote_tmp = fs.write_bytes(tmp_path.as_slice(), buf.as_slice()) match {
-        .ok(_) => true,
-        .err(_) => false,
-    };
-    if !wrote_tmp {
+    let wr = write_file_atomic_exclusive_with(path, buf.as_slice(), "prefs", create_excl_fn);
+    if wr.is_ok() {
         return PrefsSaveResult {
-            status: PrefsSaveStatus.WriteTempFailed,
-            message: make_prefs_diag("偏好保存失败: 无法写入临时文件（请确认父目录存在且可写）", path, ""),
+            status: PrefsSaveStatus.Saved,
+            message: string.empty(),
         };
     }
-
-    let renamed = fs.rename(tmp_path.as_slice(), path) match {
-        .ok(_) => true,
-        .err(_) => false,
-    };
-    if !renamed {
-        let _ = fs.remove_file(tmp_path.as_slice());
+    if wr.status.eq(AtomicWriteStatus.RenameFailed) {
         return PrefsSaveResult {
             status: PrefsSaveStatus.RenameFailed,
-            message: make_prefs_diag("偏好保存失败: 原子替换目标文件失败（原文件未改动）", path, ""),
+            message: wr.message,
         };
     }
-
     return PrefsSaveResult {
-        status: PrefsSaveStatus.Saved,
-        message: string.empty(),
+        status: PrefsSaveStatus.WriteTempFailed,
+        message: wr.message,
     };
+}
+
+pub fn save_prefs_file_checked(path: [u8]^, p: InspectorPrefs) -> PrefsSaveResult {
+    return save_prefs_file_checked_with(path, p, default_exclusive_create_file);
 }
 
 pub fn save_prefs_file(path: [u8]^, p: InspectorPrefs) -> bool {
@@ -787,6 +995,7 @@ pub struct RenderedFrameBundle {
     pub surface: zui_2d.SoftwareSurface,
     pub prepared: zui_gfx.PreparedFrame,
     pub metrics: FrameMetrics,
+    pub ppm_error: string.String,
 }
 
 pub struct InputResult {
@@ -1304,6 +1513,10 @@ pub struct InspectorCore {
 
 impl InspectorCore {
     pub fn new(driver: zui_host.HostDriver~) -> InspectorCore {
+        return InspectorCore.new_with_fonts(driver, zui_text.FontRegistry.with_procedural_fallback());
+    }
+
+    pub fn new_with_fonts(driver: zui_host.HostDriver~, fonts: zui_text.FontRegistry) -> InspectorCore {
         let root = driver.root;
         let vp = driver.env.viewport;
 
@@ -1425,7 +1638,7 @@ impl InspectorCore {
             detail_text_skips: 0u64,
             styles: zui_style.StyleRegistry.new(),
             themes: zui_style.ThemeRegistry.new(),
-            fonts: zui_text.FontRegistry.with_default_linux_fonts(),
+            fonts: fonts,
             unicode: zui_text.UnicodeProvider.builtin(),
             raster_cache: zui_text.GlyphRasterCache.new(2097152),
             timeline: timeline,
@@ -3316,7 +3529,7 @@ impl InspectorCore {
             let scope_txt = if lm.compact {
                 "比对: 键/类/级/哈希/标题/目标/详情"
             } else {
-                zui_data.comparison_scope_description_cn()
+                "比较字段: 键/类别/级别/哈希/标题/目标/详情（只读）"
             };
             push_bytes(diff_l4~, scope_txt);
         }
@@ -3540,9 +3753,19 @@ impl InspectorCore {
         driver: zui_host.HostDriver~,
         write_ppm_path: [u8]^,
     ) -> RenderedFrameBundle {
+        return self.render_frame_bundle_with_writer(driver, write_ppm_path, default_exclusive_create_file);
+    }
+
+    pub fn render_frame_bundle_with_writer(
+        self~,
+        driver: zui_host.HostDriver~,
+        write_ppm_path: [u8]^,
+        create_excl_fn: fn([u8]^, [u8]^) -> i32,
+    ) -> RenderedFrameBundle {
         self.sync_ui_if_needed(driver);
         self.last_output_seq += 1u64;
         self.paint_runs += 1u64;
+        let frame_cred = driver.capture_frame_credential(self.last_output_seq);
 
         let vp = driver.env.viewport;
         let scale = driver.env.scale;
@@ -3687,7 +3910,7 @@ impl InspectorCore {
 
         let phys_w = zui_abi.snap_edge(vp.w, scale);
         let phys_h = zui_abi.snap_edge(vp.h, scale);
-        var surf = zui_2d.SoftwareSurface.new_for_env(phys_w, phys_h, scale, driver.surface, driver.env.rev);
+        var surf = zui_2d.SoftwareSurface.new_with_credential(phys_w, phys_h, scale, frame_cred);
         surf.clear(bg_col);
         surf.rasterize(dl^);
 
@@ -3696,24 +3919,19 @@ impl InspectorCore {
 
         var ppm_ok = false;
         var ppm_len: i64 = 0;
+        var ppm_err = string.empty();
         if write_ppm_path.len() > 0 {
             let encoded = surf.encode_ppm();
             ppm_len = encoded.len();
-            var tmp_ppm: Vec<u8> = Vec.new();
-            push_bytes(tmp_ppm~, write_ppm_path);
-            push_bytes(tmp_ppm~, ".zui_ppm_tmp");
-            let wrote_tmp = fs.write_bytes(tmp_ppm.as_slice(), encoded.as_slice()) match {
-                .ok(_) => true,
-                .err(_) => false,
-            };
-            if wrote_tmp {
-                ppm_ok = fs.rename(tmp_ppm.as_slice(), write_ppm_path) match {
-                    .ok(_) => true,
-                    .err(_) => {
-                        let _ = fs.remove_file(tmp_ppm.as_slice());
-                        false
-                    },
-                };
+            let wr = write_file_atomic_exclusive_with(
+                write_ppm_path,
+                encoded.as_slice(),
+                "ppm",
+                create_excl_fn,
+            );
+            ppm_ok = wr.is_ok();
+            if !ppm_ok {
+                ppm_err = wr.message;
             }
         }
 
@@ -3745,6 +3963,7 @@ impl InspectorCore {
             surface: surf,
             prepared: prepared,
             metrics: metrics,
+            ppm_error: ppm_err,
         };
     }
 }

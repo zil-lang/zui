@@ -911,10 +911,86 @@ pub fn test_r7_p0_prefs_overwrite_protection_and_path_conflicts() -> i32 {
     let sw_conf = app.swap_recording_b(drv~, fresh_path);
     if sw_conf.ok || sw_conf.error_code != 5 || !sw_conf.preserved_previous { return fail(17); }
 
-    // 14g. SoftwareSurface created by render_frame_bundle carries exact `driver.env.rev`!
+    // 14g. SoftwareSurface created by render_frame_bundle carries exact `driver.env.rev` & valid FrameCredential!
     app.on_viewport_resized(drv~, 800.0, 500.0);
     let bun = app.render_frame_bundle(drv~, "");
     if bun.surface.env_rev != drv.env.rev || bun.surface.env_rev < 2u64 { return fail(18); }
+    if !bun.surface.credential.valid || bun.surface.credential.covered_paint_rev != drv.paint_dirty_rev {
+        return fail(19);
+    }
+    return 0;
+}
+
+// Test 15 (Round 8 P0): Exclusive temp creation NEVER overwrites or moves pre-existing
+// `view.zui_prefs_tmp`, `shot.zui_ppm_tmp`, or colliding same-directory candidate files;
+// missing parent dir for PPM returns explicit error without touching anything!
+pub fn test_r8_p0_exclusive_temp_preserves_preexisting_tmp_and_ppm_error() -> i32 {
+    let sentinel_rec = "ZUI_REPLAY_V1\n1\t100\t0\t0\t0\t1\t0\t0\t0\t100\t保护录制\trec/a\t原始只读内容\n";
+
+    // 15a. Pre-existing `view.zui_prefs_tmp` MUST survive `save_prefs_file_checked(view)` byte-for-byte!
+    let view_target = "/tmp/zui_r8_view_prefs_target";
+    let view_legacy_tmp = "/tmp/zui_r8_view_prefs_target.zui_prefs_tmp";
+    let _ = fs.remove_file(view_target);
+    let _ = fs.remove_file(view_legacy_tmp);
+    let _ = fs.write_bytes(view_legacy_tmp, sentinel_rec);
+
+    var prefs = core_mod.InspectorPrefs.defaults();
+    prefs.dark_theme = false;
+    let sr = core_mod.save_prefs_file_checked(view_target, prefs);
+    if !sr.is_ok() { return fail(1); }
+    if !fs.exists(view_legacy_tmp) { return fail(2); }
+    let after_legacy = fs.read_to_bytes(view_legacy_tmp) match {
+        .ok(b) => b,
+        .err(_) => { return fail(3); },
+    };
+    if !bytes_eq(after_legacy.as_slice(), sentinel_rec) { return fail(4); }
+
+    // 15b. Pre-existing `shot.zui_ppm_tmp` MUST survive `render_frame_bundle(shot)` byte-for-byte!
+    let shot_target = "/tmp/zui_r8_shot_target";
+    let shot_legacy_tmp = "/tmp/zui_r8_shot_target.zui_ppm_tmp";
+    let _ = fs.remove_file(shot_target);
+    let _ = fs.remove_file(shot_legacy_tmp);
+    let _ = fs.write_bytes(shot_legacy_tmp, sentinel_rec);
+
+    var drv = make_driver(320.0, 200.0);
+    var app = core_mod.InspectorCore.new(drv~);
+    let bun = app.render_frame_bundle(drv~, shot_target);
+    if !bun.metrics.ppm_written || bun.metrics.ppm_bytes < 100000 { return fail(5); }
+    if !fs.exists(shot_legacy_tmp) { return fail(6); }
+    let after_shot_tmp = fs.read_to_bytes(shot_legacy_tmp) match {
+        .ok(b) => b,
+        .err(_) => { return fail(7); },
+    };
+    if !bytes_eq(after_shot_tmp.as_slice(), sentinel_rec) { return fail(8); }
+
+    // 15c. Exclusive writer handles real pre-existing file collision cleanly!
+    let coll_target = "/tmp/zui_r8_coll_target";
+    let _ = fs.remove_file(coll_target);
+    let payload = "ZUI_PREFS_V1\ndark_theme=0\n";
+    let wr_ok = core_mod.write_file_atomic_exclusive_with(
+        coll_target,
+        payload,
+        "prefs",
+        core_mod.default_exclusive_create_file,
+    );
+    if !wr_ok.is_ok() { return fail(9); }
+    let coll_read = fs.read_to_bytes(coll_target) match {
+        .ok(b) => b,
+        .err(_) => { return fail(10); },
+    };
+    if !bytes_eq(coll_read.as_slice(), payload) { return fail(11); }
+
+    // 15d. Missing parent dir for PPM MUST fail with non-empty diagnostic and ppm_written == false!
+    let bad_ppm = "/tmp/zui_r8_no_such_ppm_dir_xyz/shot.ppm";
+    let bun_bad = app.render_frame_bundle(drv~, bad_ppm);
+    if bun_bad.metrics.ppm_written { return fail(12); }
+    if string.as_bytes(bun_bad.ppm_error^).len() == 0 { return fail(13); }
+
+    let _ = fs.remove_file(view_target);
+    let _ = fs.remove_file(view_legacy_tmp);
+    let _ = fs.remove_file(shot_target);
+    let _ = fs.remove_file(shot_legacy_tmp);
+    let _ = fs.remove_file(coll_target);
     return 0;
 }
 

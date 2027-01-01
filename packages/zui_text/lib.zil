@@ -2424,13 +2424,13 @@ fn procedural_rasterize_glyph(face_id: zui_abi.FontFaceId, glyph_id: u32, cp: u3
     };
     var pixels: Vec<u8> = Vec.new();
     let _ = pixels.reserve(w * h);
-    let seed = (cp * 2654435761u32) |^ (glyph_id * 40503u32);
+    let seed = u32(((u64(cp % 65521u32) * 2654435u64) |^ (u64(glyph_id % 65521u32) * 40503u64)) % 65521u64);
     var r: i64 = 0;
     while r < h {
         var c: i64 = 0;
         while c < w {
             let border = r == 0 || r == h - 1 || c == 0 || c == w - 1;
-            let inner = ((u32(r * 7 + c * 13) + seed) % 5u32) == 0u32;
+            let inner = (((u32(r * 7 + c * 13) % 65521u32) + seed) % 5u32) == 0u32;
             if border {
                 pixels.push(220u8);
             } else if inner {

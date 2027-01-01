@@ -17,6 +17,78 @@ import zui_inspector_core;
 import zui_platform_linux;
 
 extern "C" fn realpath(path: u8^&, resolved: u8~&) -> usize;
+extern "C" fn openat(dirfd: i32, path: u8^&, flags: i32, mode: u32) -> i32;
+extern "C" fn write(fd: i32, buf: u8^&, count: usize) -> i64;
+extern "C" fn close(fd: i32) -> i32;
+extern "C" fn unlink(path: u8^&) -> i32;
+extern "C" fn zil_glibc_errno_exchange(next: i32) -> i32;
+
+// Kernel-atomic POSIX O_CREAT|O_EXCL exclusive temp-file creator (Linux x86_64).
+// Contract matches `zui_inspector_core.write_file_atomic_exclusive_with`:
+//   0 => exclusively created brand-new file & wrote all bytes
+//   1 => EEXIST (existing file/symlink untouched; caller must try next candidate)
+//   2 => I/O error (parent missing/unwritable/short write; cleans up ONLY file created by THIS call)
+pub fn linux_exclusive_create_file(tmp_path: [u8]^, data: [u8]^) -> i32 {
+    if tmp_path.len() == 0 { return 2; }
+    var c_path: Vec<u8> = Vec.new();
+    var i: i64 = 0;
+    while i < tmp_path.len() {
+        if tmp_path[i] == 0u8 { return 2; }
+        c_path.push(tmp_path[i]);
+        i += 1;
+    }
+    c_path.push(0u8);
+    let ps = c_path.as_slice();
+
+    // Linux x86_64: AT_FDCWD = -100, O_WRONLY(1) | O_CREAT(64) | O_EXCL(128) | O_CLOEXEC(524288) = 524481, mode = 0o600 = 384.
+    var fd: i32 = -1;
+    var err: i32 = 0;
+    trust {
+        let _ = zil_glibc_errno_exchange(0);
+        fd = openat(-100, ps[0].^&, 524481, 384u32);
+        if fd < 0 {
+            err = zil_glibc_errno_exchange(0);
+        }
+    }
+    if fd < 0 {
+        if err == 17 { return 1; } // EEXIST = 17 on Linux x86_64
+        return 2;
+    }
+
+    var written_total: i64 = 0;
+    var ok = true;
+    while written_total < data.len() {
+        let rem = data.len() - written_total;
+        var chunk: i64 = 0;
+        var werr: i32 = 0;
+        trust {
+            let _ = zil_glibc_errno_exchange(0);
+            chunk = write(fd, data[written_total].^&, usize(rem));
+            if chunk < 0 {
+                werr = zil_glibc_errno_exchange(0);
+            }
+        }
+        if chunk < 0 {
+            if werr == 4 { continue; } // EINTR = 4
+            ok = false;
+            break;
+        }
+        if chunk == 0 {
+            ok = false;
+            break;
+        }
+        written_total += chunk;
+    }
+
+    var close_rc: i32 = 0;
+    trust { close_rc = close(fd); }
+    if !ok || close_rc != 0 {
+        // ONLY unlink because openat(O_CREAT|O_EXCL) succeeded for THIS exact call!
+        trust { let _ = unlink(ps[0].^&); }
+        return 2;
+    }
+    return 0;
+}
 
 fn try_realpath_bytes(raw: [u8]^) -> Option<Vec<u8>> {
     if raw.len() == 0 {
@@ -325,7 +397,17 @@ impl InspectorApp {
         let cov_layout_rev = self.host.driver.layout_dirty_rev;
         let cov_paint_rev = self.host.driver.paint_dirty_rev;
 
-        let bundle = self.core.render_frame_bundle(self.host.driver~, write_ppm_path);
+        let bundle = self.core.render_frame_bundle_with_writer(
+            self.host.driver~,
+            write_ppm_path,
+            linux_exclusive_create_file,
+        );
+        if write_ppm_path.len() > 0 && !bundle.metrics.ppm_written {
+            let err_b = string.as_bytes(bundle.ppm_error^);
+            if err_b.len() > 0 {
+                let _ = io.println(err_b);
+            }
+        }
 
         // Compile lifecycle-checked Vulkan render plan from bundle.prepared (device + surface + env_rev).
         self.vulkan.on_env_changed(frame_env_rev);
@@ -413,7 +495,11 @@ impl InspectorApp {
             Option.Some(w) => w,
             Option.None() => {
                 let _ = io.println("提示: 未检测到可用 X11 DISPLAY，跳过实窗并退回无窗渲染。");
-                let _ = self.render_frame(write_ppm_path);
+                let fb_out = self.render_frame(write_ppm_path);
+                if write_ppm_path.len() > 0 && !fb_out.ppm_written {
+                    let _ = io.println("错误: 无法写出 PPM 截图（无窗回退路径）");
+                    return 6;
+                }
                 return 0;
             },
         };
@@ -558,8 +644,12 @@ impl InspectorApp {
         }
 
         // Write final live screenshot ONLY if --ppm <path> was explicitly requested.
+        var ppm_failed = false;
         if write_ppm_path.len() > 0 {
-            let _ = self.render_frame(write_ppm_path);
+            let ppm_out = self.render_frame(write_ppm_path);
+            if !ppm_out.ppm_written {
+                ppm_failed = true;
+            }
         }
 
         win.close();
@@ -579,6 +669,10 @@ impl InspectorApp {
         print_kv_u64("语义同步次数(semantics_updates): ", self.core.semantics_updates);
         print_kv_u64("详情区局部更新次数(detail_text_updates): ", self.core.detail_text_updates);
         print_kv_u64("详情区 Calc 命中跳过次数(detail_text_skips): ", self.core.detail_text_skips);
+        if ppm_failed {
+            let _ = io.println("错误: 无法写出 PPM 截图（X11 实窗退出路径）");
+            return 6;
+        }
         return 0;
     }
 }
@@ -831,7 +925,11 @@ pub fn main() -> i32 {
                 let _ = io.println(string.as_bytes(post_conf.message^));
                 return 5;
             }
-            let sr = zui_inspector_core.save_prefs_file_checked(prefs_arg.as_slice(), app.core.save_prefs());
+            let sr = zui_inspector_core.save_prefs_file_checked_with(
+                prefs_arg.as_slice(),
+                app.core.save_prefs(),
+                linux_exclusive_create_file,
+            );
             if !sr.is_ok() {
                 let _ = io.println(string.as_bytes(sr.message^));
                 return 6;
@@ -842,7 +940,11 @@ pub fn main() -> i32 {
 
     let out = app.render_frame(ppm_arg.as_slice());
     if prefs_arg.len() > 0 {
-        let sr = zui_inspector_core.save_prefs_file_checked(prefs_arg.as_slice(), app.core.save_prefs());
+        let sr = zui_inspector_core.save_prefs_file_checked_with(
+            prefs_arg.as_slice(),
+            app.core.save_prefs(),
+            linux_exclusive_create_file,
+        );
         if !sr.is_ok() {
             let _ = io.println(string.as_bytes(sr.message^));
             return 6;
@@ -889,8 +991,8 @@ pub fn main() -> i32 {
             print_kv_str("PPM 截图输出路径: ", ppm_arg.as_slice());
             return 0;
         }
-        let _ = io.println("错误: 无法写出 PPM 截图");
-        return 1;
+        let _ = io.println("错误: 无法写出 PPM 截图（无窗路径）");
+        return 6;
     }
     return 0;
 }
