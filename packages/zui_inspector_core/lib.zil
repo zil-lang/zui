@@ -839,34 +839,301 @@ pub fn load_prefs_file(path: [u8]^) -> Option<InspectorPrefs> {
 }
 
 // ============================================================================
-// Portable Lexical Path Normalization & Centralized Output-Path Conflict Guard
+// Cross-Platform Host-Aware Path Normalization & OS-Identity Conflict Guard (UI-4)
 // ============================================================================
 
-fn is_path_absolute(p: [u8]^) -> bool {
-    if p.len() >= 1 && (p[0] == 47u8 || p[0] == 92u8) {
+pub enum PathMatchPolicy {
+    Auto,
+    PosixCaseSensitive,
+    WindowsCaseInsensitive,
+}
+
+impl PathMatchPolicy {
+    pub fn tag(self^) -> u32 {
+        return self.* match {
+            PathMatchPolicy.Auto => 0u32,
+            PathMatchPolicy.PosixCaseSensitive => 1u32,
+            PathMatchPolicy.WindowsCaseInsensitive => 2u32,
+        };
+    }
+
+    pub fn eq(self^, other: PathMatchPolicy) -> bool {
+        return self.tag() == other.tag();
+    }
+
+    pub fn is_windows(self^) -> bool {
+        return self.* match {
+            PathMatchPolicy.WindowsCaseInsensitive => true,
+            _ => false,
+        };
+    }
+}
+
+pub enum PathIdentityKind {
+    ExistingFile,
+    MissingWithParent,
+    Unresolvable,
+}
+
+impl PathIdentityKind {
+    pub fn tag(self^) -> u32 {
+        return self.* match {
+            PathIdentityKind.ExistingFile => 1u32,
+            PathIdentityKind.MissingWithParent => 2u32,
+            PathIdentityKind.Unresolvable => 3u32,
+        };
+    }
+
+    pub fn eq(self^, other: PathIdentityKind) -> bool {
+        return self.tag() == other.tag();
+    }
+}
+
+pub struct ResolvedPathIdentity {
+    pub kind: PathIdentityKind,
+    pub dev_or_vol: u64,
+    pub id_hi: u64,
+    pub id_lo: u64,
+    pub parent_dev_or_vol: u64,
+    pub parent_id_hi: u64,
+    pub parent_id_lo: u64,
+    // Per-directory case sensitivity reported by OS (e.g. Win32 FileCaseSensitiveInfo):
+    //   -1 => unknown / use host PathMatchPolicy default
+    //    0 => case-insensitive directory
+    //    1 => case-sensitive directory
+    pub parent_case_sensitive: i32,
+    pub leaf_name: Vec<u8>,
+    pub canonical_path: Vec<u8>,
+}
+
+impl ResolvedPathIdentity {
+    pub fn empty() -> ResolvedPathIdentity {
+        return ResolvedPathIdentity {
+            kind: PathIdentityKind.Unresolvable,
+            dev_or_vol: 0u64,
+            id_hi: 0u64,
+            id_lo: 0u64,
+            parent_dev_or_vol: 0u64,
+            parent_id_hi: 0u64,
+            parent_id_lo: 0u64,
+            parent_case_sensitive: -1,
+            leaf_name: Vec.new(),
+            canonical_path: Vec.new(),
+        };
+    }
+
+    pub fn existing(
+        dev_or_vol: u64,
+        id_hi: u64,
+        id_lo: u64,
+        parent_dev_or_vol: u64,
+        parent_id_hi: u64,
+        parent_id_lo: u64,
+        leaf_name: Vec<u8>,
+        canonical_path: Vec<u8>,
+    ) -> ResolvedPathIdentity {
+        return ResolvedPathIdentity {
+            kind: PathIdentityKind.ExistingFile,
+            dev_or_vol: dev_or_vol,
+            id_hi: id_hi,
+            id_lo: id_lo,
+            parent_dev_or_vol: parent_dev_or_vol,
+            parent_id_hi: parent_id_hi,
+            parent_id_lo: parent_id_lo,
+            parent_case_sensitive: -1,
+            leaf_name: leaf_name,
+            canonical_path: canonical_path,
+        };
+    }
+
+    pub fn missing_with_parent(
+        parent_dev_or_vol: u64,
+        parent_id_hi: u64,
+        parent_id_lo: u64,
+        leaf_name: Vec<u8>,
+        canonical_path: Vec<u8>,
+    ) -> ResolvedPathIdentity {
+        return ResolvedPathIdentity {
+            kind: PathIdentityKind.MissingWithParent,
+            dev_or_vol: 0u64,
+            id_hi: 0u64,
+            id_lo: 0u64,
+            parent_dev_or_vol: parent_dev_or_vol,
+            parent_id_hi: parent_id_hi,
+            parent_id_lo: parent_id_lo,
+            parent_case_sensitive: -1,
+            leaf_name: leaf_name,
+            canonical_path: canonical_path,
+        };
+    }
+
+    // Nonexistent parent directory (all-zero IDs): lexical collisions still conflict (5),
+    // while lexically disjoint nonexistent-parent output paths pass through to write-time error (6).
+    pub fn missing_parent(leaf_name: Vec<u8>, canonical_path: Vec<u8>) -> ResolvedPathIdentity {
+        return ResolvedPathIdentity {
+            kind: PathIdentityKind.Unresolvable,
+            dev_or_vol: 0u64,
+            id_hi: 0u64,
+            id_lo: 0u64,
+            parent_dev_or_vol: 0u64,
+            parent_id_hi: 0u64,
+            parent_id_lo: 0u64,
+            parent_case_sensitive: -1,
+            leaf_name: leaf_name,
+            canonical_path: canonical_path,
+        };
+    }
+
+    // Existing file or inaccessible parent whose OS identity could not be queried (e.g. EACCES /
+    // ERROR_ACCESS_DENIED / ERROR_SHARING_VIOLATION / GetFileInformationByHandle failure):
+    // non-zero `id_lo` marks it indeterminate so conflict checks fail closed with exit code 5.
+    pub fn unresolvable_indeterminate(canonical_path: Vec<u8>) -> ResolvedPathIdentity {
+        return ResolvedPathIdentity {
+            kind: PathIdentityKind.Unresolvable,
+            dev_or_vol: 0u64,
+            id_hi: 0u64,
+            id_lo: 1u64,
+            parent_dev_or_vol: 0u64,
+            parent_id_hi: 0u64,
+            parent_id_lo: 0u64,
+            parent_case_sensitive: -1,
+            leaf_name: Vec.new(),
+            canonical_path: canonical_path,
+        };
+    }
+
+    pub fn set_parent_case_sensitive(self~, mode: i32) {
+        self.parent_case_sensitive = mode;
+    }
+}
+
+fn is_ascii_alpha(ch: u8) -> bool {
+    return (ch >= 65u8 && ch <= 90u8) || (ch >= 97u8 && ch <= 122u8);
+}
+
+fn ascii_to_lower(ch: u8) -> u8 {
+    if ch >= 65u8 && ch <= 90u8 {
+        return ch + 32u8;
+    }
+    return ch;
+}
+
+fn is_win_sep(ch: u8) -> bool {
+    return ch == 47u8 || ch == 92u8;
+}
+
+pub fn path_looks_like_windows(p: [u8]^) -> bool {
+    if p.len() >= 2 && is_ascii_alpha(p[0]) && p[1] == 58u8 {
         return true;
     }
-    if p.len() >= 3 && p[1] == 58u8 && (p[2] == 47u8 || p[2] == 92u8) {
+    if p.len() >= 2 && p[0] == 92u8 && p[1] == 92u8 {
         return true;
+    }
+    var i: i64 = 0;
+    while i < p.len() {
+        if p[i] == 92u8 {
+            return true;
+        }
+        i += 1;
     }
     return false;
 }
 
-pub fn normalize_path_lexical(cwd: [u8]^, raw_path: [u8]^) -> Vec<u8> {
+pub fn resolve_path_policy_for_pair(
+    policy: PathMatchPolicy,
+    cwd: [u8]^,
+    p1: [u8]^,
+    p2: [u8]^,
+) -> PathMatchPolicy {
+    return policy match {
+        PathMatchPolicy.PosixCaseSensitive => PathMatchPolicy.PosixCaseSensitive,
+        PathMatchPolicy.WindowsCaseInsensitive => PathMatchPolicy.WindowsCaseInsensitive,
+        PathMatchPolicy.Auto => {
+            if path_looks_like_windows(cwd)
+                || path_looks_like_windows(p1)
+                || path_looks_like_windows(p2)
+            {
+                PathMatchPolicy.WindowsCaseInsensitive
+            } else {
+                PathMatchPolicy.PosixCaseSensitive
+            }
+        },
+    };
+}
+
+fn resolve_path_policy_for_set(
+    policy: PathMatchPolicy,
+    cwd: [u8]^,
+    path_a: [u8]^,
+    path_b: [u8]^,
+    swap_b: [u8]^,
+    prefs_path: [u8]^,
+    ppm_path: [u8]^,
+) -> PathMatchPolicy {
+    return policy match {
+        PathMatchPolicy.PosixCaseSensitive => PathMatchPolicy.PosixCaseSensitive,
+        PathMatchPolicy.WindowsCaseInsensitive => PathMatchPolicy.WindowsCaseInsensitive,
+        PathMatchPolicy.Auto => {
+            if path_looks_like_windows(cwd)
+                || path_looks_like_windows(path_a)
+                || path_looks_like_windows(path_b)
+                || path_looks_like_windows(swap_b)
+                || path_looks_like_windows(prefs_path)
+                || path_looks_like_windows(ppm_path)
+            {
+                PathMatchPolicy.WindowsCaseInsensitive
+            } else {
+                PathMatchPolicy.PosixCaseSensitive
+            }
+        },
+    };
+}
+
+// Case-folds ASCII A-Z -> a-z only (no hand-written Unicode folding tables in shared core;
+// non-ASCII Windows case-insensitive comparison is delegated to Win32 CompareStringOrdinal
+// or fails closed when no host OS comparator is injected).
+fn push_win_folded_bytes(out: Vec<u8>~, src: [u8]^) {
+    var i: i64 = 0;
+    while i < src.len() {
+        out.push(ascii_to_lower(src[i]));
+        i += 1;
+    }
+}
+
+// Strips Windows trailing spaces (' ') and dots ('.') from non-dot/non-dotdot path components.
+fn win_trim_component_len(s: [u8]^, st: i64, ln: i64) -> i64 {
+    if ln == 0 {
+        return 0;
+    }
+    if ln == 1 && s[st] == 46u8 {
+        return 1;
+    }
+    if ln == 2 && s[st] == 46u8 && s[st + 1] == 46u8 {
+        return 2;
+    }
+    var eff = ln;
+    while eff > 0 && (s[st + eff - 1] == 32u8 || s[st + eff - 1] == 46u8) {
+        eff -= 1;
+    }
+    return if eff > 0 { eff } else { ln };
+}
+
+pub fn win_trim_leaf_slice(leaf: [u8]^) -> [u8]^ {
+    let eff = win_trim_component_len(leaf, 0, leaf.len());
+    return leaf[0..eff];
+}
+
+fn normalize_posix_path(cwd: [u8]^, raw_path: [u8]^) -> Vec<u8> {
     var combined: Vec<u8> = Vec.new();
     if raw_path.len() == 0 {
         return combined;
     }
-    if !is_path_absolute(raw_path) && cwd.len() > 0 {
+    let raw_abs = raw_path[0] == 47u8;
+    if !raw_abs && cwd.len() > 0 {
         push_bytes(combined~, cwd);
         combined.push(47u8);
     }
-    var i: i64 = 0;
-    while i < raw_path.len() {
-        let ch = raw_path[i];
-        combined.push(if ch == 92u8 { 47u8 } else { ch });
-        i += 1;
-    }
+    push_bytes(combined~, raw_path);
 
     let s = combined.as_slice();
     let leading_slash = s.len() > 0 && s[0] == 47u8;
@@ -921,14 +1188,437 @@ pub fn normalize_path_lexical(cwd: [u8]^, raw_path: [u8]^) -> Vec<u8> {
         }
         let st = seg_starts.as_slice()[k];
         let ln = seg_lens.as_slice()[k];
-        var m: i64 = 0;
-        while m < ln {
-            out.push(s[st + m]);
-            m += 1;
-        }
+        push_bytes(out~, s[st..(st + ln)]);
         k += 1;
     }
     return out;
+}
+
+// Parsed Windows root metadata:
+//   kind = 0: plain relative (`Clip.zrec`, `./sub/a`)
+//   kind = 1: drive-absolute (`C:\...`, `C:/...`, `\\?\C:\...`)
+//   kind = 2: drive-root-relative (`\work\clip.zrec`, `/work/clip.zrec`)
+//   kind = 3: drive-cwd-relative (`C:clip.zrec`, `D:sub\a.zrec`)
+//   kind = 4: UNC (`\\server\share...`, `//server/share...`, `\\?\UNC\server\share...`)
+struct WinParsedRoot {
+    kind: i32,
+    drive_lower: u8,
+    body_start: i64,
+    unc_root: Vec<u8>,
+}
+
+fn parse_win_root(p: [u8]^) -> WinParsedRoot {
+    if p.len() == 0 {
+        return WinParsedRoot { kind: 0, drive_lower: 0u8, body_start: 0, unc_root: Vec.new() };
+    }
+    var off: i64 = 0;
+    var is_unc = false;
+    // Strip extended-length / device prefixes: `\\?\UNC\...`, `\\?\X:\...`, `\\.\X:\...`
+    if p.len() >= 4
+        && is_win_sep(p[0])
+        && is_win_sep(p[1])
+        && (p[2] == 63u8 || p[2] == 46u8)
+        && is_win_sep(p[3])
+    {
+        if p.len() >= 8
+            && ascii_to_lower(p[4]) == 117u8
+            && ascii_to_lower(p[5]) == 110u8
+            && ascii_to_lower(p[6]) == 99u8
+            && is_win_sep(p[7])
+        {
+            is_unc = true;
+            off = 8;
+        } else if p.len() >= 6
+            && is_ascii_alpha(p[4])
+            && p[5] == 58u8
+            && (p.len() == 6 || is_win_sep(p[6]))
+        {
+            off = 4;
+        } else {
+            is_unc = true;
+            off = 2;
+        }
+    } else if p.len() >= 2 && is_win_sep(p[0]) && is_win_sep(p[1]) {
+        is_unc = true;
+        off = 2;
+    }
+
+    if is_unc {
+        var pos = off;
+        while pos < p.len() && is_win_sep(p[pos]) {
+            pos += 1;
+        }
+        let srv_st = pos;
+        while pos < p.len() && !is_win_sep(p[pos]) {
+            pos += 1;
+        }
+        let srv_end = pos;
+        while pos < p.len() && is_win_sep(p[pos]) {
+            pos += 1;
+        }
+        let shr_st = pos;
+        while pos < p.len() && !is_win_sep(p[pos]) {
+            pos += 1;
+        }
+        let shr_end = pos;
+        var uroot: Vec<u8> = Vec.new();
+        push_bytes(uroot~, "//");
+        if srv_end > srv_st {
+            let srv_ln = win_trim_component_len(p, srv_st, srv_end - srv_st);
+            push_win_folded_bytes(uroot~, p[srv_st..(srv_st + srv_ln)]);
+        }
+        if shr_end > shr_st {
+            uroot.push(47u8);
+            let shr_ln = win_trim_component_len(p, shr_st, shr_end - shr_st);
+            push_win_folded_bytes(uroot~, p[shr_st..(shr_st + shr_ln)]);
+        }
+        return WinParsedRoot {
+            kind: 4,
+            drive_lower: 0u8,
+            body_start: shr_end,
+            unc_root: uroot,
+        };
+    }
+
+    if off + 2 <= p.len() && is_ascii_alpha(p[off]) && p[off + 1] == 58u8 {
+        let drv = ascii_to_lower(p[off]);
+        if off + 2 < p.len() && is_win_sep(p[off + 2]) {
+            return WinParsedRoot {
+                kind: 1,
+                drive_lower: drv,
+                body_start: off + 3,
+                unc_root: Vec.new(),
+            };
+        }
+        return WinParsedRoot {
+            kind: 3,
+            drive_lower: drv,
+            body_start: off + 2,
+            unc_root: Vec.new(),
+        };
+    }
+
+    if off < p.len() && is_win_sep(p[off]) {
+        return WinParsedRoot {
+            kind: 2,
+            drive_lower: 0u8,
+            body_start: off + 1,
+            unc_root: Vec.new(),
+        };
+    }
+
+    return WinParsedRoot {
+        kind: 0,
+        drive_lower: 0u8,
+        body_start: off,
+        unc_root: Vec.new(),
+    };
+}
+
+fn normalize_windows_path(cwd: [u8]^, raw_path: [u8]^) -> Vec<u8> {
+    if raw_path.len() == 0 {
+        return Vec.new();
+    }
+    let rr = parse_win_root(raw_path);
+    let cr = parse_win_root(cwd);
+
+    // Output root kind:
+    //   1 => `<d>:/`
+    //   4 => `//server/share`
+    //   2 => `/`
+    //   3 => `<d>:` (unanchored drive-relative)
+    //   0 => `` (relative)
+    var out_root_kind: i32 = 0;
+    var out_drive: u8 = 0u8;
+    var out_unc: Vec<u8> = Vec.new();
+    var can_escape_root = true;
+    var body: Vec<u8> = Vec.new();
+
+    if rr.kind == 1 {
+        out_root_kind = 1;
+        out_drive = rr.drive_lower;
+        can_escape_root = false;
+        if rr.body_start < raw_path.len() {
+            push_bytes(body~, raw_path[rr.body_start..raw_path.len()]);
+        }
+    } else if rr.kind == 4 {
+        out_root_kind = 4;
+        out_unc = rr.unc_root;
+        can_escape_root = false;
+        if rr.body_start < raw_path.len() {
+            push_bytes(body~, raw_path[rr.body_start..raw_path.len()]);
+        }
+    } else if rr.kind == 2 {
+        can_escape_root = false;
+        if cr.kind == 1 || cr.kind == 3 {
+            out_root_kind = 1;
+            out_drive = cr.drive_lower;
+        } else if cr.kind == 4 {
+            out_root_kind = 4;
+            out_unc = cr.unc_root;
+        } else {
+            out_root_kind = 2;
+        }
+        if rr.body_start < raw_path.len() {
+            push_bytes(body~, raw_path[rr.body_start..raw_path.len()]);
+        }
+    } else if rr.kind == 3 {
+        if cr.kind == 1 && cr.drive_lower == rr.drive_lower {
+            out_root_kind = 1;
+            out_drive = cr.drive_lower;
+            can_escape_root = false;
+            if cr.body_start < cwd.len() {
+                push_bytes(body~, cwd[cr.body_start..cwd.len()]);
+                body.push(47u8);
+            }
+            if rr.body_start < raw_path.len() {
+                push_bytes(body~, raw_path[rr.body_start..raw_path.len()]);
+            }
+        } else if cr.kind == 3 && cr.drive_lower == rr.drive_lower {
+            out_root_kind = 3;
+            out_drive = rr.drive_lower;
+            can_escape_root = true;
+            if cr.body_start < cwd.len() {
+                push_bytes(body~, cwd[cr.body_start..cwd.len()]);
+                body.push(47u8);
+            }
+            if rr.body_start < raw_path.len() {
+                push_bytes(body~, raw_path[rr.body_start..raw_path.len()]);
+            }
+        } else {
+            out_root_kind = 3;
+            out_drive = rr.drive_lower;
+            can_escape_root = true;
+            if rr.body_start < raw_path.len() {
+                push_bytes(body~, raw_path[rr.body_start..raw_path.len()]);
+            }
+        }
+    } else {
+        // Plain relative raw_path
+        if cwd.len() == 0 {
+            out_root_kind = 0;
+            can_escape_root = true;
+            push_bytes(body~, raw_path);
+        } else if cr.kind == 1 {
+            out_root_kind = 1;
+            out_drive = cr.drive_lower;
+            can_escape_root = false;
+            if cr.body_start < cwd.len() {
+                push_bytes(body~, cwd[cr.body_start..cwd.len()]);
+                body.push(47u8);
+            }
+            push_bytes(body~, raw_path);
+        } else if cr.kind == 4 {
+            out_root_kind = 4;
+            out_unc = cr.unc_root;
+            can_escape_root = false;
+            if cr.body_start < cwd.len() {
+                push_bytes(body~, cwd[cr.body_start..cwd.len()]);
+                body.push(47u8);
+            }
+            push_bytes(body~, raw_path);
+        } else if cr.kind == 2 {
+            out_root_kind = 2;
+            can_escape_root = false;
+            if cr.body_start < cwd.len() {
+                push_bytes(body~, cwd[cr.body_start..cwd.len()]);
+                body.push(47u8);
+            }
+            push_bytes(body~, raw_path);
+        } else if cr.kind == 3 {
+            out_root_kind = 3;
+            out_drive = cr.drive_lower;
+            can_escape_root = true;
+            if cr.body_start < cwd.len() {
+                push_bytes(body~, cwd[cr.body_start..cwd.len()]);
+                body.push(47u8);
+            }
+            push_bytes(body~, raw_path);
+        } else {
+            out_root_kind = 0;
+            can_escape_root = true;
+            push_bytes(body~, cwd);
+            body.push(47u8);
+            push_bytes(body~, raw_path);
+        }
+    }
+
+    let s = body.as_slice();
+    var seg_starts: Vec<i64> = Vec.new();
+    var seg_lens: Vec<i64> = Vec.new();
+    var pos: i64 = 0;
+    while pos < s.len() {
+        while pos < s.len() && is_win_sep(s[pos]) {
+            pos += 1;
+        }
+        let st = pos;
+        while pos < s.len() && !is_win_sep(s[pos]) {
+            pos += 1;
+        }
+        let raw_ln = pos - st;
+        if raw_ln == 0 {
+            continue;
+        }
+        if raw_ln == 1 && s[st] == 46u8 {
+            continue;
+        }
+        if raw_ln == 2 && s[st] == 46u8 && s[st + 1] == 46u8 {
+            let cur_n = seg_starts.len();
+            if cur_n > 0 {
+                let last_st = seg_starts.as_slice()[cur_n - 1];
+                let last_ln = seg_lens.as_slice()[cur_n - 1];
+                let last_is_dotdot = last_ln == 2 && s[last_st] == 46u8 && s[last_st + 1] == 46u8;
+                if !last_is_dotdot {
+                    seg_starts.truncate(cur_n - 1);
+                    seg_lens.truncate(cur_n - 1);
+                    continue;
+                }
+            }
+            if can_escape_root {
+                seg_starts.push(st);
+                seg_lens.push(raw_ln);
+            }
+            continue;
+        }
+        let eff_ln = win_trim_component_len(s, st, raw_ln);
+        seg_starts.push(st);
+        seg_lens.push(eff_ln);
+    }
+
+    var out: Vec<u8> = Vec.new();
+    if out_root_kind == 1 {
+        out.push(out_drive);
+        out.push(58u8);
+        out.push(47u8);
+    } else if out_root_kind == 4 {
+        push_bytes(out~, out_unc.as_slice());
+    } else if out_root_kind == 2 {
+        out.push(47u8);
+    } else if out_root_kind == 3 {
+        out.push(out_drive);
+        out.push(58u8);
+    }
+
+    var k: i64 = 0;
+    while k < seg_starts.len() {
+        if k > 0 || out_root_kind == 4 {
+            out.push(47u8);
+        }
+        let st = seg_starts.as_slice()[k];
+        let ln = seg_lens.as_slice()[k];
+        push_win_folded_bytes(out~, s[st..(st + ln)]);
+        k += 1;
+    }
+    return out;
+}
+
+pub fn normalize_path_lexical_with_policy(
+    cwd: [u8]^,
+    raw_path: [u8]^,
+    policy: PathMatchPolicy,
+) -> Vec<u8> {
+    if raw_path.len() == 0 {
+        return Vec.new();
+    }
+    let eff = resolve_path_policy_for_pair(policy, cwd, raw_path, "");
+    if eff.is_windows() {
+        return normalize_windows_path(cwd, raw_path);
+    }
+    return normalize_posix_path(cwd, raw_path);
+}
+
+pub fn normalize_path_lexical(cwd: [u8]^, raw_path: [u8]^) -> Vec<u8> {
+    return normalize_path_lexical_with_policy(cwd, raw_path, PathMatchPolicy.Auto);
+}
+
+// Splits a path into `(parent_dir, leaf_name)` under the chosen host policy.
+// Preserves root prefixes (`/` on POSIX, `C:\` / `\\?\C:\` / `\\server\share` on Windows).
+pub fn split_parent_and_leaf(path: [u8]^, policy: PathMatchPolicy) -> (Vec<u8>, Vec<u8>) {
+    var parent: Vec<u8> = Vec.new();
+    var leaf: Vec<u8> = Vec.new();
+    if path.len() == 0 {
+        return (parent, leaf);
+    }
+    let eff = resolve_path_policy_for_pair(policy, "", path, "");
+    if !eff.is_windows() {
+        var end = path.len();
+        while end > 1 && path[end - 1] == 47u8 {
+            end -= 1;
+        }
+        if end == 1 && path[0] == 47u8 {
+            parent.push(47u8);
+            return (parent, leaf);
+        }
+        var last_sep: i64 = -1;
+        var i: i64 = 0;
+        while i < end {
+            if path[i] == 47u8 {
+                last_sep = i;
+            }
+            i += 1;
+        }
+        if last_sep < 0 {
+            push_bytes(leaf~, path[0..end]);
+            return (parent, leaf);
+        }
+        if last_sep == 0 {
+            parent.push(47u8);
+        } else {
+            push_bytes(parent~, path[0..last_sep]);
+        }
+        if last_sep + 1 < end {
+            push_bytes(leaf~, path[(last_sep + 1)..end]);
+        }
+        return (parent, leaf);
+    }
+
+    // Windows path parent/leaf split
+    let pr = parse_win_root(path);
+    var min_end: i64 = 1;
+    if pr.kind == 1 {
+        min_end = pr.body_start; // keep `X:\` or `\\?\X:\`
+    } else if pr.kind == 4 {
+        min_end = pr.body_start; // keep `\\server\share`
+    }
+    var end = path.len();
+    while end > min_end && is_win_sep(path[end - 1]) {
+        end -= 1;
+    }
+    if pr.kind == 1 && end <= pr.body_start {
+        push_bytes(parent~, path[0..end]);
+        return (parent, leaf);
+    }
+    if pr.kind == 4 && end <= pr.body_start {
+        push_bytes(parent~, path[0..end]);
+        return (parent, leaf);
+    }
+    if end == 1 && is_win_sep(path[0]) {
+        parent.push(path[0]);
+        return (parent, leaf);
+    }
+    var last_sep: i64 = -1;
+    var i: i64 = 0;
+    while i < end {
+        if is_win_sep(path[i]) {
+            last_sep = i;
+        }
+        i += 1;
+    }
+    if last_sep < 0 {
+        push_bytes(leaf~, path[0..end]);
+        return (parent, leaf);
+    }
+    if pr.kind == 1 && last_sep < pr.body_start {
+        push_bytes(parent~, path[0..pr.body_start]);
+    } else if last_sep == 0 {
+        parent.push(path[0]);
+    } else {
+        push_bytes(parent~, path[0..last_sep]);
+    }
+    if last_sep + 1 < end {
+        push_bytes(leaf~, path[(last_sep + 1)..end]);
+    }
+    return (parent, leaf);
 }
 
 pub fn current_working_dir_bytes() -> Vec<u8> {
@@ -938,13 +1628,288 @@ pub fn current_working_dir_bytes() -> Vec<u8> {
     };
 }
 
-pub fn paths_lexically_equivalent(cwd: [u8]^, p1: [u8]^, p2: [u8]^) -> bool {
+fn is_unanchored_win_drive_rel(norm: [u8]^) -> bool {
+    return norm.len() >= 2
+        && norm[0] >= 97u8
+        && norm[0] <= 122u8
+        && norm[1] == 58u8
+        && (norm.len() == 2 || norm[2] != 47u8);
+}
+
+fn win_norm_drive(norm: [u8]^) -> u8 {
+    if norm.len() >= 2 && norm[0] >= 97u8 && norm[0] <= 122u8 && norm[1] == 58u8 {
+        return norm[0];
+    }
+    return 0u8;
+}
+
+pub fn paths_lexically_equivalent_with_policy(
+    cwd: [u8]^,
+    p1: [u8]^,
+    p2: [u8]^,
+    policy: PathMatchPolicy,
+) -> bool {
     if p1.len() == 0 || p2.len() == 0 {
         return false;
     }
-    let n1 = normalize_path_lexical(cwd, p1);
-    let n2 = normalize_path_lexical(cwd, p2);
-    return bytes_eq_ascii(n1.as_slice(), n2.as_slice());
+    let eff = resolve_path_policy_for_pair(policy, cwd, p1, p2);
+    let n1 = normalize_path_lexical_with_policy(cwd, p1, eff);
+    let n2 = normalize_path_lexical_with_policy(cwd, p2, eff);
+    let s1 = n1.as_slice();
+    let s2 = n2.as_slice();
+    if bytes_eq_ascii(s1, s2) {
+        return true;
+    }
+    // Fail-closed on Windows for unanchored drive-relative paths (e.g. `D:foo` when cwd is on `C:`)
+    // whenever both paths target the same drive letter and per-drive cwd is unknown lexically.
+    if eff.is_windows() {
+        let d1 = win_norm_drive(s1);
+        let d2 = win_norm_drive(s2);
+        if d1 != 0u8 && d1 == d2 && (is_unanchored_win_drive_rel(s1) || is_unanchored_win_drive_rel(s2)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fn paths_lexically_equivalent(cwd: [u8]^, p1: [u8]^, p2: [u8]^) -> bool {
+    return paths_lexically_equivalent_with_policy(cwd, p1, p2, PathMatchPolicy.Auto);
+}
+
+fn identity_has_file_id(id: ResolvedPathIdentity^) -> bool {
+    return id.dev_or_vol != 0u64 || id.id_hi != 0u64 || id.id_lo != 0u64;
+}
+
+fn identity_has_parent_id(id: ResolvedPathIdentity^) -> bool {
+    return id.parent_dev_or_vol != 0u64 || id.parent_id_hi != 0u64 || id.parent_id_lo != 0u64;
+}
+
+fn identity_same_file_id(a: ResolvedPathIdentity^, b: ResolvedPathIdentity^) -> bool {
+    return identity_has_file_id(a)
+        && identity_has_file_id(b)
+        && a.dev_or_vol == b.dev_or_vol
+        && a.id_hi == b.id_hi
+        && a.id_lo == b.id_lo;
+}
+
+fn identity_same_parent_id(a: ResolvedPathIdentity^, b: ResolvedPathIdentity^) -> bool {
+    return identity_has_parent_id(a)
+        && identity_has_parent_id(b)
+        && a.parent_dev_or_vol == b.parent_dev_or_vol
+        && a.parent_id_hi == b.parent_id_hi
+        && a.parent_id_lo == b.parent_id_lo;
+}
+
+fn has_non_ascii_byte(s: [u8]^) -> bool {
+    var i: i64 = 0;
+    while i < s.len() {
+        if s[i] >= 128u8 {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// Builds a case-invariant structural skeleton for Windows fallback comparison when no host OS
+// Unicode comparator (`CompareStringOrdinal`) is injected:
+//   - ASCII bytes (0x00..0x7F) -> `ascii_to_lower(b)`
+//   - Valid multi-byte UTF-8 codepoint -> single sentinel byte `0xFFu8`
+// Returns `false` if invalid UTF-8 is encountered so the caller fails closed.
+fn build_win_ascii_skeleton(src: [u8]^, out: Vec<u8>~) -> bool {
+    var i: i64 = 0;
+    while i < src.len() {
+        let b0 = src[i];
+        if b0 < 128u8 {
+            out.push(ascii_to_lower(b0));
+            i += 1;
+        } else if b0 >= 194u8 && b0 <= 223u8 {
+            if i + 1 >= src.len() || (src[i + 1] & 192u8) != 128u8 {
+                return false;
+            }
+            out.push(255u8);
+            i += 2;
+        } else if b0 >= 224u8 && b0 <= 239u8 {
+            if i + 2 >= src.len()
+                || (src[i + 1] & 192u8) != 128u8
+                || (src[i + 2] & 192u8) != 128u8
+            {
+                return false;
+            }
+            out.push(255u8);
+            i += 3;
+        } else if b0 >= 240u8 && b0 <= 244u8 {
+            if i + 3 >= src.len()
+                || (src[i + 1] & 192u8) != 128u8
+                || (src[i + 2] & 192u8) != 128u8
+                || (src[i + 3] & 192u8) != 128u8
+            {
+                return false;
+            }
+            out.push(255u8);
+            i += 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Default leaf-name conflict predicate when no host OS comparator is injected:
+//   - PosixCaseSensitive: exact byte equality.
+//   - WindowsCaseInsensitive (pure ASCII): Windows trailing space/dot trim + ASCII case-folding.
+//   - WindowsCaseInsensitive (non-ASCII UTF-8 without Win32 CompareStringOrdinal): compares
+//     lowercased ASCII skeleton + UTF-8 codepoint counts; provably distinct skeletons (e.g.
+//     `Данные.prefs` vs `Данные.ppm`, `中文A.txt` vs `中文B.txt`) are allowed, while matching
+//     skeletons (e.g. `Данные.prefs` vs `данные.prefs`, `Σ.txt` vs `σ.txt`) FAIL CLOSED (`true`)
+//     because shared core carries ZERO hand-written Unicode folding tables.
+pub fn leaf_names_conflict_default(a_leaf: [u8]^, b_leaf: [u8]^, policy: PathMatchPolicy) -> bool {
+    // Same parent directory without valid leaf names -> fail-closed!
+    if a_leaf.len() == 0 || b_leaf.len() == 0 {
+        return true;
+    }
+    if !policy.is_windows() {
+        return bytes_eq_ascii(a_leaf, b_leaf);
+    }
+    let sa = win_trim_leaf_slice(a_leaf);
+    let sb = win_trim_leaf_slice(b_leaf);
+    if bytes_eq_ascii(sa, sb) {
+        return true;
+    }
+    if !has_non_ascii_byte(sa) && !has_non_ascii_byte(sb) {
+        if sa.len() != sb.len() {
+            return false;
+        }
+        var i: i64 = 0;
+        while i < sa.len() {
+            if ascii_to_lower(sa[i]) != ascii_to_lower(sb[i]) {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+    var sk_a: Vec<u8> = Vec.new();
+    var sk_b: Vec<u8> = Vec.new();
+    if !build_win_ascii_skeleton(sa, sk_a~) || !build_win_ascii_skeleton(sb, sk_b~) {
+        return true;
+    }
+    return bytes_eq_ascii(sk_a.as_slice(), sk_b.as_slice());
+}
+
+fn effective_leaf_policy(
+    id1: ResolvedPathIdentity^,
+    id2: ResolvedPathIdentity^,
+    policy: PathMatchPolicy,
+) -> PathMatchPolicy {
+    // Only treat a directory as case-sensitive when BOTH resolved identities confirm it (`1`).
+    if id1.parent_case_sensitive == 1 && id2.parent_case_sensitive == 1 {
+        return PathMatchPolicy.PosixCaseSensitive;
+    }
+    if id1.parent_case_sensitive == 0 || id2.parent_case_sensitive == 0 {
+        return PathMatchPolicy.WindowsCaseInsensitive;
+    }
+    return policy;
+}
+
+// Compares two non-empty paths using OS file/parent identities, per-directory case policy,
+// and an injectable host leaf-name comparator (e.g. Win32 `CompareStringOrdinal`).
+// Guarantee:
+//   - Hard links, symlinks, junctions, 8.3 short names, and case-insensitive aliases -> CONFLICT (true).
+//   - Distinct-case files on POSIX or case-sensitive NTFS directories -> NO CONFLICT (false).
+//   - Symlink + `..` parent resolution uses OS parent IDs instead of premature lexical `..` collapse.
+//   - Indeterminate/unqueryable existing file (`Unresolvable` with non-zero file-id sentinel) -> CONFLICT (true).
+//   - Nonexistent-parent output path (`Unresolvable` with all-zero IDs) that is lexically distinct -> NO CONFLICT (false)
+//     so exclusive-create writer reports exit code 6 instead of a false path-conflict exit code 5!
+pub fn resolved_paths_conflict_with_leaf_cmp(
+    cwd: [u8]^,
+    p1: [u8]^,
+    id1: ResolvedPathIdentity^,
+    p2: [u8]^,
+    id2: ResolvedPathIdentity^,
+    policy: PathMatchPolicy,
+    leaf_conflict_fn: fn([u8]^, [u8]^, PathMatchPolicy) -> bool,
+) -> bool {
+    if p1.len() == 0 || p2.len() == 0 {
+        return false;
+    }
+    let eff = resolve_path_policy_for_pair(policy, cwd, p1, p2);
+    let k1 = id1.kind.tag();
+    let k2 = id2.kind.tag();
+
+    // Unresolvable handling:
+    //   - Non-zero file ID sentinel => existing file or inaccessible parent whose OS identity failed => fail-closed!
+    //   - All-zero IDs => missing parent directory => fall back to lexical checks so identical missing-parent
+    //     paths still conflict (5), while disjoint missing-parent outputs pass through to write-time error (6).
+    if k1 == 3u32 || k2 == 3u32 {
+        if (k1 == 3u32 && identity_has_file_id(id1)) || (k2 == 3u32 && identity_has_file_id(id2)) {
+            return true;
+        }
+        if paths_lexically_equivalent_with_policy(cwd, p1, p2, eff) {
+            return true;
+        }
+        let c1 = id1.canonical_path.as_slice();
+        let c2 = id2.canonical_path.as_slice();
+        if c1.len() > 0 && c2.len() > 0 && paths_lexically_equivalent_with_policy(cwd, c1, c2, eff) {
+            return true;
+        }
+        return false;
+    }
+
+    let leaf_eff = effective_leaf_policy(id1, id2, eff);
+
+    // Both exist on disk: compare exact OS file identity `(dev_or_vol, id_hi, id_lo)`.
+    if k1 == 1u32 && k2 == 1u32 {
+        if identity_same_file_id(id1, id2) {
+            return true;
+        }
+        if !identity_has_file_id(id1) || !identity_has_file_id(id2) {
+            if identity_same_parent_id(id1, id2) {
+                return leaf_conflict_fn(id1.leaf_name.as_slice(), id2.leaf_name.as_slice(), leaf_eff);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    // At least one side is `MissingWithParent` (and the other is `ExistingFile` or `MissingWithParent`):
+    // compare OS parent directory identity + directory-policy leaf name via host/default comparator.
+    if identity_same_parent_id(id1, id2) {
+        return leaf_conflict_fn(id1.leaf_name.as_slice(), id2.leaf_name.as_slice(), leaf_eff);
+    }
+    if !identity_has_parent_id(id1) || !identity_has_parent_id(id2) {
+        if paths_lexically_equivalent_with_policy(cwd, p1, p2, leaf_eff) {
+            return true;
+        }
+        let c1 = id1.canonical_path.as_slice();
+        let c2 = id2.canonical_path.as_slice();
+        if c1.len() > 0 && c2.len() > 0 && paths_lexically_equivalent_with_policy(cwd, c1, c2, leaf_eff) {
+            return true;
+        }
+        if k1 == 2u32 && k2 == 2u32 {
+            return leaf_conflict_fn(id1.leaf_name.as_slice(), id2.leaf_name.as_slice(), leaf_eff);
+        }
+    }
+    return false;
+}
+
+pub fn resolved_paths_conflict(
+    cwd: [u8]^,
+    p1: [u8]^,
+    id1: ResolvedPathIdentity^,
+    p2: [u8]^,
+    id2: ResolvedPathIdentity^,
+    policy: PathMatchPolicy,
+) -> bool {
+    return resolved_paths_conflict_with_leaf_cmp(
+        cwd,
+        p1,
+        id1,
+        p2,
+        id2,
+        policy,
+        leaf_names_conflict_default,
+    );
 }
 
 pub struct PathConflictReport {
@@ -969,7 +1934,68 @@ fn make_conflict_err(role1: [u8]^, p1: [u8]^, role2: [u8]^, p2: [u8]^) -> PathCo
     };
 }
 
-// Centralized path-conflict validator covering `--prefs`, `--ppm`, `--a`, `--b`, `--swap-b`, and each other.
+fn identity_is_indeterminate(id: ResolvedPathIdentity^) -> bool {
+    return id.kind.tag() == 3u32 && identity_has_file_id(id);
+}
+
+fn make_indeterminate_err(role: [u8]^, p: [u8]^) -> PathConflictReport {
+    var buf: Vec<u8> = Vec.new();
+    push_bytes(buf~, "错误: 输出路径无法证明独立性 — ");
+    push_bytes(buf~, role);
+    push_bytes(buf~, " [");
+    push_bytes(buf~, p);
+    push_bytes(buf~, "] 为不可解析路径或悬空/循环符号链接，保守拒绝写入并保留现有目录项");
+    return PathConflictReport {
+        ok: false,
+        message: zui_data.string_from_bytes_lossless(buf.as_slice()),
+    };
+}
+
+// Centralized path-conflict validator with explicit host `PathMatchPolicy` (lexical normalization).
+pub fn check_output_path_conflicts_with_policy(
+    cwd: [u8]^,
+    policy: PathMatchPolicy,
+    path_a: [u8]^,
+    path_b: [u8]^,
+    swap_b: [u8]^,
+    prefs_path: [u8]^,
+    ppm_path: [u8]^,
+) -> PathConflictReport {
+    let eff = resolve_path_policy_for_set(policy, cwd, path_a, path_b, swap_b, prefs_path, ppm_path);
+    if prefs_path.len() > 0 {
+        if paths_lexically_equivalent_with_policy(cwd, prefs_path, path_a, eff) {
+            return make_conflict_err("--prefs", prefs_path, "只读录制 --a", path_a);
+        }
+        if paths_lexically_equivalent_with_policy(cwd, prefs_path, path_b, eff) {
+            return make_conflict_err("--prefs", prefs_path, "只读录制 --b", path_b);
+        }
+        if paths_lexically_equivalent_with_policy(cwd, prefs_path, swap_b, eff) {
+            return make_conflict_err("--prefs", prefs_path, "只读替换源 --swap-b", swap_b);
+        }
+    }
+    if ppm_path.len() > 0 {
+        if paths_lexically_equivalent_with_policy(cwd, ppm_path, path_a, eff) {
+            return make_conflict_err("--ppm", ppm_path, "只读录制 --a", path_a);
+        }
+        if paths_lexically_equivalent_with_policy(cwd, ppm_path, path_b, eff) {
+            return make_conflict_err("--ppm", ppm_path, "只读录制 --b", path_b);
+        }
+        if paths_lexically_equivalent_with_policy(cwd, ppm_path, swap_b, eff) {
+            return make_conflict_err("--ppm", ppm_path, "只读替换源 --swap-b", swap_b);
+        }
+    }
+    if prefs_path.len() > 0 && ppm_path.len() > 0 {
+        if paths_lexically_equivalent_with_policy(cwd, prefs_path, ppm_path, eff) {
+            return make_conflict_err("--prefs", prefs_path, "截图输出 --ppm", ppm_path);
+        }
+    }
+    return PathConflictReport {
+        ok: true,
+        message: string.empty(),
+    };
+}
+
+// Centralized path-conflict validator using `PathMatchPolicy.Auto` (detects Windows vs POSIX paths).
 pub fn check_output_path_conflicts(
     cwd: [u8]^,
     path_a: [u8]^,
@@ -978,30 +2004,65 @@ pub fn check_output_path_conflicts(
     prefs_path: [u8]^,
     ppm_path: [u8]^,
 ) -> PathConflictReport {
+    return check_output_path_conflicts_with_policy(
+        cwd,
+        PathMatchPolicy.Auto,
+        path_a,
+        path_b,
+        swap_b,
+        prefs_path,
+        ppm_path,
+    );
+}
+
+// Centralized path-conflict validator combining OS file/parent identities, per-directory case policy,
+// and an injectable host leaf-name comparator (e.g. Win32 `CompareStringOrdinal`).
+pub fn check_output_path_conflicts_resolved_with_leaf_cmp(
+    cwd: [u8]^,
+    policy: PathMatchPolicy,
+    path_a: [u8]^,
+    id_a: ResolvedPathIdentity^,
+    path_b: [u8]^,
+    id_b: ResolvedPathIdentity^,
+    swap_b: [u8]^,
+    id_swap_b: ResolvedPathIdentity^,
+    prefs_path: [u8]^,
+    id_prefs: ResolvedPathIdentity^,
+    ppm_path: [u8]^,
+    id_ppm: ResolvedPathIdentity^,
+    leaf_conflict_fn: fn([u8]^, [u8]^, PathMatchPolicy) -> bool,
+) -> PathConflictReport {
+    let eff = resolve_path_policy_for_set(policy, cwd, path_a, path_b, swap_b, prefs_path, ppm_path);
+    if prefs_path.len() > 0 && identity_is_indeterminate(id_prefs) {
+        return make_indeterminate_err("--prefs", prefs_path);
+    }
+    if ppm_path.len() > 0 && identity_is_indeterminate(id_ppm) {
+        return make_indeterminate_err("--ppm", ppm_path);
+    }
     if prefs_path.len() > 0 {
-        if paths_lexically_equivalent(cwd, prefs_path, path_a) {
+        if resolved_paths_conflict_with_leaf_cmp(cwd, prefs_path, id_prefs, path_a, id_a, eff, leaf_conflict_fn) {
             return make_conflict_err("--prefs", prefs_path, "只读录制 --a", path_a);
         }
-        if paths_lexically_equivalent(cwd, prefs_path, path_b) {
+        if resolved_paths_conflict_with_leaf_cmp(cwd, prefs_path, id_prefs, path_b, id_b, eff, leaf_conflict_fn) {
             return make_conflict_err("--prefs", prefs_path, "只读录制 --b", path_b);
         }
-        if paths_lexically_equivalent(cwd, prefs_path, swap_b) {
+        if resolved_paths_conflict_with_leaf_cmp(cwd, prefs_path, id_prefs, swap_b, id_swap_b, eff, leaf_conflict_fn) {
             return make_conflict_err("--prefs", prefs_path, "只读替换源 --swap-b", swap_b);
         }
     }
     if ppm_path.len() > 0 {
-        if paths_lexically_equivalent(cwd, ppm_path, path_a) {
+        if resolved_paths_conflict_with_leaf_cmp(cwd, ppm_path, id_ppm, path_a, id_a, eff, leaf_conflict_fn) {
             return make_conflict_err("--ppm", ppm_path, "只读录制 --a", path_a);
         }
-        if paths_lexically_equivalent(cwd, ppm_path, path_b) {
+        if resolved_paths_conflict_with_leaf_cmp(cwd, ppm_path, id_ppm, path_b, id_b, eff, leaf_conflict_fn) {
             return make_conflict_err("--ppm", ppm_path, "只读录制 --b", path_b);
         }
-        if paths_lexically_equivalent(cwd, ppm_path, swap_b) {
+        if resolved_paths_conflict_with_leaf_cmp(cwd, ppm_path, id_ppm, swap_b, id_swap_b, eff, leaf_conflict_fn) {
             return make_conflict_err("--ppm", ppm_path, "只读替换源 --swap-b", swap_b);
         }
     }
     if prefs_path.len() > 0 && ppm_path.len() > 0 {
-        if paths_lexically_equivalent(cwd, prefs_path, ppm_path) {
+        if resolved_paths_conflict_with_leaf_cmp(cwd, prefs_path, id_prefs, ppm_path, id_ppm, eff, leaf_conflict_fn) {
             return make_conflict_err("--prefs", prefs_path, "截图输出 --ppm", ppm_path);
         }
     }
@@ -1009,6 +2070,38 @@ pub fn check_output_path_conflicts(
         ok: true,
         message: string.empty(),
     };
+}
+
+// Centralized path-conflict validator combining OS file/parent identities with the default leaf comparator.
+pub fn check_output_path_conflicts_resolved(
+    cwd: [u8]^,
+    policy: PathMatchPolicy,
+    path_a: [u8]^,
+    id_a: ResolvedPathIdentity^,
+    path_b: [u8]^,
+    id_b: ResolvedPathIdentity^,
+    swap_b: [u8]^,
+    id_swap_b: ResolvedPathIdentity^,
+    prefs_path: [u8]^,
+    id_prefs: ResolvedPathIdentity^,
+    ppm_path: [u8]^,
+    id_ppm: ResolvedPathIdentity^,
+) -> PathConflictReport {
+    return check_output_path_conflicts_resolved_with_leaf_cmp(
+        cwd,
+        policy,
+        path_a,
+        id_a,
+        path_b,
+        id_b,
+        swap_b,
+        id_swap_b,
+        prefs_path,
+        id_prefs,
+        ppm_path,
+        id_ppm,
+        leaf_names_conflict_default,
+    );
 }
 
 pub struct FrameMetrics {
@@ -1435,6 +2528,7 @@ pub struct InspectorCore {
     pub path_b: string.String,
     pub protected_prefs_path: string.String,
     pub protected_ppm_path: string.String,
+    pub path_match_policy: PathMatchPolicy,
     pub diff_report: zui_data.DiffReport,
     pub has_error: bool,
     pub error_banner: string.String,
@@ -1662,6 +2756,7 @@ impl InspectorCore {
             path_b: string.empty(),
             protected_prefs_path: string.empty(),
             protected_ppm_path: string.empty(),
+            path_match_policy: PathMatchPolicy.Auto,
             diff_report: diff_report,
             has_error: false,
             error_banner: string.empty(),
@@ -2030,13 +3125,18 @@ impl InspectorCore {
         self.protected_ppm_path = zui_data.string_from_bytes_lossless(ppm_path);
     }
 
+    pub fn set_path_match_policy(self~, policy: PathMatchPolicy) {
+        self.path_match_policy = policy;
+    }
+
     // Strict swap-B: rejects PathConflict, MissingFile, IncompatibleVersion, UnrecognizedFormat, AND MalformedRow
     // BEFORE mutating current snapshot so previous valid pair stays 100% intact and usable!
     // On success, resolves ONE canonical target for selection, detail, timeline, semantics, and return-focus (P0-1).
     pub fn swap_recording_b(self~, driver: zui_host.HostDriver~, path_b: [u8]^) -> LoadOutcome {
         let cwd = current_working_dir_bytes();
-        let conf = check_output_path_conflicts(
+        let conf = check_output_path_conflicts_with_policy(
             cwd.as_slice(),
+            self.path_match_policy,
             "",
             "",
             path_b,
