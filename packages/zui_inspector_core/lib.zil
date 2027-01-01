@@ -5694,7 +5694,7 @@ impl InspectorCore {
 
         var dl = zui_2d.DrawList.new();
         dl.fill_rect(vp, zui_abi.CornerRadiiF.zero(), bg_col);
-        zui_controls.paint_controls(self.tree^, self.styles^, active_theme^, self.fonts~, self.raster_cache~, dl~);
+        zui_controls.paint_controls_logical(self.tree^, self.styles^, active_theme^, dl~);
 
         // Paint synchronized bottom TimelineView directly into the SAME DrawList!
         let tl_stats = self.timeline.record_draw_list(dl~);
@@ -5725,9 +5725,7 @@ impl InspectorCore {
             let gs = t_lay.glyphs.as_slice();
             while gi < gs.len() {
                 let g = gs[gi];
-                let mask = self.raster_cache.get_or_rasterize(self.fonts~, g.font, g.glyph_id, g.codepoint, f64(g.font_size_px));
-                dl.push_mask(mask);
-                dl.push_glyph(g);
+                let _ = dl.push_glyph(g);
                 gi += 1;
             }
             if gs.len() > 0 && tk.x + 36.0 <= self.timeline.content_right() {
@@ -5772,9 +5770,7 @@ impl InspectorCore {
                 let lgs = l_lay.glyphs.as_slice();
                 while lgi < lgs.len() {
                     let g = lgs[lgi];
-                    let mask = self.raster_cache.get_or_rasterize(self.fonts~, g.font, g.glyph_id, g.codepoint, f64(g.font_size_px));
-                    dl.push_mask(mask);
-                    dl.push_glyph(g);
+                    let _ = dl.push_glyph(g);
                     lgi += 1;
                 }
                 if lgs.len() > 0 {
@@ -5786,6 +5782,9 @@ impl InspectorCore {
             trk += 1;
         }
         dl.pop_clip();
+
+        // Prepare ALL physical-size glyph masks ONCE for the entire DrawList at target `scale`!
+        let _ = zui_controls.prepare_draw_list_glyphs(dl~, scale, self.fonts~, self.raster_cache~);
 
         // Prepare GPU frame passing REAL `driver.env.rev` (NEVER hardcoded env_rev = 1!)
         var opts = zui_gfx.PrepareOptions.standalone_window_with_env(

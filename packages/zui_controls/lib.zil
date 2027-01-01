@@ -3699,8 +3699,6 @@ fn paint_node_recursive(
     node_idx: i64,
     paint_popups_only: bool,
     theme: zui_style.Theme^,
-    fonts: zui_text.FontRegistry~,
-    raster_cache: zui_text.GlyphRasterCache~,
     draw_list: zui_2d.DrawList~,
 ) {
     if node_idx < 0 || node_idx >= tree.nodes.len() { return; }
@@ -3765,7 +3763,8 @@ fn paint_node_recursive(
             }
         }
 
-        // 4. Text selection highlight + real shaped GlyphRun + caret bar
+        // 4. Text selection highlight + logical shaped GlyphRun + caret bar
+        //    (physical GlyphMasks are prepared centrally at target `surface_scale` via `prepare_draw_list_glyphs`!)
         let pidx = tree.find_paragraph_index(node_idx);
         if pidx >= 0 {
             let np = tree.paragraphs.as_slice()[pidx]^;
@@ -3782,19 +3781,7 @@ fn paint_node_recursive(
                 }
             }
 
-            // Ensure every glyph mask is rasterized via `GlyphRasterCache` (real FreeType CJK/Latin!) and present in `DrawList`
             let gs = np.layout.glyphs.as_slice();
-            var gi: i64 = 0;
-            while gi < gs.len() {
-                let g = gs[gi];
-                let px_q4 = zui_abi.quantize_glyph_pixel_size_q4(f64(g.font_size_px));
-                if g.font.is_valid() && draw_list.find_mask_index(g.font, g.glyph_id, px_q4) < 0 {
-                    let mask = raster_cache.get_or_rasterize(fonts, g.font, g.glyph_id, g.codepoint, f64(g.font_size_px));
-                    let _ = draw_list.push_mask(mask);
-                }
-                gi += 1;
-            }
-
             let text_col = if np.is_placeholder { theme.muted.default_shade() } else { rs.text_color };
             if gs.len() > 0 {
                 draw_list.append_glyph_run(origin, gs, text_col);
@@ -3810,7 +3797,7 @@ fn paint_node_recursive(
     let cs = n.children.as_slice();
     var ci: i64 = 0;
     while ci < cs.len() {
-        paint_node_recursive(tree, cs[ci], false, theme, fonts, raster_cache, draw_list);
+        paint_node_recursive(tree, cs[ci], false, theme, draw_list);
         ci += 1;
     }
 
@@ -3825,8 +3812,51 @@ fn paint_node_recursive(
     }
 }
 
+// Shared physical-size glyph mask preparation for any logical `DrawList` at `surface_scale`
+// (honoring both `surface_scale` and any nested `PushTransform` scaling ops).
+pub fn prepare_draw_list_glyphs(
+    dl: zui_2d.DrawList~,
+    surface_scale: f64,
+    fonts: zui_text.FontRegistry~,
+    raster_cache: zui_text.GlyphRasterCache~,
+) -> i64 {
+    let demands = zui_2d.collect_glyph_raster_demands(dl.*^, surface_scale);
+    if demands.len() == 0 {
+        return 0;
+    }
+    let masks = zui_text.rasterize_glyph_demands(demands.as_slice(), fonts, raster_cache);
+    dl.append_masks(masks.as_slice());
+    return masks.len();
+}
+
+// Paint control tree in purely logical coordinates WITHOUT premature 1.0x glyph rasterization.
+// Callers invoke `prepare_draw_list_glyphs(dl~, scale, fonts~, raster_cache~)` once after
+// all scene/overlay ops are recorded into `dl`.
+pub fn paint_controls_logical(
+    tree: ControlTree^,
+    styles: zui_style.StyleRegistry^,
+    theme: zui_style.Theme^,
+    draw_list: zui_2d.DrawList~,
+) {
+    let _ = styles;
+    if tree.root_idx < 0 || tree.nodes.len() == 0 { return; }
+
+    // Pass 1: main tree (excluding popups)
+    paint_node_recursive(tree, tree.root_idx, false, theme, draw_list);
+
+    // Pass 2: visible popups painted on top
+    var i: i64 = 0;
+    while i < tree.nodes.len() {
+        let n = tree.nodes.as_slice()[i]^;
+        if control_kind_tag(n.kind) == 10 && !n.hidden {
+            paint_node_recursive(tree, i, true, theme, draw_list);
+        }
+        i += 1;
+    }
+}
+
 // Emit real `zui_2d.DrawList` commands (fills, rounded borders, focus rings, selection highlights,
-// AND real `zui_text` shaped Chinese/Latin `PlacedGlyph` + `GlyphMask` runs).
+// AND real `zui_text` shaped Chinese/Latin `PlacedGlyph` + `GlyphMask` runs at 1.0x scale).
 pub fn paint_controls(
     tree: ControlTree^,
     styles: zui_style.StyleRegistry^,
@@ -3835,21 +3865,8 @@ pub fn paint_controls(
     raster_cache: zui_text.GlyphRasterCache~,
     draw_list: zui_2d.DrawList~,
 ) {
-    let _ = styles;
-    if tree.root_idx < 0 || tree.nodes.len() == 0 { return; }
-
-    // Pass 1: main tree (excluding popups)
-    paint_node_recursive(tree, tree.root_idx, false, theme, fonts, raster_cache, draw_list);
-
-    // Pass 2: visible popups painted on top
-    var i: i64 = 0;
-    while i < tree.nodes.len() {
-        let n = tree.nodes.as_slice()[i]^;
-        if control_kind_tag(n.kind) == 10 && !n.hidden {
-            paint_node_recursive(tree, i, true, theme, fonts, raster_cache, draw_list);
-        }
-        i += 1;
-    }
+    paint_controls_logical(tree, styles, theme, draw_list);
+    let _ = prepare_draw_list_glyphs(draw_list, 1.0, fonts, raster_cache);
 }
 
 fn control_kind_to_semantics_role(k: ControlKind) -> zui_host.SemanticsRole {

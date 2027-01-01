@@ -1360,6 +1360,27 @@ pub fn glyph_raster_key_eq(
     return font_a.eq(font_b) && glyph_a == glyph_b && px_q4_a == px_q4_b;
 }
 
+// Single-source-of-truth physical glyph raster pixel size (logical_font_size_px * surface_scale * tx_scale).
+// Shared by DrawList glyph demand collection (`zui_2d`), software rasterization (`zui_2d`),
+// GPU batch preparation (`zui_gfx`), and Vulkan glyph atlas lookups (`zui_vulkan_backend`).
+pub fn effective_glyph_pixel_size(logical_font_size_px: f32, surface_scale: f64, tx: Transform2D) -> f64 {
+    let s = if surface_scale > 0.0 { surface_scale } else { 1.0 };
+    return f64(logical_font_size_px) * s * tx.effective_raster_scale();
+}
+
+pub fn effective_glyph_pixel_size_q4(logical_font_size_px: f32, surface_scale: f64, tx: Transform2D) -> u32 {
+    return quantize_glyph_pixel_size_q4(effective_glyph_pixel_size(logical_font_size_px, surface_scale, tx));
+}
+
+// Physical raster demand extracted from a logical `DrawList` for a specific surface scale & transform stack.
+pub struct GlyphRasterDemand {
+    pub font: FontFaceId,
+    pub glyph_id: u32,
+    pub codepoint: u32,
+    pub pixel_size_px: f64,
+    pub pixel_size_q4: u32,
+}
+
 // Rasterized single-channel grayscale coverage bitmap (alpha 0..255) produced by `zui_text`
 // and consumed by `zui_2d` software renderer or `zui_gfx` atlas uploader.
 pub struct GlyphMask {

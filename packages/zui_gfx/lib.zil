@@ -2617,8 +2617,7 @@ pub fn prepare_gpu_batches_from_draw_list(
                                 let base_pt = active_tx.apply_point(zui_abi.PointF.new(
                                     gop.origin.x + pg.x, gop.origin.y + pg.y
                                 ));
-                                let tx_scale = active_tx.effective_raster_scale();
-                                let eff_font_px = f64(pg.font_size_px) * eff_scale * tx_scale;
+                                let eff_font_px = zui_abi.effective_glyph_pixel_size(pg.font_size_px, eff_scale, active_tx);
                                 let eff_px_q4 = zui_abi.quantize_glyph_pixel_size_q4(eff_font_px);
                                 glyph_requests.push(GpuGlyphRequest {
                                     font: pg.font,

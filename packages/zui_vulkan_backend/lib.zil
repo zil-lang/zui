@@ -1188,6 +1188,26 @@ pub fn append_shaped_text_to_draw_list(
     append_shaped_text_to_draw_list_scaled(dl, fonts, text, origin_x, origin_y, font_size, 1.0, color);
 }
 
+// Shared DrawList physical-size glyph preparation helper for Vulkan hosts:
+// Walks `list.ops` (honoring `surface_scale` and nested `PushTransform`s), collects exact
+// `(font, glyph_id, pixel_size_q4)` demands via `zui_2d.collect_glyph_raster_demands`,
+// rasterizes via `zui_text.rasterize_glyph_demands`, and appends deduplicated masks into `list`
+// before calling `prepare_frame_before_pass`.
+pub fn prepare_draw_list_glyphs(
+    list: zui_2d.DrawList~,
+    surface_scale: f64,
+    fonts: zui_text.FontRegistry~,
+    raster_cache: zui_text.GlyphRasterCache~,
+) -> i64 {
+    let demands = zui_2d.collect_glyph_raster_demands(list.*^, surface_scale);
+    if demands.len() == 0 {
+        return 0;
+    }
+    let masks = zui_text.rasterize_glyph_demands(demands.as_slice(), fonts, raster_cache);
+    list.append_masks(masks.as_slice());
+    return masks.len();
+}
+
 // ============================================================================
 // Part 5: `ZuiVulkanRenderer` — Borrowed-Device / Borrowed-Pass UI Renderer
 //   NEVER owns VkDevice, window, event loop, vkQueueSubmit, or vkCmdEndRenderPass!

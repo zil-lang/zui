@@ -262,6 +262,16 @@ impl DrawList {
         return -1;
     }
 
+    pub fn append_masks(self~, masks: [zui_abi.GlyphMask]^) {
+        var i: i64 = 0;
+        while i < masks.len() {
+            if self.find_mask_index(masks[i].font, masks[i].glyph_id, masks[i].pixel_size_q4) < 0 {
+                self.masks.push(clone_glyph_mask(masks[i]^));
+            }
+            i += 1;
+        }
+    }
+
     pub fn glyph_run(self~, origin: zui_abi.PointF, glyph_start: i64, glyph_count: i64, c: zui_abi.LinearRgba) {
         self.ops.push(DrawOp.GlyphRun(GlyphRunOp {
             origin: origin,
@@ -446,6 +456,86 @@ impl DrawList {
             i += 1;
         }
     }
+}
+
+fn has_glyph_demand(
+    demands: [zui_abi.GlyphRasterDemand]^,
+    font: zui_abi.FontFaceId,
+    glyph_id: u32,
+    pixel_size_q4: u32
+) -> bool {
+    var i: i64 = 0;
+    while i < demands.len() {
+        if zui_abi.glyph_raster_key_eq(
+            demands[i].font, demands[i].glyph_id, demands[i].pixel_size_q4,
+            font, glyph_id, pixel_size_q4
+        ) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// Walk `list.ops` maintaining the exact `PushTransform`/`PopTransform` stack and collect
+// deduplicated physical-size `(font, glyph_id, pixel_size_q4)` glyph raster demands not yet in `list.masks`.
+pub fn collect_glyph_raster_demands(
+    list: DrawList^,
+    surface_scale: f64
+) -> Vec<zui_abi.GlyphRasterDemand> {
+    var demands: Vec<zui_abi.GlyphRasterDemand> = Vec.new();
+    var tx_stack: Vec<zui_abi.Transform2D> = Vec.new();
+    tx_stack.push(zui_abi.Transform2D.identity());
+
+    let ops = list.ops.as_slice();
+    let glyphs = list.glyphs.as_slice();
+    var i: i64 = 0;
+    while i < ops.len() {
+        let active_tx = tx_stack.as_slice()[tx_stack.len() - 1];
+        let op = ops[i];
+        op match {
+            DrawOp.PushTransform(t) => {
+                tx_stack.push(active_tx.mul(t));
+            }
+            DrawOp.PopTransform() => {
+                if tx_stack.len() > 1 {
+                    let _ = tx_stack.pop();
+                }
+            }
+            DrawOp.GlyphRun(gop) => {
+                let start = zui_abi.i64_max(0, gop.glyph_start);
+                let end = zui_abi.i64_min(glyphs.len(), gop.glyph_start + gop.glyph_count);
+                var gi = start;
+                while gi < end {
+                    let g = glyphs[gi];
+                    if g.font.is_valid()
+                        && g.codepoint != 32u32
+                        && g.codepoint != 9u32
+                        && g.codepoint != 10u32
+                        && g.codepoint != 13u32
+                    {
+                        let eff_px = zui_abi.effective_glyph_pixel_size(g.font_size_px, surface_scale, active_tx);
+                        let eff_q4 = zui_abi.quantize_glyph_pixel_size_q4(eff_px);
+                        if list.find_mask_index(g.font, g.glyph_id, eff_q4) < 0
+                            && !has_glyph_demand(demands.as_slice(), g.font, g.glyph_id, eff_q4)
+                        {
+                            demands.push(zui_abi.GlyphRasterDemand {
+                                font: g.font,
+                                glyph_id: g.glyph_id,
+                                codepoint: g.codepoint,
+                                pixel_size_px: eff_px,
+                                pixel_size_q4: eff_q4,
+                            });
+                        }
+                    }
+                    gi += 1;
+                }
+            }
+            _ => {}
+        };
+        i += 1;
+    }
+    return demands;
 }
 
 // ============================================================================
@@ -838,7 +928,6 @@ fn raster_glyph_run(
     let list_masks = list.masks.as_slice();
     let start = zui_abi.i64_max(0, op.glyph_start);
     let end = zui_abi.i64_min(glyphs.len(), op.glyph_start + op.glyph_count);
-    let tx_scale = tx.effective_raster_scale();
 
     var i = start;
     while i < end {
@@ -846,7 +935,7 @@ fn raster_glyph_run(
         let world_pt = tx.apply_point(zui_abi.PointF.new(op.origin.x + g.x, op.origin.y + g.y));
         let base_x = zui_abi.snap_edge(world_pt.x, scale);
         let base_y = zui_abi.snap_edge(world_pt.y, scale);
-        let eff_px_q4 = zui_abi.quantize_glyph_pixel_size_q4(f64(g.font_size_px) * scale * tx_scale);
+        let eff_px_q4 = zui_abi.effective_glyph_pixel_size_q4(g.font_size_px, scale, tx);
 
         let idx_local = find_mask_in_slice(list_masks, g.font, g.glyph_id, eff_px_q4);
         if idx_local >= 0 {

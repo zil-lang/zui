@@ -9,6 +9,7 @@
 import lib as zui_vk;
 import zui_abi;
 import zui_2d;
+import zui_text;
 import zui_gfx;
 
 pub fn test_vulkan_mode1_standalone_batch_draw_gpu_pixels() -> i32 {
@@ -1206,6 +1207,126 @@ pub fn test_r14_destroy_deferred_while_in_flight_accepts_completion_and_explicit
     host.destroy();
     return 0;
 }
+
+fn build_logical_only_glyph_draw_list(
+    fonts: zui_text.FontRegistry~,
+    text: [u8]^,
+    origin_x: f64,
+    origin_y: f64,
+    font_size: f64,
+    color: zui_abi.LinearRgba,
+    scale_tx: f64
+) -> zui_2d.DrawList {
+    let provider = zui_text.UnicodeProvider.builtin();
+    var style = zui_abi.TextStyle.default_body();
+    style.font_size = font_size;
+    style.line_height = font_size * 1.3;
+    style.color = color;
+    let para = zui_text.layout_paragraph(
+        text, 1u64, style, 500.0, zui_abi.TextDirection.Ltr, fonts, provider^
+    );
+    var dl = zui_2d.DrawList.new();
+    let use_tx = scale_tx > 0.0 && zui_abi.f64_abs(scale_tx - 1.0) > 0.001;
+    if use_tx {
+        dl.push_transform(zui_abi.Transform2D.scale(scale_tx, scale_tx));
+    }
+    dl.append_glyph_run(zui_abi.PointF.new(origin_x, origin_y), para.glyphs.as_slice(), color);
+    if use_tx {
+        dl.pop_transform();
+    }
+    return dl;
+}
+
+// Round-15 Shared HiDPI Glyph Preparation Live Lavapipe Test:
+// Builds purely logical DrawLists (14px 'Z', ZERO pre-baked masks!), prepares physical masks via
+// `zui_vk.prepare_draw_list_glyphs` at 1.0x, 1.25x, 2.0x, AND under `PushTransform(scale(2.0))`,
+// renders live on Lavapipe via `prepare_frame_before_pass`, and asserts bright pixels > 0,
+// strict monotonic bounding-box growth (`bbox(2.0) > bbox(1.25) > bbox(1.0)` and `bbox(tx2@1.25) > bbox(2.0)`),
+// and ZERO degraded fallback glyphs!
+pub fn test_r15_hidpi_shared_glyph_preparation_live_lavapipe() -> i32 {
+    var host = zui_vk.VulkanHostHarness.create(256u32, 160u32, "shaders/compiled");
+    if !host.ready { host.destroy(); return 1; }
+
+    var zui = host.create_borrowed_zui_renderer("shaders/compiled");
+    if !zui.initialized { zui.destroy(); host.destroy(); return 2; }
+
+    var fonts = zui_vk.create_linux_font_registry();
+    var cache = zui_text.GlyphRasterCache.new(1048576);
+    let white = zui_abi.LinearRgba.from_straight(1.0f32, 1.0f32, 1.0f32, 1.0f32);
+
+    // 1. Scale = 1.0 (14px logical -> 14px physical)
+    var dl100 = build_logical_only_glyph_draw_list(fonts~, "Z", 32.0, 60.0, 14.0, white, 1.0);
+    if dl100.mask_count() != 0 { zui.destroy(); host.destroy(); return 3; }
+    let prep100 = zui_vk.prepare_draw_list_glyphs(dl100~, 1.0, fonts~, cache~);
+    if prep100 != 1 || dl100.mask_count() != 1 { zui.destroy(); host.destroy(); return 4; }
+    if dl100.masks.as_slice()[0].pixel_size_q4 != zui_abi.quantize_glyph_pixel_size_q4(14.0) {
+        zui.destroy(); host.destroy(); return 5;
+    }
+    var up1: u64 = 0u64;
+    var rd1: u32 = 0u32;
+    var dg1: u64 = 0u64;
+    let r1 = render_live_ui_frame(host~, zui~, dl100^, 1.0, 201u64, true, up1~, rd1~, dg1~);
+    if !r1.0 || up1 != 1u64 || rd1 != 1u32 || dg1 != 0u64 { zui.destroy(); host.destroy(); return 6; }
+    let s100 = measure_white_region(r1.1.as_slice(), 256, 160, 0, 0, 256, 160);
+    if s100.count <= 0 || s100.bbox_w <= 0 || s100.bbox_h <= 0 { zui.destroy(); host.destroy(); return 7; }
+
+    // 2. Scale = 1.25 (14px logical -> 17.5px physical)
+    var dl125 = build_logical_only_glyph_draw_list(fonts~, "Z", 32.0, 60.0, 14.0, white, 1.0);
+    if dl125.mask_count() != 0 { zui.destroy(); host.destroy(); return 8; }
+    let prep125 = zui_vk.prepare_draw_list_glyphs(dl125~, 1.25, fonts~, cache~);
+    if prep125 != 1 || dl125.mask_count() != 1 { zui.destroy(); host.destroy(); return 9; }
+    if dl125.masks.as_slice()[0].pixel_size_q4 != zui_abi.quantize_glyph_pixel_size_q4(14.0 * 1.25) {
+        zui.destroy(); host.destroy(); return 10;
+    }
+    var up2: u64 = 0u64;
+    var rd2: u32 = 0u32;
+    var dg2: u64 = 0u64;
+    let r2 = render_live_ui_frame(host~, zui~, dl125^, 1.25, 202u64, true, up2~, rd2~, dg2~);
+    if !r2.0 || up2 != 1u64 || rd2 != 1u32 || dg2 != 0u64 { zui.destroy(); host.destroy(); return 11; }
+    let s125 = measure_white_region(r2.1.as_slice(), 256, 160, 0, 0, 256, 160);
+    if s125.count <= s100.count || s125.bbox_h <= s100.bbox_h { zui.destroy(); host.destroy(); return 12; }
+
+    // 3. Scale = 2.0 (14px logical -> 28px physical)
+    var dl200 = build_logical_only_glyph_draw_list(fonts~, "Z", 24.0, 50.0, 14.0, white, 1.0);
+    if dl200.mask_count() != 0 { zui.destroy(); host.destroy(); return 13; }
+    let prep200 = zui_vk.prepare_draw_list_glyphs(dl200~, 2.0, fonts~, cache~);
+    if prep200 != 1 || dl200.mask_count() != 1 { zui.destroy(); host.destroy(); return 14; }
+    if dl200.masks.as_slice()[0].pixel_size_q4 != zui_abi.quantize_glyph_pixel_size_q4(14.0 * 2.0) {
+        zui.destroy(); host.destroy(); return 15;
+    }
+    var up3: u64 = 0u64;
+    var rd3: u32 = 0u32;
+    var dg3: u64 = 0u64;
+    let r3 = render_live_ui_frame(host~, zui~, dl200^, 2.0, 203u64, true, up3~, rd3~, dg3~);
+    if !r3.0 || up3 != 1u64 || rd3 != 1u32 || dg3 != 0u64 { zui.destroy(); host.destroy(); return 16; }
+    let s200 = measure_white_region(r3.1.as_slice(), 256, 160, 0, 0, 256, 160);
+    if s200.count <= s125.count || s200.bbox_h <= s125.bbox_h || s200.bbox_w <= s125.bbox_w {
+        zui.destroy(); host.destroy(); return 17;
+    }
+
+    // 4. Nested PushTransform(scale(2.0)) at surface_scale = 1.25 (14px * 1.25 * 2.0 = 35px physical!)
+    var dl_tx = build_logical_only_glyph_draw_list(fonts~, "Z", 16.0, 42.0, 14.0, white, 2.0);
+    if dl_tx.mask_count() != 0 { zui.destroy(); host.destroy(); return 18; }
+    let prep_tx = zui_vk.prepare_draw_list_glyphs(dl_tx~, 1.25, fonts~, cache~);
+    if prep_tx != 1 || dl_tx.mask_count() != 1 { zui.destroy(); host.destroy(); return 19; }
+    if dl_tx.masks.as_slice()[0].pixel_size_q4 != zui_abi.quantize_glyph_pixel_size_q4(14.0 * 1.25 * 2.0) {
+        zui.destroy(); host.destroy(); return 20;
+    }
+    var up4: u64 = 0u64;
+    var rd4: u32 = 0u32;
+    var dg4: u64 = 0u64;
+    let r4 = render_live_ui_frame(host~, zui~, dl_tx^, 1.25, 204u64, true, up4~, rd4~, dg4~);
+    if !r4.0 || up4 != 1u64 || rd4 != 1u32 || dg4 != 0u64 { zui.destroy(); host.destroy(); return 21; }
+    let s_tx = measure_white_region(r4.1.as_slice(), 256, 160, 0, 0, 256, 160);
+    if s_tx.count <= s200.count || s_tx.bbox_h <= s200.bbox_h {
+        zui.destroy(); host.destroy(); return 22;
+    }
+
+    zui.destroy();
+    host.destroy();
+    return 0;
+}
+
 
 
 
