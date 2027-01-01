@@ -1,5 +1,7 @@
 // Comprehensive test suite for `zui_text` (v0.6.2 Shared Text Engine + GM Rule #3).
 
+import std.env as env;
+import std.io as io;
 import zui_abi;
 import lib as zui_text;
 
@@ -10,6 +12,259 @@ fn push_bytes(dst: Vec<u8>~, s: [u8]^) {
         dst.push(s[i]);
         i += 1;
     }
+}
+
+fn try_register_font(fonts: zui_text.FontRegistry~, family: [u8]^, path: [u8]^, weight: u16) -> Option<zui_abi.FontFaceId> {
+    return fonts.register_font_file(family, path, weight, false) match {
+        .ok(id) => Option.Some(id),
+        .err(_) => Option.None(),
+    };
+}
+
+// Discover and register a real system Latin sans font (never procedural, never silent skip).
+// Checks ZUI_LATIN_FONT first, then falls back across standard Linux distribution paths.
+fn register_portable_latin_sans(fonts: zui_text.FontRegistry~) -> Option<zui_abi.FontFaceId> {
+    env.get("ZUI_LATIN_FONT") match {
+        Option.Some(p) => {
+            if p.len() > 0 {
+                try_register_font(fonts, "ZUI Latin (env)", p.as_slice(), 400u16) match {
+                    Option.Some(id) => { return Option.Some(id); },
+                    Option.None() => {},
+                };
+            }
+        },
+        Option.None() => {},
+    };
+
+    try_register_font(fonts, "DejaVu Sans", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    try_register_font(fonts, "DejaVu Sans", "/usr/share/fonts/TTF/DejaVuSans.ttf", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    try_register_font(fonts, "DejaVu Sans", "/usr/share/fonts/dejavu/DejaVuSans.ttf", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    try_register_font(fonts, "DejaVu Sans", "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    try_register_font(fonts, "Liberation Sans", "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    try_register_font(fonts, "Liberation Sans", "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    try_register_font(fonts, "Liberation Sans", "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    try_register_font(fonts, "Noto Sans", "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    try_register_font(fonts, "Noto Sans", "/usr/share/fonts/noto/NotoSans-Regular.ttf", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    try_register_font(fonts, "FreeSans", "/usr/share/fonts/truetype/freefont/FreeSans.ttf", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    try_register_font(fonts, "FreeSans", "/usr/share/fonts/gnu-free/FreeSans.ttf", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    return Option.None();
+}
+
+// Discover and register a real system Latin monospace font, falling back to Latin sans if no mono exists.
+fn register_portable_latin_mono(fonts: zui_text.FontRegistry~) -> Option<zui_abi.FontFaceId> {
+    try_register_font(fonts, "DejaVu Sans Mono", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    try_register_font(fonts, "DejaVu Sans Mono", "/usr/share/fonts/TTF/DejaVuSansMono.ttf", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    try_register_font(fonts, "DejaVu Sans Mono", "/usr/share/fonts/dejavu/DejaVuSansMono.ttf", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    try_register_font(fonts, "DejaVu Sans Mono", "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    try_register_font(fonts, "Liberation Mono", "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    try_register_font(fonts, "Liberation Mono", "/usr/share/fonts/truetype/liberation2/LiberationMono-Regular.ttf", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    try_register_font(fonts, "Liberation Mono", "/usr/share/fonts/liberation-mono/LiberationMono-Regular.ttf", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    try_register_font(fonts, "Noto Sans Mono", "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    try_register_font(fonts, "FreeMono", "/usr/share/fonts/truetype/freefont/FreeMono.ttf", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    return register_portable_latin_sans(fonts);
+}
+
+fn try_noto_and_source_han_cjk(fonts: zui_text.FontRegistry~, prefer_bold: bool) -> Option<zui_abi.FontFaceId> {
+    if prefer_bold {
+        try_register_font(fonts, "Noto Sans CJK", "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc", 700u16) match {
+            Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+        };
+        try_register_font(fonts, "Noto Sans CJK", "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc", 700u16) match {
+            Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+        };
+        try_register_font(fonts, "Noto Sans CJK", "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Bold.ttc", 700u16) match {
+            Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+        };
+    }
+    try_register_font(fonts, "Noto Sans CJK", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    try_register_font(fonts, "Noto Sans CJK", "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    try_register_font(fonts, "Noto Sans CJK", "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    try_register_font(fonts, "Noto Sans CJK", "/usr/share/fonts/google-noto-sans-cjk-fonts/NotoSansCJK-Regular.ttc", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    try_register_font(fonts, "Noto Sans CJK", "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    try_register_font(fonts, "Noto Sans CJK SC", "/usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    try_register_font(fonts, "Noto Sans CJK SC", "/usr/share/fonts/noto-cjk/NotoSansCJKsc-Regular.otf", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    if !prefer_bold {
+        try_register_font(fonts, "Noto Sans CJK", "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc", 700u16) match {
+            Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+        };
+        try_register_font(fonts, "Noto Sans CJK", "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc", 700u16) match {
+            Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+        };
+        try_register_font(fonts, "Noto Sans CJK", "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Bold.ttc", 700u16) match {
+            Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+        };
+    }
+    try_register_font(fonts, "Noto Serif CJK", "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    try_register_font(fonts, "Noto Serif CJK", "/usr/share/fonts/opentype/noto/NotoSerifCJK-Bold.ttc", 700u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    try_register_font(fonts, "Source Han Sans SC", "/usr/share/fonts/opentype/adobe-source-han-sans/SourceHanSansSC-Regular.otf", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    try_register_font(fonts, "Source Han Sans SC", "/usr/share/fonts/adobe-source-han-sans/SourceHanSansSC-Regular.otf", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    try_register_font(fonts, "Source Han Sans CN", "/usr/share/fonts/adobe-source-han-sans/SourceHanSansCN-Regular.otf", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    try_register_font(fonts, "Source Han Sans SC", "/usr/share/fonts/OTF/SourceHanSansSC-Regular.otf", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    return Option.None();
+}
+
+fn try_wqy_and_fallback_cjk(fonts: zui_text.FontRegistry~) -> Option<zui_abi.FontFaceId> {
+    try_register_font(fonts, "WenQuanYi Zen Hei", "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    try_register_font(fonts, "WenQuanYi Zen Hei", "/usr/share/fonts/wqy-zenhei/wqy-zenhei.ttc", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    try_register_font(fonts, "WenQuanYi Zen Hei", "/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttc", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    try_register_font(fonts, "WenQuanYi Micro Hei", "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    try_register_font(fonts, "WenQuanYi Micro Hei", "/usr/share/fonts/wqy-microhei/wqy-microhei.ttc", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    try_register_font(fonts, "WenQuanYi Micro Hei", "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    try_register_font(fonts, "Droid Sans Fallback", "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    try_register_font(fonts, "Droid Sans Fallback", "/usr/share/fonts/truetype/droid/DroidSansFallback.ttf", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    try_register_font(fonts, "Droid Sans Fallback", "/usr/share/fonts/droid/DroidSansFallbackFull.ttf", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    try_register_font(fonts, "AR PL UMing", "/usr/share/fonts/truetype/arphic/uming.ttc", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    try_register_font(fonts, "AR PL UKai", "/usr/share/fonts/truetype/arphic/ukai.ttc", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    try_register_font(fonts, "AR PL UMing", "/usr/share/fonts/cjkuni-uming/uming.ttc", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    try_register_font(fonts, "GNU Unifont", "/usr/share/fonts/opentype/unifont/unifont.otf", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    try_register_font(fonts, "GNU Unifont", "/usr/share/fonts/truetype/unifont/unifont.ttf", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    return Option.None();
+}
+
+// Discover and register a real system CJK font (never procedural, never silent skip).
+// Checks ZUI_CJK_FONT first, then falls back across standard Linux CJK fonts.
+fn register_portable_cjk_font(fonts: zui_text.FontRegistry~, prefer_otf: bool) -> Option<zui_abi.FontFaceId> {
+    env.get("ZUI_CJK_FONT") match {
+        Option.Some(p) => {
+            if p.len() > 0 {
+                let w: u16 = if prefer_otf { 700u16 } else { 400u16 };
+                try_register_font(fonts, "ZUI CJK (env)", p.as_slice(), w) match {
+                    Option.Some(id) => { return Option.Some(id); },
+                    Option.None() => {
+                        let _ = io.eprintln("WARN: ZUI_CJK_FONT set but failed to load; trying standard Linux CJK font paths");
+                    },
+                };
+            }
+        },
+        Option.None() => {},
+    };
+
+    if prefer_otf {
+        try_noto_and_source_han_cjk(fonts, true) match {
+            Option.Some(id) => { return Option.Some(id); },
+            Option.None() => {},
+        };
+        return try_wqy_and_fallback_cjk(fonts);
+    }
+
+    try_wqy_and_fallback_cjk(fonts) match {
+        Option.Some(id) => { return Option.Some(id); },
+        Option.None() => {},
+    };
+    return try_noto_and_source_han_cjk(fonts, false);
+}
+
+fn ensure_portable_default_fonts() -> zui_text.FontRegistry {
+    let provider = zui_text.UnicodeProvider.builtin();
+    var fonts = zui_text.FontRegistry.with_default_linux_fonts();
+    var probe_style = zui_abi.TextStyle.default_body();
+    probe_style.font_size = 16.0;
+    let probe = zui_text.layout_paragraph("A搜", 0u64, probe_style, 200.0, zui_abi.TextDirection.Ltr, fonts~, provider^);
+    if probe.missing_glyph_count > 0 || fonts.face_count() <= 1 {
+        register_portable_latin_sans(fonts~) match {
+            Option.Some(id) => { fonts.add_fallback(id); },
+            Option.None() => {},
+        };
+        register_portable_cjk_font(fonts~, false) match {
+            Option.Some(id) => { fonts.add_fallback(id); },
+            Option.None() => {},
+        };
+    }
+    return fonts;
 }
 
 // Test 1: Exact v0.6.2 §5.6 test vector `"A😀中"` + mid-UTF-8 / mid-surrogate rejection.
@@ -278,23 +533,29 @@ pub fn test_uax9_bidi_visual_reordering() -> i32 {
     return 0;
 }
 
-// Test 6: Real FreeType + HarfBuzz loading wqy-zenhei.ttc & DejaVuSans.ttf, shaping & rasterizing "搜索事件 42".
+// Test 6: Real FreeType + HarfBuzz loading portable system Latin & CJK fonts, shaping & rasterizing "搜索事件 42".
 pub fn test_freetype_harfbuzz_cjk_shaping_and_rasterization() -> i32 {
     let provider = zui_text.UnicodeProvider.builtin();
     var fonts = zui_text.FontRegistry.new(true);
     if !fonts.has_freetype() { return 1; }
     if !fonts.has_harfbuzz() { return 2; }
 
-    let dejavu = fonts.register_font_file("DejaVu Sans", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 400u16, false) match {
-        .ok(id) => id,
-        .err(_) => { return 3; }
+    let latin_font = register_portable_latin_sans(fonts~) match {
+        Option.Some(id) => id,
+        Option.None() => {
+            let _ = io.eprintln("ERROR: No Latin font found; install fonts-dejavu-core or fonts-liberation or set ZUI_LATIN_FONT");
+            return 3;
+        },
     };
-    let wqy = fonts.register_font_file("WenQuanYi Zen Hei", "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 400u16, false) match {
-        .ok(id) => id,
-        .err(_) => { return 4; }
+    let cjk_font = register_portable_cjk_font(fonts~, false) match {
+        Option.Some(id) => id,
+        Option.None() => {
+            let _ = io.eprintln("ERROR: No CJK font found; install fonts-wqy-zenhei or fonts-noto-cjk or set ZUI_CJK_FONT");
+            return 4;
+        },
     };
-    fonts.add_fallback(dejavu);
-    fonts.add_fallback(wqy);
+    fonts.add_fallback(latin_font);
+    fonts.add_fallback(cjk_font);
 
     var style = zui_abi.TextStyle.default_body();
     style.font_size = 16.0;
@@ -307,9 +568,9 @@ pub fn test_freetype_harfbuzz_cjk_shaping_and_rasterization() -> i32 {
     if lay.glyphs.len() != 7 { return 6; }
     if lay.metrics.width <= 40.0 { return 7; }
 
-    // Verify CJK glyphs resolved to wqy-zenhei and ASCII digits resolved to DejaVuSans!
-    if !lay.glyphs.as_slice()[0].font.eq(wqy) { return 8; }
-    if !lay.glyphs.as_slice()[5].font.eq(dejavu) { return 9; }
+    // Verify CJK glyphs resolved to the system CJK font and ASCII digits resolved to the Latin font!
+    if !lay.glyphs.as_slice()[0].font.eq(cjk_font) { return 8; }
+    if !lay.glyphs.as_slice()[5].font.eq(latin_font) { return 9; }
 
     // Rasterize every non-space glyph and verify real non-zero anti-aliased grayscale bitmaps!
     var i: i64 = 0;
@@ -339,19 +600,22 @@ pub fn test_freetype_harfbuzz_cjk_shaping_and_rasterization() -> i32 {
 pub fn test_fixed_replay_no_silent_font_fallback() -> i32 {
     let provider = zui_text.UnicodeProvider.builtin();
     var fonts = zui_text.FontRegistry.fixed_replay();
-    let dejavu = fonts.register_font_file("DejaVu Sans", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 400u16, false) match {
-        .ok(id) => id,
-        .err(_) => { return 1; }
+    let latin_font = register_portable_latin_sans(fonts~) match {
+        Option.Some(id) => id,
+        Option.None() => {
+            let _ = io.eprintln("ERROR: No Latin font found; install fonts-dejavu-core or fonts-liberation or set ZUI_LATIN_FONT");
+            return 1;
+        },
     };
-    fonts.add_fallback(dejavu);
+    fonts.add_fallback(latin_font);
 
     var style = zui_abi.TextStyle.default_body();
     style.font_size = 16.0;
-    // 'A' exists in DejaVuSans, '搜' does NOT exist in DejaVuSans -> MUST report missing glyph, never substitute!
+    // 'A' exists in the Latin font, '搜' does NOT -> MUST report missing glyph, never substitute!
     let lay = zui_text.layout_paragraph("A搜", 1u64, style, 200.0, zui_abi.TextDirection.Ltr, fonts~, provider^);
     if lay.missing_glyph_count != 1 { return 2; }
     if fonts.missing_font_count() < 1 { return 3; }
-    if !lay.glyphs.as_slice()[0].font.eq(dejavu) { return 4; }
+    if !lay.glyphs.as_slice()[0].font.eq(latin_font) { return 4; }
     if lay.glyphs.as_slice()[1].font.is_valid() { return 5; }
     return 0;
 }
@@ -359,7 +623,7 @@ pub fn test_fixed_replay_no_silent_font_fallback() -> i32 {
 // Test 8: ParagraphLayout hit-test round-trip, caret_rect affinity, and multi-line + BiDi selection_rects.
 pub fn test_hittest_caret_and_selection_geometry() -> i32 {
     let provider = zui_text.UnicodeProvider.builtin();
-    var fonts = zui_text.FontRegistry.with_default_linux_fonts();
+    var fonts = ensure_portable_default_fonts();
 
     var style = zui_abi.TextStyle.default_body();
     style.font_size = 16.0;
@@ -420,7 +684,7 @@ pub fn test_hittest_caret_and_selection_geometry() -> i32 {
 // Test 9: Bounded LRU GlyphRasterCache hit/miss/eviction & budget invariant.
 pub fn test_bounded_glyph_raster_cache_eviction() -> i32 {
     let provider = zui_text.UnicodeProvider.builtin();
-    var fonts = zui_text.FontRegistry.with_default_linux_fonts();
+    var fonts = ensure_portable_default_fonts();
 
     var style = zui_abi.TextStyle.default_body();
     style.font_size = 16.0;
@@ -463,7 +727,7 @@ pub fn test_bounded_glyph_raster_cache_eviction() -> i32 {
 // Test 10: Empty text, trailing newline caret placement, and Center/End alignment.
 pub fn test_empty_trailing_newline_and_alignment() -> i32 {
     let provider = zui_text.UnicodeProvider.builtin();
-    var fonts = zui_text.FontRegistry.with_default_linux_fonts();
+    var fonts = ensure_portable_default_fonts();
 
     var style = zui_abi.TextStyle.default_body();
     style.font_size = 16.0;
@@ -500,17 +764,23 @@ pub fn test_empty_trailing_newline_and_alignment() -> i32 {
     return 0;
 }
 
-// Test 11: Real FreeType + HarfBuzz OpenType/CFF (NotoSansCJK-Bold.ttc) + DejaVuSansMono.ttf.
+// Test 11: Real FreeType + HarfBuzz OpenType/CFF CJK (preferring NotoSansCJK/SourceHanSans) + Latin monospace.
 pub fn test_noto_cjk_otf_and_dejavu_mono_real_rasterization() -> i32 {
     let provider = zui_text.UnicodeProvider.builtin();
     var fonts = zui_text.FontRegistry.new(true);
-    let mono = fonts.register_font_file("DejaVu Sans Mono", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", 400u16, false) match {
-        .ok(id) => id,
-        .err(_) => { return 1; }
+    let mono = register_portable_latin_mono(fonts~) match {
+        Option.Some(id) => id,
+        Option.None() => {
+            let _ = io.eprintln("ERROR: No Latin monospace/sans font found; install fonts-dejavu-core or fonts-liberation or set ZUI_LATIN_FONT");
+            return 1;
+        },
     };
-    let noto = fonts.register_font_file("Noto Sans CJK", "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc", 700u16, false) match {
-        .ok(id) => id,
-        .err(_) => { return 2; }
+    let noto = register_portable_cjk_font(fonts~, true) match {
+        Option.Some(id) => id,
+        Option.None() => {
+            let _ = io.eprintln("ERROR: No CJK font found; install fonts-wqy-zenhei or fonts-noto-cjk or set ZUI_CJK_FONT");
+            return 2;
+        },
     };
     fonts.add_fallback(mono);
     fonts.add_fallback(noto);
@@ -520,7 +790,7 @@ pub fn test_noto_cjk_otf_and_dejavu_mono_real_rasterization() -> i32 {
     let lay = zui_text.layout_paragraph("测试 123", 1u64, style, 400.0, zui_abi.TextDirection.Ltr, fonts~, provider^);
     if lay.missing_glyph_count != 0 { return 3; }
     if lay.glyphs.len() != 6 { return 4; }
-    // Verify '测' came from Noto CJK (OTF/CFF) and '1' came from DejaVuSansMono (TTF)
+    // Verify '测' came from the CJK font and '1' came from the Latin monospace font
     if !lay.glyphs.as_slice()[0].font.eq(noto) { return 5; }
     if !lay.glyphs.as_slice()[3].font.eq(mono) { return 6; }
 
