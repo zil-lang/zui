@@ -13,6 +13,7 @@
 // NOTE: Executing on Linux verifies full protocol/layout/shaping/DIB/D3D12-plan parity.
 // Live HWND creation, StretchDIBits, OS-TSF, OS-UIA, and real D3D12 GPU submission require a Windows x64 host.
 
+import std.env;
 import std.io;
 import std.string;
 import zui_abi;
@@ -40,6 +41,7 @@ pub struct VerificationSummary {
     pub dib_150_checksum: u64,
     pub dib_150_bi_height: i32,
     pub tree_rebuilds: u64,
+    pub sw_stale_frame_rejected: bool,
     pub tsf_nolayout_verified: bool,
     pub uia_node_count: i64,
     pub uia_invoke_accepted: bool,
@@ -66,6 +68,7 @@ fn empty_summary(code: i32) -> VerificationSummary {
         dib_150_checksum: 0u64,
         dib_150_bi_height: 0,
         tree_rebuilds: 0u64,
+        sw_stale_frame_rejected: false,
         tsf_nolayout_verified: false,
         uia_node_count: 0,
         uia_invoke_accepted: false,
@@ -93,6 +96,80 @@ fn bytes_equal(a: [u8]^, b: [u8]^) -> bool {
     return true;
 }
 
+fn parse_i64_ascii(s: [u8]^) -> i64 {
+    var acc: i64 = 0;
+    var i: i64 = 0;
+    while i < s.len() {
+        let ch = s[i];
+        if ch < 48u8 || ch > 57u8 { return -1; }
+        acc = acc * 10 + i64(ch - 48u8);
+        i += 1;
+    }
+    return if s.len() == 0 { -1 } else { acc };
+}
+
+// Round-6 software stale-frame rejection check:
+// Verifies that an old 64x48 software surface cannot be presented onto a rebound 96x72 target
+// via either `present_frame` or `present_frame_checked`, preserving dirty/wake flags and frame count.
+fn verify_stale_64x48_software_rejection() -> bool {
+    var h = win32.Win32Host.new(99u64, 64.0, 48.0, 96u32);
+    let old_sid = h.driver.surface;
+    var dl_old = zui_2d.DrawList.new();
+    dl_old.fill_rect(
+        zui_abi.RectF.new(0.0, 0.0, 64.0, 48.0),
+        zui_abi.CornerRadiiF.zero(),
+        zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(200u8, 60u8, 40u8)),
+    );
+    var old_surf = zui_2d.SoftwareSurface.new(64, 48, 1.0, old_sid);
+    old_surf.rasterize(dl_old^);
+    let old_cand = h.capture_present_candidate();
+
+    h.driver.detach_surface();
+    let new_sid = h.driver.attach_surface(96.0, 72.0, 1.0);
+    if !new_sid.is_valid() || new_sid.eq(old_sid) { return false; }
+
+    let legacy_rej = h.present_frame(old_surf^) match {
+        Option.None() => true,
+        Option.Some(_) => false,
+    };
+    if !legacy_rej || h.frames_presented != 0 { return false; }
+    if !h.driver.dirty_layout || !h.driver.dirty_paint || !h.driver.pending_wake { return false; }
+
+    let checked_rej = h.present_frame_checked(old_cand, old_surf^);
+    let checked_rej_stale = checked_rej.0.eq(zui_host.PresentOutcome.RejectedStaleSurface);
+    let checked_none = checked_rej.1 match {
+        Option.None() => true,
+        Option.Some(_) => false,
+    };
+    if !checked_rej_stale || !checked_none || h.frames_presented != 0 {
+        return false;
+    }
+    if !h.driver.dirty_layout || !h.driver.dirty_paint || !h.driver.pending_wake { return false; }
+
+    var dl_new = zui_2d.DrawList.new();
+    dl_new.fill_rect(
+        zui_abi.RectF.new(0.0, 0.0, 96.0, 72.0),
+        zui_abi.CornerRadiiF.zero(),
+        zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(40u8, 170u8, 100u8)),
+    );
+    var new_surf = zui_2d.SoftwareSurface.new(96, 72, 1.0, new_sid);
+    new_surf.rasterize(dl_new^);
+    let new_cand = h.capture_present_candidate();
+    let acc = h.present_frame_checked(new_cand, new_surf^);
+    if !acc.0.is_accepted() { return false; }
+    let pkt = acc.1 match {
+        Option.Some(p) => p,
+        Option.None() => { return false; }
+    };
+    return pkt.surface_id.eq(new_sid)
+        && pkt.width == 96
+        && pkt.height == 72
+        && h.frames_presented == 1
+        && !h.driver.dirty_layout
+        && !h.driver.dirty_paint
+        && !h.driver.pending_wake;
+}
+
 // End-to-end verification of the shared Chinese Replay Inspector (`zui_inspector_core`) on `zui_platform_win32`.
 pub fn run_win32_dual_host_verification() -> VerificationSummary {
     // 1. Initialize Win32Host at 125% Per-Monitor V2 DPI (120 DPI) on 960x540 logical viewport
@@ -108,9 +185,17 @@ pub fn run_win32_dual_host_verification() -> VerificationSummary {
         return empty_summary(1);
     }
 
-    // 3. Render @ 125% DPI via single-path `render_frame_bundle` -> Top-Down 32-bit BGRA Win32 DIB
+    // 3. Render @ 125% DPI via single-path `render_frame_bundle` -> Checked Top-Down 32-bit BGRA Win32 DIB
+    let cand_125 = host.capture_present_candidate();
     let b125 = core.render_frame_bundle(host.driver~, "");
-    let dib_125 = host.present_frame(b125.surface^);
+    let res_125 = host.present_frame_checked(cand_125, b125.surface^);
+    if !res_125.0.is_accepted() {
+        return empty_summary(4);
+    }
+    let dib_125 = res_125.1 match {
+        Option.Some(p) => p,
+        Option.None() => { return empty_summary(4); }
+    };
     if dib_125.header.bi_height != (0 - i32(b125.surface.height))
         || dib_125.checksum != b125.surface.checksum_u64()
         || dib_125.checksum == 0u64
@@ -124,10 +209,18 @@ pub fn run_win32_dual_host_verification() -> VerificationSummary {
         return empty_summary(5);
     }
     core.mark_layout_dirty(host.driver~);
+    let cand_150 = host.capture_present_candidate();
     let b150 = core.render_frame_bundle(host.driver~, "");
     let glyph_cnt = b150.metrics.glyph_count;
     let mask_cnt = b150.metrics.mask_count;
-    let dib_150 = host.present_frame(b150.surface^);
+    let res_150 = host.present_frame_checked(cand_150, b150.surface^);
+    if !res_150.0.is_accepted() {
+        return empty_summary(6);
+    }
+    let dib_150 = res_150.1 match {
+        Option.Some(p) => p,
+        Option.None() => { return empty_summary(6); }
+    };
     if dib_150.header.bi_height != (0 - i32(b150.surface.height))
         || dib_150.checksum != b150.surface.checksum_u64()
         || dib_150.checksum == 0u64
@@ -307,7 +400,31 @@ pub fn run_win32_dual_host_verification() -> VerificationSummary {
     let vp = host.driver.env.viewport;
     let no_uploads: Vec<zui_gfx.PendingAtlasUpload> = Vec.new();
 
-    // 9a. OLD pre-detach `b150.prepared` MUST BE REJECTED on the new re-attached surface!
+    // 9a. OLD pre-detach `b150` MUST BE REJECTED on BOTH D3D12 AND Win32 software paths!
+    let frames_before_stale = host.frames_presented;
+    let sw_stale_checked = host.present_frame_checked(cand_150, b150.surface^);
+    let sw_stale_checked_stale = sw_stale_checked.0.eq(zui_host.PresentOutcome.RejectedStaleSurface);
+    let sw_stale_checked_none = sw_stale_checked.1 match {
+        Option.None() => true,
+        Option.Some(_) => false,
+    };
+    let sw_stale_direct_none = host.present_frame(b150.surface^) match {
+        Option.None() => true,
+        Option.Some(_) => false,
+    };
+    let sw_stale_64x48_ok = verify_stale_64x48_software_rejection();
+    let sw_stale_ok = sw_stale_checked_stale
+        && sw_stale_checked_none
+        && sw_stale_direct_none
+        && host.frames_presented == frames_before_stale
+        && host.driver.dirty_layout
+        && host.driver.dirty_paint
+        && host.driver.pending_wake
+        && sw_stale_64x48_ok;
+    if !sw_stale_ok {
+        return empty_summary(35);
+    }
+
     let stale_accepted = d3d_standalone.encode_prepared(b150.prepared^);
     let stale_rejected_ok = !stale_accepted && d3d_standalone.rejected_stale_frames >= 1u64;
     if !stale_rejected_ok {
@@ -321,8 +438,26 @@ pub fn run_win32_dual_host_verification() -> VerificationSummary {
         return empty_summary(33);
     }
 
-    // Re-prepare a fresh post-rebind frame on `new_surf` & current `host.driver.env.rev` -> MUST SUCCEED!
+    // Re-prepare a fresh post-rebind frame on `new_surf` & current `host.driver.env.rev` -> MUST SUCCEED
+    // on BOTH checked Win32 software DIB presentation AND D3D12 standalone swapchain!
+    let cand_rebound = host.capture_present_candidate();
     let b_rebound = core.render_frame_bundle(host.driver~, "");
+    let sw_rebound = host.present_frame_checked(cand_rebound, b_rebound.surface^);
+    if !sw_rebound.0.is_accepted() {
+        return empty_summary(36);
+    }
+    let dib_rebound = sw_rebound.1 match {
+        Option.Some(p) => p,
+        Option.None() => { return empty_summary(36); }
+    };
+    if !dib_rebound.surface_id.eq(new_surf)
+        || host.frames_presented != frames_before_stale + 1
+        || host.driver.dirty_layout
+        || host.driver.dirty_paint
+        || host.driver.pending_wake
+    {
+        return empty_summary(36);
+    }
     if !b_rebound.prepared.surface.eq(new_surf)
         || b_rebound.prepared.env_rev != host.driver.env.rev
         || !d3d_standalone.encode_prepared(b_rebound.prepared^)
@@ -390,6 +525,7 @@ pub fn run_win32_dual_host_verification() -> VerificationSummary {
         dib_150_checksum: dib_150.checksum,
         dib_150_bi_height: dib_150.header.bi_height,
         tree_rebuilds: core.tree_rebuilds,
+        sw_stale_frame_rejected: sw_stale_ok,
         tsf_nolayout_verified: nolayout_ok,
         uia_node_count: uia.nodes.len(),
         uia_invoke_accepted: uia_ok,
@@ -412,14 +548,15 @@ fn print_kv_i64(label: [u8]^, val: i64) {
     let _ = io.println_i64(val);
 }
 
-pub fn main() -> i32 {
+// Entrypoint 1: Headless Win32 protocol & dual-host parity verification (`--verify-protocol`, default on Linux).
+pub fn run_win32_protocol_verification() -> i32 {
     let s = run_win32_dual_host_verification();
     if s.error_code != 0 {
-        print_kv_i64("inspector_win32 FAILED with error_code=", i64(s.error_code));
+        print_kv_i64("inspector_win32 protocol verification FAILED with error_code=", i64(s.error_code));
         return s.error_code;
     }
 
-    let _ = io.println("=== ZUI Chinese Replay Inspector · Win32 Dual-Host Verification (Shared zui_inspector_core, v0.6.2) ===");
+    let _ = io.println("=== ZUI Chinese Replay Inspector · Win32 Protocol Verification (Shared zui_inspector_core, v0.6.2) ===");
     print_kv_i64("  Replay events loaded (shared demo)       : ", s.event_count);
     print_kv_i64("  First diff step located (定位首差)        : ", s.first_diff_step);
     print_kv_i64("  Selected step after UIA invoke           : ", s.selected_step);
@@ -430,6 +567,7 @@ pub fn main() -> i32 {
     print_kv_i64("  UIA provider nodes synced                : ", s.uia_node_count);
     print_kv_i64("  D3D12 Standalone SwapChain passes        : ", s.d3d12_standalone_passes);
     print_kv_i64("  D3D12 Borrowed CommandList HUD passes    : ", s.d3d12_borrowed_hud_passes);
+    let _ = io.println("  Win32 Software stale 64x48->96x72 reject : PASS");
     let _ = io.println("  D3D12 Stale pre-detach frame rejected    : PASS");
     let _ = io.println("  D3D12 Late pre-detach ticket retired     : PASS");
     let _ = io.println("  TSF UTF-16 ACP IME + TS_E_NOLAYOUT       : PASS");
@@ -438,8 +576,155 @@ pub fn main() -> i32 {
     let _ = io.println("  GM #2 Async '复制位置' clipboard pump    : PASS");
     let _ = io.println("  D3D12 DXGI_ERROR_DEVICE_REMOVED recovery : PASS");
     let _ = io.println("");
-    let _ = io.println("NOTE: Linux execution verifies full Win32 protocol, layout, FreeType/HarfBuzz CJK shaping,");
-    let _ = io.println("      top-down BGRA DIB packaging, TSF/UIA adapters, and D3D12 RenderPlan lowering parity.");
-    let _ = io.println("      Live HWND, StretchDIBits, OS-TSF, OS-UIA, and D3D12 GPU submission require a real Windows x64 host.");
+    let _ = io.println("NOTE: This entrypoint (`--verify-protocol`) verifies Win32 protocol, layout, CJK shaping,");
+    let _ = io.println("      checked DIB packaging, TSF/UIA adapters, and D3D12 RenderPlan lowering parity.");
+    let _ = io.println("      Use `--live-window` for the separate standalone Win32 HWND window entrypoint.");
     return 0;
 }
+
+// Entrypoint 2: Standalone Win32 Live Window Lifecycle (`--live-window`), strictly separated from
+// protocol verification. On a real Windows x64 host this binds CreateWindowExW / WM_DPICHANGED /
+// StretchDIBits (`present_frame_checked`) / OS-TSF / OS-UIA / D3D12 SwapChain; on non-Windows
+// Linux hosts it prints an honest explicit diagnostic and returns cleanly without conflating
+// protocol verification with a real Windows HWND.
+pub fn run_win32_standalone_window(
+    width: f64,
+    height: f64,
+    path_a: [u8]^,
+    path_b: [u8]^,
+) -> i32 {
+    if path_b.len() > 0 && path_a.len() == 0 {
+        let _ = io.println("错误: 指定 --b 时必须同时指定 --a");
+        return 4;
+    }
+
+    let spec = win32.Win32StandaloneWindowSpec.desktop_default(width, height);
+    if !spec.is_valid() {
+        let _ = io.println("错误: Win32 独立窗口视口尺寸无效（最小 64x48）");
+        return 3;
+    }
+
+    var host = win32.Win32Host.new(1u64, spec.width_logical, spec.height_logical, spec.initial_dpi);
+    var core = zui_inspector_core.InspectorCore.new(host.driver~);
+
+    if path_a.len() > 0 && path_b.len() > 0 {
+        let lout = core.load_external_pair(host.driver~, path_a, path_b);
+        if !lout.ok {
+            let _ = io.println(string.as_bytes(lout.message^));
+            return lout.error_code;
+        }
+    } else if path_a.len() > 0 {
+        let lout = core.load_single_recording(host.driver~, path_a);
+        if !lout.ok {
+            let _ = io.println(string.as_bytes(lout.message^));
+            return lout.error_code;
+        }
+    }
+
+    win32.Win32StandaloneWindowHost.try_open(1u64, spec) match {
+        .ok(win) => {
+            var live = win;
+            let cand = live.host.capture_present_candidate();
+            let bundle = core.render_frame_bundle(live.host.driver~, "");
+            let _ = live.host.present_frame_checked(cand, bundle.surface^);
+            return 0;
+        }
+        .err(err) => {
+            err match {
+                win32.Win32WindowOpenError.InvalidViewport => {
+                    let _ = io.println("错误: Win32 独立窗口视口参数无效");
+                    return 3;
+                }
+                win32.Win32WindowOpenError.UnsupportedNonWindowsHost => {
+                    let _ = io.println("=== ZUI Chinese Replay Inspector · Win32 Standalone Window Entry (`--live-window`) ===");
+                    let _ = io.println("DIAGNOSTIC: Live Win32 standalone window host is NOT available on this non-Windows (Linux) host.");
+                    let _ = io.println("  Required Windows x64 bindings: CreateWindowExW, WM_DPICHANGED, StretchDIBits (present_frame_checked),");
+                    let _ = io.println("                                 OS-TSF (ITextStoreACP), OS-UIA (IRawElementProviderSimple), D3D12 SwapChain.");
+                    print_kv_i64("  Validated logical width  (px) : ", i64(spec.width_logical));
+                    print_kv_i64("  Validated logical height (px) : ", i64(spec.height_logical));
+                    print_kv_i64("  Loaded replay events (A)      : ", core.doc_a.len());
+                    let _ = io.println("  Protocol verification skipped : YES (use `--verify-protocol` to run protocol checks).");
+                    return 0;
+                }
+            };
+        }
+    };
+}
+
+fn print_usage() {
+    let _ = io.println("Usage: inspector_win32 [--verify-protocol | --live-window] [--width W] [--height H] [--a PATH] [--b PATH]");
+    let _ = io.println("  --verify-protocol  Run headless Win32 protocol & dual-host parity verification (default on Linux)");
+    let _ = io.println("  --live-window      Launch isolated Win32 standalone window entrypoint (CreateWindowExW/TSF/UIA/D3D12)");
+    let _ = io.println("  --width <px>       Logical window width for --live-window (default 960)");
+    let _ = io.println("  --height <px>      Logical window height for --live-window (default 540)");
+    let _ = io.println("  --a <path>         Baseline .zrec recording path for --live-window");
+    let _ = io.println("  --b <path>         Candidate .zrec recording path for --live-window (requires --a)");
+}
+
+pub fn main() -> i32 {
+    let argc = env.arg_count();
+    var want_verify_protocol = false;
+    var want_live_window = false;
+    var win_w: f64 = 960.0;
+    var win_h: f64 = 540.0;
+    var path_a: Vec<u8> = Vec.new();
+    var path_b: Vec<u8> = Vec.new();
+
+    var i: i64 = 1;
+    while i < argc {
+        env.arg(i) match {
+            Option.Some(a) => {
+                let s = a.as_slice();
+                if bytes_equal(s, "--help") || bytes_equal(s, "-h") {
+                    print_usage();
+                    return 0;
+                } else if bytes_equal(s, "--verify-protocol") {
+                    want_verify_protocol = true;
+                } else if bytes_equal(s, "--live-window") {
+                    want_live_window = true;
+                } else if bytes_equal(s, "--width") && i + 1 < argc {
+                    i += 1;
+                    env.arg(i) match {
+                        Option.Some(v) => {
+                            let w = parse_i64_ascii(v.as_slice());
+                            if w > 0 { win_w = f64(w); }
+                        }
+                        Option.None() => {}
+                    };
+                } else if bytes_equal(s, "--height") && i + 1 < argc {
+                    i += 1;
+                    env.arg(i) match {
+                        Option.Some(v) => {
+                            let h = parse_i64_ascii(v.as_slice());
+                            if h > 0 { win_h = f64(h); }
+                        }
+                        Option.None() => {}
+                    };
+                } else if bytes_equal(s, "--a") && i + 1 < argc {
+                    i += 1;
+                    env.arg(i) match { Option.Some(v) => { path_a = v; } Option.None() => {} };
+                } else if bytes_equal(s, "--b") && i + 1 < argc {
+                    i += 1;
+                    env.arg(i) match { Option.Some(v) => { path_b = v; } Option.None() => {} };
+                } else {
+                    let _ = io.println("错误: 未知命令行参数（使用 --help 查看用法）");
+                    return 2;
+                }
+            }
+            Option.None() => {}
+        };
+        i += 1;
+    }
+
+    if want_verify_protocol && want_live_window {
+        let _ = io.println("错误: --verify-protocol 与 --live-window 不可同时指定");
+        return 2;
+    }
+
+    if want_live_window {
+        return run_win32_standalone_window(win_w, win_h, path_a.as_slice(), path_b.as_slice());
+    }
+
+    return run_win32_protocol_verification();
+}
+
