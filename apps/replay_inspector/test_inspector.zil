@@ -480,12 +480,37 @@ pub fn test_stage6_present_receipt_scheduler_and_vulkan_stale_rejection() -> i32
     if !stale_rejected { return fail(8); }
 
     let b_fresh = app.core.render_frame_bundle(app.host.driver~, "");
+    app.vulkan.on_env_changed(app.host.driver.env.rev);
     let fresh_out = app.vulkan.submit_prepared_frame_outcome(b_fresh.prepared^);
     let fresh_ok = fresh_out match {
         zui_host.PresentOutcome.Accepted => true,
         _ => false,
     };
     if !fresh_ok { return fail(9); }
+
+    // 4. R5-P1 Same-surface configure race: prepare rev N -> resize to rev N+1 -> stale rev N receipt
+    //    MUST be rejected without clearing new dirty_layout/dirty_paint/pending_wake!
+    let old_env_rev = app.host.driver.env.rev;
+    let old_layout_rev = app.host.driver.layout_dirty_rev;
+    let old_paint_rev = app.host.driver.paint_dirty_rev;
+    let b_pre_resize = app.core.render_frame_bundle(app.host.driver~, "");
+    app.core.on_viewport_resized(app.host.driver~, 800.0, 480.0);
+    app.vulkan.on_env_changed(app.host.driver.env.rev);
+    if !app.host.driver.dirty_layout || !app.host.driver.dirty_paint || !app.host.driver.pending_wake {
+        return fail(10);
+    }
+    let stale_env_out = app.vulkan.submit_prepared_frame_for_driver(app.host.driver~, b_pre_resize.prepared^, old_layout_rev, old_paint_rev);
+    let stale_env_ok = stale_env_out match {
+        zui_host.PresentOutcome.RejectedStaleEnv => true,
+        _ => false,
+    };
+    if !stale_env_ok { return fail(11); }
+    if !app.host.driver.dirty_layout || !app.host.driver.dirty_paint || !app.host.driver.pending_wake {
+        return fail(12);
+    }
+    if app.host.driver.last_presented_env_rev == old_env_rev && app.host.driver.late_present_receipts == 0u64 {
+        return fail(13);
+    }
     return 0;
 }
 

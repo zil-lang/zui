@@ -54,6 +54,7 @@ pub struct RenderFrameOutcome {
     pub mask_count: i64,
     pub timeline_drawn_items: i64,
     pub timeline_culled_items: i64,
+    pub timeline_labels_drawn: i64,
     pub vulkan_passes: i64,
     pub a11y_nodes: i64,
     pub atspi_nodes: i64,
@@ -65,6 +66,8 @@ pub struct RenderFrameOutcome {
     pub paint_runs: u64,
     pub partial_text_updates: u64,
     pub semantics_updates: u64,
+    pub detail_text_updates: u64,
+    pub detail_text_skips: u64,
 }
 
 // ============================================================================
@@ -257,9 +260,14 @@ impl InspectorApp {
             self.core.dirty_paint = true;
         }
 
+        let frame_env_rev = self.host.driver.env.rev;
+        let cov_layout_rev = self.host.driver.layout_dirty_rev;
+        let cov_paint_rev = self.host.driver.paint_dirty_rev;
+
         let bundle = self.core.render_frame_bundle(self.host.driver~, write_ppm_path);
 
-        // Compile lifecycle-checked Vulkan render plan from bundle.prepared (device + surface + plan).
+        // Compile lifecycle-checked Vulkan render plan from bundle.prepared (device + surface + env_rev).
+        self.vulkan.on_env_changed(frame_env_rev);
         let vk_passes: i64 = self.vulkan.compile_prepared_frame(bundle.prepared^) match {
             .ok(plan) => plan.passes.len(),
             .err(_) => 0,
@@ -268,12 +276,16 @@ impl InspectorApp {
         // Sync Linux AT-SPI bridge from shared SemanticsTree.
         self.sync_atspi();
 
-        // Present via wl_shm ONLY on headless/Wayland path (routes through HostDriver.on_present_result).
+        // Present via wl_shm ONLY on headless/Wayland path with coverage-checked PresentReceipt!
         let m = bundle.metrics;
         if present_via_wl_shm {
-            let _ = self.host.present_software(
+            let _ = self.host.present_software_checked(
                 bundle.surface^,
                 zui_abi.RectI.new(0, 0, m.width_px, m.height_px),
+                frame_env_rev,
+                bundle.prepared.output_seq.seq,
+                cov_layout_rev,
+                cov_paint_rev,
             );
         }
 
@@ -286,6 +298,7 @@ impl InspectorApp {
             mask_count: m.mask_count,
             timeline_drawn_items: m.timeline_drawn_items,
             timeline_culled_items: m.timeline_culled_items,
+            timeline_labels_drawn: m.timeline_labels_drawn,
             vulkan_passes: vk_passes,
             a11y_nodes: m.a11y_nodes,
             atspi_nodes: self.atspi.node_count(),
@@ -297,6 +310,8 @@ impl InspectorApp {
             paint_runs: m.paint_runs,
             partial_text_updates: m.partial_text_updates,
             semantics_updates: m.semantics_updates,
+            detail_text_updates: m.detail_text_updates,
+            detail_text_skips: m.detail_text_skips,
         };
         return (bundle.surface, outcome);
     }
@@ -308,6 +323,24 @@ impl InspectorApp {
     pub fn render_frame(self~, write_ppm_path: [u8]^) -> RenderFrameOutcome {
         let (_, out) = self.render_surface_for_target(write_ppm_path, true);
         return out;
+    }
+
+    fn present_live_x11_frame(self~, win: zui_platform_linux.X11LiveWindow~) {
+        let frame_env_rev = self.host.driver.env.rev;
+        let cov_layout_rev = self.host.driver.layout_dirty_rev;
+        let cov_paint_rev = self.host.driver.paint_dirty_rev;
+        let (surf, _) = self.render_surface_for_target("", false);
+        let po = win.present_surface_checked(surf^);
+        let receipt = zui_host.PresentReceipt {
+            surface: self.host.driver.surface,
+            device: self.host.driver.device,
+            env_rev: frame_env_rev,
+            output_seq: self.core.last_output_seq,
+            covered_layout_rev: cov_layout_rev,
+            covered_paint_rev: cov_paint_rev,
+            outcome: po,
+        };
+        let _ = self.host.driver.on_present_receipt(receipt);
     }
 
     // ========================================================================
@@ -327,10 +360,8 @@ impl InspectorApp {
             },
         };
 
-        // Initial render + single X11 present exit with explicit PresentOutcome receipt!
-        let (surf0, _) = self.render_surface_for_target("", false);
-        let po0 = win.present_surface_checked(surf0^);
-        let _ = self.host.driver.on_present_result(po0);
+        // Initial render + single X11 present exit with coverage-checked PresentReceipt!
+        self.present_live_x11_frame(win~);
         let _ = io.println("X11_LIVE_WINDOW_READY");
 
         var running = true;
@@ -364,6 +395,7 @@ impl InspectorApp {
                         batch_events += 1;
                         drained_any = true;
                         self.core.on_viewport_resized(self.host.driver~, f64(nw), f64(nh));
+                        self.vulkan.on_env_changed(self.host.driver.env.rev);
                         need_redraw = true;
                     },
                     zui_platform_linux.X11OsEvent.Pointer(pe) => {
@@ -440,9 +472,7 @@ impl InspectorApp {
 
             // 3. Render & present ONCE through X11LiveWindow (single BGRA conversion, real receipt).
             if (need_redraw || step.needs_frame) && !close_requested {
-                let (s_next, _) = self.render_surface_for_target("", false);
-                let po = win.present_surface_checked(s_next^);
-                let _ = self.host.driver.on_present_result(po);
+                self.present_live_x11_frame(win~);
             }
 
             // 4. Respect scripted --max-events exit condition after presenting final frame.
@@ -455,9 +485,7 @@ impl InspectorApp {
                 let after_ns = zui_platform_linux.monotonic_now_ns();
                 let post_step = self.host.driver.step(after_ns, 4);
                 if post_step.needs_frame && !close_requested {
-                    let (s_more, _) = self.render_surface_for_target("", false);
-                    let po_more = win.present_surface_checked(s_more^);
-                    let _ = self.host.driver.on_present_result(po_more);
+                    self.present_live_x11_frame(win~);
                 } else if batch_events < max_events_per_batch {
                     let max_wait_ms: i32 = if max_events > 0 { 100 } else { 250 };
                     let got_ev = win.wait_for_event_deadline(after_ns, post_step.earliest_deadline_ns, max_wait_ms);
@@ -491,6 +519,8 @@ impl InspectorApp {
         print_kv_u64("绘制运行次数(paint_runs): ", self.core.paint_runs);
         print_kv_u64("局部文本重排次数(partial_text_updates): ", self.core.partial_text_updates);
         print_kv_u64("语义同步次数(semantics_updates): ", self.core.semantics_updates);
+        print_kv_u64("详情区局部更新次数(detail_text_updates): ", self.core.detail_text_updates);
+        print_kv_u64("详情区 Calc 命中跳过次数(detail_text_skips): ", self.core.detail_text_skips);
         return 0;
     }
 }
@@ -708,6 +738,7 @@ pub fn main() -> i32 {
     print_kv_i64("光栅化字形掩码数(Masks): ", out.mask_count);
     print_kv_i64("时间轴绘制片段数: ", out.timeline_drawn_items);
     print_kv_i64("时间轴粗裁剪片段数: ", out.timeline_culled_items);
+    print_kv_i64("时间轴绘制轨道标签数: ", out.timeline_labels_drawn);
     print_kv_i64("Vulkan 编译通道数: ", out.vulkan_passes);
     print_kv_i64("AT-SPI 无障碍节点数: ", out.atspi_nodes);
     print_kv_u64("线性光栅化校验和: ", out.checksum_u64);
@@ -716,6 +747,8 @@ pub fn main() -> i32 {
     print_kv_u64("绘制运行次数(paint_runs): ", out.paint_runs);
     print_kv_u64("局部文本重排次数(partial_text_updates): ", out.partial_text_updates);
     print_kv_u64("语义同步次数(semantics_updates): ", out.semantics_updates);
+    print_kv_u64("详情区局部更新次数(detail_text_updates): ", out.detail_text_updates);
+    print_kv_u64("详情区 Calc 命中跳过次数(detail_text_skips): ", out.detail_text_skips);
 
     if ppm_arg.len() > 0 {
         print_kv_i64("PPM 截图字节数: ", out.ppm_bytes);

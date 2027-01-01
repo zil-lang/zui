@@ -203,6 +203,7 @@ pub fn test_ui3_persistent_tree_incremental_paint_and_640x400_responsive_layout(
         node_id: app.theme_btn_el.node_id,
         binding: app.theme_btn_el.binding,
         item_key: zui_abi.ItemKey.invalid(),
+        instance_key: zui_abi.InstanceKey.invalid(),
         seen_bool: false,
         desired_bool: false,
         optimistic_op_seq: 0u64,
@@ -410,4 +411,230 @@ pub fn test_r4_p1_partial_theme_text_semantics_and_env_rev() -> i32 {
     if b_res.prepared.passes.env_rev != drv.env.rev || drv.env.rev <= 1u64 { return fail(10); }
     return 0;
 }
+
+// 7. R5-P0 Data: Unknown category_id=99 (line 3 field 4) and severity_id=99 (line 3 field 5)
+//    MUST fail strictly with MalformedRow (NEVER silently fallback to Input/Info -> NoDiff!).
+pub fn test_r5_p0_unknown_category_and_severity_rejected() -> i32 {
+    let valid_txt = "ZUI_REPLAY_V1\n# name=baseline\n0\t1\t1000\t0\t0\t12345\t0\t步骤0\t详情0\tbtn_0\n1\t2\t2000\t1\t0\t23456\t0\t步骤1\t详情1\tbtn_1\n";
+    let bad_cat = "ZUI_REPLAY_V1\n# name=baseline\n0\t1\t1000\t99\t0\t12345\t0\t步骤0\t详情0\tbtn_0\n1\t2\t2000\t1\t0\t23456\t0\t步骤1\t详情1\tbtn_1\n";
+    let bad_sev = "ZUI_REPLAY_V1\n# name=baseline\n0\t1\t1000\t0\t99\t12345\t0\t步骤0\t详情0\tbtn_0\n1\t2\t2000\t1\t0\t23456\t0\t步骤1\t详情1\tbtn_1\n";
+    let _ = fs.write_bytes("/tmp/zui_r5_valid.zrec", valid_txt);
+    let _ = fs.write_bytes("/tmp/zui_r5_bad_cat.zrec", bad_cat);
+    let _ = fs.write_bytes("/tmp/zui_r5_bad_sev.zrec", bad_sev);
+
+    var drv = make_driver(960.0, 540.0);
+    var app = core_mod.InspectorCore.new(drv~);
+
+    let r_cat = app.load_external_pair(drv~, "/tmp/zui_r5_bad_cat.zrec", "/tmp/zui_r5_valid.zrec");
+    if r_cat.ok || r_cat.error_code != 3 || r_cat.error_line != 3 || r_cat.error_field != 4 {
+        return fail(1);
+    }
+    if !app.has_error || app.diff_report.is_no_diff() { return fail(2); }
+
+    let r_sev = app.load_external_pair(drv~, "/tmp/zui_r5_bad_sev.zrec", "/tmp/zui_r5_valid.zrec");
+    if r_sev.ok || r_sev.error_code != 3 || r_sev.error_line != 3 || r_sev.error_field != 5 {
+        return fail(3);
+    }
+    if !app.has_error || app.diff_report.is_no_diff() { return fail(4); }
+    return 0;
+}
+
+// 8. R5-P0 Duplicate Business Key: Steps #0 and #1 share item_id=1. Clicking row #1 MUST focus,
+//    highlight ONLY row #1 (row #0 NOT selected!), set selected_step=1, and show #1 detail!
+pub fn test_r5_p0_duplicate_item_key_click_selects_second_instance() -> i32 {
+    let dup_txt = "ZUI_REPLAY_V1\n# name=dup_test\n0\t1\t1000\t0\t0\t11111\t0\t首次事件\t首次详情\tbtn_0\n1\t1\t2000\t1\t0\t22222\t0\t二次同名键事件\t二次详情\tbtn_1\n2\t3\t3000\t2\t0\t33333\t0\t三次事件\t三次详情\tbtn_2\n";
+    let _ = fs.write_bytes("/tmp/zui_r5_dup.zrec", dup_txt);
+
+    var drv = make_driver(960.0, 540.0);
+    var app = core_mod.InspectorCore.new(drv~);
+    let r = app.load_single_recording(drv~, "/tmp/zui_r5_dup.zrec");
+    if !r.ok || app.doc_a.len() != 3 { return fail(1); }
+    let _ = app.render_frame_bundle(drv~, "");
+    if app.visible_row_els.len() != 3 || app.visible_row_steps.as_slice()[1] != 1 { return fail(2); }
+
+    let row0_el = app.visible_row_els.as_slice()[0];
+    let row1_el = app.visible_row_els.as_slice()[1];
+    let inst0 = app.visible_row_instances.as_slice()[0];
+    let inst1 = app.visible_row_instances.as_slice()[1];
+    if inst0.occurrence != 0u32 || inst1.occurrence != 1u32 { return fail(3); }
+    if inst0.eq(inst1) { return fail(4); }
+
+    // Click row 1 (#1) via real pointer Down/Up!
+    let r1_idx = app.tree.find_index_by_node_id(row1_el.node_id);
+    if r1_idx < 0 { return fail(5); }
+    let r1_rect = app.tree.nodes.as_slice()[r1_idx].rect;
+    let r1_pt = zui_abi.PointF.new(r1_rect.x + 40.0, r1_rect.y + r1_rect.h * 0.5);
+    let rev = drv.env.rev;
+    let _ = app.handle_pointer_event(drv~, zui_abi.PointerEvent.mouse(zui_abi.PointerPhase.Down, r1_pt, rev, 1u64, 100u64, 1u32));
+    let up = app.handle_pointer_event(drv~, zui_abi.PointerEvent.mouse(zui_abi.PointerPhase.Up, r1_pt, rev, 1u64, 120u64, 0u32));
+    if !up.handled || app.selected_step != 1 { return fail(6); }
+    if !app.selected_instance_key.eq(inst1) || !app.focused_instance_key().eq(inst1) { return fail(7); }
+
+    let _ = app.render_frame_bundle(drv~, "");
+    let r0_idx2 = app.tree.find_index_by_node_id(row0_el.node_id);
+    let r1_idx2 = app.tree.find_index_by_node_id(row1_el.node_id);
+    if r0_idx2 < 0 || r1_idx2 < 0 { return fail(8); }
+    if app.tree.nodes.as_slice()[r0_idx2].selected { return fail(9); }
+    if !app.tree.nodes.as_slice()[r1_idx2].selected { return fail(10); }
+    // Verify detail overview line reflects step #1 (not #0!)
+    let dsum_idx = app.tree.find_index_by_node_id(app.ov_t1_el.node_id);
+    if dsum_idx < 0 { return fail(11); }
+    if !zui_data.utf8_contains_fold(app.tree.nodes.as_slice()[dsum_idx].text.as_slice(), "二次同名键事件") {
+        return fail(12);
+    }
+    return 0;
+}
+
+// 9. R5-P0 Filter Evicts Focused Row: Click #3 -> Ctrl+F -> type "1" (#3 disappears, #1 selected)
+//    -> Esc -> Space MUST focus & activate #1 (NEVER #11 via stale node_id reuse!).
+pub fn test_r5_p0_filter_evicts_focused_row_never_rebinds_old_slot_node_id() -> i32 {
+    let a = zui_data.ReplayDocument.build_chinese_demo(1u64, 1u64, 520);
+    let c108 = zui_data.build_chinese_variant_diff_at(3u64, 1u64, 520, 108, true);
+    let _ = zui_data.save_recording_file("/tmp/zui_r5_evict_a.zrec", a^);
+    let _ = zui_data.save_recording_file("/tmp/zui_r5_evict_c.zrec", c108^);
+
+    var drv = make_driver(960.0, 540.0);
+    var app = core_mod.InspectorCore.new(drv~);
+    let _ = app.load_external_pair(drv~, "/tmp/zui_r5_evict_a.zrec", "/tmp/zui_r5_evict_c.zrec");
+    let _ = app.render_frame_bundle(drv~, "");
+
+    // Click row #3 via real pointer Down/Up.
+    let row3_el = app.visible_row_els.as_slice()[3];
+    let r3_idx = app.tree.find_index_by_node_id(row3_el.node_id);
+    let r3_rect = app.tree.nodes.as_slice()[r3_idx].rect;
+    let r3_pt = zui_abi.PointF.new(r3_rect.x + 40.0, r3_rect.y + r3_rect.h * 0.5);
+    let rev1 = drv.env.rev;
+    let _ = app.handle_pointer_event(drv~, zui_abi.PointerEvent.mouse(zui_abi.PointerPhase.Down, r3_pt, rev1, 1u64, 100u64, 1u32));
+    let _ = app.handle_pointer_event(drv~, zui_abi.PointerEvent.mouse(zui_abi.PointerPhase.Up, r3_pt, rev1, 1u64, 120u64, 0u32));
+    if app.selected_step != 3 || app.focused_node_id() != row3_el.node_id { return fail(1); }
+
+    // Ctrl+F -> type "1" -> #3 is evicted, #1 becomes selected!
+    let ctrl_f = zui_abi.KeyEvent {
+        intent: zui_abi.KeyIntent.Find,
+        physical_key: 41u32,
+        pressed: true,
+        repeat: false,
+        modifiers: zui_abi.Modifiers.new(false, true, false, false),
+        timestamp_ns: 200u64,
+    };
+    let _ = app.handle_key_and_text(drv~, ctrl_f, 102u64, "");
+    let plain_key = zui_abi.KeyEvent {
+        intent: zui_abi.KeyIntent.None,
+        physical_key: 0u32,
+        pressed: true,
+        repeat: false,
+        modifiers: zui_abi.Modifiers.none(),
+        timestamp_ns: 300u64,
+    };
+    let _ = app.handle_key_and_text(drv~, plain_key, 49u64, "1");
+    let _ = app.render_frame_bundle(drv~, "");
+    if app.selected_step != 1 { return fail(2); }
+
+    // Esc -> restore focus (MUST fall back to selected #1, NEVER stale slot node_id rebound to #11!)
+    let esc_key = zui_abi.KeyEvent {
+        intent: zui_abi.KeyIntent.Cancel,
+        physical_key: 9u32,
+        pressed: true,
+        repeat: false,
+        modifiers: zui_abi.Modifiers.none(),
+        timestamp_ns: 400u64,
+    };
+    let _ = app.handle_key_and_text(drv~, esc_key, 65307u64, "");
+    let _ = app.render_frame_bundle(drv~, "");
+    let inst1 = app.present_instance_key_for_step(1);
+    if !app.focused_instance_key().eq(inst1) { return fail(3); }
+
+    // Space -> MUST activate #1 (NOT #11!)
+    let space_key = zui_abi.KeyEvent {
+        intent: zui_abi.KeyIntent.Space,
+        physical_key: 65u32,
+        pressed: true,
+        repeat: false,
+        modifiers: zui_abi.Modifiers.none(),
+        timestamp_ns: 500u64,
+    };
+    let _ = app.handle_key_and_text(drv~, space_key, 32u64, " ");
+    if app.selected_step != 1 || !app.focused_instance_key().eq(inst1) { return fail(4); }
+    return 0;
+}
+
+// 10. R5-P1 Shrink-Window Active Row Preservation + Respect Off-Screen Scroll + Adaptive Timeline Labels!
+pub fn test_r5_p1_shrink_window_preserves_visible_row_respects_scroll_and_thins_labels() -> i32 {
+    var drv = make_driver(960.0, 540.0);
+    var app = core_mod.InspectorCore.new(drv~);
+    let _ = app.locate_first_diff(drv~);
+    let _ = app.render_frame_bundle(drv~, "");
+    if app.selected_step != 42 { return fail(1); }
+    let rebuilds_before = app.tree_rebuilds;
+
+    // 10a. #42 is currently visible at 960x540 -> shrink to 640x400 MUST keep #42 visible,
+    //      MUST NOT rebuild ControlTree, and MUST adaptively thin overlapping timeline labels!
+    app.on_viewport_resized(drv~, 640.0, 400.0);
+    let b_small = app.render_frame_bundle(drv~, "");
+    if app.tree_rebuilds != rebuilds_before { return fail(2); }
+    var has_42 = false;
+    var i: i64 = 0;
+    while i < app.visible_row_steps.len() {
+        if app.visible_row_steps.as_slice()[i] == 42 {
+            has_42 = true;
+        }
+        i += 1;
+    }
+    if !has_42 { return fail(3); }
+    if b_small.metrics.timeline_labels_drawn >= 6 || b_small.metrics.timeline_labels_drawn < 1 {
+        return fail(4);
+    }
+
+    // 10b. Restore to 960x540, then scroll far away so #42 is OFF-screen (back to top),
+    //      then shrink to 640x400 -> MUST respect user scroll (MUST NOT yank back to #42!).
+    app.on_viewport_resized(drv~, 960.0, 540.0);
+    let _ = app.render_frame_bundle(drv~, "");
+    let _ = app.scroll_list_by(drv~, -5000.0);
+    let _ = app.render_frame_bundle(drv~, "");
+    if app.list_scroll_y > 1.0 { return fail(5); }
+
+    app.on_viewport_resized(drv~, 640.0, 400.0);
+    let _ = app.render_frame_bundle(drv~, "");
+    if app.list_scroll_y > 1.0 { return fail(6); }
+    return 0;
+}
+
+// 11. R5-P1 Real Detail Calc Gating: scrolling without changing selected step/tab/source/width
+//     MUST skip `sync_detail_texts`, while swapping B on the SAME step #42 bumps `sig_source_rev`
+//     and updates detail text!
+pub fn test_r5_p1_detail_calc_gating_and_same_step_source_swap_invalidation() -> i32 {
+    let a = zui_data.ReplayDocument.build_chinese_demo(1u64, 1u64, 520);
+    let b42_v1 = zui_data.build_chinese_variant_diff_at(2u64, 1u64, 520, 42, false);
+    let b42_v2 = zui_data.build_chinese_variant_diff_at(3u64, 1u64, 520, 42, true);
+    let _ = zui_data.save_recording_file("/tmp/zui_r5_calc_a.zrec", a^);
+    let _ = zui_data.save_recording_file("/tmp/zui_r5_calc_b1.zrec", b42_v1^);
+    let _ = zui_data.save_recording_file("/tmp/zui_r5_calc_b2.zrec", b42_v2^);
+
+    var drv = make_driver(960.0, 540.0);
+    var app = core_mod.InspectorCore.new(drv~);
+    let _ = app.load_external_pair(drv~, "/tmp/zui_r5_calc_a.zrec", "/tmp/zui_r5_calc_b1.zrec");
+    let _ = app.locate_first_diff(drv~);
+    let _ = app.render_frame_bundle(drv~, "");
+    if app.selected_step != 42 { return fail(1); }
+
+    let upd_before = app.detail_text_updates;
+    let skip_before = app.detail_text_skips;
+
+    // Scroll list twice (runs layout/sync_nodes_in_place without changing detail inputs!)
+    let _ = app.scroll_list_by(drv~, -60.0);
+    let _ = app.render_frame_bundle(drv~, "");
+    let _ = app.scroll_list_by(drv~, -60.0);
+    let _ = app.render_frame_bundle(drv~, "");
+    if app.detail_text_updates != upd_before { return fail(2); }
+    if app.detail_text_skips <= skip_before { return fail(3); }
+
+    // Swap B to another recording that ALSO has first diff at step #42 -> sig_source_rev changes,
+    // so calc_detail_key MUST invalidate and run `sync_detail_texts`!
+    let r_swap = app.swap_recording_b(drv~, "/tmp/zui_r5_calc_b2.zrec");
+    if !r_swap.ok || app.selected_step != 42 { return fail(4); }
+    let _ = app.render_frame_bundle(drv~, "");
+    if app.detail_text_updates <= upd_before { return fail(5); }
+    return 0;
+}
+
 

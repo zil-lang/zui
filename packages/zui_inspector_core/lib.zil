@@ -68,9 +68,11 @@ fn calc_theme_id_fn(g: zui_core.ReactiveGraph~, me: zui_core.CalcHandle) -> zui_
 fn calc_detail_key_fn(g: zui_core.ReactiveGraph~, me: zui_core.CalcHandle) -> zui_core.SigVal!zui_core.ReactiveError {
     let s_step = g.calc_input_sig(me, 0)!;
     let s_tab = g.calc_input_sig(me, 1)!;
+    let s_src = g.calc_input_sig(me, 2)!;
     let step = g.track_sig_i64(me, s_step)!;
     let tab = g.track_sig_i64(me, s_tab)!;
-    return zui_core.SigVal.I64((step + 2) * 8 + tab);
+    let src = g.track_sig_i64(me, s_src)!;
+    return zui_core.SigVal.I64(src * 1048576 + (step + 2) * 8 + tab);
 }
 
 // ============================================================================
@@ -144,6 +146,7 @@ pub struct FrameMetrics {
     pub mask_count: i64,
     pub timeline_drawn_items: i64,
     pub timeline_culled_items: i64,
+    pub timeline_labels_drawn: i64,
     pub render_passes: i64,
     pub a11y_nodes: i64,
     pub checksum_u64: u64,
@@ -154,6 +157,8 @@ pub struct FrameMetrics {
     pub paint_runs: u64,
     pub partial_text_updates: u64,
     pub semantics_updates: u64,
+    pub detail_text_updates: u64,
+    pub detail_text_skips: u64,
 }
 
 pub struct RenderedFrameBundle {
@@ -563,21 +568,27 @@ pub struct InspectorCore {
     pub calc_theme_id: zui_core.CalcHandle,
     pub sig_selected_step: zui_core.SigHandle,
     pub sig_active_tab: zui_core.SigHandle,
+    pub sig_source_rev: zui_core.SigHandle,
+    pub source_rev: i64,
     pub calc_detail_key: zui_core.CalcHandle,
     pub applied_theme_id: i64,
     pub applied_detail_key: i64,
+    pub last_detail_width: i64,
 
-    // Stable Business-Key Selection (`KeySel`)
+    // Stable Business-Key & Event-Instance Selection (`KeySel` + `InstanceKey`)
     pub selection: zui_core.KeySel,
     pub selected_key: zui_abi.ItemKey,
+    pub selected_instance_key: zui_abi.InstanceKey,
     pub selected_step: i64,
 
     // Persistent Controls, Focus, Actions, Gestures & Shared Text Editors
     pub search_editor: zui_controls.SharedTextEditor,
     pub swap_editor: zui_controls.SharedTextEditor,
     pub focus: zui_controls.FocusManager,
+    pub return_focus_is_dynamic: bool,
     pub return_focus_node_id: u64,
-    pub return_focus_item_key: zui_abi.ItemKey,
+    pub return_focus_binding: zui_abi.BindingId,
+    pub return_focus_instance_key: zui_abi.InstanceKey,
     pub router: zui_controls.ActionRouter,
     pub arena: zui_controls.GestureArena,
     pub tree: zui_controls.ControlTree,
@@ -596,6 +607,8 @@ pub struct InspectorCore {
     pub paint_runs: u64,
     pub partial_text_updates: u64,
     pub semantics_updates: u64,
+    pub detail_text_updates: u64,
+    pub detail_text_skips: u64,
 
     // Style, Theme, Fonts, Text, Timeline, Semantics & DevTools
     pub styles: zui_style.StyleRegistry,
@@ -660,6 +673,7 @@ pub struct InspectorCore {
     pub row_slot_node_ids: Vec<u64>,
     pub visible_row_els: Vec<zui_controls.El>,
     pub visible_row_steps: Vec<i64>,
+    pub visible_row_instances: Vec<zui_abi.InstanceKey>,
 }
 
 impl InspectorCore {
@@ -683,11 +697,14 @@ impl InspectorCore {
         let timeline = build_bilateral_timeline(doc_a^, doc_b^, diff_report^, true, lm.timeline_rect);
 
         var first_key = zui_abi.ItemKey.invalid();
+        var first_inst = zui_abi.InstanceKey.invalid();
         var first_step: i64 = -1;
         var sel = zui_core.KeySel.new();
         if doc_a.len() > 0 {
             first_step = 0;
             first_key = doc_a.events.at(0).item_key;
+            let proj = zui_data.bilateral_projection_id(doc_a.source_gen, doc_b.source_gen);
+            first_inst = doc_a.event_instance_key(0, 1u32, proj);
             let _ = sel.select_single(first_key);
         }
 
@@ -703,9 +720,11 @@ impl InspectorCore {
 
         let sig_selected_step = graph.create_sig_i64(first_step) match { .ok(h) => h, .err(_) => zui_core.SigHandle.invalid() };
         let sig_active_tab = graph.create_sig_i64(i64(tab_key_overview())) match { .ok(h) => h, .err(_) => zui_core.SigHandle.invalid() };
+        let sig_source_rev = graph.create_sig_i64(1) match { .ok(h) => h, .err(_) => zui_core.SigHandle.invalid() };
         var det_in: Vec<zui_core.DepTarget> = Vec.new();
         det_in.push(zui_core.DepTarget.Sig(sig_selected_step));
         det_in.push(zui_core.DepTarget.Sig(sig_active_tab));
+        det_in.push(zui_core.DepTarget.Sig(sig_source_rev));
         let calc_detail_key = graph.create_calc(calc_detail_key_fn, det_in, 2) match {
             .ok(h) => h,
             .err(_) => zui_core.CalcHandle.invalid(),
@@ -740,17 +759,23 @@ impl InspectorCore {
             calc_theme_id: calc_theme_id,
             sig_selected_step: sig_selected_step,
             sig_active_tab: sig_active_tab,
+            sig_source_rev: sig_source_rev,
+            source_rev: 1,
             calc_detail_key: calc_detail_key,
             applied_theme_id: 0,
             applied_detail_key: -999999,
+            last_detail_width: -1,
             selection: sel,
             selected_key: first_key,
+            selected_instance_key: first_inst,
             selected_step: first_step,
             search_editor: search_editor,
             swap_editor: swap_editor,
             focus: zui_controls.FocusManager.new(),
+            return_focus_is_dynamic: false,
             return_focus_node_id: 0u64,
-            return_focus_item_key: zui_abi.ItemKey.invalid(),
+            return_focus_binding: zui_abi.BindingId.invalid(),
+            return_focus_instance_key: zui_abi.InstanceKey.invalid(),
             router: router,
             arena: zui_controls.GestureArena.new(),
             tree: empty_control_tree(root),
@@ -767,6 +792,8 @@ impl InspectorCore {
             paint_runs: 0u64,
             partial_text_updates: 0u64,
             semantics_updates: 0u64,
+            detail_text_updates: 0u64,
+            detail_text_skips: 0u64,
             styles: zui_style.StyleRegistry.new(),
             themes: zui_style.ThemeRegistry.new(),
             fonts: zui_text.FontRegistry.with_default_linux_fonts(),
@@ -825,6 +852,7 @@ impl InspectorCore {
             row_slot_node_ids: Vec.new(),
             visible_row_els: Vec.new(),
             visible_row_steps: Vec.new(),
+            visible_row_instances: Vec.new(),
         };
 
         core.run_filter_sync(driver);
@@ -854,6 +882,41 @@ impl InspectorCore {
         return zui_abi.ItemKey.invalid();
     }
 
+    pub fn present_instance_key_for_step(self^, step: i64) -> zui_abi.InstanceKey {
+        if step < 0 { return zui_abi.InstanceKey.invalid(); }
+        let pos = self.find_filtered_pos(step);
+        if pos >= 0 {
+            return self.visible_entries.as_slice()[pos].instance_key;
+        }
+        let proj = zui_data.bilateral_projection_id(self.doc_a.source_gen, self.doc_b.source_gen);
+        if step < self.doc_a.len() {
+            return self.doc_a.event_instance_key(step, 1u32, proj);
+        }
+        if self.mode.is_dual() && self.doc_b.is_present() && step < self.doc_b.len() {
+            return self.doc_b.event_instance_key(step, 1u32, proj);
+        }
+        return zui_abi.InstanceKey.invalid();
+    }
+
+    pub fn find_step_by_instance_key(self^, inst: zui_abi.InstanceKey) -> i64 {
+        if !inst.is_valid() { return -1; }
+        let entries = self.visible_entries.as_slice();
+        var i: i64 = 0;
+        while i < entries.len() {
+            if entries[i].instance_key.eq(inst) {
+                return entries[i].step_index;
+            }
+            i += 1;
+        }
+        let s_a = self.doc_a.find_index_by_instance(inst.item, inst.occurrence);
+        if s_a >= 0 { return s_a; }
+        if self.mode.is_dual() && self.doc_b.is_present() {
+            let s_b = self.doc_b.find_index_by_instance(inst.item, inst.occurrence);
+            if s_b >= 0 { return s_b; }
+        }
+        return -1;
+    }
+
     pub fn find_step_by_item_key(self^, key: zui_abi.ItemKey) -> i64 {
         if !key.is_valid() { return -1; }
         let s_a = self.doc_a.find_step_by_key(key);
@@ -879,9 +942,15 @@ impl InspectorCore {
         return out;
     }
 
+    fn bump_source_rev(self~) {
+        self.source_rev += 1;
+        let _ = self.graph.set_i64(self.sig_source_rev, self.source_rev);
+    }
+
     fn clear_selection_state(self~) {
         self.selected_step = -1;
         self.selected_key = zui_abi.ItemKey.invalid();
+        self.selected_instance_key = zui_abi.InstanceKey.invalid();
         self.selection = zui_core.KeySel.new();
         let _ = self.graph.set_i64(self.sig_selected_step, -1);
     }
@@ -901,6 +970,7 @@ impl InspectorCore {
         self.path_b = zui_data.string_from_bytes_lossless(path_b);
         self.doc_a = res_a.doc;
         self.doc_b = res_b.doc;
+        self.bump_source_rev();
         self.diff_report = zui_data.compare_recordings(self.doc_a^, self.doc_b^);
         self.query_coord.sync_source_gens(self.doc_a.source_gen, self.doc_b.source_gen);
 
@@ -974,6 +1044,7 @@ impl InspectorCore {
         self.path_b = string.empty();
         self.doc_a = res_a.doc;
         self.doc_b = zui_data.ReplayDocument.empty_missing();
+        self.bump_source_rev();
         self.diff_report = zui_data.DiffReport {
             status: zui_data.DiffStatus.NoDiff(),
             compared_steps: 0,
@@ -1048,6 +1119,7 @@ impl InspectorCore {
         self.mode = CompareMode.DualCompare;
         self.path_b = zui_data.string_from_bytes_lossless(path_b);
         self.doc_b = res_b.doc;
+        self.bump_source_rev();
         self.has_error = false;
         self.error_banner = string.empty();
         self.diff_report = zui_data.compare_recordings(self.doc_a^, self.doc_b^);
@@ -1084,29 +1156,58 @@ impl InspectorCore {
         self.dirty_layout = true;
         self.dirty_paint = true;
         self.dirty_semantics = true;
-        driver.dirty_layout = true;
-        driver.dirty_paint = true;
+        driver.mark_layout_dirty();
     }
 
     pub fn mark_paint_dirty(self~, driver: zui_host.HostDriver~) {
         self.dirty_paint = true;
-        driver.dirty_paint = true;
+        driver.mark_paint_dirty();
     }
 
     pub fn mark_semantics_dirty(self~, driver: zui_host.HostDriver~) {
         self.dirty_semantics = true;
         self.dirty_paint = true;
-        driver.dirty_paint = true;
+        driver.mark_paint_dirty();
+    }
+
+    fn is_selected_row_currently_visible(self^, driver: zui_host.HostDriver^) -> bool {
+        let sel_pos = self.find_filtered_pos(self.selected_step);
+        if sel_pos < 0 {
+            return false;
+        }
+        let screen_h = self.effective_list_screen_h(driver);
+        let row_top = f64(sel_pos) * 30.0;
+        let row_bottom = row_top + 30.0;
+        return row_top < self.list_scroll_y + screen_h && row_bottom > self.list_scroll_y;
     }
 
     pub fn on_viewport_resized(self~, driver: zui_host.HostDriver~, width: f64, height: f64) {
         if width < 320.0 || height < 240.0 { return; }
-        driver.env.viewport = zui_abi.RectF.new(0.0, 0.0, width, height);
-        driver.env.rev += 1u64;
+        let was_selected_visible = self.is_selected_row_currently_visible(driver.*^);
+        driver.on_viewport_changed(width, height, driver.env.scale);
         let lm = compute_responsive_layout(driver.env.viewport, self.split_ratio, self.filter_panel_open, self.has_error, self.swap_bar_open);
-        if lm.visible_row_capacity != self.allocated_row_slots {
+        if lm.visible_row_capacity > self.allocated_row_slots {
             self.dirty_tree = true;
         }
+
+        // Preserve previously-visible active row on shrink without overriding intentional off-screen user scroll!
+        let new_screen_h = f64(lm.visible_row_capacity) * 30.0;
+        let total_h = f64(self.filtered_keys.len()) * 30.0;
+        let max_scroll = zui_abi.f64_max(0.0, total_h - new_screen_h);
+        self.list_scroll_y = zui_abi.f64_clamp(self.list_scroll_y, 0.0, max_scroll);
+        if was_selected_visible {
+            let sel_pos = self.find_filtered_pos(self.selected_step);
+            if sel_pos >= 0 {
+                let row_top = f64(sel_pos) * 30.0;
+                let row_bottom = row_top + 30.0;
+                if row_top < self.list_scroll_y {
+                    self.list_scroll_y = zui_abi.f64_clamp(row_top, 0.0, max_scroll);
+                } else if row_bottom > self.list_scroll_y + new_screen_h {
+                    self.list_scroll_y = zui_abi.f64_clamp(row_bottom - new_screen_h, 0.0, max_scroll);
+                }
+            }
+        }
+        let _ = self.vlist.sync_viewport(self.list_scroll_y, new_screen_h, self.list_order_rev, self.filtered_keys.as_slice());
         self.mark_layout_dirty(driver);
     }
 
@@ -1252,7 +1353,7 @@ impl InspectorCore {
         while i < entries.len() {
             let ent = entries[i];
             self.filtered_indices.push(ent.step_index);
-            self.filtered_keys.push(zui_abi.InstanceKey.new(1u32, 1u64, ent.item_key, 0u32));
+            self.filtered_keys.push(ent.instance_key);
             i += 1;
         }
         self.list_order_rev += 1u64;
@@ -1339,6 +1440,7 @@ impl InspectorCore {
         let key = ent.item_key;
         self.selected_step = step;
         self.selected_key = key;
+        self.selected_instance_key = ent.instance_key;
         let _ = self.selection.select_single(key);
         let _ = self.graph.set_i64(self.sig_selected_step, step);
 
@@ -1491,53 +1593,61 @@ impl InspectorCore {
         return false;
     }
 
-    fn save_return_focus_target(self~, prev_nid: u64, prev_key: zui_abi.ItemKey) {
-        if prev_key.is_valid() {
-            self.return_focus_item_key = prev_key;
-            self.return_focus_node_id = prev_nid;
+    pub fn focused_instance_key(self^) -> zui_abi.InstanceKey {
+        return self.focus.focused_instance_key;
+    }
+
+    fn save_return_focus_target(
+        self~,
+        prev_nid: u64,
+        prev_inst: zui_abi.InstanceKey,
+        prev_binding: zui_abi.BindingId,
+    ) {
+        if prev_inst.is_valid() {
+            self.return_focus_is_dynamic = true;
+            self.return_focus_instance_key = prev_inst;
+            self.return_focus_node_id = 0u64;
+            self.return_focus_binding = zui_abi.BindingId.invalid();
             return;
         }
         if prev_nid != 0u64 && prev_nid != self.search_el.node_id && prev_nid != self.swap_input_el.node_id {
+            self.return_focus_is_dynamic = false;
             self.return_focus_node_id = prev_nid;
-            self.return_focus_item_key = zui_abi.ItemKey.invalid();
-        } else if self.return_focus_node_id == 0u64 && !self.return_focus_item_key.is_valid() {
-            self.return_focus_item_key = self.selected_key;
-            self.return_focus_node_id = self.preferred_list_focus_node_id();
+            self.return_focus_binding = prev_binding;
+            self.return_focus_instance_key = zui_abi.InstanceKey.invalid();
+        } else if self.return_focus_node_id == 0u64 && !self.return_focus_instance_key.is_valid() {
+            self.return_focus_is_dynamic = true;
+            self.return_focus_instance_key = self.selected_instance_key;
+            self.return_focus_node_id = 0u64;
+            self.return_focus_binding = zui_abi.BindingId.invalid();
         }
     }
 
-    fn restore_focus_to_return_target(self~) -> u64 {
-        // 1. Prefer restoring by stable ItemKey if previous focus was a list item!
-        if self.return_focus_item_key.is_valid() {
-            if self.focus.focus_by_item_key(self.tree~, self.return_focus_item_key) {
-                return self.focus.focused_node_id;
-            }
+    // Checked return-focus restoration (P0 #3):
+    // - Syncs pending virtual list layout first so newly filtered visible rows are mounted!
+    // - For dynamic rows: NEVER reuses an old `node_id`; falls back target_instance -> selected_instance -> first visible row -> stable control!
+    // - For static controls: requires exact `BindingId` match!
+    fn restore_focus_to_return_target(self~, driver: zui_host.HostDriver~) -> u64 {
+        if self.dirty_layout {
+            self.sync_ui_if_needed(driver);
         }
-        // 2. Try explicit static return node_id (not an editor/overlay)
-        let ret = self.return_focus_node_id;
-        if ret != 0u64 && ret != self.search_el.node_id && ret != self.swap_input_el.node_id {
-            if self.focus_control_id(ret) {
-                return ret;
-            }
-        }
-        // 3. Fall back to selected visible row by ItemKey or first visible row
-        if self.selected_key.is_valid() {
-            if self.focus.focus_by_item_key(self.tree~, self.selected_key) {
-                return self.focus.focused_node_id;
-            }
-        }
-        let list_nid = self.preferred_list_focus_node_id();
-        if self.focus_control_id(list_nid) {
-            return list_nid;
-        }
-        let _ = self.focus_control_id(self.tab_overview_btn_el.node_id);
+        let _ = self.focus.restore_focus_checked(
+            self.tree~,
+            self.return_focus_is_dynamic,
+            self.return_focus_instance_key,
+            self.selected_instance_key,
+            self.return_focus_node_id,
+            self.return_focus_binding,
+            self.locate_diff_el.node_id,
+        );
         return self.focus.focused_node_id;
     }
 
     pub fn focus_search_box(self~, driver: zui_host.HostDriver~) -> bool {
         let prev = self.focus.focused_node_id;
-        let prev_k = self.focus.focused_item_key;
-        self.save_return_focus_target(prev, prev_k);
+        let prev_inst = self.focus.focused_instance_key;
+        let prev_b = self.focus.focused_binding;
+        self.save_return_focus_target(prev, prev_inst, prev_b);
         let ok = self.focus_control_id(self.search_el.node_id);
         if ok {
             // Focus-only change: updates live semantics independently WITHOUT full layout!
@@ -1548,8 +1658,9 @@ impl InspectorCore {
 
     pub fn open_swap_b_bar(self~, driver: zui_host.HostDriver~) {
         let prev = self.focus.focused_node_id;
-        let prev_k = self.focus.focused_item_key;
-        self.save_return_focus_target(prev, prev_k);
+        let prev_inst = self.focus.focused_instance_key;
+        let prev_b = self.focus.focused_binding;
+        self.save_return_focus_target(prev, prev_inst, prev_b);
         self.swap_bar_open = true;
         let _ = self.swap_editor.set_text("", self.last_output_seq * 16667u64);
         // Unhide swap bar immediately so focus_control_id succeeds without running an extra layout pass!
@@ -1561,7 +1672,7 @@ impl InspectorCore {
     pub fn close_swap_b_bar(self~, driver: zui_host.HostDriver~) {
         self.swap_bar_open = false;
         let _ = self.tree.set_node_hidden(self.swap_bar_el.node_id, true);
-        let _ = self.restore_focus_to_return_target();
+        let _ = self.restore_focus_to_return_target(driver);
         self.mark_layout_dirty(driver);
     }
 
@@ -1610,9 +1721,9 @@ impl InspectorCore {
         }
         if act.action_id == act_locate_first_diff() {
             let _ = self.locate_first_diff(driver);
-            // Move focus to selected item if visible (without triggering a redundant extra layout!)
-            if self.selected_key.is_valid() {
-                if !self.focus.focus_by_item_key(self.tree~, self.selected_key) {
+            // Move focus to selected event instance if visible (without triggering a redundant extra layout!)
+            if self.selected_instance_key.is_valid() {
+                if !self.focus.focus_by_instance_key(self.tree~, self.selected_instance_key) {
                     let _ = self.focus_control_id(self.preferred_list_focus_node_id());
                 }
             }
@@ -1629,7 +1740,7 @@ impl InspectorCore {
             let _ = self.swap_recording_b(driver, string.as_bytes(path_copy^));
             self.swap_bar_open = false;
             let _ = self.tree.set_node_hidden(self.swap_bar_el.node_id, true);
-            let _ = self.restore_focus_to_return_target();
+            let _ = self.restore_focus_to_return_target(driver);
             self.mark_layout_dirty(driver);
             res.needs_redraw = true;
             return res;
@@ -1659,18 +1770,21 @@ impl InspectorCore {
         if act.action_id == act_toggle_detail_popup() {
             if !self.popup_open {
                 let prev = self.focus.focused_node_id;
-                let prev_k = self.focus.focused_item_key;
+                let prev_inst = self.focus.focused_instance_key;
+                let prev_b = self.focus.focused_binding;
                 if prev != 0u64 {
-                    self.save_return_focus_target(prev, prev_k);
+                    self.save_return_focus_target(prev, prev_inst, prev_b);
                 } else {
+                    self.return_focus_is_dynamic = false;
                     self.return_focus_node_id = self.popup_btn_el.node_id;
-                    self.return_focus_item_key = zui_abi.ItemKey.invalid();
+                    self.return_focus_binding = self.popup_btn_el.binding;
+                    self.return_focus_instance_key = zui_abi.InstanceKey.invalid();
                 }
                 self.popup_open = true;
                 res.wants_popup_open = true;
             } else {
                 self.popup_open = false;
-                let _ = self.restore_focus_to_return_target();
+                let _ = self.restore_focus_to_return_target(driver);
             }
             self.mark_layout_dirty(driver);
             res.needs_redraw = true;
@@ -1678,7 +1792,7 @@ impl InspectorCore {
         }
         if act.action_id == act_close_popup() {
             self.popup_open = false;
-            let _ = self.restore_focus_to_return_target();
+            let _ = self.restore_focus_to_return_target(driver);
             self.mark_layout_dirty(driver);
             res.needs_redraw = true;
             return res;
@@ -1700,12 +1814,16 @@ impl InspectorCore {
         if act.action_id == act_search_submit() {
             self.form_submit_count += 1u64;
             self.run_filter_sync(driver);
-            let _ = self.restore_focus_to_return_target();
+            let _ = self.restore_focus_to_return_target(driver);
             res.needs_redraw = true;
             return res;
         }
         if act.action_id == act_select_event() {
-            let step = self.find_step_by_item_key(act.item_key);
+            let step = if act.instance_key.is_valid() {
+                self.find_step_by_instance_key(act.instance_key)
+            } else {
+                self.find_step_by_item_key(act.item_key)
+            };
             if step >= 0 && self.select_step(driver, step) {
                 res.needs_redraw = true;
                 return res;
@@ -1722,13 +1840,14 @@ impl InspectorCore {
             self.sync_ui_if_needed(driver);
         }
         let prev_focus = self.focus.focused_node_id;
-        let prev_key = self.focus.focused_item_key;
+        let prev_inst = self.focus.focused_instance_key;
+        let prev_b = self.focus.focused_binding;
         let prev_hover = self.arena.hovered_node_id;
 
         let pout = self.arena.process_pointer_event(self.tree~, self.focus~, self.router~, pe);
 
         if self.focus.focused_node_id == self.search_el.node_id && prev_focus != self.search_el.node_id {
-            self.save_return_focus_target(prev_focus, prev_key);
+            self.save_return_focus_target(prev_focus, prev_inst, prev_b);
         }
 
         if pout.activated {
@@ -1791,6 +1910,7 @@ impl InspectorCore {
                 node_id: self.swap_btn_el.node_id,
                 binding: self.swap_btn_el.binding,
                 item_key: zui_abi.ItemKey.invalid(),
+                instance_key: zui_abi.InstanceKey.invalid(),
                 seen_bool: false,
                 desired_bool: false,
                 optimistic_op_seq: 0u64,
@@ -1810,6 +1930,7 @@ impl InspectorCore {
                     node_id: self.swap_cancel_el.node_id,
                     binding: self.swap_cancel_el.binding,
                     item_key: zui_abi.ItemKey.invalid(),
+                    instance_key: zui_abi.InstanceKey.invalid(),
                     seen_bool: false,
                     desired_bool: false,
                     optimistic_op_seq: 0u64,
@@ -1835,6 +1956,7 @@ impl InspectorCore {
                         node_id: self.swap_submit_el.node_id,
                         binding: self.swap_submit_el.binding,
                         item_key: zui_abi.ItemKey.invalid(),
+                        instance_key: zui_abi.InstanceKey.invalid(),
                         seen_bool: false,
                         desired_bool: false,
                         optimistic_op_seq: 0u64,
@@ -1907,7 +2029,7 @@ impl InspectorCore {
             }
             let is_esc = ke.intent match { zui_abi.KeyIntent.Cancel => true, _ => false };
             if is_esc {
-                let _ = self.restore_focus_to_return_target();
+                let _ = self.restore_focus_to_return_target(driver);
                 self.mark_semantics_dirty(driver);
                 res.handled = true;
                 res.needs_redraw = true;
@@ -1948,21 +2070,26 @@ impl InspectorCore {
             zui_abi.KeyIntent.Cancel => {
                 if self.popup_open {
                     self.popup_open = false;
-                    let _ = self.restore_focus_to_return_target();
+                    let _ = self.restore_focus_to_return_target(driver);
                     self.mark_layout_dirty(driver);
                 } else if self.swap_bar_open {
                     self.close_swap_b_bar(driver);
                 } else if self.active_tab == tab_key_diff() {
                     self.active_tab = tab_key_overview();
                     let _ = self.graph.set_i64(self.sig_active_tab, i64(self.active_tab));
-                    if self.selected_key.is_valid() {
-                        let _ = self.focus.focus_by_item_key(self.tree~, self.selected_key);
+                    if self.dirty_layout {
+                        self.sync_ui_if_needed(driver);
+                    }
+                    if self.selected_instance_key.is_valid() {
+                        if !self.focus.focus_by_instance_key(self.tree~, self.selected_instance_key) {
+                            let _ = self.focus_control_id(self.preferred_list_focus_node_id());
+                        }
                     } else {
                         let _ = self.focus_control_id(self.preferred_list_focus_node_id());
                     }
                     self.mark_layout_dirty(driver);
                 } else {
-                    let _ = self.restore_focus_to_return_target();
+                    let _ = self.restore_focus_to_return_target(driver);
                     self.mark_semantics_dirty(driver);
                 }
                 res.handled = true;
@@ -2409,18 +2536,18 @@ impl InspectorCore {
             }
         }
 
-        var desired_keys: Vec<zui_abi.ItemKey> = Vec.new();
+        var desired_instances: Vec<zui_abi.InstanceKey> = Vec.new();
         var k = scr_start;
         while k < scr_end {
-            desired_keys.push(self.visible_entries.as_slice()[k].item_key);
+            desired_instances.push(self.visible_entries.as_slice()[k].instance_key);
             k += 1;
         }
         let trailing: [u64; 1] = [self.empty_list_el.node_id];
-        let rec = self.tree.reconcile_virtual_list_slots(
+        let rec = self.tree.reconcile_virtual_list_instances(
             self.left_pane_el.node_id,
             self.row_slot_node_ids.as_slice(),
             trailing[0..1]^,
-            desired_keys.as_slice(),
+            desired_instances.as_slice(),
         );
         if rec.revoked_bindings.len() > 0 {
             self.arena.cancel_revoked_bindings(self.tree~, rec.revoked_bindings.as_slice());
@@ -2429,12 +2556,14 @@ impl InspectorCore {
         let row_tok = make_size_tokens("Event py-2", lm.left_inner_w, 28);
         self.visible_row_els.truncate(0);
         self.visible_row_steps.truncate(0);
+        self.visible_row_instances.truncate(0);
 
         var m: i64 = 0;
         while m < rec.mounted_node_ids.len() && scr_start + m < scr_end {
             let nid = rec.mounted_node_ids.as_slice()[m];
             let entry = self.visible_entries.as_slice()[scr_start + m];
-            let is_sel = self.selection.is_selected(entry.item_key);
+            let is_sel = self.selected_instance_key.is_valid()
+                && entry.instance_key.eq(self.selected_instance_key);
             let title_bytes = self.format_row_title(entry);
             let _ = self.tree.set_node_style_tokens(nid, row_tok.as_slice());
             let _ = self.tree.set_node_selected(nid, is_sel);
@@ -2451,6 +2580,7 @@ impl InspectorCore {
                     round: self.tree.round,
                 });
                 self.visible_row_steps.push(entry.step_index);
+                self.visible_row_instances.push(entry.instance_key);
             }
             m += 1;
         }
@@ -2466,7 +2596,7 @@ impl InspectorCore {
             let _ = self.tree.set_node_text(self.empty_list_el.node_id, emp_msg);
         }
 
-        // 8. Right Pane Tabs & Detail Lines (driven via reactive `calc_detail_key`!)
+        // 8. Right Pane Tabs & Detail Lines (GENUINELY GATED by reactive `calc_detail_key` + width!)
         let _ = self.tree.set_node_active_tab(self.tab_overview_btn_el.node_id, self.active_tab == tab_key_overview());
         let _ = self.tree.set_node_active_tab(self.tab_diff_btn_el.node_id, self.active_tab == tab_key_diff());
         let _ = self.tree.set_tabs_active_key(self.tabs_el.node_id, self.active_tab);
@@ -2475,9 +2605,14 @@ impl InspectorCore {
             .ok(v) => v,
             .err(_) => -1,
         };
-        let _ = dkey;
-        self.applied_detail_key = dkey;
-        self.sync_detail_texts(lm);
+        if dkey != self.applied_detail_key || lm.right_inner_w != self.last_detail_width {
+            self.applied_detail_key = dkey;
+            self.last_detail_width = lm.right_inner_w;
+            self.sync_detail_texts(lm);
+            self.detail_text_updates += 1u64;
+        } else {
+            self.detail_text_skips += 1u64;
+        }
 
         // 9. Popup visibility
         let pidx = self.tree.find_index_by_node_id(self.popup_el.node_id);
@@ -2611,6 +2746,8 @@ impl InspectorCore {
         var trk_style = lbl_style;
         trk_style.font_size = zui_abi.f64_clamp(trk_h - 2.0, 8.5, 11.0);
         trk_style.line_height = trk_style.font_size + 1.5;
+        var last_label_bottom: f64 = -1000.0;
+        var timeline_labels_drawn: i64 = 0;
         var trk: i64 = 0;
         let tc = i64(self.timeline.track_count);
         while trk < tc && trk < 6 {
@@ -2632,18 +2769,23 @@ impl InspectorCore {
                 tname, 1u64, trk_style, 48.0,
                 zui_abi.TextDirection.Ltr, self.fonts~, self.unicode^,
             );
-            let l_start = dl.glyph_count();
-            var lgi: i64 = 0;
-            let lgs = l_lay.glyphs.as_slice();
-            while lgi < lgs.len() {
-                let g = lgs[lgi];
-                let mask = self.raster_cache.get_or_rasterize(self.fonts~, g.font, g.glyph_id, g.codepoint, f64(g.font_size_px));
-                dl.push_mask(mask);
-                dl.push_glyph(g);
-                lgi += 1;
-            }
-            if lgs.len() > 0 {
-                dl.glyph_run(lp, l_start, lgs.len(), tl_label_col);
+            let actual_lbl_h = zui_abi.f64_max(trk_style.line_height, l_lay.metrics.height);
+            if lp.y >= last_label_bottom + 1.0 && lp.y + actual_lbl_h <= self.timeline.viewport.bottom() - 1.0 {
+                let l_start = dl.glyph_count();
+                var lgi: i64 = 0;
+                let lgs = l_lay.glyphs.as_slice();
+                while lgi < lgs.len() {
+                    let g = lgs[lgi];
+                    let mask = self.raster_cache.get_or_rasterize(self.fonts~, g.font, g.glyph_id, g.codepoint, f64(g.font_size_px));
+                    dl.push_mask(mask);
+                    dl.push_glyph(g);
+                    lgi += 1;
+                }
+                if lgs.len() > 0 {
+                    dl.glyph_run(lp, l_start, lgs.len(), tl_label_col);
+                    last_label_bottom = lp.y + actual_lbl_h;
+                    timeline_labels_drawn += 1;
+                }
             }
             trk += 1;
         }
@@ -2719,6 +2861,7 @@ impl InspectorCore {
             mask_count: dl.mask_count(),
             timeline_drawn_items: tl_stats.drawn_items,
             timeline_culled_items: tl_stats.culled_items,
+            timeline_labels_drawn: timeline_labels_drawn,
             render_passes: pass_count,
             a11y_nodes: self.a11y_tree.nodes.len(),
             checksum_u64: checksum,
@@ -2729,6 +2872,8 @@ impl InspectorCore {
             paint_runs: self.paint_runs,
             partial_text_updates: self.partial_text_updates,
             semantics_updates: self.semantics_updates,
+            detail_text_updates: self.detail_text_updates,
+            detail_text_skips: self.detail_text_skips,
         };
 
         return RenderedFrameBundle {
