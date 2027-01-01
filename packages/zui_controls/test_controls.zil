@@ -2433,24 +2433,189 @@ pub fn test_w1_declarative_binding_fast_path_dis_precedence_controlled_switch_an
         return 46;
     }
 
-    // 9b. Full-poll fallback (external mutation without hint): honestly reports `buckets_scanned >= 51`
-    //     while evaluating strictly 1 binding & 0 linear node scans!
+    // 9b. Automatic ReactiveGraph dirty-log sync (ZERO manual `mark_signal_dirty` hints!):
+    //     `sync_declarative_bindings` automatically pulls ONLY `sig_hot` from `ReactiveGraph`'s dirty log:
+    //     `used_incremental_dirty_path == true`, `dirty_signals_count == 1`, `buckets_scanned == 1`,
+    //     `bindings_scanned == 1`, `bindings_visited == 1`, `bindings_evaluated == 1`, `total_registered_bindings == 51`!
     let _ = graph.set_bool(sig_hot, false);
-    let rep_poll = zui_controls.sync_declarative_bindings(tree~, graph^, zui_core.SigHandle.invalid(), light^);
-    if rep_poll.buckets_scanned < 51
-        || rep_poll.bindings_visited != 1
-        || rep_poll.bindings_evaluated != 1
-        || rep_poll.linear_node_scans != 0
+    let rep_auto = zui_controls.sync_declarative_bindings(tree~, graph^, zui_core.SigHandle.invalid(), light^);
+    if !rep_auto.used_incremental_dirty_path
+        || rep_auto.dirty_signals_count != 1
+        || rep_auto.buckets_scanned != 1
+        || rep_auto.bindings_scanned != 1
+        || rep_auto.bindings_visited != 1
+        || rep_auto.bindings_evaluated != 1
+        || rep_auto.total_registered_bindings != 51
+        || rep_auto.linear_node_scans != 0
     {
         return 47;
     }
+    // Idle `sync_declarative_bindings` -> O(1) immediate return with 0 buckets & 0 bindings scanned!
     let rep_zero = zui_controls.sync_declarative_bindings(tree~, graph^, zui_core.SigHandle.invalid(), light^);
-    if rep_zero.buckets_scanned < 51 || rep_zero.bindings_visited != 0 || rep_zero.bindings_evaluated != 0 || rep_zero.linear_node_scans != 0 {
+    if !rep_zero.used_incremental_dirty_path
+        || rep_zero.dirty_signals_count != 0
+        || rep_zero.buckets_scanned != 0
+        || rep_zero.bindings_scanned != 0
+        || rep_zero.bindings_visited != 0
+        || rep_zero.bindings_evaluated != 0
+        || rep_zero.linear_node_scans != 0
+    {
         return 48;
+    }
+
+    // 9c. Compaction fallback: if `ReactiveGraph`'s bounded log evicts past the tree's cursor,
+    //     `sync_declarative_bindings` automatically falls back (`used_incremental_dirty_path == false`,
+    //     `buckets_scanned >= 51`) while still evaluating strictly 1 dirty binding and re-latching cursor!
+    graph.set_dirty_log_capacity(2);
+    let _ = graph.set_bool(sig_hot, true);
+    let _ = graph.set_bool(sig_hot, false);
+    let _ = graph.set_bool(sig_hot, true);
+    let rep_fallback = zui_controls.sync_declarative_bindings(tree~, graph^, zui_core.SigHandle.invalid(), light^);
+    if rep_fallback.used_incremental_dirty_path
+        || rep_fallback.buckets_scanned < 51
+        || rep_fallback.bindings_visited != 1
+        || rep_fallback.bindings_evaluated != 1
+        || rep_fallback.linear_node_scans != 0
+    {
+        return 49;
+    }
+    let rep_back_idle = zui_controls.sync_declarative_bindings(tree~, graph^, zui_core.SigHandle.invalid(), light^);
+    if !rep_back_idle.used_incremental_dirty_path || rep_back_idle.bindings_scanned != 0 || rep_back_idle.buckets_scanned != 0 {
+        return 50;
     }
 
     return 0;
 }
+
+// 24. W1 Automatic O(dirty_readers) incremental sync across 36+ bindings, batch coalescing, and two independent trees!
+pub fn test_w1_automatic_dirty_log_o_dirty_readers_and_multi_tree_cursors() -> i32 {
+    let root_id = zui_abi.RootId.new(98u64, 1u64);
+    var core_root = zui_core.Root.new(98u64, 1u64);
+    let scope = core_root.create_scope(core_root.root_scope()) match { .ok(s) => s, .err(_) => { return 1; } };
+    var graph = zui_core.ReactiveGraph.new(98u64);
+
+    let sig_a = graph.create_sig_bool(false) match { .ok(h) => h, .err(_) => { return 2; } };
+    let sig_b = graph.create_sig_bool(false) match { .ok(h) => h, .err(_) => { return 3; } };
+
+    let empty_kids: Vec<zui_controls.El> = Vec.new();
+    var u1 = zui_controls.UiBuilder.begin(root_id, 1u64);
+    let r1 = u1.col("Panel", empty_kids.as_slice());
+    var tree1 = u1.finish_build(r1) match { .ok(t) => t, .err(_) => { return 4; } };
+
+    // 2 readers on sig_a, 1 reader on (sig_a + sig_b), and 33 cold readers on 33 distinct signals = 36 bindings total!
+    let _ = zui_controls.declare_bound_button(
+        tree1~, graph^, scope, r1.node_id,
+        zui_controls.TextSource.derived1(sig_a, w1_test_theme_label_resolver),
+        zui_controls.TextSource.same_as_label(),
+        zui_controls.BoolSource.constant(false),
+        "Sec", zui_controls.ZssBinding.none(), 1u32,
+    );
+    let _ = zui_controls.declare_bound_button(
+        tree1~, graph^, scope, r1.node_id,
+        zui_controls.TextSource.derived1(sig_a, w1_test_theme_label_resolver),
+        zui_controls.TextSource.same_as_label(),
+        zui_controls.BoolSource.constant(false),
+        "Sec", zui_controls.ZssBinding.none(), 2u32,
+    );
+    let shared_ab = zui_controls.declare_bound_button(
+        tree1~, graph^, scope, r1.node_id,
+        zui_controls.TextSource.derived2(sig_a, sig_b, w1_test_theme_label_resolver),
+        zui_controls.TextSource.same_as_label(),
+        zui_controls.BoolSource.constant(false),
+        "Sec", zui_controls.ZssBinding.none(), 3u32,
+    );
+    var k: i64 = 0;
+    while k < 33 {
+        let sig_c = graph.create_sig_bool(false) match { .ok(h) => h, .err(_) => { return 5; } };
+        let _ = zui_controls.declare_bound_button(
+            tree1~, graph^, scope, r1.node_id,
+            zui_controls.TextSource.derived1(sig_c, w1_test_theme_label_resolver),
+            zui_controls.TextSource.same_as_label(),
+            zui_controls.BoolSource.constant(false),
+            "Sec", zui_controls.ZssBinding.none(), 100u32 + u32(k),
+        );
+        k += 1;
+    }
+
+    // Second independent ControlTree on the SAME ReactiveGraph observing `sig_b`!
+    let root_id2 = zui_abi.RootId.new(99u64, 1u64);
+    var u2 = zui_controls.UiBuilder.begin(root_id2, 1u64);
+    let r2 = u2.col("Panel", empty_kids.as_slice());
+    var tree2 = u2.finish_build(r2) match { .ok(t) => t, .err(_) => { return 6; } };
+    let t2_btn = zui_controls.declare_bound_button(
+        tree2~, graph^, scope, r2.node_id,
+        zui_controls.TextSource.derived1(sig_b, w1_test_theme_label_resolver),
+        zui_controls.TextSource.same_as_label(),
+        zui_controls.BoolSource.constant(false),
+        "Sec", zui_controls.ZssBinding.none(), 200u32,
+    );
+
+    let theme = zui_style.Theme.dark();
+    // Initial mount sync for both trees
+    let rep_init1 = zui_controls.sync_declarative_bindings(tree1~, graph^, zui_core.SigHandle.invalid(), theme^);
+    let rep_init2 = zui_controls.sync_declarative_bindings(tree2~, graph^, zui_core.SigHandle.invalid(), theme^);
+    if rep_init1.total_registered_bindings != 36 || rep_init2.total_registered_bindings != 1 { return 7; }
+
+    // 1. Mutate NOTHING -> bindings_scanned == 0, used_incremental_dirty_path == true!
+    let rep_idle = zui_controls.sync_declarative_bindings(tree1~, graph^, zui_core.SigHandle.invalid(), theme^);
+    if !rep_idle.used_incremental_dirty_path
+        || rep_idle.dirty_signals_count != 0
+        || rep_idle.bindings_scanned != 0
+        || rep_idle.buckets_scanned != 0
+        || rep_idle.total_registered_bindings != 36
+    {
+        return 8;
+    }
+
+    // 2. Mutate ONLY `sig_b` (1 reader in tree1, 1 reader in tree2) -> ZERO manual hints!
+    let _ = graph.set_bool(sig_b, true);
+    let rep_b1 = zui_controls.sync_declarative_bindings(tree1~, graph^, zui_core.SigHandle.invalid(), theme^);
+    if !rep_b1.used_incremental_dirty_path
+        || rep_b1.dirty_signals_count != 1
+        || rep_b1.buckets_scanned != 1
+        || rep_b1.bindings_scanned != 1
+        || rep_b1.bindings_evaluated != 1
+        || rep_b1.total_registered_bindings != 36
+    {
+        return 9;
+    }
+    // `tree2` independently sees `sig_b` too (its own cursor wasn't consumed by `tree1`)!
+    let rep_b2 = zui_controls.sync_declarative_bindings(tree2~, graph^, zui_core.SigHandle.invalid(), theme^);
+    if !rep_b2.used_incremental_dirty_path
+        || rep_b2.dirty_signals_count != 1
+        || rep_b2.bindings_scanned != 1
+        || rep_b2.bindings_evaluated != 1
+    {
+        return 10;
+    }
+    let t2_idx = tree2.find_index_by_node_id(t2_btn);
+    if !bytes_match(tree2.nodes.as_slice()[t2_idx].text.as_slice(), "切换浅色") { return 11; }
+
+    // 3. Batch coalesce: mutate `sig_a` 3x and `sig_b` 1x inside begin_batch/end_batch:
+    //    `dirty_signals_count == 2`, `shared_ab` visited ONCE -> `bindings_scanned == 3` (<< 36)!
+    graph.begin_batch() match { .ok(_) => {}, .err(_) => { return 12; } };
+    let _ = graph.set_bool(sig_a, true);
+    let _ = graph.set_bool(sig_a, false);
+    let _ = graph.set_bool(sig_a, true);
+    let _ = graph.set_bool(sig_b, false);
+    graph.end_batch() match { .ok(_) => {}, .err(_) => { return 13; } };
+
+    let rep_batch = zui_controls.sync_declarative_bindings(tree1~, graph^, zui_core.SigHandle.invalid(), theme^);
+    if !rep_batch.used_incremental_dirty_path
+        || rep_batch.dirty_signals_count != 2
+        || rep_batch.buckets_scanned != 2
+        || rep_batch.bindings_scanned != 3
+        || rep_batch.bindings_visited != 3
+        || rep_batch.bindings_evaluated != 3
+        || rep_batch.total_registered_bindings != 36
+    {
+        return 14;
+    }
+    let ab_idx = tree1.find_index_by_node_id(shared_ab);
+    if !bytes_match(tree1.nodes.as_slice()[ab_idx].text.as_slice(), "切换浅色") { return 15; }
+    return 0;
+}
+
 
 
 

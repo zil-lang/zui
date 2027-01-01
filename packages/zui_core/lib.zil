@@ -1177,6 +1177,17 @@ fn push_unique_sig(list: Vec<SigHandle>~, item: SigHandle) {
     list.push(item);
 }
 
+pub struct DirtySignalChange {
+    pub sig: SigHandle,
+    pub rev: u64,
+}
+
+pub struct DirtySignalBatch {
+    pub next_cursor: u64,
+    pub full_resync_required: bool,
+    pub signals: Vec<SigHandle>,
+}
+
 pub struct ReactiveGraph {
     sigs: SlotStore<SigNode>,
     calcs: SlotStore<CalcNode>,
@@ -1194,6 +1205,10 @@ pub struct ReactiveGraph {
     tx_journal: Vec<TxUndoEntry>,
     deferred_dirty_sigs: Vec<SigHandle>,
     total_notifications_flushed: u64,
+    // Bounded monotonic committed dirty-signal change log for multi-consumer O(dirty) sync (W1)
+    dirty_log: Vec<DirtySignalChange>,
+    dirty_log_base_cursor: u64,
+    dirty_log_max_entries: i64,
 }
 
 impl ReactiveGraph {
@@ -1215,7 +1230,14 @@ impl ReactiveGraph {
             tx_journal: Vec.new(),
             deferred_dirty_sigs: Vec.new(),
             total_notifications_flushed: 0u64,
+            dirty_log: Vec.new(),
+            dirty_log_base_cursor: 0u64,
+            dirty_log_max_entries: 4096,
         };
+    }
+
+    pub fn graph_tag(self^) -> zui_abi.StoreTag {
+        return self.sigs.tag();
     }
 
     pub fn model_rev(self^) -> zui_abi.ModelRev {
@@ -1236,6 +1258,93 @@ impl ReactiveGraph {
 
     pub fn notifications_flushed(self^) -> u64 {
         return self.total_notifications_flushed;
+    }
+
+    // Current monotonic dirty-signal sequence cursor (advances ONLY on committed signal value changes).
+    pub fn dirty_log_cursor(self^) -> u64 {
+        return self.dirty_log_base_cursor + u64(self.dirty_log.len());
+    }
+
+    pub fn dirty_log_base_cursor(self^) -> u64 {
+        return self.dirty_log_base_cursor;
+    }
+
+    pub fn dirty_log_len(self^) -> i64 {
+        return self.dirty_log.len();
+    }
+
+    fn compact_dirty_log_if_needed(self~) {
+        if self.dirty_log.len() <= self.dirty_log_max_entries {
+            return;
+        }
+        let keep = if self.dirty_log_max_entries <= 1 {
+            1
+        } else if self.dirty_log_max_entries <= 16 {
+            self.dirty_log_max_entries
+        } else {
+            self.dirty_log_max_entries / 2
+        };
+        let drop_count = self.dirty_log.len() - keep;
+        if drop_count <= 0 {
+            return;
+        }
+        var compacted: Vec<DirtySignalChange> = Vec.new();
+        let _ = compacted.reserve(keep);
+        var i = drop_count;
+        let n = self.dirty_log.len();
+        while i < n {
+            compacted.push(self.dirty_log.at(i).*);
+            i += 1;
+        }
+        self.dirty_log = compacted;
+        self.dirty_log_base_cursor += u64(drop_count);
+    }
+
+    pub fn set_dirty_log_capacity(self~, max_entries: i64) {
+        self.dirty_log_max_entries = if max_entries <= 0 { 1 } else { max_entries };
+        self.compact_dirty_log_if_needed();
+    }
+
+    fn record_committed_dirty_sig(self~, sig: SigHandle, rev: u64) {
+        self.dirty_log.push(DirtySignalChange {
+            sig: sig,
+            rev: rev,
+        });
+        self.compact_dirty_log_if_needed();
+    }
+
+    // Collect deduplicated dirty signals committed strictly after `last_cursor`.
+    // Zero extra allocations when unchanged; supports multiple independent consumers with separate cursors;
+    // sets `full_resync_required = true` if the bounded log compacted past `last_cursor`.
+    pub fn collect_dirty_signals_since(self^, last_cursor: u64) -> DirtySignalBatch {
+        let cur = self.dirty_log_cursor();
+        if last_cursor == cur {
+            return DirtySignalBatch {
+                next_cursor: cur,
+                full_resync_required: false,
+                signals: Vec.new(),
+            };
+        }
+        if last_cursor > cur || last_cursor < self.dirty_log_base_cursor {
+            return DirtySignalBatch {
+                next_cursor: cur,
+                full_resync_required: true,
+                signals: Vec.new(),
+            };
+        }
+        var out: Vec<SigHandle> = Vec.new();
+        let start = i64(last_cursor - self.dirty_log_base_cursor);
+        let n = self.dirty_log.len();
+        var i = start;
+        while i < n {
+            push_unique_sig(out~, self.dirty_log.at(i).sig);
+            i += 1;
+        }
+        return DirtySignalBatch {
+            next_cursor: cur,
+            full_resync_required: false,
+            signals: out,
+        };
     }
 
     fn guard_write(self^) -> ()!ReactiveError {
@@ -1412,9 +1521,11 @@ impl ReactiveGraph {
 
     fn notify_sig_now(self~, sig: SigHandle) {
         var readers_copy: Vec<CalcHandle> = Vec.new();
+        var committed_rev: u64 = self.model_rev;
         self.sigs.get_mut(sig.handle) match {
             .ok(node) => {
                 node.notify_count += 1u64;
+                committed_rev = node.rev;
                 var i: i64 = 0;
                 while i < node.readers.len() {
                     readers_copy.push(node.readers.at(i).*);
@@ -1423,6 +1534,7 @@ impl ReactiveGraph {
             }
             .err(_) => { return; }
         };
+        self.record_committed_dirty_sig(sig, committed_rev);
         self.total_notifications_flushed += 1u64;
         self.push_dirty_from_readers(readers_copy^);
     }
@@ -1525,6 +1637,7 @@ impl ReactiveGraph {
             .err(e) => { return .err(map_store_to_reactive_err(e)); }
         };
         self.model_rev += 1u64;
+        self.record_committed_dirty_sig(sig, self.model_rev);
         self.push_dirty_from_readers(removed.readers^);
         return ();
     }

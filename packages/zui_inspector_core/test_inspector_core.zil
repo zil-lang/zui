@@ -2825,3 +2825,99 @@ pub fn test_w1_g911_controlled_only_diff_with_async_search_and_swap() -> i32 {
     return 0;
 }
 
+// 28. W1 Automatic Incremental Dirty-Signal Sync in InspectorCore:
+//     Verifies mutating `sig_dark_theme` or `sig_only_diff` uses `ReactiveGraph`'s automatic dirty log
+//     (`used_incremental_dirty_path == true`, `dirty_signals_count == 1`, `bindings_scanned == 1 < total_registered_bindings`),
+//     propagates label/checked/theme accurately with 0 full layouts on theme flip, and returns 0 scanned when idle!
+pub fn test_w1_inspector_incremental_dirty_signal_sync_theme_and_only_diff() -> i32 {
+    var drv = make_driver(960.0, 540.0);
+    var app = core_mod.InspectorCore.new(drv~);
+    let _ = app.render_frame_bundle(drv~, "");
+
+    let total_bindings = app.tree.active_binding_count();
+    if total_bindings < 2 { return fail(1); }
+
+    let tidx = app.tree.find_index_by_node_id(app.theme_btn_el.node_id);
+    let oidx = app.tree.find_index_by_node_id(app.only_diff_el.node_id);
+    if tidx < 0 || oidx < 0 { return fail(2); }
+
+    let layouts0 = app.layout_runs;
+
+    // 1. Toggle theme via real action -> incremental dirty path scans ONLY 1 binding (< total_bindings)!
+    let theme_binding = app.tree.nodes.as_slice()[tidx].binding;
+    let act_t = app.router.dispatch_control_activation(
+        app.tree^,
+        app.focus^,
+        app.theme_btn_el.node_id,
+        theme_binding,
+        zui_controls.ActionSource.Pointer,
+    );
+    let r_t = app.apply_dispatched_action(drv~, act_t, 100u64);
+    if !r_t.handled || app.is_dark_theme() { return fail(3); }
+    if !app.last_sync_used_incremental
+        || app.last_sync_dirty_signals != 1
+        || app.last_sync_buckets_scanned != 1
+        || app.last_sync_bindings_scanned != 1
+        || app.last_sync_bindings_scanned >= app.last_sync_total_bindings
+    {
+        return fail(4);
+    }
+    if !bytes_eq(app.tree.nodes.as_slice()[tidx].text.as_slice(), "切换深色") { return fail(5); }
+
+    // Frame render right after action: graph cursor already caught up -> 0 bindings scanned & 0 extra layouts!
+    app.sync_ui_if_needed(drv~);
+    if !app.last_sync_used_incremental
+        || app.last_sync_dirty_signals != 0
+        || app.last_sync_bindings_scanned != 0
+        || app.layout_runs != layouts0
+    {
+        return fail(6);
+    }
+
+    // 2. Toggle controlled `only_diff` via real action -> incremental dirty path scans ONLY 1 binding!
+    let od_binding = app.tree.nodes.as_slice()[oidx].binding;
+    let act_od = app.router.dispatch_control_activation(
+        app.tree^,
+        app.focus^,
+        app.only_diff_el.node_id,
+        od_binding,
+        zui_controls.ActionSource.Pointer,
+    );
+    let r_od = app.apply_dispatched_action(drv~, act_od, 200u64);
+    if !r_od.handled || !app.is_only_diff() || !app.tree.nodes.as_slice()[oidx].checked { return fail(7); }
+    if !app.last_sync_used_incremental
+        || app.last_sync_dirty_signals != 1
+        || app.last_sync_buckets_scanned != 1
+        || app.last_sync_bindings_scanned != 1
+        || app.last_sync_bindings_scanned >= app.last_sync_total_bindings
+    {
+        return fail(8);
+    }
+
+    // Flush Step 2's filter layout frame cleanly before Step 3 direct signal mutation.
+    app.sync_ui_if_needed(drv~);
+
+    // 3. Direct signal mutation on `sig_dark_theme` (no action wrapper) + `sync_ui_if_needed`:
+    //    automatically picked up by `ReactiveGraph`'s dirty log with strictly 1 dirty signal & 1 binding scanned!
+    let _ = app.graph.set_bool(app.sig_dark_theme, true);
+    app.sync_ui_if_needed(drv~);
+    if !app.is_dark_theme()
+        || !bytes_eq(app.tree.nodes.as_slice()[tidx].text.as_slice(), "切换浅色")
+        || !app.last_sync_used_incremental
+        || app.last_sync_dirty_signals != 1
+        || app.last_sync_buckets_scanned != 1
+        || app.last_sync_bindings_scanned != 1
+        || app.last_sync_bindings_scanned >= app.last_sync_total_bindings
+    {
+        return fail(9);
+    }
+
+    // 4. Subsequent idle `sync_ui_if_needed` -> 0 bindings scanned!
+    app.sync_ui_if_needed(drv~);
+    if !app.last_sync_used_incremental || app.last_sync_bindings_scanned != 0 || app.last_sync_buckets_scanned != 0 {
+        return fail(10);
+    }
+    return 0;
+}
+
+

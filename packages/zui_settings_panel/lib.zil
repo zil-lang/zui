@@ -33,6 +33,7 @@ pub fn act_settings_drag_scale() -> u32 { return 5107u32; }
 pub fn act_settings_toggle_power_lock() -> u32 { return 5108u32; }
 pub fn act_settings_edit_display_name() -> u32 { return 5109u32; }
 pub fn act_settings_edit_notes() -> u32 { return 5110u32; }
+pub fn act_settings_redo() -> u32 { return 5111u32; }
 
 // ============================================================================
 // Single-Source Declarative Label Resolvers (Declared ONCE!)
@@ -226,8 +227,14 @@ pub struct SettingsWorkbench {
     pub zss_reparses: u64,
     pub save_count: u64,
     pub undo_count: u64,
+    pub redo_count: u64,
     pub validation_rejections: u64,
     pub action_invocations: u64,
+    pub last_sync_bindings_scanned: i64,
+    pub last_sync_dirty_signals: i64,
+    pub last_sync_total_bindings: i64,
+    pub last_sync_buckets_scanned: i64,
+    pub last_sync_used_incremental: bool,
     pub pending_layout: bool,
     pub dirty_paint: bool,
     pub pending_text_relayout_ids: Vec<u64>,
@@ -522,8 +529,14 @@ impl SettingsWorkbench {
             zss_reparses: 0u64,
             save_count: 0u64,
             undo_count: 0u64,
+            redo_count: 0u64,
             validation_rejections: 0u64,
             action_invocations: 0u64,
+            last_sync_bindings_scanned: 0,
+            last_sync_dirty_signals: 0,
+            last_sync_total_bindings: 0,
+            last_sync_buckets_scanned: 0,
+            last_sync_used_incremental: false,
             pending_layout: true,
             dirty_paint: true,
             pending_text_relayout_ids: Vec.new(),
@@ -576,6 +589,14 @@ impl SettingsWorkbench {
         return zui_core.SigHandle.invalid();
     }
 
+    fn record_sync_report(self~, rep: zui_controls.BindingSyncReport^) {
+        self.last_sync_bindings_scanned = rep.bindings_scanned;
+        self.last_sync_dirty_signals = rep.dirty_signals_count;
+        self.last_sync_total_bindings = rep.total_registered_bindings;
+        self.last_sync_buckets_scanned = rep.buckets_scanned;
+        self.last_sync_used_incremental = rep.used_incremental_dirty_path;
+    }
+
     // Lightweight post-action incremental sync (runs IMMEDIATELY after any state-mutating action,
     // BEFORE the next event in the same input batch, WITHOUT forcing a full paint or tree rebuild!).
     fn sync_bindings_after_action(self~) {
@@ -592,6 +613,7 @@ impl SettingsWorkbench {
             active_theme^,
             self.a11y_tree~,
         );
+        self.record_sync_report(rep^);
         let tc = rep.text_changed_node_ids.as_slice();
         var ti: i64 = 0;
         while ti < tc.len() {
@@ -941,13 +963,18 @@ impl SettingsWorkbench {
         let sig = self.signal_for_text_input(nid);
         if sig.is_valid() {
             let committed_copy = str_from_bytes(self.text_session.committed_bytes());
-            let _ = self.graph.set_str(sig, committed_copy);
-            let _ = self.tree.set_node_text(nid, self.text_session.committed_bytes());
-            self.tree.set_node_selection(nid, self.text_session.sel_anchor_byte, self.text_session.sel_active_byte);
+            let sig_changed = self.graph.set_str(sig, committed_copy) match { .ok(b) => b, .err(_) => false };
             self.ime_commit_count += 1u64;
-            self.sync_bindings_after_action();
+            if sig_changed {
+                // Automatic dirty-signal sync updates node text, selection, and live SemanticsTree!
+                self.sync_bindings_after_action();
+            } else {
+                // Empty commit canceling preedit without changing committed signal value
+                let _ = self.tree.set_node_text(nid, self.text_session.committed_bytes());
+                let _ = zui_controls.sync_semantics_live(self.tree^, self.a11y_tree~);
+            }
+            self.tree.set_node_selection(nid, self.text_session.sel_anchor_byte, self.text_session.sel_active_byte);
             let _ = self.sync_caret_rect(env);
-            let _ = zui_controls.sync_semantics_live(self.tree^, self.a11y_tree~);
             self.dirty_paint = true;
         }
         return st;
@@ -1021,59 +1048,82 @@ impl SettingsWorkbench {
         };
     }
 
-    // Atomically restore ALL 5 fields (`dark_theme`, `high_refresh`, `slider_width`, `display_name`, `notes`)
-    // across reactive signals, `ControlTree`, `SemanticsTree`, and any live `TextSession` editing baseline!
-    fn perform_undo(self~) -> bool {
+    // Shared coalesced snapshot application for Undo / Redo:
+    // Writes all 5 fields + status inside a single `ReactiveGraph` batch (equality cutoff emits ONLY
+    // signals that actually changed!) and lets `sync_bindings_after_action` automatically mirror
+    // `ControlTree` text/selection/checked/style + `SemanticsTree` with ZERO manual node mirroring!
+    fn apply_saved_signals_from_history(self~, status_msg: [u8]^) {
+        let prev_ime_node = self.ime_focused_node_id;
+        let had_ime = prev_ime_node != 0u64 || self.text_session.active;
+        if had_ime && self.text_session.preedit_active {
+            // Clear any unconfirmed preedit display even if the restored committed text equals prior committed value.
+            self.revoke_active_ime_session();
+        }
+
+        let saved_dark = self.graph.get_bool(self.sig_saved_dark_theme) match { .ok(v) => v, .err(_) => true };
+        let saved_hr = self.graph.get_bool(self.sig_saved_high_refresh) match { .ok(v) => v, .err(_) => false };
+        let saved_w = self.graph.get_i64(self.sig_saved_slider_width_i64) match { .ok(v) => v, .err(_) => 200 };
+        let saved_dn = self.graph.get_str(self.sig_saved_display_name) match {
+            .ok(s) => s,
+            .err(_) => str_from_bytes(""),
+        };
+        let saved_notes = self.graph.get_str(self.sig_saved_notes_text) match {
+            .ok(s) => s,
+            .err(_) => str_from_bytes(""),
+        };
+
+        let _ = self.graph.begin_batch();
+        let _ = self.graph.set_bool(self.sig_dark_theme, saved_dark);
+        let _ = self.graph.set_bool(self.sig_high_refresh, saved_hr);
+        let _ = self.graph.set_f64(self.sig_slider_width, f64(saved_w));
+        let _ = self.graph.set_str(self.sig_display_name, saved_dn);
+        let _ = self.graph.set_str(self.sig_notes_text, saved_notes);
+        let _ = self.graph.set_str(self.sig_status_text, str_from_bytes(status_msg));
+        let _ = self.graph.end_batch();
+
+        // Single canonical automatic dirty-signal sync updates ONLY reverted bindings (0 manual node writes!).
+        self.sync_bindings_after_action();
+
+        // Reset any active TextSession editing baseline to the restored text.
+        if had_ime {
+            if prev_ime_node != 0u64 && self.is_editable_field_active(prev_ime_node) {
+                let env_copy = clone_layout_env(self.last_env^);
+                let _ = self.open_ime_session_for_node(prev_ime_node, env_copy^);
+            } else {
+                self.revoke_active_ime_session();
+            }
+        }
+        self.dirty_paint = true;
+    }
+
+    // Atomically restore ALL 5 fields via `zui_core.CmdHistory.undo` and automatic dirty-signal sync!
+    pub fn perform_undo(self~) -> bool {
         self.history.undo(self.graph~) match {
             .ok(_) => {
-                let saved_dark = self.graph.get_bool(self.sig_saved_dark_theme) match { .ok(v) => v, .err(_) => true };
-                let saved_hr = self.graph.get_bool(self.sig_saved_high_refresh) match { .ok(v) => v, .err(_) => false };
-                let saved_w = self.graph.get_i64(self.sig_saved_slider_width_i64) match { .ok(v) => v, .err(_) => 200 };
-                let saved_dn = self.graph.get_str(self.sig_saved_display_name) match {
-                    .ok(s) => s,
-                    .err(_) => str_from_bytes(""),
-                };
-                let saved_notes = self.graph.get_str(self.sig_saved_notes_text) match {
-                    .ok(s) => s,
-                    .err(_) => str_from_bytes(""),
-                };
-                let dn_bytes = string.as_bytes(saved_dn^);
-                let nt_bytes = string.as_bytes(saved_notes^);
-
-                let _ = self.graph.set_bool(self.sig_dark_theme, saved_dark);
-                let _ = self.graph.set_bool(self.sig_high_refresh, saved_hr);
-                let _ = self.graph.set_f64(self.sig_slider_width, f64(saved_w));
-                let _ = self.graph.set_str(self.sig_display_name, str_from_bytes(dn_bytes));
-                let _ = self.graph.set_str(self.sig_notes_text, str_from_bytes(nt_bytes));
-                let _ = self.graph.set_str(self.sig_status_text, str_from_bytes("已撤销至上一事务快照"));
-
-                // Immediately sync live ControlTree text + caret selection (clearing any stale preedit display!)
-                let _ = self.tree.set_node_text(self.display_name_input_node_id, dn_bytes);
-                self.tree.set_node_selection(self.display_name_input_node_id, dn_bytes.len(), dn_bytes.len());
-                self.pending_text_relayout_ids.push(self.display_name_input_node_id);
-
-                let _ = self.tree.set_node_text(self.notes_input_node_id, nt_bytes);
-                self.tree.set_node_selection(self.notes_input_node_id, nt_bytes.len(), nt_bytes.len());
-                self.pending_text_relayout_ids.push(self.notes_input_node_id);
-
-                // Reset any active TextSession editing baseline to the restored text (clearing preedit!)
-                if self.ime_focused_node_id != 0u64 || self.text_session.active {
-                    let focused_ime = self.ime_focused_node_id;
-                    if self.is_editable_field_active(focused_ime) {
-                        let env_copy = clone_layout_env(self.last_env^);
-                        let _ = self.open_ime_session_for_node(focused_ime, env_copy^);
-                    } else {
-                        self.revoke_active_ime_session();
-                    }
-                }
-
                 self.undo_count += 1u64;
-                self.pending_layout = true;
-                self.dirty_paint = true;
+                self.apply_saved_signals_from_history("已撤销至上一事务快照");
                 return true;
             }
             .err(_) => {
                 let _ = self.graph.set_str(self.sig_status_text, str_from_bytes("无可撤销的设置记录"));
+                self.sync_bindings_after_action();
+                self.dirty_paint = true;
+                return false;
+            }
+        };
+    }
+
+    // Atomically reapply ALL 5 fields via `zui_core.CmdHistory.redo` and automatic dirty-signal sync!
+    pub fn perform_redo(self~) -> bool {
+        self.history.redo(self.graph~) match {
+            .ok(_) => {
+                self.redo_count += 1u64;
+                self.apply_saved_signals_from_history("已重做至下一事务快照");
+                return true;
+            }
+            .err(_) => {
+                let _ = self.graph.set_str(self.sig_status_text, str_from_bytes("无可重做的设置记录"));
+                self.sync_bindings_after_action();
                 self.dirty_paint = true;
                 return false;
             }
@@ -1081,9 +1131,8 @@ impl SettingsWorkbench {
     }
 
     // Unified business action dispatcher shared by mouse, keyboard, and a11y!
-    // Immediately runs lightweight post-action binding sync AND `reconcile_focus_and_text_session`
-    // BEFORE returning so same-batch consecutive events ALWAYS see live `checked`, `disabled`,
-    // `text`, `a11y_tree`, `focus`, and `text_session`!
+    // Coalesces each action's signal mutations in `ReactiveGraph` and executes ONE canonical
+    // automatic dirty-signal sync + focus/IME reconciliation BEFORE returning!
     pub fn apply_dispatched_action(
         self~,
         act: zui_controls.DispatchedAction,
@@ -1096,93 +1145,64 @@ impl SettingsWorkbench {
         res.handled = true;
         res.action_id = act.action_id;
         self.action_invocations += 1u64;
+        var already_synced = false;
 
         if act.action_id == act_settings_toggle_theme() {
             let next_dark = !self.is_dark_theme();
             let _ = self.graph.set_bool(self.sig_dark_theme, next_dark);
-            self.dirty_paint = true;
-            self.sync_bindings_after_action();
-            self.reconcile_focus_and_text_session();
-            res.needs_redraw = true;
-            return res;
-        }
-        if act.action_id == act_settings_toggle_controlled_opt() {
+        } else if act.action_id == act_settings_toggle_controlled_opt() {
             let power_locked = self.graph.get_bool(self.sig_power_saver_lock) match { .ok(v) => v, .err(_) => false };
-            // Controlled switch reads live confirmed `sig_high_refresh` (synced immediately after every action!)
             let desired = !self.is_high_refresh_enabled();
             if power_locked && desired {
                 // External validation policy REJECTS enabling high refresh under power-saver lock!
-                // Leave `sig_high_refresh` unchanged -> post-action sync rolls back visual & a11y checked immediately!
                 self.validation_rejections += 1u64;
                 let _ = self.graph.set_str(
                     self.sig_status_text,
                     str_from_bytes("校验拒绝：电源省电锁开启，禁止启用高刷新帧限"),
                 );
-                self.dirty_paint = true;
-                self.sync_bindings_after_action();
-                self.reconcile_focus_and_text_session();
                 res.rejected_by_policy = true;
-                res.needs_redraw = true;
-                return res;
+            } else {
+                let msg = if desired { "已启用高刷新帧限" } else { "已恢复标准刷新率" };
+                let _ = self.graph.begin_batch();
+                let _ = self.graph.set_bool(self.sig_high_refresh, desired);
+                let _ = self.graph.set_str(self.sig_status_text, str_from_bytes(msg));
+                let _ = self.graph.end_batch();
             }
-            let _ = self.graph.set_bool(self.sig_high_refresh, desired);
-            let msg = if desired { "已启用高刷新帧限" } else { "已恢复标准刷新率" };
-            let _ = self.graph.set_str(self.sig_status_text, str_from_bytes(msg));
-            self.dirty_paint = true;
-            self.sync_bindings_after_action();
-            self.reconcile_focus_and_text_session();
-            res.needs_redraw = true;
-            return res;
-        }
-        if act.action_id == act_settings_toggle_disabled_lock() {
+        } else if act.action_id == act_settings_toggle_disabled_lock() {
             let next_lock = !self.is_disabled_locked();
-            let _ = self.graph.set_bool(self.sig_disabled_lock, next_lock);
             let msg = if next_lock { "已开启禁用锁（dis: 样式生效）" } else { "已解除禁用锁" };
+            let _ = self.graph.begin_batch();
+            let _ = self.graph.set_bool(self.sig_disabled_lock, next_lock);
             let _ = self.graph.set_str(self.sig_status_text, str_from_bytes(msg));
-            self.dirty_paint = true;
-            self.sync_bindings_after_action();
-            self.reconcile_focus_and_text_session();
-            res.needs_redraw = true;
-            return res;
-        }
-        if act.action_id == act_settings_toggle_power_lock() {
+            let _ = self.graph.end_batch();
+        } else if act.action_id == act_settings_toggle_power_lock() {
             let cur = self.graph.get_bool(self.sig_power_saver_lock) match { .ok(v) => v, .err(_) => false };
             let _ = self.graph.set_bool(self.sig_power_saver_lock, !cur);
-            self.dirty_paint = true;
-            self.sync_bindings_after_action();
-            self.reconcile_focus_and_text_session();
-            res.needs_redraw = true;
-            return res;
-        }
-        if act.action_id == act_settings_expand_group() {
+        } else if act.action_id == act_settings_expand_group() {
             let next_exp = !self.is_group_expanded();
             let _ = self.graph.set_bool(self.sig_group_expanded, next_exp);
             let _ = self.tree.set_node_expanded(self.group_toggle_node_id, next_exp);
             let _ = self.tree.set_node_hidden(self.group_body_node_id, !next_exp);
             self.pending_layout = true;
-            self.dirty_paint = true;
-            self.sync_bindings_after_action();
-            self.reconcile_focus_and_text_session();
-            let _ = zui_controls.sync_semantics_live(self.tree^, self.a11y_tree~);
-            res.needs_redraw = true;
-            return res;
-        }
-        if act.action_id == act_settings_save() {
+        } else if act.action_id == act_settings_save() {
             let _ = self.commit_save_tx(timestamp_ns);
-            self.sync_bindings_after_action();
-            self.reconcile_focus_and_text_session();
-            res.needs_redraw = true;
-            return res;
-        }
-        if act.action_id == act_settings_undo() {
+        } else if act.action_id == act_settings_undo() {
             let _ = self.perform_undo();
-            self.sync_bindings_after_action();
-            self.reconcile_focus_and_text_session();
-            let _ = zui_controls.sync_semantics_live(self.tree^, self.a11y_tree~);
-            res.needs_redraw = true;
+            already_synced = true;
+        } else if act.action_id == act_settings_redo() {
+            let _ = self.perform_redo();
+            already_synced = true;
+        } else {
+            res.handled = false;
             return res;
         }
-        res.handled = false;
+
+        self.dirty_paint = true;
+        if !already_synced {
+            self.sync_bindings_after_action();
+        }
+        self.reconcile_focus_and_text_session();
+        res.needs_redraw = true;
         return res;
     }
 
@@ -1321,16 +1341,13 @@ impl SettingsWorkbench {
             let sig = self.signal_for_text_input(req.node_id);
             if sig.is_valid() {
                 let _ = self.graph.set_str(sig, str_from_bytes(set_value_utf8));
-                let _ = self.tree.set_node_text(req.node_id, set_value_utf8);
-                self.tree.set_node_selection(req.node_id, set_value_utf8.len(), set_value_utf8.len());
-                if self.ime_focused_node_id == req.node_id && self.text_session.active {
-                    let _ = self.open_ime_session_for_node(req.node_id, env);
-                }
                 self.action_invocations += 1u64;
                 self.dirty_paint = true;
                 self.sync_bindings_after_action();
+                if self.ime_focused_node_id == req.node_id && self.text_session.active {
+                    let _ = self.open_ime_session_for_node(req.node_id, env);
+                }
                 self.reconcile_focus_and_text_session_with_env(env);
-                let _ = zui_controls.sync_semantics_live(self.tree^, self.a11y_tree~);
                 return SettingsActionResult {
                     handled: true,
                     rejected_by_policy: false,
@@ -1435,6 +1452,7 @@ impl SettingsWorkbench {
             self.sig_dark_theme,
             active_theme^,
         );
+        self.record_sync_report(rep^);
         if rep.layout_updates > 0 || rep.needs_layout {
             self.pending_layout = true;
         }

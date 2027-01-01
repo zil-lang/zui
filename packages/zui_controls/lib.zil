@@ -496,6 +496,9 @@ impl ControlTree {
             return false;
         }
         self.nodes.as_mut_slice()[idx].checked = checked;
+        if self.nodes.as_slice()[idx].is_controlled {
+            self.binder.mark_controlled_switch_dirty_by_node_id(node_id);
+        }
         return true;
     }
 
@@ -4454,6 +4457,12 @@ pub struct DeclarativeBinder {
     pub last_theme_rev: u64,
     pub last_theme_obj_rev: u64,
     pub theme_rev_initialized: bool,
+    // Automatic ReactiveGraph dirty-log cursor tracking (W1)
+    pub has_initial_sync: bool,
+    pub last_synced_graph_cursor: u64,
+    pub last_synced_graph_tag: zui_abi.StoreTag,
+    pub last_synced_theme_id: u64,
+    pub bindings_dirty: bool,
 }
 
 impl DeclarativeBinder {
@@ -4473,6 +4482,11 @@ impl DeclarativeBinder {
             last_theme_rev: 0u64,
             last_theme_obj_rev: 0u64,
             theme_rev_initialized: false,
+            has_initial_sync: false,
+            last_synced_graph_cursor: 0u64,
+            last_synced_graph_tag: zui_abi.StoreTag.invalid(),
+            last_synced_theme_id: 0u64,
+            bindings_dirty: false,
         };
     }
 
@@ -4496,7 +4510,7 @@ impl DeclarativeBinder {
         return -1;
     }
 
-    // Deliver an explicit dirty-signal hint in O(1) so `sync_dirty_signals_only` checks ONLY
+    // Deliver an explicit dirty-signal hint in O(1) so incremental sync checks ONLY
     // the mutated signal bucket(s) instead of polling all buckets!
     pub fn mark_signal_dirty(self~, sig: zui_core.SigHandle) {
         let bk = self.find_bucket_for_sig(sig);
@@ -4514,7 +4528,29 @@ impl DeclarativeBinder {
     pub fn mark_controlled_switch_dirty(self~, binding_idx: i64) {
         if binding_idx < 0 || binding_idx >= self.bindings.len() { return; }
         if !self.bindings.as_slice()[binding_idx].active { return; }
+        var i: i64 = 0;
+        while i < self.dirty_switch_queue.len() {
+            if self.dirty_switch_queue.as_slice()[i] == binding_idx { return; }
+            i += 1;
+        }
         self.dirty_switch_queue.push(binding_idx);
+    }
+
+    pub fn mark_controlled_switch_dirty_by_node_id(self~, node_id: u64) {
+        if node_id == 0u64 { return; }
+        var i: i64 = 0;
+        let n = self.controlled_switch_bindings.len();
+        while i < n {
+            let bi = self.controlled_switch_bindings.as_slice()[i];
+            if bi >= 0 && bi < self.bindings.len()
+                && self.bindings.as_slice()[bi].active
+                && self.bindings.as_slice()[bi].node_id == node_id
+            {
+                self.mark_controlled_switch_dirty(bi);
+                return;
+            }
+            i += 1;
+        }
     }
 
     pub fn clear_dirty_hints(self~) {
@@ -4699,10 +4735,15 @@ impl DeclarativeBinder {
 pub struct BindingSyncReport {
     pub buckets_scanned: i64,
     pub controlled_switches_scanned: i64,
+    pub bindings_scanned: i64,
     pub bindings_visited: i64,
     pub bindings_evaluated: i64,
+    pub dirty_signals_count: i64,
+    pub total_registered_bindings: i64,
+    pub used_incremental_dirty_path: bool,
     pub linear_node_scans: i64,
     pub paint_only_updates: i64,
+    pub paint_updates: i64,
     pub layout_updates: i64,
     pub semantics_updates: i64,
     pub zss_reparses: i64,
@@ -4718,10 +4759,15 @@ impl BindingSyncReport {
         return BindingSyncReport {
             buckets_scanned: 0,
             controlled_switches_scanned: 0,
+            bindings_scanned: 0,
             bindings_visited: 0,
             bindings_evaluated: 0,
+            dirty_signals_count: 0,
+            total_registered_bindings: 0,
+            used_incremental_dirty_path: false,
             linear_node_scans: 0,
             paint_only_updates: 0,
+            paint_updates: 0,
             layout_updates: 0,
             semantics_updates: 0,
             zss_reparses: 0,
@@ -4973,22 +5019,28 @@ fn update_theme_sync_state(
     theme_sig: zui_core.SigHandle,
     active_theme: zui_style.Theme^,
     report: BindingSyncReport~,
-) {
+) -> bool {
     let cur_theme_rev = read_sig_rev(graph, theme_sig);
     if !tree.binder.theme_rev_initialized {
         tree.binder.last_theme_rev = cur_theme_rev;
         tree.binder.last_theme_obj_rev = active_theme.rev;
+        tree.binder.last_synced_theme_id = active_theme.id;
         tree.binder.theme_rev_initialized = true;
-    } else {
-        let sig_changed = theme_sig.is_valid() && cur_theme_rev != tree.binder.last_theme_rev;
-        let obj_changed = active_theme.rev != tree.binder.last_theme_obj_rev;
-        if sig_changed || obj_changed {
-            tree.binder.last_theme_rev = cur_theme_rev;
-            tree.binder.last_theme_obj_rev = active_theme.rev;
-            report.paint_only_updates += 1;
-            report.needs_paint = true;
-        }
+        return false;
     }
+    let sig_changed = theme_sig.is_valid() && cur_theme_rev != tree.binder.last_theme_rev;
+    let obj_changed = active_theme.rev != tree.binder.last_theme_obj_rev
+        || active_theme.id != tree.binder.last_synced_theme_id;
+    if sig_changed || obj_changed {
+        tree.binder.last_theme_rev = cur_theme_rev;
+        tree.binder.last_theme_obj_rev = active_theme.rev;
+        tree.binder.last_synced_theme_id = active_theme.id;
+        report.paint_only_updates += 1;
+        report.paint_updates += 1;
+        report.needs_paint = true;
+        return true;
+    }
+    return false;
 }
 
 fn collect_bucket_dirty_bindings(
@@ -4998,10 +5050,10 @@ fn collect_bucket_dirty_bindings(
     epoch: u64,
     dirty_bindings: Vec<i64>~,
     report: BindingSyncReport~,
-) {
-    if bk < 0 || bk >= tree.binder.signal_buckets.len() { return; }
+) -> bool {
+    if bk < 0 || bk >= tree.binder.signal_buckets.len() { return false; }
     if tree.binder.signal_buckets.as_slice()[bk].binding_indices.len() == 0 {
-        return;
+        return false;
     }
     report.buckets_scanned += 1;
     let sig = tree.binder.signal_buckets.as_slice()[bk].sig;
@@ -5022,7 +5074,9 @@ fn collect_bucket_dirty_bindings(
             }
             rj += 1;
         }
+        return true;
     }
+    return false;
 }
 
 fn collect_switch_dirty_binding(
@@ -5044,6 +5098,8 @@ fn collect_switch_dirty_binding(
         {
             tree.binder.visit_marks.as_mut_slice()[bi] = epoch;
             dirty_bindings.push(bi);
+        } else {
+            report.bindings_scanned += 1;
         }
     }
 }
@@ -5056,6 +5112,7 @@ fn evaluate_dirty_bindings(
 ) {
     let dcount = dirty_bindings.len();
     report.bindings_visited = dcount;
+    report.bindings_scanned += dcount;
     var di: i64 = 0;
     while di < dcount {
         let i = dirty_bindings[di];
@@ -5211,10 +5268,12 @@ fn evaluate_dirty_bindings(
 
         if layout_changed {
             report.layout_updates += 1;
+            report.paint_updates += 1;
             report.needs_layout = true;
             report.needs_paint = true;
         } else if paint_changed {
             report.paint_only_updates += 1;
+            report.paint_updates += 1;
             report.needs_paint = true;
         }
         if sem_changed {
@@ -5225,35 +5284,118 @@ fn evaluate_dirty_bindings(
     }
 }
 
-// Fine-grained declarative binding sync (full-poll fallback):
-//   - Scans active `signal_buckets` and `controlled_switch_bindings` (honestly counted in
-//     `buckets_scanned` and `controlled_switches_scanned`!), and evaluates ONLY bindings
-//     whose subscribed signals actually changed (or controlled switches with local divergence).
-//   - Uses O(1) verified direct `node_slot` lookup (`linear_node_scans == 0` in steady state)!
-//   - Never mutates ZSS rule strings -> ZERO ZSS re-parses during drag/theme/color changes!
-pub fn sync_declarative_bindings(
+// Automatic cursor-driven O(dirty_signals + dirty_readers) declarative binding sync (W1):
+//   - On initial sync (`!has_initial_sync`) or if `ReactiveGraph`'s bounded dirty log compacted past
+//     `last_synced_graph_cursor` (`full_resync_required`): safely falls back to scanning active
+//     signal buckets & controlled switches (`used_incremental_dirty_path == false`) and latches the
+//     current graph cursor.
+//   - On idle subsequent calls (cursor unchanged, no pending controlled-switch divergence):
+//     immediate O(1) return with `bindings_scanned == 0`, `buckets_scanned == 0`, 0 allocations!
+//   - On incremental subsequent calls when `K` signals committed in a batch/action/tx/undo/redo:
+//     automatically collects ONLY those `K` deduplicated dirty `SigHandle`s from `ReactiveGraph`
+//     and visits ONLY the `O(dirty_readers)` bindings subscribed to those `K` signals (zero manual
+//     `mark_signal_dirty` hints required!).
+pub fn sync_declarative_bindings_incremental(
     tree: ControlTree~,
     graph: zui_core.ReactiveGraph^,
     theme_sig: zui_core.SigHandle,
     active_theme: zui_style.Theme^,
 ) -> BindingSyncReport {
     var report = BindingSyncReport.empty();
-    update_theme_sync_state(tree, graph, theme_sig, active_theme, report~);
+    report.total_registered_bindings = tree.active_binding_count();
+    let _ = update_theme_sync_state(tree, graph, theme_sig, active_theme, report~);
 
+    let same_graph = tree.binder.has_initial_sync
+        && tree.binder.last_synced_graph_tag.eq(graph.graph_tag());
+
+    if same_graph {
+        // O(1) idle early return when graph cursor is unchanged and no controlled switches diverged!
+        if graph.dirty_log_cursor() == tree.binder.last_synced_graph_cursor
+            && tree.binder.dirty_bucket_queue.len() == 0
+            && tree.binder.dirty_switch_queue.len() == 0
+        {
+            report.used_incremental_dirty_path = true;
+            report.dirty_signals_count = 0;
+            return report;
+        }
+
+        let batch = graph.collect_dirty_signals_since(tree.binder.last_synced_graph_cursor);
+        if !batch.full_resync_required {
+            report.used_incremental_dirty_path = true;
+            report.dirty_signals_count = batch.signals.len();
+            tree.binder.last_synced_graph_cursor = batch.next_cursor;
+
+            // Merge automatic dirty signals into O(1) deduplicated dirty bucket queue
+            var si: i64 = 0;
+            while si < batch.signals.len() {
+                tree.binder.mark_signal_dirty(batch.signals.at(si).*);
+                si += 1;
+            }
+
+            var queued_buckets: Vec<i64> = Vec.new();
+            var qi: i64 = 0;
+            while qi < tree.binder.dirty_bucket_queue.len() {
+                queued_buckets.push(tree.binder.dirty_bucket_queue.as_slice()[qi]);
+                qi += 1;
+            }
+            var queued_switches: Vec<i64> = Vec.new();
+            var qj: i64 = 0;
+            while qj < tree.binder.dirty_switch_queue.len() {
+                queued_switches.push(tree.binder.dirty_switch_queue.as_slice()[qj]);
+                qj += 1;
+            }
+            tree.binder.clear_dirty_hints();
+
+            tree.binder.visit_epoch += 1u64;
+            let epoch = tree.binder.visit_epoch;
+            var dirty_bindings: Vec<i64> = Vec.new();
+
+            var bi_idx: i64 = 0;
+            while bi_idx < queued_buckets.len() {
+                let _ = collect_bucket_dirty_bindings(
+                    tree,
+                    graph,
+                    queued_buckets.as_slice()[bi_idx],
+                    epoch,
+                    dirty_bindings~,
+                    report~,
+                );
+                bi_idx += 1;
+            }
+
+            var sw_idx: i64 = 0;
+            while sw_idx < queued_switches.len() {
+                collect_switch_dirty_binding(
+                    tree,
+                    queued_switches.as_slice()[sw_idx],
+                    epoch,
+                    dirty_bindings~,
+                    report~,
+                );
+                sw_idx += 1;
+            }
+
+            evaluate_dirty_bindings(tree, graph, dirty_bindings.as_slice(), report~);
+            return report;
+        }
+    }
+
+    // Initial mount or bounded dirty-log compaction fallback: full bucket & controlled-switch sync.
+    report.used_incremental_dirty_path = false;
     tree.binder.clear_dirty_hints();
     tree.binder.visit_epoch += 1u64;
     let epoch = tree.binder.visit_epoch;
     var dirty_bindings: Vec<i64> = Vec.new();
 
-    // 1. Poll active reverse signal -> binding buckets (honestly increments `buckets_scanned`)
     let bucket_count = tree.binder.signal_buckets.len();
     var bk: i64 = 0;
     while bk < bucket_count {
-        collect_bucket_dirty_bindings(tree, graph, bk, epoch, dirty_bindings~, report~);
+        if collect_bucket_dirty_bindings(tree, graph, bk, epoch, dirty_bindings~, report~) {
+            report.dirty_signals_count += 1;
+        }
         bk += 1;
     }
 
-    // 2. Poll controlled switches for local tentative divergence (honestly increments `controlled_switches_scanned`)
     let sw_count = tree.binder.controlled_switch_bindings.len();
     var sk: i64 = 0;
     while sk < sw_count {
@@ -5262,9 +5404,27 @@ pub fn sync_declarative_bindings(
         sk += 1;
     }
 
-    // 3. Evaluate ONLY dirty bindings using O(1) verified node_slot lookup!
     evaluate_dirty_bindings(tree, graph, dirty_bindings.as_slice(), report~);
+    tree.binder.has_initial_sync = true;
+    tree.binder.last_synced_graph_tag = graph.graph_tag();
+    tree.binder.last_synced_graph_cursor = graph.dirty_log_cursor();
+    tree.binder.last_synced_theme_id = active_theme.id;
+    tree.binder.bindings_dirty = false;
     return report;
+}
+
+// Canonical declarative binding sync (delegates to `sync_declarative_bindings_incremental`):
+//   - Automatically collects committed dirty signals from `ReactiveGraph` with O(dirty_readers)
+//     scaling and O(1) idle early return, falling back seamlessly on initial mount or log compaction!
+//   - Uses O(1) verified direct `node_slot` lookup (`linear_node_scans == 0` in steady state)!
+//   - Never mutates ZSS rule strings -> ZERO ZSS re-parses during drag/theme/color changes!
+pub fn sync_declarative_bindings(
+    tree: ControlTree~,
+    graph: zui_core.ReactiveGraph^,
+    theme_sig: zui_core.SigHandle,
+    active_theme: zui_style.Theme^,
+) -> BindingSyncReport {
+    return sync_declarative_bindings_incremental(tree, graph, theme_sig, active_theme);
 }
 
 // Explicit dirty-hint fast path (`O(dirty_signals + dirty_readers)`):
@@ -5278,7 +5438,9 @@ pub fn sync_dirty_signals_only(
     active_theme: zui_style.Theme^,
 ) -> BindingSyncReport {
     var report = BindingSyncReport.empty();
-    update_theme_sync_state(tree, graph, theme_sig, active_theme, report~);
+    report.total_registered_bindings = tree.active_binding_count();
+    report.used_incremental_dirty_path = true;
+    let _ = update_theme_sync_state(tree, graph, theme_sig, active_theme, report~);
 
     var queued_buckets: Vec<i64> = Vec.new();
     var qi: i64 = 0;
@@ -5293,6 +5455,7 @@ pub fn sync_dirty_signals_only(
         qj += 1;
     }
     tree.binder.clear_dirty_hints();
+    report.dirty_signals_count = queued_buckets.len();
 
     tree.binder.visit_epoch += 1u64;
     let epoch = tree.binder.visit_epoch;
@@ -5300,7 +5463,7 @@ pub fn sync_dirty_signals_only(
 
     var bi_idx: i64 = 0;
     while bi_idx < queued_buckets.len() {
-        collect_bucket_dirty_bindings(tree, graph, queued_buckets.as_slice()[bi_idx], epoch, dirty_bindings~, report~);
+        let _ = collect_bucket_dirty_bindings(tree, graph, queued_buckets.as_slice()[bi_idx], epoch, dirty_bindings~, report~);
         bi_idx += 1;
     }
 

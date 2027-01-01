@@ -881,3 +881,153 @@ pub fn test_scope_explicit_key_reuse_and_revoke_root() -> i32 {
     if revoked_all < 2 || root.is_alive() || root.is_binding_alive(m2.binding) { return 8; }
     return 0;
 }
+
+// ---- Test 16: Automatic Committed Dirty-Signal Log (W1) ----
+
+fn batch_contains_sig(batch: zui_core.DirtySignalBatch^, target: zui_core.SigHandle) -> bool {
+    var i: i64 = 0;
+    while i < batch.signals.len() {
+        if batch.signals.at(i).*.eq(target) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+pub fn test_reactive_dirty_signal_log_coalescing_draft_undo_redo_and_multi_cursor() -> i32 {
+    var g = zui_core.ReactiveGraph.new(42u64);
+    let s1 = g.create_sig_i64(10) match { .ok(h) => h, .err(_) => { return 1; } };
+    let s2 = g.create_sig_bool(false) match { .ok(h) => h, .err(_) => { return 2; } };
+    let s3 = g.create_sig_i64(100) match { .ok(h) => h, .err(_) => { return 3; } };
+
+    // Initial cursor is 0; creating signals does not emit dirty changes.
+    var cur_a = g.dirty_log_cursor();
+    var cur_b = g.dirty_log_cursor();
+    if cur_a != 0u64 { return 4; }
+
+    // 1. No-op same-value write records 0 dirty entries!
+    let ch0 = g.set_i64(s1, 10) match { .ok(b) => b, .err(_) => { return 5; } };
+    if ch0 || g.dirty_log_cursor() != 0u64 { return 6; }
+    let b_noop = g.collect_dirty_signals_since(cur_a);
+    if b_noop.full_resync_required || b_noop.signals.len() != 0 || b_noop.next_cursor != 0u64 { return 7; }
+
+    // 2. Immediate set_* records exactly 1 dirty entry.
+    let ch1 = g.set_i64(s1, 20) match { .ok(b) => b, .err(_) => { return 8; } };
+    if !ch1 || g.dirty_log_cursor() != 1u64 { return 9; }
+    let b1 = g.collect_dirty_signals_since(cur_a);
+    if b1.full_resync_required || b1.signals.len() != 1 || !batch_contains_sig(b1^, s1) { return 10; }
+    cur_a = b1.next_cursor;
+
+    // 3. begin_batch / end_batch coalescing: multiple writes to same signal -> 1 dirty entry,
+    //    and cursor stays frozen until end_batch commits!
+    g.begin_batch() match { .ok(_) => {}, .err(_) => { return 11; } };
+    let _ = g.set_i64(s1, 21) match { .ok(b) => b, .err(_) => { return 12; } };
+    let _ = g.set_i64(s1, 22) match { .ok(b) => b, .err(_) => { return 13; } };
+    let _ = g.set_i64(s1, 23) match { .ok(b) => b, .err(_) => { return 14; } };
+    let _ = g.set_bool(s2, true) match { .ok(b) => b, .err(_) => { return 15; } };
+    let _ = g.set_i64(s3, 100) match { .ok(b) => b, .err(_) => { return 16; } }; // no-op!
+    if g.dirty_log_cursor() != cur_a { return 17; }
+    g.end_batch() match { .ok(_) => {}, .err(_) => { return 18; } };
+    // Exactly 2 entries added (s1 coalesced to 1, s2 = 1, s3 = 0).
+    if g.dirty_log_cursor() != cur_a + 2u64 { return 19; }
+    let b_batch = g.collect_dirty_signals_since(cur_a);
+    if b_batch.full_resync_required
+        || b_batch.signals.len() != 2
+        || !batch_contains_sig(b_batch^, s1)
+        || !batch_contains_sig(b_batch^, s2)
+        || batch_contains_sig(b_batch^, s3)
+    {
+        return 20;
+    }
+    cur_a = b_batch.next_cursor;
+
+    // 4. Aborted tx records 0 dirty entries!
+    g.begin_tx(77u64) match { .ok(_) => {}, .err(_) => { return 21; } };
+    let _ = g.set_i64(s3, 999) match { .ok(b) => b, .err(_) => { return 22; } };
+    g.abort_tx(77u64) match { .ok(_) => {}, .err(_) => { return 23; } };
+    if g.dirty_log_cursor() != cur_a { return 24; }
+
+    // 5. Draft.confirm commits atomically and records ONLY mutated signals (conflict records 0).
+    var draft = zui_core.Draft.begin(g^, 1u64);
+    draft.write_i64(g^, s3, 250) match { .ok(_) => {}, .err(_) => { return 25; } };
+    draft.write_bool(g^, s2, true) match { .ok(_) => {}, .err(_) => { return 26; } }; // same value -> no-op!
+    let _ = draft.confirm(g~) match { .ok(r) => r, .err(_) => { return 27; } };
+    let b_draft = g.collect_dirty_signals_since(cur_a);
+    if b_draft.full_resync_required
+        || b_draft.signals.len() != 1
+        || !batch_contains_sig(b_draft^, s3)
+        || batch_contains_sig(b_draft^, s2)
+    {
+        return 28;
+    }
+    cur_a = b_draft.next_cursor;
+
+    // Conflicting Draft.confirm records 0 dirty entries!
+    var draft_conflict = zui_core.Draft.begin(g^, 2u64);
+    let _ = draft_conflict.read_i64(g^, s3) match { .ok(v) => v, .err(_) => { return 29; } };
+    draft_conflict.write_i64(g^, s3, 300) match { .ok(_) => {}, .err(_) => { return 30; } };
+    let _ = g.set_i64(s3, 260) match { .ok(b) => b, .err(_) => { return 31; } };
+    let cur_before_conflict = g.dirty_log_cursor();
+    draft_conflict.confirm(g~) match {
+        .ok(_) => { return 32; }
+        .err(_) => {}
+    };
+    if g.dirty_log_cursor() != cur_before_conflict { return 33; }
+    cur_a = cur_before_conflict;
+
+    // 6. CmdHistory.execute_set_i64, undo, and redo automatically populate the dirty log!
+    var hist = zui_core.CmdHistory.new(0u64, 32);
+    let _ = hist.execute_set_i64(g~, s1, 500, 0u64, 100u64) match { .ok(r) => r, .err(_) => { return 34; } };
+    let b_exec = g.collect_dirty_signals_since(cur_a);
+    if b_exec.full_resync_required || b_exec.signals.len() != 1 || !batch_contains_sig(b_exec^, s1) { return 35; }
+    cur_a = b_exec.next_cursor;
+
+    let _ = hist.undo(g~) match { .ok(r) => r, .err(_) => { return 36; } };
+    let b_undo = g.collect_dirty_signals_since(cur_a);
+    if b_undo.full_resync_required || b_undo.signals.len() != 1 || !batch_contains_sig(b_undo^, s1) { return 37; }
+    if (g.get_i64(s1) match { .ok(v) => v, .err(_) => -1 }) != 23 { return 38; }
+    cur_a = b_undo.next_cursor;
+
+    let _ = hist.redo(g~) match { .ok(r) => r, .err(_) => { return 39; } };
+    let b_redo = g.collect_dirty_signals_since(cur_a);
+    if b_redo.full_resync_required || b_redo.signals.len() != 1 || !batch_contains_sig(b_redo^, s1) { return 40; }
+    if (g.get_i64(s1) match { .ok(v) => v, .err(_) => -1 }) != 500 { return 41; }
+    cur_a = b_redo.next_cursor;
+
+    // 7. Second independent consumer (`cur_b` still at 0) collects ALL 3 deduplicated dirty signals
+    //    without interfering with `cur_a` (which sees 0 new signals)!
+    let b_consumer_b = g.collect_dirty_signals_since(cur_b);
+    if b_consumer_b.full_resync_required
+        || b_consumer_b.signals.len() != 3
+        || !batch_contains_sig(b_consumer_b^, s1)
+        || !batch_contains_sig(b_consumer_b^, s2)
+        || !batch_contains_sig(b_consumer_b^, s3)
+        || b_consumer_b.next_cursor != cur_a
+    {
+        return 42;
+    }
+    cur_b = b_consumer_b.next_cursor;
+    let b_consumer_a_idle = g.collect_dirty_signals_since(cur_a);
+    if b_consumer_a_idle.full_resync_required || b_consumer_a_idle.signals.len() != 0 { return 43; }
+
+    // 8. Bounded log compaction fallback: when log evicts past an old cursor,
+    //    evicted cursor gets `full_resync_required == true`, while fresh cursor still uses incremental path!
+    let stale_cur = cur_a;
+    g.set_dirty_log_capacity(3);
+    let _ = g.set_i64(s1, 501) match { .ok(b) => b, .err(_) => { return 44; } };
+    let _ = g.set_i64(s1, 502) match { .ok(b) => b, .err(_) => { return 45; } };
+    let _ = g.set_i64(s1, 503) match { .ok(b) => b, .err(_) => { return 46; } };
+    let fresh_cur = g.dirty_log_cursor();
+    let _ = g.set_bool(s2, false) match { .ok(b) => b, .err(_) => { return 47; } };
+
+    let b_stale = g.collect_dirty_signals_since(stale_cur);
+    if !b_stale.full_resync_required || b_stale.next_cursor != g.dirty_log_cursor() { return 48; }
+
+    let b_fresh = g.collect_dirty_signals_since(fresh_cur);
+    if b_fresh.full_resync_required || b_fresh.signals.len() != 1 || !batch_contains_sig(b_fresh^, s2) {
+        return 49;
+    }
+    return 0;
+}
+
