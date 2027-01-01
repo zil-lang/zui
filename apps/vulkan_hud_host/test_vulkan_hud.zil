@@ -13,6 +13,10 @@
 //        - `zui_devices_created == 0`, `in_pass_uploads == 0`
 
 import main as app;
+import vulkan_host_ctx as vctx;
+import zui_abi;
+import zui_gfx;
+import zui_vulkan_backend as zui_vk;
 import std.fs as fs;
 
 pub fn test_vulkan_hud_host_runs_both_modes_and_exports_ppm() -> i32 {
@@ -110,6 +114,336 @@ pub fn test_w2_interactive_settings_3d_hud_multi_frame_lavapipe() -> i32 {
         || b4.as_slice()[0] != 80u8 || b4.as_slice()[1] != 54u8
     {
         return 245;
+    }
+    return 0;
+}
+
+// Regression 1: Repeated pre-submit & vkQueueSubmit failures across > ring capacity (3 slots)
+// MUST NEVER leak ZuiVulkanRenderer slots, atlas staging locks, or zui_gfx tickets,
+// MUST NOT promote PendingUpload glyphs to GpuCommitted, and MUST allow a subsequent
+// normal frame to succeed cleanly.
+pub fn test_w2_fault_repeated_submit_failures_no_slot_or_ticket_leak() -> i32 {
+    let hud_rect = zui_abi.RectF.new(24.0, 24.0, 480.0, 340.0);
+    var session = app.Interactive3DHudSession.create("", 768.0, 480.0, hud_rect);
+    if !session.initialized {
+        let _ = session.shutdown();
+        return 301;
+    }
+
+    // Phase A: 2 failed begin_frame_cmd() attempts -> Pending zui_gfx ticket discarded cleanly
+    session.host.inject_begin_cmd_rc = vctx.vk_error_out_of_host_memory();
+    var b_i: i32 = 0;
+    while b_i < 2 {
+        let r = session.render_frame();
+        if r.ok || r.error_stage != 4 {
+            let _ = session.shutdown();
+            return 302;
+        }
+        if !vctx.host_wait_outcome_eq(r.wait_outcome, vctx.HostWaitOutcome.NotSubmitted) {
+            let _ = session.shutdown();
+            return 303;
+        }
+        if session.dev_state.active_slot_count() != 0 || session.zui.occupied_slot_count() != 0 {
+            let _ = session.shutdown();
+            return 304;
+        }
+        b_i += 1;
+    }
+    session.host.inject_begin_cmd_rc = 0;
+
+    // Phase B: 6 consecutive vkQueueSubmit failures (> 3-slot upload ring capacity!)
+    session.host.inject_submit_rc = vctx.vk_error_out_of_host_memory();
+    var s_i: i32 = 0;
+    while s_i < 6 {
+        let r = session.render_frame();
+        if r.ok || r.error_stage != 7 {
+            let _ = session.shutdown();
+            return 310;
+        }
+        if !vctx.host_wait_outcome_eq(r.wait_outcome, vctx.HostWaitOutcome.NotSubmitted) {
+            let _ = session.shutdown();
+            return 311;
+        }
+        if session.frames_rendered != 0u64 || session.host.host_queue_submits != 0u64 {
+            let _ = session.shutdown();
+            return 312;
+        }
+        if session.zui.submitted_frames != 0u64 || session.zui.completed_frames != 0u64 {
+            let _ = session.shutdown();
+            return 313;
+        }
+        if session.zui.in_flight_slot_count() != 0 || session.zui.reserved_slot_count() != 0 || session.zui.occupied_slot_count() != 0 {
+            let _ = session.shutdown();
+            return 314;
+        }
+        if session.zui.is_atlas_staging_in_flight() {
+            let _ = session.shutdown();
+            return 315;
+        }
+        if session.dev_state.active_slot_count() != 0 || session.dev_state.in_flight_count() != 0 || session.dev_state.total_completed_tickets != 0u64 {
+            let _ = session.shutdown();
+            return 316;
+        }
+        s_i += 1;
+    }
+    if session.zui.submit_failed_frames != 6u64 || session.zui.prepass_uploads_count != 6u64 {
+        let _ = session.shutdown();
+        return 317;
+    }
+    if session.dev_state.total_discarded_tickets != 8u64 {
+        let _ = session.shutdown();
+        return 318;
+    }
+
+    // Phase C: Clear fault injection -> real normal frame MUST succeed cleanly and commit atlas!
+    session.host.inject_submit_rc = 0;
+    let ok_rep = session.render_frame();
+    if !ok_rep.ok || ok_rep.error_stage != 0 {
+        let _ = session.shutdown();
+        return 320;
+    }
+    if !vctx.host_wait_outcome_eq(ok_rep.wait_outcome, vctx.HostWaitOutcome.FenceSignaled) {
+        let _ = session.shutdown();
+        return 321;
+    }
+    // Glyphs had been reverted to CpuOnly on submit failures, so this first real frame uploads & commits them
+    if ok_rep.prepass_uploads_this_frame != 1u64 || ok_rep.degraded_missing_glyphs != 0u64 || ok_rep.gpu_ready_glyphs == 0u32 {
+        let _ = session.shutdown();
+        return 322;
+    }
+    if session.frames_rendered != 1u64 || session.host.host_queue_submits != 1u64 {
+        let _ = session.shutdown();
+        return 323;
+    }
+    if session.zui.submitted_frames != 1u64 || session.zui.completed_frames != 1u64 {
+        let _ = session.shutdown();
+        return 324;
+    }
+    if session.zui.in_flight_slot_count() != 0 || session.zui.reserved_slot_count() != 0 || session.zui.is_atlas_staging_in_flight() {
+        let _ = session.shutdown();
+        return 325;
+    }
+    if session.dev_state.total_completed_tickets != 1u64 || session.dev_state.active_slot_count() != 0 {
+        let _ = session.shutdown();
+        return 326;
+    }
+
+    // Phase D: Second real frame sees glyphs already GpuCommitted (0 prepass uploads)
+    let warm_rep = session.render_frame();
+    if !warm_rep.ok || warm_rep.prepass_uploads_this_frame != 0u64 || warm_rep.degraded_missing_glyphs != 0u64 {
+        let _ = session.shutdown();
+        return 327;
+    }
+
+    let st = session.shutdown();
+    if !zui_vk.renderer_destroy_status_eq(st, zui_vk.RendererDestroyStatus.Destroyed) {
+        return 328;
+    }
+    if !session.zui.destroyed_gpu_resources || !session.host.destroyed_vulkan_handles {
+        return 329;
+    }
+    return 0;
+}
+
+// Regression 2: Dual wait failure (vkWaitForFences = VK_TIMEOUT AND vkDeviceWaitIdle = error)
+// after a REAL vkQueueSubmit MUST preserve in-flight lease ownership, MUST NOT call
+// on_host_fence_completed or increment completed counts, MUST defer shutdown with
+// BusyInFlightDeferred without freeing GPU handles, and MUST destroy cleanly via
+// DestroyedAfterDeviceIdle once device idle is subsequently confirmed.
+pub fn test_w2_fault_dual_wait_failure_defers_reclaim_and_teardown() -> i32 {
+    let hud_rect = zui_abi.RectF.new(24.0, 24.0, 480.0, 340.0);
+    var session = app.Interactive3DHudSession.create("", 768.0, 480.0, hud_rect);
+    if !session.initialized {
+        let _ = session.shutdown();
+        return 401;
+    }
+
+    session.host.inject_fence_wait_rc = vctx.vk_timeout();
+    session.host.inject_device_idle_rc = vctx.vk_error_out_of_host_memory();
+
+    let rep = session.render_frame();
+    if rep.ok || rep.error_stage != 8 {
+        session.host.inject_fence_wait_rc = 0;
+        session.host.inject_device_idle_rc = 0;
+        let _ = session.shutdown();
+        return 402;
+    }
+    if !vctx.host_wait_outcome_eq(rep.wait_outcome, vctx.HostWaitOutcome.UnconfirmedWaitFailed) {
+        session.host.inject_fence_wait_rc = 0;
+        session.host.inject_device_idle_rc = 0;
+        let _ = session.shutdown();
+        return 403;
+    }
+    // Real submit happened, wait unconfirmed -> NOT completed, slot stays strictly InFlight, atlas staging stays locked!
+    if session.host.host_queue_submits != 1u64 || session.zui.submitted_frames != 1u64 {
+        session.host.inject_fence_wait_rc = 0;
+        session.host.inject_device_idle_rc = 0;
+        let _ = session.shutdown();
+        return 404;
+    }
+    if session.frames_rendered != 0u64 || session.zui.completed_frames != 0u64 || session.zui.reclaimed_slots != 0u64 {
+        session.host.inject_fence_wait_rc = 0;
+        session.host.inject_device_idle_rc = 0;
+        let _ = session.shutdown();
+        return 405;
+    }
+    if session.zui.in_flight_slot_count() != 1 || session.zui.reserved_slot_count() != 0 {
+        session.host.inject_fence_wait_rc = 0;
+        session.host.inject_device_idle_rc = 0;
+        let _ = session.shutdown();
+        return 406;
+    }
+    if !session.zui.is_atlas_staging_in_flight() {
+        session.host.inject_fence_wait_rc = 0;
+        session.host.inject_device_idle_rc = 0;
+        let _ = session.shutdown();
+        return 407;
+    }
+    if session.dev_state.total_completed_tickets != 0u64 || session.dev_state.active_slot_count() != 1
+        || session.dev_state.count_tickets_in_state(zui_gfx.TicketState.Submitted) != 1
+    {
+        session.host.inject_fence_wait_rc = 0;
+        session.host.inject_device_idle_rc = 0;
+        let _ = session.shutdown();
+        return 408;
+    }
+
+    // Attempt shutdown while device idle STILL fails -> MUST defer and NOT destroy GPU handles!
+    let st_deferred = session.shutdown();
+    if !zui_vk.renderer_destroy_status_eq(st_deferred, zui_vk.RendererDestroyStatus.BusyInFlightDeferred) {
+        session.host.inject_fence_wait_rc = 0;
+        session.host.inject_device_idle_rc = 0;
+        let _ = session.shutdown();
+        return 410;
+    }
+    if session.zui.destroyed_gpu_resources || !session.zui.destroy_deferred || !session.zui.destroy_skipped_in_flight {
+        session.host.inject_fence_wait_rc = 0;
+        session.host.inject_device_idle_rc = 0;
+        let _ = session.shutdown();
+        return 411;
+    }
+    if session.host.destroyed_vulkan_handles || !session.host.destroy_skipped_in_flight {
+        session.host.inject_fence_wait_rc = 0;
+        session.host.inject_device_idle_rc = 0;
+        let _ = session.shutdown();
+        return 412;
+    }
+    if session.zui.in_flight_slot_count() != 1 || !session.zui.is_atlas_staging_in_flight() {
+        session.host.inject_fence_wait_rc = 0;
+        session.host.inject_device_idle_rc = 0;
+        let _ = session.shutdown();
+        return 413;
+    }
+
+    // Now allow real vkDeviceWaitIdle to succeed -> shutdown routes through destroy_after_device_idle(true)!
+    session.host.inject_fence_wait_rc = 0;
+    session.host.inject_device_idle_rc = 0;
+    let st_idle = session.shutdown();
+    if !zui_vk.renderer_destroy_status_eq(st_idle, zui_vk.RendererDestroyStatus.DestroyedAfterDeviceIdle) {
+        return 414;
+    }
+    if !session.zui.destroyed_gpu_resources || !session.host.destroyed_vulkan_handles {
+        return 415;
+    }
+    return 0;
+}
+
+// Regression 3: VK_ERROR_DEVICE_LOST (-4) during fence wait or fallback idle wait MUST NOT
+// call on_host_fence_completed, MUST route shutdown through destroy_on_device_lost(),
+// and fallback vkDeviceWaitIdle == VK_SUCCESS after VK_TIMEOUT MUST classify as DeviceIdleConfirmed.
+pub fn test_w2_fault_device_lost_and_device_idle_fallback() -> i32 {
+    let hud_rect = zui_abi.RectF.new(24.0, 24.0, 480.0, 340.0);
+
+    // Case A: vkWaitForFences returns VK_ERROR_DEVICE_LOST (-4)
+    var s1 = app.Interactive3DHudSession.create("", 768.0, 480.0, hud_rect);
+    if !s1.initialized {
+        let _ = s1.shutdown();
+        return 501;
+    }
+    s1.host.inject_fence_wait_rc = vctx.vk_error_device_lost();
+    s1.host.inject_device_idle_rc = vctx.vk_error_device_lost();
+    let r1 = s1.render_frame();
+    if r1.ok || r1.error_stage != 8 || !vctx.host_wait_outcome_eq(r1.wait_outcome, vctx.HostWaitOutcome.DeviceLost) {
+        let _ = s1.shutdown();
+        return 502;
+    }
+    if !s1.host.device_lost || s1.frames_rendered != 0u64 || s1.zui.completed_frames != 0u64 || s1.zui.reclaimed_slots != 0u64 {
+        let _ = s1.shutdown();
+        return 503;
+    }
+    if s1.zui.in_flight_slot_count() != 1 || !s1.zui.is_atlas_staging_in_flight() {
+        let _ = s1.shutdown();
+        return 504;
+    }
+    if s1.dev_state.alive || s1.dev_state.total_device_lost_tickets != 1u64 || s1.dev_state.total_completed_tickets != 0u64 || s1.dev_state.active_slot_count() != 0 {
+        let _ = s1.shutdown();
+        return 505;
+    }
+    let st1 = s1.shutdown();
+    if !zui_vk.renderer_destroy_status_eq(st1, zui_vk.RendererDestroyStatus.DestroyedOnDeviceLost) {
+        return 506;
+    }
+    if !s1.zui.device_lost_teardown || !s1.zui.destroyed_gpu_resources || !s1.host.destroyed_vulkan_handles {
+        return 507;
+    }
+
+    // Case B: vkWaitForFences returns VK_TIMEOUT (2), fallback vkDeviceWaitIdle returns VK_ERROR_DEVICE_LOST (-4)
+    var s2 = app.Interactive3DHudSession.create("", 768.0, 480.0, hud_rect);
+    if !s2.initialized {
+        let _ = s2.shutdown();
+        return 511;
+    }
+    s2.host.inject_fence_wait_rc = vctx.vk_timeout();
+    s2.host.inject_device_idle_rc = vctx.vk_error_device_lost();
+    let r2 = s2.render_frame();
+    if r2.ok || r2.error_stage != 8 || !vctx.host_wait_outcome_eq(r2.wait_outcome, vctx.HostWaitOutcome.DeviceLost) {
+        let _ = s2.shutdown();
+        return 512;
+    }
+    if !s2.host.device_lost || s2.zui.completed_frames != 0u64 || s2.zui.in_flight_slot_count() != 1 || !s2.zui.is_atlas_staging_in_flight() {
+        let _ = s2.shutdown();
+        return 513;
+    }
+    if s2.dev_state.alive || s2.dev_state.total_device_lost_tickets != 1u64 {
+        let _ = s2.shutdown();
+        return 514;
+    }
+    let st2 = s2.shutdown();
+    if !zui_vk.renderer_destroy_status_eq(st2, zui_vk.RendererDestroyStatus.DestroyedOnDeviceLost) {
+        return 515;
+    }
+    if !s2.zui.device_lost_teardown || !s2.zui.destroyed_gpu_resources || !s2.host.destroyed_vulkan_handles {
+        return 516;
+    }
+
+    // Case C: vkWaitForFences returns VK_TIMEOUT (2), real fallback vkDeviceWaitIdle returns VK_SUCCESS (0)
+    // -> classified as DeviceIdleConfirmed, safely completes lease & gfx ticket, clean Destroyed shutdown!
+    var s3 = app.Interactive3DHudSession.create("", 768.0, 480.0, hud_rect);
+    if !s3.initialized {
+        let _ = s3.shutdown();
+        return 521;
+    }
+    s3.host.inject_fence_wait_rc = vctx.vk_timeout();
+    s3.host.inject_device_idle_rc = 0;
+    let r3 = s3.render_frame();
+    if !r3.ok || !vctx.host_wait_outcome_eq(r3.wait_outcome, vctx.HostWaitOutcome.DeviceIdleConfirmed) {
+        let _ = s3.shutdown();
+        return 522;
+    }
+    if s3.frames_rendered != 1u64 || s3.zui.completed_frames != 1u64 || s3.zui.in_flight_slot_count() != 0 || s3.zui.is_atlas_staging_in_flight() {
+        let _ = s3.shutdown();
+        return 523;
+    }
+    if s3.dev_state.total_completed_tickets != 1u64 || s3.dev_state.active_slot_count() != 0 {
+        let _ = s3.shutdown();
+        return 524;
+    }
+    let st3 = s3.shutdown();
+    if !zui_vk.renderer_destroy_status_eq(st3, zui_vk.RendererDestroyStatus.Destroyed) {
+        return 525;
+    }
+    if !s3.zui.destroyed_gpu_resources || !s3.host.destroyed_vulkan_handles {
+        return 526;
     }
     return 0;
 }

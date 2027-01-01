@@ -580,6 +580,51 @@ fn approx_cos(angle: f64) -> f64 {
     return 1.0 - x2 / 2.0 + (x2 * x2) / 24.0 - (x2 * x2 * x2) / 720.0;
 }
 
+pub fn vk_success() -> i32 { return 0; }
+pub fn vk_timeout() -> i32 { return 2; }
+pub fn vk_error_out_of_host_memory() -> i32 { return -1; }
+pub fn vk_error_device_lost() -> i32 { return -4; }
+
+pub enum HostSubmitOutcome {
+    Submitted,
+    FailedUnsubmitted,
+    DeviceLost,
+}
+
+pub fn host_submit_outcome_tag(o: HostSubmitOutcome) -> u32 {
+    return o match {
+        HostSubmitOutcome.Submitted => 1u32,
+        HostSubmitOutcome.FailedUnsubmitted => 2u32,
+        HostSubmitOutcome.DeviceLost => 3u32,
+    };
+}
+
+pub fn host_submit_outcome_eq(a: HostSubmitOutcome, b: HostSubmitOutcome) -> bool {
+    return host_submit_outcome_tag(a) == host_submit_outcome_tag(b);
+}
+
+pub enum HostWaitOutcome {
+    NotSubmitted,
+    FenceSignaled,
+    DeviceIdleConfirmed,
+    UnconfirmedWaitFailed,
+    DeviceLost,
+}
+
+pub fn host_wait_outcome_tag(o: HostWaitOutcome) -> u32 {
+    return o match {
+        HostWaitOutcome.NotSubmitted => 0u32,
+        HostWaitOutcome.FenceSignaled => 1u32,
+        HostWaitOutcome.DeviceIdleConfirmed => 2u32,
+        HostWaitOutcome.UnconfirmedWaitFailed => 3u32,
+        HostWaitOutcome.DeviceLost => 4u32,
+    };
+}
+
+pub fn host_wait_outcome_eq(a: HostWaitOutcome, b: HostWaitOutcome) -> bool {
+    return host_wait_outcome_tag(a) == host_wait_outcome_tag(b);
+}
+
 pub struct VulkanHostContext {
     pub ready: bool,
     pub width: u32,
@@ -588,6 +633,18 @@ pub struct VulkanHostContext {
     pub adapter: zui_vk.VulkanAdapterInfo,
     pub host_queue_submits: u64,
     pub resize_count: u64,
+    pub device_lost: bool,
+    pub device_idle_failed: bool,
+    pub destroy_skipped_in_flight: bool,
+    pub destroyed_vulkan_handles: bool,
+    pub last_submit_rc: i32,
+    pub last_fence_wait_rc: i32,
+    pub last_device_idle_rc: i32,
+    // Deterministic fault-injection return-code overrides (0 = disabled, real Vulkan calls run untouched)
+    pub inject_begin_cmd_rc: i32,
+    pub inject_submit_rc: i32,
+    pub inject_fence_wait_rc: i32,
+    pub inject_device_idle_rc: i32,
     next_renderer_id: u64,
 
     vk_lib: c_handle,
@@ -737,6 +794,17 @@ impl VulkanHostContext {
             adapter: zui_vk.VulkanAdapterInfo.empty(),
             host_queue_submits: 0u64,
             resize_count: 0u64,
+            device_lost: false,
+            device_idle_failed: false,
+            destroy_skipped_in_flight: false,
+            destroyed_vulkan_handles: false,
+            last_submit_rc: 0,
+            last_fence_wait_rc: 0,
+            last_device_idle_rc: 0,
+            inject_begin_cmd_rc: 0,
+            inject_submit_rc: 0,
+            inject_fence_wait_rc: 0,
+            inject_device_idle_rc: 0,
             next_renderer_id: start_rid,
             vk_lib: c_null(),
             p_get_inst_proc: c_null(),
@@ -786,10 +854,10 @@ impl VulkanHostContext {
         h.vk_lib = vk_dlopen("libvulkan.so.1");
         if h.vk_lib == c_null() { return h; }
         h.p_get_inst_proc = vk_dlsym(h.vk_lib, "vkGetInstanceProcAddr");
-        if h.p_get_inst_proc == c_null() { h.destroy(); return h; }
+        if h.p_get_inst_proc == c_null() { let _ = h.destroy(); return h; }
 
         let p_create_instance = call_get_instance_proc_addr(h.p_get_inst_proc, c_null(), "vkCreateInstance");
-        if p_create_instance == c_null() { h.destroy(); return h; }
+        if p_create_instance == c_null() { let _ = h.destroy(); return h; }
 
         let app_name = make_cstr("zui_interactive_3d_host");
         let eng_name = make_cstr("zui_w2_formal_hud");
@@ -811,7 +879,7 @@ impl VulkanHostContext {
             let f = (p_ci.^&.cast.<fn(u64^&, c_handle, c_handle~&) -> i32>()).*;
             inst_rc = f(ici[0..8][0].^&, c_null(), h.instance.~&);
         }
-        if inst_rc != 0 || h.instance == c_null() { h.destroy(); return h; }
+        if inst_rc != 0 || h.instance == c_null() { let _ = h.destroy(); return h; }
 
         h.p_destroy_instance = call_get_instance_proc_addr(h.p_get_inst_proc, h.instance, "vkDestroyInstance");
         h.p_get_dev_proc = call_get_instance_proc_addr(h.p_get_inst_proc, h.instance, "vkGetDeviceProcAddr");
@@ -821,7 +889,7 @@ impl VulkanHostContext {
         let p_pd_mem = call_get_instance_proc_addr(h.p_get_inst_proc, h.instance, "vkGetPhysicalDeviceMemoryProperties");
         let p_create_dev = call_get_instance_proc_addr(h.p_get_inst_proc, h.instance, "vkCreateDevice");
         if p_enum_pd == c_null() || p_pd_props == c_null() || p_pd_qfp == c_null() || p_pd_mem == c_null() || p_create_dev == c_null() {
-            h.destroy(); return h;
+            let _ = h.destroy(); return h;
         }
 
         var pd_count: u32 = 0u32;
@@ -830,7 +898,7 @@ impl VulkanHostContext {
             let f = (p_ep.^&.cast.<fn(c_handle, u32~&, c_handle) -> i32>()).*;
             let _ = f(h.instance, pd_count.~&, c_null());
         }
-        if pd_count == 0u32 { h.destroy(); return h; }
+        if pd_count == 0u32 { let _ = h.destroy(); return h; }
         if pd_count > 16u32 { pd_count = 16u32; }
         var pds: [c_handle; 16] = [c_null(); 16];
         trust {
@@ -894,7 +962,7 @@ impl VulkanHostContext {
             let f = (p_pq.^&.cast.<fn(c_handle, u32~&, c_handle) -> ()>()).*;
             f(h.phys_dev, qf_count.~&, c_null());
         }
-        if qf_count == 0u32 { h.destroy(); return h; }
+        if qf_count == 0u32 { let _ = h.destroy(); return h; }
         if qf_count > 16u32 { qf_count = 16u32; }
         var qfps: [u64; 48] = [0u64; 48];
         trust {
@@ -913,7 +981,7 @@ impl VulkanHostContext {
             }
             qi += 1u32;
         }
-        if !found_qf { h.destroy(); return h; }
+        if !found_qf { let _ = h.destroy(); return h; }
 
         // Host exclusively creates VkDevice (ZUI creates 0 VkDevices!)
         var prio: [u64; 1] = [0u64; 1];
@@ -935,7 +1003,7 @@ impl VulkanHostContext {
             let f = (p_cd.^&.cast.<fn(c_handle, u64^&, c_handle, c_handle~&) -> i32>()).*;
             dev_rc = f(h.phys_dev, dci[0..9][0].^&, c_null(), h.device.~&);
         }
-        if dev_rc != 0 || h.device == c_null() { h.destroy(); return h; }
+        if dev_rc != 0 || h.device == c_null() { let _ = h.destroy(); return h; }
 
         h.dt = zui_vk.VkZuiDeviceTable.load(h.p_get_dev_proc, h.device);
         h.p_destroy_device = call_get_device_proc_addr(h.p_get_dev_proc, h.device, "vkDestroyDevice");
@@ -960,7 +1028,7 @@ impl VulkanHostContext {
         h.p_cmd_end_render_pass = call_get_device_proc_addr(h.p_get_dev_proc, h.device, "vkCmdEndRenderPass");
         h.p_cmd_copy_img_to_buf = call_get_device_proc_addr(h.p_get_dev_proc, h.device, "vkCmdCopyImageToBuffer");
         if !h.dt.is_valid() || p_get_queue == c_null() || h.p_queue_submit == c_null() {
-            h.destroy(); return h;
+            let _ = h.destroy(); return h;
         }
 
         var p_gq = p_get_queue;
@@ -974,7 +1042,7 @@ impl VulkanHostContext {
         w_u32(cpci[0..3]~, 16, 2u32);
         w_u32(cpci[0..3]~, 20, h.queue_family);
         if vk_call_create_obj(h.p_create_cmd_pool, h.device, cpci[0..3]^, h.cmd_pool~) != 0 {
-            h.destroy(); return h;
+            let _ = h.destroy(); return h;
         }
 
         var cbai: [u64; 4] = [0u64; 4];
@@ -988,12 +1056,12 @@ impl VulkanHostContext {
             let f = (p_ac.^&.cast.<fn(c_handle, u64^&, c_handle~&) -> i32>()).*;
             alloc_rc = f(h.device, cbai[0..4][0].^&, h.cmd_buf.~&);
         }
-        if alloc_rc != 0 || h.cmd_buf == c_null() { h.destroy(); return h; }
+        if alloc_rc != 0 || h.cmd_buf == c_null() { let _ = h.destroy(); return h; }
 
         var fci: [u64; 3] = [0u64; 3];
         w_u32(fci[0..3]~, 0, 8u32);
         if vk_call_create_obj(h.p_create_fence, h.device, fci[0..3]^, h.fence~) != 0 {
-            h.destroy(); return h;
+            let _ = h.destroy(); return h;
         }
 
         // Single host-owned VkRenderPass (RGBA8_UNORM, reused across all frames & DPI resizes!)
@@ -1030,11 +1098,11 @@ impl VulkanHostContext {
         w_u32(rpci[0..8]~, 32, 1u32); w_u64(rpci[0..8]~, 40, u64_buf_addr(subpass[0..9]^));
         w_u32(rpci[0..8]~, 48, 1u32); w_u64(rpci[0..8]~, 56, u64_buf_addr(dep[0..4]^));
         if vk_call_create_obj(h.p_create_render_pass, h.device, rpci[0..8]^, h.render_pass~) != 0 {
-            h.destroy(); return h;
+            let _ = h.destroy(); return h;
         }
 
         if !h.create_target_resources(width, height) {
-            h.destroy(); return h;
+            let _ = h.destroy(); return h;
         }
 
         let resolved_dir = zui_vk.resolve_shader_dir(shader_dir);
@@ -1042,10 +1110,10 @@ impl VulkanHostContext {
             h.dt^, h.device, h.render_pass, resolved_dir.as_slice(),
             h.host_3d_layout~, h.host_3d_pipeline~
         ) {
-            h.destroy(); return h;
+            let _ = h.destroy(); return h;
         }
         h.host_3d_vbuf = create_host_visible_buffer(h.dt^, h.device, h.mem_props^, 4096u64, 128u32);
-        if h.host_3d_vbuf.buf == 0u64 { h.destroy(); return h; }
+        if h.host_3d_vbuf.buf == 0u64 { let _ = h.destroy(); return h; }
 
         // Host 3D scene geometry:
         //   0..6:   3D horizon/ground quad (bottom 3D floor visible below & right of HUD)
@@ -1102,13 +1170,13 @@ impl VulkanHostContext {
     // Resizes the offscreen color target & framebuffer while keeping the EXACT SAME
     // VkDevice, VkRenderPass, host 3D pipeline, and borrowed ZuiVulkanRenderer alive!
     pub fn resize_target(self~, new_width: u32, new_height: u32) -> bool {
-        if !self.ready || new_width == 0u32 || new_height == 0u32 {
+        if !self.ready || self.device_lost || new_width == 0u32 || new_height == 0u32 {
             return false;
         }
         if self.width == new_width && self.height == new_height {
             return true;
         }
-        if !self.wait_device_idle() {
+        if self.wait_device_idle_rc() != vk_success() {
             return false;
         }
         self.destroy_target_resources();
@@ -1125,7 +1193,8 @@ impl VulkanHostContext {
     }
 
     pub fn begin_frame_cmd(self~) -> bool {
-        if !self.ready { return false; }
+        if !self.ready || self.device_lost { return false; }
+        if self.inject_begin_cmd_rc != 0 { return false; }
         var p_rc = self.p_reset_cmd_buf;
         var rc: i32 = -1;
         trust {
@@ -1230,7 +1299,7 @@ impl VulkanHostContext {
         self.bind_3d_state_and_draw(mvp_id[0..8]^, 12u32, 3u32);
     }
 
-    pub fn end_pass_copy_submit_and_wait(self~, zui: zui_vk.ZuiVulkanRenderer~, lease: zui_vk.GpuFrameLease) -> bool {
+    pub fn end_pass_copy_and_submit(self~) -> HostSubmitOutcome {
         var p_erp = self.p_cmd_end_render_pass;
         trust {
             let f = (p_erp.^&.cast.<fn(c_handle) -> ()>()).*;
@@ -1259,9 +1328,13 @@ impl VulkanHostContext {
             let f = (p_ec.^&.cast.<fn(c_handle) -> i32>()).*;
             rc = f(self.cmd_buf);
         }
-        if rc != 0 {
-            let _ = zui.on_submit_failed(lease);
-            return false;
+        if rc != vk_success() {
+            self.last_submit_rc = rc;
+            if rc == vk_error_device_lost() {
+                self.device_lost = true;
+                return HostSubmitOutcome.DeviceLost;
+            }
+            return HostSubmitOutcome.FailedUnsubmitted;
         }
 
         var fen: u64 = self.fence;
@@ -1270,46 +1343,132 @@ impl VulkanHostContext {
             let f = (p_rf.^&.cast.<fn(c_handle, u32, u64^&) -> i32>()).*;
             rc = f(self.device, 1u32, fen.^&);
         }
-        if rc != 0 {
-            let _ = zui.on_submit_failed(lease);
-            return false;
+        if rc != vk_success() {
+            self.last_submit_rc = rc;
+            if rc == vk_error_device_lost() {
+                self.device_lost = true;
+                return HostSubmitOutcome.DeviceLost;
+            }
+            return HostSubmitOutcome.FailedUnsubmitted;
         }
 
-        var cb_arr: [u64; 1] = [c_handle_to_u64(self.cmd_buf)];
-        var si: [u64; 9] = [0u64; 9];
-        w_u32(si[0..9]~, 0, 4u32);
-        w_u32(si[0..9]~, 40, 1u32);
-        w_u64(si[0..9]~, 48, u64_buf_addr(cb_arr[0..1]^));
+        if self.inject_submit_rc != 0 {
+            rc = self.inject_submit_rc;
+        } else {
+            var cb_arr: [u64; 1] = [c_handle_to_u64(self.cmd_buf)];
+            var si: [u64; 9] = [0u64; 9];
+            w_u32(si[0..9]~, 0, 4u32);
+            w_u32(si[0..9]~, 40, 1u32);
+            w_u64(si[0..9]~, 48, u64_buf_addr(cb_arr[0..1]^));
 
-        var p_qs = self.p_queue_submit;
-        trust {
-            let f = (p_qs.^&.cast.<fn(c_handle, u32, u64^&, u64) -> i32>()).*;
-            rc = f(self.queue, 1u32, si[0..9][0].^&, self.fence);
+            var p_qs = self.p_queue_submit;
+            trust {
+                let f = (p_qs.^&.cast.<fn(c_handle, u32, u64^&, u64) -> i32>()).*;
+                rc = f(self.queue, 1u32, si[0..9][0].^&, self.fence);
+            }
         }
-        if rc != 0 {
-            let _ = zui.on_submit_failed(lease);
-            return false;
+        self.last_submit_rc = rc;
+        if rc == vk_error_device_lost() {
+            self.device_lost = true;
+            return HostSubmitOutcome.DeviceLost;
+        }
+        if rc != vk_success() {
+            return HostSubmitOutcome.FailedUnsubmitted;
         }
         self.host_queue_submits += 1u64;
+        return HostSubmitOutcome.Submitted;
+    }
 
-        if !zui.mark_frame_submitted(lease) {
-            let _ = self.wait_device_idle();
-            let _ = zui.on_host_fence_completed(lease);
-            return false;
+    // Waits on the submitted frame's host fence and strictly classifies the completion outcome:
+    //   - vkWaitForFences == VK_SUCCESS (0) -> FenceSignaled
+    //   - vkWaitForFences == VK_ERROR_DEVICE_LOST (-4) -> DeviceLost (no idle fallback)
+    //   - Otherwise (e.g. VK_TIMEOUT): falls back to vkDeviceWaitIdle and inspects its exact rc:
+    //       * VK_SUCCESS (0) -> DeviceIdleConfirmed
+    //       * VK_ERROR_DEVICE_LOST (-4) -> DeviceLost
+    //       * Any other failure -> UnconfirmedWaitFailed (GPU completion NOT proven!)
+    pub fn wait_submitted_frame(self~) -> HostWaitOutcome {
+        var fen: u64 = self.fence;
+        var rc: i32 = -1;
+        if self.inject_fence_wait_rc != 0 {
+            rc = self.inject_fence_wait_rc;
+        } else {
+            var p_wf = self.p_wait_for_fences;
+            trust {
+                let f = (p_wf.^&.cast.<fn(c_handle, u32, u64^&, u32, u64) -> i32>()).*;
+                rc = f(self.device, 1u32, fen.^&, 1u32, 10000000000u64);
+            }
+        }
+        self.last_fence_wait_rc = rc;
+        if rc == vk_success() {
+            return HostWaitOutcome.FenceSignaled;
+        }
+        if rc == vk_error_device_lost() {
+            self.device_lost = true;
+            return HostWaitOutcome.DeviceLost;
         }
 
-        var p_wf = self.p_wait_for_fences;
-        trust {
-            let f = (p_wf.^&.cast.<fn(c_handle, u32, u64^&, u32, u64) -> i32>()).*;
-            rc = f(self.device, 1u32, fen.^&, 1u32, 10000000000u64);
+        let idle_rc = self.wait_device_idle_rc();
+        if idle_rc == vk_success() {
+            return HostWaitOutcome.DeviceIdleConfirmed;
         }
-        if rc != 0 {
-            let _ = self.wait_device_idle();
-            let _ = zui.on_host_fence_completed(lease);
-            return false;
+        if idle_rc == vk_error_device_lost() {
+            self.device_lost = true;
+            return HostWaitOutcome.DeviceLost;
+        }
+        return HostWaitOutcome.UnconfirmedWaitFailed;
+    }
+
+    pub fn end_pass_copy_submit_and_wait(self~, zui: zui_vk.ZuiVulkanRenderer~, lease: zui_vk.GpuFrameLease) -> HostWaitOutcome {
+        let sub = self.end_pass_copy_and_submit();
+        let sub_ok = sub match {
+            HostSubmitOutcome.Submitted => true,
+            HostSubmitOutcome.DeviceLost => {
+                let _ = zui.on_submit_failed(lease);
+                zui.mark_device_wait_failed();
+                return HostWaitOutcome.DeviceLost;
+            }
+            HostSubmitOutcome.FailedUnsubmitted => {
+                let _ = zui.on_submit_failed(lease);
+                return HostWaitOutcome.NotSubmitted;
+            }
+        };
+        if !sub_ok {
+            let _ = zui.on_submit_failed(lease);
+            return HostWaitOutcome.NotSubmitted;
         }
 
-        return zui.on_host_fence_completed(lease);
+        let marked = zui.mark_frame_submitted(lease);
+        let wait_res = self.wait_submitted_frame();
+        return wait_res match {
+            HostWaitOutcome.FenceSignaled => {
+                if marked {
+                    let _ = zui.on_host_fence_completed(lease);
+                } else {
+                    let _ = zui.cancel_prepared_frame(lease);
+                }
+                HostWaitOutcome.FenceSignaled
+            }
+            HostWaitOutcome.DeviceIdleConfirmed => {
+                if marked {
+                    let _ = zui.on_host_fence_completed(lease);
+                } else {
+                    let _ = zui.cancel_prepared_frame(lease);
+                }
+                HostWaitOutcome.DeviceIdleConfirmed
+            }
+            HostWaitOutcome.DeviceLost => {
+                zui.mark_device_wait_failed();
+                HostWaitOutcome.DeviceLost
+            }
+            HostWaitOutcome.UnconfirmedWaitFailed => {
+                zui.mark_device_wait_failed();
+                HostWaitOutcome.UnconfirmedWaitFailed
+            }
+            HostWaitOutcome.NotSubmitted => {
+                zui.mark_device_wait_failed();
+                HostWaitOutcome.UnconfirmedWaitFailed
+            }
+        };
     }
 
     pub fn readback_rgba(self^) -> Vec<u8> {
@@ -1317,9 +1476,9 @@ impl VulkanHostContext {
         return copy_mapped_to_vec(self.readback_buf.mapped, total);
     }
 
-    pub fn wait_device_idle(self~) -> bool {
+    fn raw_device_wait_idle_rc(self~) -> i32 {
         if self.device == c_null() || self.p_device_wait_idle == c_null() {
-            return false;
+            return -1;
         }
         var p_wi = self.p_device_wait_idle;
         var rc: i32 = -1;
@@ -1327,14 +1486,63 @@ impl VulkanHostContext {
             let f = (p_wi.^&.cast.<fn(c_handle) -> i32>()).*;
             rc = f(self.device);
         }
-        return rc == 0;
+        return rc;
     }
 
-    pub fn destroy(self~) {
+    pub fn wait_device_idle_rc(self~) -> i32 {
+        let rc = if self.inject_device_idle_rc != 0 {
+            self.inject_device_idle_rc
+        } else {
+            self.raw_device_wait_idle_rc()
+        };
+        self.last_device_idle_rc = rc;
+        if rc == vk_success() {
+            self.device_idle_failed = false;
+        } else if rc == vk_error_device_lost() {
+            self.device_lost = true;
+            self.device_idle_failed = true;
+        } else {
+            self.device_idle_failed = true;
+        }
+        return rc;
+    }
+
+    pub fn wait_device_idle(self~) -> bool {
+        return self.wait_device_idle_rc() == vk_success();
+    }
+
+    // Best-effort raw vkDeviceWaitIdle before device-lost teardown so simulated-fault
+    // submissions on real Vulkan drivers quiesce before ZUI/host handles are destroyed;
+    // on a genuinely lost device Vulkan returns VK_ERROR_DEVICE_LOST immediately and
+    // teardown still proceeds cleanly.
+    pub fn drain_device_for_device_lost_teardown(self~) {
         if self.device != c_null() {
-            if !self.wait_device_idle() {
-                self.ready = false;
-                return;
+            let _ = self.raw_device_wait_idle_rc();
+        }
+    }
+
+    // Destroys host Vulkan objects ONLY when device idle is confirmed (`VK_SUCCESS`) or
+    // device loss (`VK_ERROR_DEVICE_LOST`) was explicitly observed. If idle wait fails
+    // with any non-device-lost error, refuses to destroy potentially in-use GPU handles!
+    pub fn destroy(self~) -> bool {
+        if self.destroyed_vulkan_handles {
+            self.ready = false;
+            return true;
+        }
+        if self.device != c_null() {
+            if self.device_lost {
+                // Per Vulkan spec, object destruction is permitted after VK_ERROR_DEVICE_LOST.
+                // Best-effort raw idle wait ensures software Vulkan drains any simulated-fault submission.
+                let _ = self.raw_device_wait_idle_rc();
+            } else {
+                let idle_rc = self.wait_device_idle_rc();
+                if idle_rc == vk_error_device_lost() {
+                    let _ = self.raw_device_wait_idle_rc();
+                } else if idle_rc != vk_success() {
+                    self.destroy_skipped_in_flight = true;
+                    self.ready = false;
+                    return false;
+                }
             }
             destroy_buffer_alloc(self.dt^, self.device, self.host_3d_vbuf~);
             self.destroy_target_resources();
@@ -1370,6 +1578,8 @@ impl VulkanHostContext {
             self.vk_lib = c_null();
         }
         self.ready = false;
+        self.destroyed_vulkan_handles = true;
+        return true;
     }
 }
 
