@@ -1086,6 +1086,8 @@ pub struct SyncStats {
     pub touched_rows: i64,
     pub visible_start: i64,
     pub visible_end_exclusive: i64,
+    pub screen_start: i64,
+    pub screen_end: i64,
 }
 
 impl SyncStats {
@@ -1103,6 +1105,8 @@ impl SyncStats {
             touched_rows: 0,
             visible_start: 0,
             visible_end_exclusive: 0,
+            screen_start: 0,
+            screen_end: 0,
         };
     }
 }
@@ -1197,6 +1201,8 @@ pub struct VirtualList {
     pub has_window: bool,
     pub visible_start: i64,
     pub visible_end_exclusive: i64,
+    pub screen_start: i64,
+    pub screen_end: i64,
     pub last_source_order_rev: u64,
     pub last_height_rev: u64,
     pub last_total_count: i64,
@@ -1230,6 +1236,8 @@ impl VirtualList {
             has_window: false,
             visible_start: 0,
             visible_end_exclusive: 0,
+            screen_start: 0,
+            screen_end: 0,
             last_source_order_rev: 0u64,
             last_height_rev: 0u64,
             last_total_count: 0,
@@ -1263,6 +1271,8 @@ impl VirtualList {
             has_window: false,
             visible_start: 0,
             visible_end_exclusive: 0,
+            screen_start: 0,
+            screen_end: 0,
             last_source_order_rev: 0u64,
             last_height_rev: 0u64,
             last_total_count: count,
@@ -1344,6 +1354,20 @@ impl VirtualList {
             return VisibleRowRange { start: start, end_exclusive: end_ex };
         }
         return self.heights.visible_range(scroll_y, viewport_h, self.overscan_rows);
+    }
+
+    // Strictly on-screen viewport range [start, end_exclusive) WITHOUT overscan.
+    pub fn compute_screen_range(self^, scroll_y: f64, viewport_h: f64, total_count: i64) -> VisibleRowRange {
+        if total_count <= 0 || viewport_h <= 0.0 {
+            return VisibleRowRange.empty();
+        }
+        if self.fixed_mode {
+            let first = zui_abi.i64_clamp(i64(zui_abi.f64_floor(zui_abi.f64_max(0.0, scroll_y) / self.fixed_row_h)), 0, total_count - 1);
+            let bottom = zui_abi.f64_max(0.0, scroll_y + viewport_h - 0.0001);
+            let last = zui_abi.i64_clamp(i64(zui_abi.f64_floor(bottom / self.fixed_row_h)), 0, total_count - 1);
+            return VisibleRowRange { start: first, end_exclusive: zui_abi.i64_min(total_count, last + 1) };
+        }
+        return self.heights.visible_range(scroll_y, viewport_h, 0);
     }
 
     fn find_pin_index(self^, key: zui_abi.InstanceKey) -> i64 {
@@ -1693,11 +1717,14 @@ impl VirtualList {
         self.viewport_h = zui_abi.f64_max(0.0, viewport_h);
 
         let range = self.compute_visible_range(eff_scroll, self.viewport_h, total);
+        let screen = self.compute_screen_range(eff_scroll, self.viewport_h, total);
         let new_start = range.start;
         let new_end = range.end_exclusive;
         var stats = SyncStats.zero();
         stats.visible_start = new_start;
         stats.visible_end_exclusive = new_end;
+        stats.screen_start = screen.start;
+        stats.screen_end = screen.end_exclusive;
 
         let cur_hrev = if self.fixed_mode { 1u64 } else { self.heights.height_rev };
 
@@ -1781,6 +1808,8 @@ impl VirtualList {
 
             self.visible_start = new_start;
             self.visible_end_exclusive = new_end;
+            self.screen_start = screen.start;
+            self.screen_end = screen.end_exclusive;
             self.last_height_rev = cur_hrev;
             self.last_stats = stats;
             return stats;
@@ -1874,6 +1903,8 @@ impl VirtualList {
         self.has_window = true;
         self.visible_start = new_start;
         self.visible_end_exclusive = new_end;
+        self.screen_start = screen.start;
+        self.screen_end = screen.end_exclusive;
         self.last_source_order_rev = source_order_rev;
         self.last_height_rev = cur_hrev;
         self.last_total_count = total;
@@ -2140,6 +2171,7 @@ pub struct QueryResult {
     pub query_gen: u64,
     pub req_seq: u64,
     pub source_gen: u64,
+    pub source_b_gen: u64,
 }
 
 impl QueryResult {
@@ -2150,6 +2182,7 @@ impl QueryResult {
             query_gen: 0u64,
             req_seq: 0u64,
             source_gen: 0u64,
+            source_b_gen: 0u64,
         };
     }
 
@@ -2160,7 +2193,8 @@ impl QueryResult {
 
 // Generation-guarded async query coordinator:
 // - Synchronously snapshots filter parameters & issues monotonically increasing (query_gen, req_seq).
-// - Latest-wins gating: stale completions with older req_seq are explicitly counted & discarded.
+// - Latest-wins gating: stale completions with older req_seq, query_gen, source_a_gen, or source_b_gen
+//   are explicitly counted & discarded.
 // - Explicit cancellation immediately revokes the active receipt.
 // - Retains stale-while-refreshing committed results until the newer request completes.
 pub struct AsyncQueryCoordinator {
@@ -2169,6 +2203,11 @@ pub struct AsyncQueryCoordinator {
     pub current_query_gen: u64,
     pub latest_req_seq: u64,
     pub active_req_seq: u64,
+    pub source_a_gen: u64,
+    pub source_b_gen: u64,
+    pub active_source_a_gen: u64,
+    pub active_source_b_gen: u64,
+    pub active_has_pair_gens: bool,
     pub status: QueryStatus,
     pub pending_filter: QueryFilter,
     pub committed_filter: QueryFilter,
@@ -2188,6 +2227,11 @@ impl AsyncQueryCoordinator {
             current_query_gen: 0u64,
             latest_req_seq: 0u64,
             active_req_seq: 0u64,
+            source_a_gen: 0u64,
+            source_b_gen: 0u64,
+            active_source_a_gen: 0u64,
+            active_source_b_gen: 0u64,
+            active_has_pair_gens: false,
             status: QueryStatus.Idle,
             pending_filter: QueryFilter.empty(),
             committed_filter: QueryFilter.empty(),
@@ -2200,11 +2244,40 @@ impl AsyncQueryCoordinator {
         };
     }
 
+    pub fn sync_source_gens(self~, source_a_gen: u64, source_b_gen: u64) {
+        self.source_a_gen = source_a_gen;
+        self.source_b_gen = source_b_gen;
+    }
+
     pub fn submit(self~, filter: QueryFilter) -> QueryReceipt {
         self.pending_filter = filter;
         self.current_query_gen += 1u64;
         self.latest_req_seq += 1u64;
         self.active_req_seq = self.latest_req_seq;
+        self.active_has_pair_gens = false;
+        self.status = if self.has_committed_result {
+            QueryStatus.StaleWhileRefreshing
+        } else {
+            QueryStatus.Pending
+        };
+        return QueryReceipt {
+            root: self.root,
+            coordinator_id: self.coordinator_id,
+            query_gen: self.current_query_gen,
+            req_seq: self.latest_req_seq,
+        };
+    }
+
+    pub fn submit_pair(self~, filter: QueryFilter, source_a_gen: u64, source_b_gen: u64) -> QueryReceipt {
+        self.pending_filter = filter;
+        self.current_query_gen += 1u64;
+        self.latest_req_seq += 1u64;
+        self.active_req_seq = self.latest_req_seq;
+        self.source_a_gen = source_a_gen;
+        self.source_b_gen = source_b_gen;
+        self.active_source_a_gen = source_a_gen;
+        self.active_source_b_gen = source_b_gen;
+        self.active_has_pair_gens = true;
         self.status = if self.has_committed_result {
             QueryStatus.StaleWhileRefreshing
         } else {
@@ -2220,16 +2293,31 @@ impl AsyncQueryCoordinator {
 
     pub fn cancel(self~) {
         self.active_req_seq = 0u64;
+        self.active_has_pair_gens = false;
         self.cancel_count += 1u64;
         self.status = QueryStatus.Cancelled;
     }
 
     pub fn is_receipt_live(self^, receipt: QueryReceipt) -> bool {
+        let gens_ok = !self.active_has_pair_gens
+            || (self.active_source_a_gen == self.source_a_gen && self.active_source_b_gen == self.source_b_gen);
         return receipt.root.eq(self.root)
             && receipt.coordinator_id == self.coordinator_id
             && self.active_req_seq != 0u64
             && receipt.req_seq == self.active_req_seq
-            && receipt.query_gen == self.current_query_gen;
+            && receipt.query_gen == self.current_query_gen
+            && gens_ok;
+    }
+
+    pub fn is_pair_receipt_live(self^, receipt: QueryReceipt, source_a_gen: u64, source_b_gen: u64) -> bool {
+        if !self.is_receipt_live(receipt) {
+            return false;
+        }
+        if self.active_has_pair_gens {
+            return source_a_gen == self.active_source_a_gen && source_b_gen == self.active_source_b_gen;
+        }
+        return (self.source_a_gen == 0u64 || source_a_gen == self.source_a_gen)
+            && (self.source_b_gen == 0u64 || source_b_gen == self.source_b_gen);
     }
 
     pub fn complete(self~, receipt: QueryReceipt, matched: Vec<i64>, source_gen: u64) -> CompleteOutcome {
@@ -2245,6 +2333,10 @@ impl AsyncQueryCoordinator {
             self.stale_discard_count += 1u64;
             return CompleteOutcome.DiscardedStale;
         }
+        if self.active_has_pair_gens && (source_gen != self.active_source_a_gen || source_gen != self.source_a_gen) {
+            self.stale_discard_count += 1u64;
+            return CompleteOutcome.DiscardedStale;
+        }
 
         let next_rev = self.committed_result.result_rev + 1u64;
         self.committed_result = QueryResult {
@@ -2253,10 +2345,69 @@ impl AsyncQueryCoordinator {
             query_gen: receipt.query_gen,
             req_seq: receipt.req_seq,
             source_gen: source_gen,
+            source_b_gen: 0u64,
         };
         self.committed_filter = self.pending_filter.clone();
         self.has_committed_result = true;
         self.active_req_seq = 0u64;
+        self.active_has_pair_gens = false;
+        self.status = QueryStatus.Ready;
+        self.completed_count += 1u64;
+        return CompleteOutcome.Accepted;
+    }
+
+    pub fn complete_pair(
+        self~,
+        receipt: QueryReceipt,
+        matched_indices: Vec<i64>,
+        source_a_gen: u64,
+        source_b_gen: u64,
+    ) -> CompleteOutcome {
+        if !receipt.root.eq(self.root) || receipt.coordinator_id != self.coordinator_id {
+            self.stale_discard_count += 1u64;
+            return CompleteOutcome.DiscardedMismatchedCoordinator;
+        }
+        if self.active_req_seq == 0u64 {
+            self.cancelled_discard_count += 1u64;
+            return CompleteOutcome.DiscardedCancelled;
+        }
+        if receipt.req_seq != self.active_req_seq || receipt.query_gen != self.current_query_gen {
+            self.stale_discard_count += 1u64;
+            return CompleteOutcome.DiscardedStale;
+        }
+        if self.active_has_pair_gens {
+            if source_a_gen != self.active_source_a_gen
+                || source_b_gen != self.active_source_b_gen
+                || source_a_gen != self.source_a_gen
+                || source_b_gen != self.source_b_gen
+            {
+                self.stale_discard_count += 1u64;
+                return CompleteOutcome.DiscardedStale;
+            }
+        } else {
+            if (self.source_a_gen != 0u64 && source_a_gen != self.source_a_gen)
+                || (self.source_b_gen != 0u64 && source_b_gen != self.source_b_gen)
+            {
+                self.stale_discard_count += 1u64;
+                return CompleteOutcome.DiscardedStale;
+            }
+        }
+
+        self.source_a_gen = source_a_gen;
+        self.source_b_gen = source_b_gen;
+        let next_rev = self.committed_result.result_rev + 1u64;
+        self.committed_result = QueryResult {
+            matched_indices: matched_indices,
+            result_rev: next_rev,
+            query_gen: receipt.query_gen,
+            req_seq: receipt.req_seq,
+            source_gen: source_a_gen,
+            source_b_gen: source_b_gen,
+        };
+        self.committed_filter = self.pending_filter.clone();
+        self.has_committed_result = true;
+        self.active_req_seq = 0u64;
+        self.active_has_pair_gens = false;
         self.status = QueryStatus.Ready;
         self.completed_count += 1u64;
         return CompleteOutcome.Accepted;
@@ -2831,6 +2982,9 @@ pub struct FirstDiffInfo {
     pub step_index: i64,
     pub key_a: zui_abi.ItemKey,
     pub key_b: zui_abi.ItemKey,
+    pub has_a: bool,
+    pub has_b: bool,
+    pub present_key: zui_abi.ItemKey,
     pub reason: DiffReason,
 }
 
@@ -2850,6 +3004,9 @@ pub struct StepDiffEntry {
     pub step_index: i64,
     pub key_a: zui_abi.ItemKey,
     pub key_b: zui_abi.ItemKey,
+    pub has_a: bool,
+    pub has_b: bool,
+    pub present_key: zui_abi.ItemKey,
     pub reason: DiffReason,
     pub hash_a: u64,
     pub hash_b: u64,
@@ -2934,12 +3091,16 @@ pub fn compare_recordings(doc_a: ReplayDocument^, doc_b: ReplayDocument^) -> Dif
     let len_a = doc_a.events.len();
     let len_b = doc_b.events.len();
     let common = zui_abi.i64_min(len_a, len_b);
+    let max_len = zui_abi.i64_max(len_a, len_b);
     var diffs: Vec<StepDiffEntry> = Vec.new();
     var has_first = false;
     var first_info = FirstDiffInfo {
         step_index: -1,
         key_a: zui_abi.ItemKey.invalid(),
         key_b: zui_abi.ItemKey.invalid(),
+        has_a: false,
+        has_b: false,
+        present_key: zui_abi.ItemKey.invalid(),
         reason: DiffReason.None,
     };
 
@@ -2955,6 +3116,9 @@ pub fn compare_recordings(doc_a: ReplayDocument^, doc_b: ReplayDocument^) -> Dif
                     step_index: i,
                     key_a: ea.item_key,
                     key_b: eb.item_key,
+                    has_a: true,
+                    has_b: true,
+                    present_key: ea.item_key,
                     reason: reason,
                 };
             }
@@ -2962,6 +3126,9 @@ pub fn compare_recordings(doc_a: ReplayDocument^, doc_b: ReplayDocument^) -> Dif
                 step_index: i,
                 key_a: ea.item_key,
                 key_b: eb.item_key,
+                has_a: true,
+                has_b: true,
+                present_key: ea.item_key,
                 reason: reason,
                 hash_a: ea.state_hash,
                 hash_b: eb.state_hash,
@@ -2970,28 +3137,39 @@ pub fn compare_recordings(doc_a: ReplayDocument^, doc_b: ReplayDocument^) -> Dif
         i += 1;
     }
 
-    if len_a != len_b {
-        let ka = if common < len_a { doc_a.events.at(common).item_key } else { zui_abi.ItemKey.invalid() };
-        let kb = if common < len_b { doc_b.events.at(common).item_key } else { zui_abi.ItemKey.invalid() };
-        let ha = if common < len_a { doc_a.events.at(common).state_hash } else { 0u64 };
-        let hb = if common < len_b { doc_b.events.at(common).state_hash } else { 0u64 };
+    var j: i64 = common;
+    while j < max_len {
+        let has_a = j < len_a;
+        let has_b = j < len_b;
+        let ka = if has_a { doc_a.events.at(j).item_key } else { zui_abi.ItemKey.invalid() };
+        let kb = if has_b { doc_b.events.at(j).item_key } else { zui_abi.ItemKey.invalid() };
+        let pk = if has_a { ka } else { kb };
+        let ha = if has_a { doc_a.events.at(j).state_hash } else { 0u64 };
+        let hb = if has_b { doc_b.events.at(j).state_hash } else { 0u64 };
         if !has_first {
             has_first = true;
             first_info = FirstDiffInfo {
-                step_index: common,
+                step_index: j,
                 key_a: ka,
                 key_b: kb,
+                has_a: has_a,
+                has_b: has_b,
+                present_key: pk,
                 reason: DiffReason.LengthMismatch,
             };
         }
         diffs.push(StepDiffEntry {
-            step_index: common,
+            step_index: j,
             key_a: ka,
             key_b: kb,
+            has_a: has_a,
+            has_b: has_b,
+            present_key: pk,
             reason: DiffReason.LengthMismatch,
             hash_a: ha,
             hash_b: hb,
         });
+        j += 1;
     }
 
     let status = if has_first {
@@ -3002,7 +3180,7 @@ pub fn compare_recordings(doc_a: ReplayDocument^, doc_b: ReplayDocument^) -> Dif
 
     return DiffReport {
         status: status,
-        compared_steps: common,
+        compared_steps: max_len,
         total_diff_steps: diffs.len(),
         diffs: diffs,
     };
@@ -3163,6 +3341,138 @@ pub fn filter_replay_against_diff(
     };
 }
 
+pub struct VisibleRowEntry {
+    pub step_index: i64,
+    pub has_a: bool,
+    pub has_b: bool,
+    pub item_key: zui_abi.ItemKey,
+    pub is_diff: bool,
+}
+
+pub struct PairFilterResult {
+    pub rows: Vec<VisibleRowEntry>,
+    pub matched_indices: Vec<i64>,
+    pub result_rev: u64,
+    pub total_scanned: i64,
+    pub diff_count: i64,
+    pub failed_count: i64,
+}
+
+fn event_matches_query(ev: ReplayEvent^, needle: [u8]^) -> bool {
+    if utf8_contains_fold(string.as_bytes(ev.title^), needle) {
+        return true;
+    }
+    if utf8_contains_fold(string.as_bytes(ev.detail^), needle) {
+        return true;
+    }
+    return utf8_contains_fold(string.as_bytes(ev.hit_target^), needle);
+}
+
+// Unified bilateral filter across (doc_a, doc_b) up to max(len_a, len_b) when doc_b is present.
+// Preserves candidate-only and baseline-only extra steps with a valid non-zero present ItemKey,
+// and matches search/failed/category/recorded_flag predicates across whichever side(s) exist.
+pub fn filter_replay_pair_bilateral(
+    doc_a: ReplayDocument^,
+    doc_b: ReplayDocument^,
+    report: DiffReport^,
+    opts: PairFilterOptions^,
+    result_rev: u64,
+) -> PairFilterResult {
+    var rows: Vec<VisibleRowEntry> = Vec.new();
+    var matched: Vec<i64> = Vec.new();
+    var diff_count: i64 = 0;
+    var failed_count: i64 = 0;
+    let needle = string.as_bytes(opts.query_text^);
+    let has_needle = needle.len() > 0;
+    let a_present = doc_a.is_present();
+    let b_present = doc_b.is_present();
+    let len_a = if a_present { doc_a.len() } else { 0 };
+    let len_b = if b_present { doc_b.len() } else { 0 };
+    let total = if b_present { zui_abi.i64_max(len_a, len_b) } else { len_a };
+    let use_compare_diff_count = report.diffs.len() > 0 || (report.status match {
+        DiffStatus.FirstDiffAt(_) => true,
+        DiffStatus.NoDiff() => true,
+        _ => false,
+    });
+
+    var i: i64 = 0;
+    while i < total {
+        let has_a = i < len_a;
+        let has_b = b_present && i < len_b;
+        if !has_a && !has_b {
+            i += 1;
+            continue;
+        }
+
+        let present_key = if has_a {
+            doc_a.events.at(i).item_key
+        } else {
+            doc_b.events.at(i).item_key
+        };
+        let is_cmp_diff = diff_report_has_step(report, i);
+        let has_rec_flag = (if has_a { doc_a.events.at(i).has_diff } else { false })
+            || (if has_b { doc_b.events.at(i).has_diff } else { false });
+        let is_failed = (if has_a { doc_a.events.at(i).severity.is_failed() } else { false })
+            || (if has_b { doc_b.events.at(i).severity.is_failed() } else { false });
+
+        var pass = true;
+        if opts.category_mask != 0u32 {
+            let cat_a = if has_a { (opts.category_mask & doc_a.events.at(i).category.mask_bit()) != 0u32 } else { false };
+            let cat_b = if has_b { (opts.category_mask & doc_b.events.at(i).category.mask_bit()) != 0u32 } else { false };
+            if !cat_a && !cat_b {
+                pass = false;
+            }
+        }
+        if pass && opts.only_compare_diff && !is_cmp_diff {
+            pass = false;
+        }
+        if pass && opts.only_recorded_flag && !has_rec_flag {
+            pass = false;
+        }
+        if pass && opts.only_failed && !is_failed {
+            pass = false;
+        }
+        if pass && has_needle {
+            let q_a = if has_a { event_matches_query(doc_a.events.at(i), needle) } else { false };
+            let q_b = if q_a { true } else if has_b { event_matches_query(doc_b.events.at(i), needle) } else { false };
+            if !q_b {
+                pass = false;
+            }
+        }
+
+        if pass {
+            rows.push(VisibleRowEntry {
+                step_index: i,
+                has_a: has_a,
+                has_b: has_b,
+                item_key: present_key,
+                is_diff: is_cmp_diff,
+            });
+            matched.push(i);
+            if use_compare_diff_count {
+                if is_cmp_diff {
+                    diff_count += 1;
+                }
+            } else if has_rec_flag {
+                diff_count += 1;
+            }
+            if is_failed {
+                failed_count += 1;
+            }
+        }
+        i += 1;
+    }
+
+    return PairFilterResult {
+        rows: rows,
+        matched_indices: matched,
+        result_rev: result_rev,
+        total_scanned: total,
+        diff_count: diff_count,
+        failed_count: failed_count,
+    };
+}
+
 // ============================================================================
 // 6. EXTERNAL RECORDING PERSISTENCE (.zrec v1 UTF-8 Format & Swappable Diff Fixtures)
 // ============================================================================
@@ -3298,7 +3608,7 @@ fn parse_u32_range(bytes: [u8]^, start: i64, end: i64) -> Option<u32> {
     };
 }
 
-fn parse_bool_range(bytes: [u8]^, start: i64, end: i64) -> bool {
+pub fn parse_bool_range_checked(bytes: [u8]^, start: i64, end: i64) -> Option<bool> {
     var s = start;
     var e = end;
     while s < e && bytes[s] == 32u8 {
@@ -3309,15 +3619,43 @@ fn parse_bool_range(bytes: [u8]^, start: i64, end: i64) -> bool {
     }
     let len = e - s;
     if len == 1 {
-        return bytes[s] == 49u8;
+        if bytes[s] == 48u8 {
+            return Option.<bool>.Some(false);
+        }
+        if bytes[s] == 49u8 {
+            return Option.<bool>.Some(true);
+        }
+        return Option.<bool>.None();
     }
     if len == 4 {
-        return fold_ascii_lower(bytes[s]) == 116u8
+        if fold_ascii_lower(bytes[s]) == 116u8
             && fold_ascii_lower(bytes[s + 1]) == 114u8
             && fold_ascii_lower(bytes[s + 2]) == 117u8
-            && fold_ascii_lower(bytes[s + 3]) == 101u8;
+            && fold_ascii_lower(bytes[s + 3]) == 101u8
+        {
+            return Option.<bool>.Some(true);
+        }
+        return Option.<bool>.None();
     }
-    return false;
+    if len == 5 {
+        if fold_ascii_lower(bytes[s]) == 102u8
+            && fold_ascii_lower(bytes[s + 1]) == 97u8
+            && fold_ascii_lower(bytes[s + 2]) == 108u8
+            && fold_ascii_lower(bytes[s + 3]) == 115u8
+            && fold_ascii_lower(bytes[s + 4]) == 101u8
+        {
+            return Option.<bool>.Some(false);
+        }
+        return Option.<bool>.None();
+    }
+    return Option.<bool>.None();
+}
+
+fn parse_bool_range(bytes: [u8]^, start: i64, end: i64) -> bool {
+    return parse_bool_range_checked(bytes, start, end) match {
+        Option.Some(v) => v,
+        Option.None() => false,
+    };
 }
 
 fn string_from_range_lossless(bytes: [u8]^, start: i64, end: i64) -> string.String {
@@ -3378,6 +3716,7 @@ pub enum LoadRecordingStatus {
     MissingFile,
     IncompatibleVersion,
     UnrecognizedFormat,
+    MalformedRow,
 }
 
 impl LoadRecordingStatus {
@@ -3387,12 +3726,14 @@ impl LoadRecordingStatus {
             LoadRecordingStatus.MissingFile => 1,
             LoadRecordingStatus.IncompatibleVersion => 2,
             LoadRecordingStatus.UnrecognizedFormat => 3,
+            LoadRecordingStatus.MalformedRow => 4,
         };
         let b: i32 = other match {
             LoadRecordingStatus.Ok => 0,
             LoadRecordingStatus.MissingFile => 1,
             LoadRecordingStatus.IncompatibleVersion => 2,
             LoadRecordingStatus.UnrecognizedFormat => 3,
+            LoadRecordingStatus.MalformedRow => 4,
         };
         return a == b;
     }
@@ -3408,16 +3749,32 @@ impl LoadRecordingStatus {
 pub struct LoadRecordingResult {
     pub status: LoadRecordingStatus,
     pub found_version: u32,
+    pub error_line: i64,
+    pub error_field: i64,
     pub doc: ReplayDocument,
 }
 
-// Decode UTF-8 `.zrec` v1 bytes with explicit status reporting.
+fn malformed_row_result(line_no: i64, field_no: i64) -> LoadRecordingResult {
+    return LoadRecordingResult {
+        status: LoadRecordingStatus.MalformedRow,
+        found_version: replay_format_v1(),
+        error_line: line_no,
+        error_field: field_no,
+        doc: ReplayDocument.empty_missing(),
+    };
+}
+
+// Decode UTF-8 `.zrec` v1 bytes with strict row validation and explicit status reporting.
 // - Header does not start with `ZUI_REPLAY_V` or unparseable/0 version ->
 //   `LoadRecordingStatus.UnrecognizedFormat`, `found_version = 999u32`.
 // - Header `ZUI_REPLAY_V<N>` where `N != 1` ->
 //   `LoadRecordingStatus.IncompatibleVersion`, `found_version = N`.
+// - Any truncated, extra-tab, or invalid-typed non-empty non-comment data row ->
+//   `LoadRecordingStatus.MalformedRow` with exact 1-based `error_line` & `error_field`,
+//   and `doc = ReplayDocument.empty_missing()` (NEVER silently skipped!).
 // - Valid `ZUI_REPLAY_V1` header (including 0 event lines) ->
-//   `LoadRecordingStatus.Ok`, `found_version = 1u32`, `doc.is_present() == true`.
+//   `LoadRecordingStatus.Ok`, `found_version = 1u32`, `error_line = 0`, `error_field = 0`,
+//   `doc.is_present() == true`.
 pub fn decode_recording_v1_checked(bytes: [u8]^, source_id: u64, source_gen: u64) -> LoadRecordingResult {
     let n = bytes.len();
     var pos: i64 = 0;
@@ -3428,6 +3785,7 @@ pub fn decode_recording_v1_checked(bytes: [u8]^, source_id: u64, source_gen: u64
     }
 
     // Parse line 1 header.
+    var line_no: i64 = 1;
     let h_start = pos;
     while pos < n && bytes[pos] != 10u8 {
         pos += 1;
@@ -3448,6 +3806,8 @@ pub fn decode_recording_v1_checked(bytes: [u8]^, source_id: u64, source_gen: u64
         return LoadRecordingResult {
             status: LoadRecordingStatus.UnrecognizedFormat,
             found_version: 999u32,
+            error_line: 1,
+            error_field: 1,
             doc: ReplayDocument.new(source_id, source_gen, 999u32, "unrecognized-format"),
         };
     }
@@ -3461,6 +3821,8 @@ pub fn decode_recording_v1_checked(bytes: [u8]^, source_id: u64, source_gen: u64
         return LoadRecordingResult {
             status: LoadRecordingStatus.UnrecognizedFormat,
             found_version: 999u32,
+            error_line: 1,
+            error_field: 1,
             doc: ReplayDocument.new(source_id, source_gen, 999u32, "unrecognized-format"),
         };
     }
@@ -3472,6 +3834,8 @@ pub fn decode_recording_v1_checked(bytes: [u8]^, source_id: u64, source_gen: u64
         return LoadRecordingResult {
             status: LoadRecordingStatus.IncompatibleVersion,
             found_version: parsed_ver,
+            error_line: 1,
+            error_field: 1,
             doc: ReplayDocument.new(source_id, source_gen, parsed_ver, "incompatible-version"),
         };
     }
@@ -3480,6 +3844,7 @@ pub fn decode_recording_v1_checked(bytes: [u8]^, source_id: u64, source_gen: u64
     let name_prefix = "# name=";
 
     while pos < n {
+        line_no += 1;
         let ls = pos;
         while pos < n && bytes[pos] != 10u8 {
             pos += 1;
@@ -3501,36 +3866,61 @@ pub fn decode_recording_v1_checked(bytes: [u8]^, source_id: u64, source_gen: u64
             continue;
         }
 
-        // Split into 10 tab-separated fields (9 tabs).
+        // Scan ALL tabs across the full data line: must have exactly 9 tabs (10 fields).
         var tabs = [0, 0, 0, 0, 0, 0, 0, 0, 0];
         var tab_count: i64 = 0;
         var p = ls;
-        while p < le && tab_count < 9 {
+        while p < le {
             if bytes[p] == 9u8 {
-                tabs[tab_count] = p;
+                if tab_count < 9 {
+                    tabs[tab_count] = p;
+                }
                 tab_count += 1;
             }
             p += 1;
         }
         if tab_count < 9 {
-            continue;
+            return malformed_row_result(line_no, tab_count + 2);
+        }
+        if tab_count > 9 {
+            return malformed_row_result(line_no, 10);
         }
 
+        // Validate each typed field individually (1-based field index) so errors report exact field.
         let step_opt = parse_i64_range(bytes, ls, tabs[0]);
+        let step_ok = step_opt match { Option.Some(_) => true, Option.None() => false };
+        if !step_ok {
+            return malformed_row_result(line_no, 1);
+        }
         let item_opt = parse_u64_range(bytes, tabs[0] + 1, tabs[1]);
+        let item_ok = item_opt match { Option.Some(_) => true, Option.None() => false };
+        if !item_ok {
+            return malformed_row_result(line_no, 2);
+        }
         let ts_opt = parse_i64_range(bytes, tabs[1] + 1, tabs[2]);
+        let ts_ok = ts_opt match { Option.Some(_) => true, Option.None() => false };
+        if !ts_ok {
+            return malformed_row_result(line_no, 3);
+        }
         let cat_opt = parse_u32_range(bytes, tabs[2] + 1, tabs[3]);
+        let cat_ok = cat_opt match { Option.Some(_) => true, Option.None() => false };
+        if !cat_ok {
+            return malformed_row_result(line_no, 4);
+        }
         let sev_opt = parse_u32_range(bytes, tabs[3] + 1, tabs[4]);
+        let sev_ok = sev_opt match { Option.Some(_) => true, Option.None() => false };
+        if !sev_ok {
+            return malformed_row_result(line_no, 5);
+        }
         let hash_opt = parse_u64_range(bytes, tabs[4] + 1, tabs[5]);
-
-        let fields_ok = (step_opt match { Option.Some(_) => true, Option.None() => false })
-            && (item_opt match { Option.Some(_) => true, Option.None() => false })
-            && (ts_opt match { Option.Some(_) => true, Option.None() => false })
-            && (cat_opt match { Option.Some(_) => true, Option.None() => false })
-            && (sev_opt match { Option.Some(_) => true, Option.None() => false })
-            && (hash_opt match { Option.Some(_) => true, Option.None() => false });
-        if !fields_ok {
-            continue;
+        let hash_ok = hash_opt match { Option.Some(_) => true, Option.None() => false };
+        if !hash_ok {
+            return malformed_row_result(line_no, 6);
+        }
+        let diff_opt = parse_bool_range_checked(bytes, tabs[5] + 1, tabs[6]);
+        let diff_ok = diff_opt match { Option.Some(_) => true, Option.None() => false };
+        if !diff_ok {
+            return malformed_row_result(line_no, 7);
         }
 
         let step_index = step_opt match { Option.Some(v) => v, Option.None() => 0 };
@@ -3539,7 +3929,7 @@ pub fn decode_recording_v1_checked(bytes: [u8]^, source_id: u64, source_gen: u64
         let cat_id = cat_opt match { Option.Some(v) => v, Option.None() => 0u32 };
         let sev_id = sev_opt match { Option.Some(v) => v, Option.None() => 0u32 };
         let state_hash = hash_opt match { Option.Some(v) => v, Option.None() => 0u64 };
-        let has_diff = parse_bool_range(bytes, tabs[5] + 1, tabs[6]);
+        let has_diff = diff_opt match { Option.Some(v) => v, Option.None() => false };
 
         let title_s = string_from_range_lossless(bytes, tabs[6] + 1, tabs[7]);
         let detail_s = string_from_range_lossless(bytes, tabs[7] + 1, tabs[8]);
@@ -3565,6 +3955,8 @@ pub fn decode_recording_v1_checked(bytes: [u8]^, source_id: u64, source_gen: u64
     return LoadRecordingResult {
         status: LoadRecordingStatus.Ok,
         found_version: replay_format_v1(),
+        error_line: 0,
+        error_field: 0,
         doc: doc,
     };
 }
@@ -3596,6 +3988,8 @@ pub fn load_recording_file_checked(path: [u8]^, source_id: u64, source_gen: u64)
         .err(_) => LoadRecordingResult {
             status: LoadRecordingStatus.MissingFile,
             found_version: 0u32,
+            error_line: 0,
+            error_field: 0,
             doc: ReplayDocument.empty_missing(),
         },
     };
