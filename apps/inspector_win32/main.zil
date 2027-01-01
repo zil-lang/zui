@@ -170,10 +170,76 @@ fn verify_stale_64x48_software_rejection() -> bool {
         && !h.driver.pending_wake;
 }
 
+// Round-7 software stale-frame & DIB packaging separation check:
+// Same surface 96x72 @ 96 DPI -> 48x36 @ 192 DPI (physical size STILL 96x72!):
+// rejects stale frame via checked, prepared, AND simplified `present_frame` (env_rev=1 and env_rev=0),
+// and verifies `package_dib_checked` does NOT clear dirty/wake flags until `present_dib_packet`.
+fn verify_same_physical_size_dpi_stale_rejection() -> bool {
+    var h = win32.Win32Host.new(100u64, 96.0, 72.0, 96u32);
+    let sid = h.driver.surface;
+    var dl_old = zui_2d.DrawList.new();
+    dl_old.fill_rect(
+        zui_abi.RectF.new(0.0, 0.0, 96.0, 72.0),
+        zui_abi.CornerRadiiF.zero(),
+        zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(210u8, 50u8, 40u8)),
+    );
+    var old_surf_env = zui_2d.SoftwareSurface.new_for_env(96, 72, 1.0, sid, h.driver.env.rev);
+    old_surf_env.rasterize(dl_old^);
+    let old_cand = h.capture_present_candidate();
+
+    var old_surf_zero = zui_2d.SoftwareSurface.new(96, 72, 1.0, sid);
+    old_surf_zero.rasterize(dl_old^);
+
+    var prep_old = h.prepare_software_surface(96, 72);
+    prep_old.surface.rasterize(dl_old^);
+
+    // Same physical pixel size (96x72), same SurfaceId, doubled DPI (96 -> 192).
+    h.on_dpi_changed(192u32, 48.0, 36.0);
+    if !h.driver.surface.eq(sid) || !h.driver.dirty_layout || !h.driver.dirty_paint || !h.driver.pending_wake {
+        return false;
+    }
+
+    let chk_rej = h.present_frame_checked(old_cand, old_surf_env^);
+    let prep_rej = h.present_prepared_software_frame(prep_old^);
+    let simp_env_rej = h.present_frame(old_surf_env^) match { Option.None() => true, Option.Some(_) => false };
+    let simp_zero_rej = h.present_frame(old_surf_zero^) match { Option.None() => true, Option.Some(_) => false };
+    if chk_rej.0.is_accepted()
+        || prep_rej.0.is_accepted()
+        || !simp_env_rej
+        || !simp_zero_rej
+        || h.frames_presented != 0
+        || !h.driver.dirty_layout
+        || !h.driver.dirty_paint
+        || !h.driver.pending_wake
+    {
+        return false;
+    }
+
+    // Valid 48x36 @ 192 DPI frame: package_dib_checked MUST NOT clear dirty/wake; present_dib_packet MUST!
+    var dl_new = zui_2d.DrawList.new();
+    dl_new.fill_rect(
+        zui_abi.RectF.new(0.0, 0.0, 48.0, 36.0),
+        zui_abi.CornerRadiiF.zero(),
+        zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(40u8, 180u8, 90u8)),
+    );
+    var prep_new = h.prepare_software_surface(96, 72);
+    prep_new.surface.rasterize(dl_new^);
+    let pkg = h.package_dib_checked(prep_new.candidate, prep_new.surface^);
+    if !pkg.0.is_accepted() || h.frames_presented != 0 { return false; }
+    if !h.driver.dirty_layout || !h.driver.dirty_paint || !h.driver.pending_wake { return false; }
+    let pkt = pkg.1 match { Option.Some(p) => p, Option.None() => { return false; } };
+    let commit = h.present_dib_packet(prep_new.candidate, pkt);
+    return commit.is_accepted()
+        && h.frames_presented == 1
+        && !h.driver.dirty_layout
+        && !h.driver.dirty_paint
+        && !h.driver.pending_wake;
+}
+
 // End-to-end verification of the shared Chinese Replay Inspector (`zui_inspector_core`) on `zui_platform_win32`.
 pub fn run_win32_dual_host_verification() -> VerificationSummary {
-    // 1. Initialize Win32Host at 125% Per-Monitor V2 DPI (120 DPI) on 960x540 logical viewport
-    var host = win32.Win32Host.new(1u64, 960.0, 540.0, 120u32);
+    // 1. Initialize Win32Host at 125% Per-Monitor V2 DPI (120 DPI) on 480x280 logical viewport
+    var host = win32.Win32Host.new(1u64, 480.0, 280.0, 120u32);
     if host.dpi.scale_factor() != 1.25 {
         return empty_summary(2);
     }
@@ -197,14 +263,14 @@ pub fn run_win32_dual_host_verification() -> VerificationSummary {
         Option.None() => { return empty_summary(4); }
     };
     if dib_125.header.bi_height != (0 - i32(b125.surface.height))
-        || dib_125.checksum != b125.surface.checksum_u64()
+        || dib_125.checksum != b125.metrics.checksum_u64
         || dib_125.checksum == 0u64
         || dib_125.bgra_bytes.len() != b125.surface.width * b125.surface.height * 4 {
         return empty_summary(4);
     }
 
     // 4. Dynamic WM_DPICHANGED: 125% (120 DPI) -> 150% (144 DPI) with ZERO ControlTree rebuild!
-    host.on_dpi_changed(144u32, 960.0, 540.0);
+    host.on_dpi_changed(144u32, 480.0, 280.0);
     if host.dpi.scale_factor() != 1.5 {
         return empty_summary(5);
     }
@@ -222,7 +288,7 @@ pub fn run_win32_dual_host_verification() -> VerificationSummary {
         Option.None() => { return empty_summary(6); }
     };
     if dib_150.header.bi_height != (0 - i32(b150.surface.height))
-        || dib_150.checksum != b150.surface.checksum_u64()
+        || dib_150.checksum != b150.metrics.checksum_u64
         || dib_150.checksum == 0u64
         || dib_150.bgra_bytes.len() != b150.surface.width * b150.surface.height * 4 {
         return empty_summary(6);
@@ -281,7 +347,7 @@ pub fn run_win32_dual_host_verification() -> VerificationSummary {
     if !nolayout_ok { return empty_summary(15); }
 
     // Re-attach NEW surface generation and apply committed query "差异" to shared InspectorCore
-    let new_surf = host.driver.attach_surface(960.0, 540.0, host.dpi.scale_factor());
+    let new_surf = host.driver.attach_surface(480.0, 280.0, host.dpi.scale_factor());
     if !new_surf.is_valid() || new_surf.eq(surf_before_detach) { return empty_summary(31); }
     d3d_standalone.attach_surface_with_env(new_surf, host.driver.env.rev);
     core.set_search_query(host.driver~, ts.committed_bytes());
@@ -345,7 +411,7 @@ pub fn run_win32_dual_host_verification() -> VerificationSummary {
     let monitor_work = zui_abi.RectI.new(0, 0, 1920, 1040);
     // Parent window placed near monitor bottom-right so at 1.5x scale the below-anchor popup
     // overflows monitor bottom (flips above anchor!) and overflows monitor right (slides left!).
-    let parent_origin = zui_abi.PointF.new(650.0, 860.0);
+    let parent_origin = zui_abi.PointF.new(1350.0, 860.0);
     let anchor_px_x = parent_origin.x + pop_anchor.anchor_rect_in_parent.x * host.dpi.scale_factor();
     let anchor_px_y = parent_origin.y + pop_anchor.anchor_rect_in_parent.y * host.dpi.scale_factor();
     let placed = win32.resolve_win32_popup(
@@ -413,6 +479,7 @@ pub fn run_win32_dual_host_verification() -> VerificationSummary {
         Option.Some(_) => false,
     };
     let sw_stale_64x48_ok = verify_stale_64x48_software_rejection();
+    let sw_stale_same_px_dpi_ok = verify_same_physical_size_dpi_stale_rejection();
     let sw_stale_ok = sw_stale_checked_stale
         && sw_stale_checked_none
         && sw_stale_direct_none
@@ -420,7 +487,8 @@ pub fn run_win32_dual_host_verification() -> VerificationSummary {
         && host.driver.dirty_layout
         && host.driver.dirty_paint
         && host.driver.pending_wake
-        && sw_stale_64x48_ok;
+        && sw_stale_64x48_ok
+        && sw_stale_same_px_dpi_ok;
     if !sw_stale_ok {
         return empty_summary(35);
     }
@@ -568,6 +636,7 @@ pub fn run_win32_protocol_verification() -> i32 {
     print_kv_i64("  D3D12 Standalone SwapChain passes        : ", s.d3d12_standalone_passes);
     print_kv_i64("  D3D12 Borrowed CommandList HUD passes    : ", s.d3d12_borrowed_hud_passes);
     let _ = io.println("  Win32 Software stale 64x48->96x72 reject : PASS");
+    let _ = io.println("  Win32 Same-px DPI stale & DIB split      : PASS");
     let _ = io.println("  D3D12 Stale pre-detach frame rejected    : PASS");
     let _ = io.println("  D3D12 Late pre-detach ticket retired     : PASS");
     let _ = io.println("  TSF UTF-16 ACP IME + TS_E_NOLAYOUT       : PASS");
