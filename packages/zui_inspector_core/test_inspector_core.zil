@@ -2,6 +2,8 @@
 
 import std.fs;
 import std.string;
+import std.task;
+import std.time;
 import zui_abi;
 import zui_host;
 import zui_data;
@@ -1618,7 +1620,817 @@ pub fn test_ui4_r12_dangling_symlink_and_indeterminate_fail_closed() -> i32 {
     return 0;
 }
 
+fn pair_filter_results_equal(a: zui_data.PairFilterResult^, b: zui_data.PairFilterResult^) -> bool {
+    if a.rows.len() != b.rows.len() || a.matched_indices.len() != b.matched_indices.len() {
+        return false;
+    }
+    if a.total_scanned != b.total_scanned || a.diff_count != b.diff_count || a.failed_count != b.failed_count {
+        return false;
+    }
+    let ra = a.rows.as_slice();
+    let rb = b.rows.as_slice();
+    let ma = a.matched_indices.as_slice();
+    let mb = b.matched_indices.as_slice();
+    var i: i64 = 0;
+    while i < ra.len() {
+        if ma[i] != mb[i] { return false; }
+        if ra[i].step_index != rb[i].step_index
+            || ra[i].has_a != rb[i].has_a
+            || ra[i].has_b != rb[i].has_b
+            || ra[i].is_diff != rb[i].is_diff
+            || ra[i].occurrence != rb[i].occurrence
+            || !ra[i].item_key.eq(rb[i].item_key)
+            || !ra[i].instance_key.eq(rb[i].instance_key)
+        {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
 
+fn wait_bg_search_idle<@a>(bus: core_mod.BgSearchBus@a, core: core_mod.InspectorCore~, drv: zui_host.HostDriver~) -> bool {
+    let start = time.monotonic_ns();
+    while core.search_in_flight {
+        let _ = core_mod.poll_bg_search_bus(bus, core, drv);
+        if core.search_in_flight {
+            if time.monotonic_ns() - start > 3000000000u64 {
+                return false;
+            }
+            task.sleep_ms(1u64);
+        }
+    }
+    return true;
+}
 
+fn wait_bg_worker_busy<@a>(bus: core_mod.BgSearchBus@a) -> bool {
+    let start = time.monotonic_ns();
+    while !bus.is_busy() {
+        if time.monotonic_ns() - start > 2000000000u64 {
+            return false;
+        }
+        task.sleep_ms(1u64);
+    }
+    return true;
+}
 
+// 16. G9.11: Small-dataset synchronous fast path (zero worker overhead <= 16384) AND
+//     100% element-by-element parity between `filter_replay_pair_bilateral` and `BilateralSearchSnapshot`.
+pub fn test_g911_small_dataset_fast_path_and_snapshot_filter_parity() -> i32 {
+    if core_mod.default_async_search_threshold() != 16384 {
+        return fail(99);
+    }
+    let doc_a = zui_data.ReplayDocument.build_chinese_demo(1u64, 1u64, 520);
+    let doc_b = zui_data.build_chinese_variant_diff_at(2u64, 1u64, 520, 42, false);
+    let report = zui_data.compare_recordings(doc_a^, doc_b^);
+    let snap = zui_data.build_bilateral_search_snapshot(doc_a^, doc_b^, report^, 1);
 
+    // 16a. Exact parity across Chinese queries, ASCII case-folding, empty query, only_diff, only_failed, only_recorded_flag
+    var q_idx: i64 = 0;
+    while q_idx < 8 {
+        let opts = if q_idx == 0 {
+            zui_data.PairFilterOptions.from_bytes("", false, false, false, zui_data.category_mask_all())
+        } else if q_idx == 1 {
+            zui_data.PairFilterOptions.from_bytes("输", false, false, false, zui_data.category_mask_all())
+        } else if q_idx == 2 {
+            zui_data.PairFilterOptions.from_bytes("输入法", false, false, false, zui_data.category_mask_all())
+        } else if q_idx == 3 {
+            zui_data.PairFilterOptions.from_bytes("渲染", false, false, false, zui_data.category_mask_all())
+        } else if q_idx == 4 {
+            zui_data.PairFilterOptions.from_bytes("IME_INPUT", false, false, false, zui_data.category_mask_all())
+        } else if q_idx == 5 {
+            zui_data.PairFilterOptions.from_bytes("", true, false, false, zui_data.category_mask_all())
+        } else if q_idx == 6 {
+            zui_data.PairFilterOptions.from_bytes("", false, false, true, zui_data.category_mask_all())
+        } else {
+            zui_data.PairFilterOptions.from_bytes("", false, true, false, zui_data.category_mask_all())
+        };
+        let ref_res = zui_data.filter_replay_pair_bilateral(doc_a^, doc_b^, report^, opts^, 7u64);
+        let snap_res = zui_data.filter_search_snapshot_sync(snap^, opts^, 7u64);
+        if !pair_filter_results_equal(ref_res^, snap_res^) {
+            return fail(1 + i32(q_idx));
+        }
+        q_idx += 1;
+    }
+
+    // 16b. Asymmetric dual-recording parity (len_a=120, len_b=200)
+    let asym_a = zui_data.ReplayDocument.build_chinese_demo(1u64, 2u64, 120);
+    let asym_b = zui_data.build_chinese_variant_diff_at(2u64, 2u64, 200, 150, true);
+    let asym_rep = zui_data.compare_recordings(asym_a^, asym_b^);
+    let asym_snap = zui_data.build_bilateral_search_snapshot(asym_a^, asym_b^, asym_rep^, 2);
+    let asym_opts = zui_data.PairFilterOptions.from_bytes("候选标题变更", false, false, false, zui_data.category_mask_all());
+    let asym_ref = zui_data.filter_replay_pair_bilateral(asym_a^, asym_b^, asym_rep^, asym_opts^, 9u64);
+    let asym_got = zui_data.filter_search_snapshot_sync(asym_snap^, asym_opts^, 9u64);
+    if !pair_filter_results_equal(asym_ref^, asym_got^) || asym_got.rows.len() != 1 {
+        return fail(10);
+    }
+
+    // 16c. Small-dataset fast path in Auto mode (520 <= 16384): ZERO async dispatch, ZERO snapshot build!
+    var drv = make_driver(960.0, 540.0);
+    var app = core_mod.InspectorCore.new(drv~);
+    bus_s: {
+        let bus = core_mod.BgSearchBus.new()@bus_s;
+        w_s: {
+            let worker = go@w_s core_mod.bg_search_worker_loop(bus);
+            app.attach_bg_search(true);
+            core_mod.sync_bg_search_bus(bus, app~);
+
+            app.set_search_query(drv~, "输入法");
+            core_mod.sync_bg_search_bus(bus, app~);
+            let _ = core_mod.poll_bg_search_bus(bus, app~, drv~);
+
+            if app.search_in_flight || app.async_jobs_submitted != 0u64 {
+                core_mod.shutdown_bg_search_bus(bus, app~);
+                let _ = worker.wait();
+                return fail(11);
+            }
+            if app.filtered_indices.len() != 87 {
+                core_mod.shutdown_bg_search_bus(bus, app~);
+                let _ = worker.wait();
+                return fail(12);
+            }
+
+            core_mod.shutdown_bg_search_bus(bus, app~);
+            let stats = worker.wait();
+            if stats.snapshots_installed != 0i64 || stats.jobs_started != 0i64 {
+                return fail(13);
+            }
+        }
+    }
+    return 0;
+}
+
+// 17. G9.11: Rapid typing burst cancels obsolete queries, publishes ONLY final result,
+//     performs zero per-keystroke recording copy, and rejects late stale tickets on UI thread.
+pub fn test_g911_bg_search_rapid_typing_burst_cancellation_and_latest_wins() -> i32 {
+    var drv = make_driver(960.0, 540.0);
+    var app = core_mod.InspectorCore.new(drv~);
+
+    // Compute exact synchronous reference match count for "渲染".
+    app.set_search_query(drv~, "渲染");
+    let expected_render_matches = app.filtered_indices.len();
+    if expected_render_matches <= 0 { return fail(1); }
+    app.set_search_query(drv~, "");
+
+    app.set_search_execution_mode(core_mod.SearchExecutionMode.ForceAsync);
+    app.bg_test_delay_ms = 12u64;
+
+    bus_s: {
+        let bus = core_mod.BgSearchBus.new()@bus_s;
+        w_s: {
+            let worker = go@w_s core_mod.bg_search_worker_loop(bus);
+            app.attach_bg_search(true);
+            core_mod.sync_bg_search_bus(bus, app~);
+
+            // Wait until the single initial snapshot is installed on the worker.
+            let wait_snap_t0 = time.monotonic_ns();
+            while atomic_load_ordered(bus.snapshots_installed^, MemoryOrder.Acquire) < 1i64 {
+                if time.monotonic_ns() - wait_snap_t0 > 2000000000u64 {
+                    core_mod.shutdown_bg_search_bus(bus, app~);
+                    let _ = worker.wait();
+                    return fail(2);
+                }
+                task.sleep_ms(1u64);
+            }
+
+            // Fire rapid typing burst: "输" -> "输入" -> "输入法" -> "输入法候选" -> "渲染"
+            app.set_search_query(drv~, "输");
+            let stale_receipt = zui_data.QueryReceipt {
+                root: app.query_coord.root,
+                coordinator_id: app.query_coord.coordinator_id,
+                query_gen: app.query_coord.current_query_gen,
+                req_seq: app.query_coord.latest_req_seq,
+            };
+            core_mod.sync_bg_search_bus(bus, app~);
+            // Wait until the worker actually starts scanning "输" so we prove real in-flight cancellation too!
+            if !wait_bg_worker_busy(bus) {
+                core_mod.shutdown_bg_search_bus(bus, app~);
+                let _ = worker.wait();
+                return fail(3);
+            }
+
+            app.set_search_query(drv~, "输入");
+            core_mod.sync_bg_search_bus(bus, app~);
+            app.set_search_query(drv~, "输入法");
+            core_mod.sync_bg_search_bus(bus, app~);
+            app.set_search_query(drv~, "输入法候选");
+            core_mod.sync_bg_search_bus(bus, app~);
+            app.set_search_query(drv~, "渲染");
+            core_mod.sync_bg_search_bus(bus, app~);
+
+            if !wait_bg_search_idle(bus, app~, drv~) {
+                core_mod.shutdown_bg_search_bus(bus, app~);
+                let _ = worker.wait();
+                return fail(4);
+            }
+
+            // Final committed result MUST match "渲染" identically!
+            if app.filtered_indices.len() != expected_render_matches {
+                core_mod.shutdown_bg_search_bus(bus, app~);
+                let _ = worker.wait();
+                return fail(5);
+            }
+
+            // Inject a late stale BgSearchResult with receipt from "输" -> MUST be rejected on UI thread!
+            let late_stale = core_mod.BgSearchResult {
+                job_seq: 1i64,
+                receipt: stale_receipt,
+                source_rev: app.source_rev,
+                doc_a_gen: app.doc_a.source_gen,
+                doc_b_gen: app.doc_b.source_gen,
+                submitted_ns: 0u64,
+                completed_ns: 0u64,
+                filter_result: zui_data.PairFilterResult {
+                    rows: Vec.new(),
+                    matched_indices: Vec.new(),
+                    result_rev: 99u64,
+                    total_scanned: 520,
+                    diff_count: 0,
+                    failed_count: 0,
+                },
+            };
+            let stale_out = app.apply_bg_search_result(drv~, late_stale);
+            if stale_out.eq(zui_data.CompleteOutcome.Accepted)
+                || app.async_stale_query_discards != 1u64
+                || app.filtered_indices.len() != expected_render_matches
+            {
+                core_mod.shutdown_bg_search_bus(bus, app~);
+                let _ = worker.wait();
+                return fail(6);
+            }
+
+            core_mod.shutdown_bg_search_bus(bus, app~);
+            let stats = worker.wait();
+
+            // Zero per-keystroke recording copy: exactly 1 snapshot installed for 5 queries!
+            if stats.snapshots_installed != 1i64 { return fail(7); }
+            if app.async_jobs_submitted != 5u64 { return fail(8); }
+            if stats.jobs_cancelled_in_flight + stats.jobs_cancelled_queued < 4i64 { return fail(9); }
+            if stats.jobs_completed != 1i64 || app.async_results_accepted != 1u64 { return fail(10); }
+        }
+    }
+    return 0;
+}
+
+// 18. G9.11: Swapping recording B OR recording A mid-query aborts in-flight work and strictly
+//     rejects any stale result packet against `source_rev` + `doc_a.source_gen` / `doc_b.source_gen`.
+pub fn test_g911_bg_search_swap_recording_a_and_b_mid_query_rejects_stale() -> i32 {
+    let a1 = zui_data.ReplayDocument.build_chinese_demo(1u64, 1u64, 520);
+    let a2 = zui_data.ReplayDocument.build_chinese_demo(1u64, 2u64, 300);
+    let b42 = zui_data.build_chinese_variant_diff_at(2u64, 1u64, 520, 42, false);
+    let c108 = zui_data.build_chinese_variant_diff_at(3u64, 1u64, 520, 108, true);
+    let pa1 = "/tmp/zui_g911_a1.zrec";
+    let pa2 = "/tmp/zui_g911_a2.zrec";
+    let pb42 = "/tmp/zui_g911_b42.zrec";
+    let pc108 = "/tmp/zui_g911_c108.zrec";
+    if !zui_data.save_recording_file(pa1, a1^) { return fail(1); }
+    if !zui_data.save_recording_file(pa2, a2^) { return fail(2); }
+    if !zui_data.save_recording_file(pb42, b42^) { return fail(3); }
+    if !zui_data.save_recording_file(pc108, c108^) { return fail(4); }
+
+    var drv = make_driver(960.0, 540.0);
+    var app = core_mod.InspectorCore.new(drv~);
+    let l1 = app.load_external_pair(drv~, pa1, pc108);
+    if !l1.ok || app.diff_report.first_diff_step() != 108 { return fail(5); }
+
+    app.set_search_execution_mode(core_mod.SearchExecutionMode.ForceAsync);
+    app.bg_test_delay_ms = 30u64;
+
+    bus_s: {
+        let bus = core_mod.BgSearchBus.new()@bus_s;
+        w_s: {
+            let worker = go@w_s core_mod.bg_search_worker_loop(bus);
+            app.attach_bg_search(true);
+            core_mod.sync_bg_search_bus(bus, app~);
+
+            let t0 = time.monotonic_ns();
+            while atomic_load_ordered(bus.snapshots_installed^, MemoryOrder.Acquire) < 1i64 {
+                if time.monotonic_ns() - t0 > 2000000000u64 {
+                    core_mod.shutdown_bg_search_bus(bus, app~);
+                    let _ = worker.wait();
+                    return fail(6);
+                }
+                task.sleep_ms(1u64);
+            }
+
+            // 18a. Start query on (a1, c108), wait until worker is busy, then SWAP recording B -> b42!
+            let rev_before_b = app.source_rev;
+            let gen_a_before_b = app.doc_a.source_gen;
+            let gen_b_before_b = app.doc_b.source_gen;
+            app.set_search_query(drv~, "输入法");
+            let rec_before_b = zui_data.QueryReceipt {
+                root: app.query_coord.root,
+                coordinator_id: app.query_coord.coordinator_id,
+                query_gen: app.query_coord.current_query_gen,
+                req_seq: app.query_coord.latest_req_seq,
+            };
+            core_mod.sync_bg_search_bus(bus, app~);
+            if !wait_bg_worker_busy(bus) {
+                core_mod.shutdown_bg_search_bus(bus, app~);
+                let _ = worker.wait();
+                return fail(7);
+            }
+
+            let sw_b = app.swap_recording_b(drv~, pb42);
+            if !sw_b.ok || app.diff_report.first_diff_step() != 42 {
+                core_mod.shutdown_bg_search_bus(bus, app~);
+                let _ = worker.wait();
+                return fail(8);
+            }
+            core_mod.sync_bg_search_bus(bus, app~);
+            let matches_after_b = app.filtered_indices.len();
+
+            // Inject late packet from pre-swap-B recording -> MUST be rejected against source_rev / doc_b_gen!
+            let stale_b_pkt = core_mod.BgSearchResult {
+                job_seq: 1i64,
+                receipt: rec_before_b,
+                source_rev: rev_before_b,
+                doc_a_gen: gen_a_before_b,
+                doc_b_gen: gen_b_before_b,
+                submitted_ns: 0u64,
+                completed_ns: 0u64,
+                filter_result: zui_data.PairFilterResult {
+                    rows: Vec.new(),
+                    matched_indices: Vec.new(),
+                    result_rev: 10u64,
+                    total_scanned: 520,
+                    diff_count: 0,
+                    failed_count: 0,
+                },
+            };
+            let out_b = app.apply_bg_search_result(drv~, stale_b_pkt);
+            if !out_b.eq(zui_data.CompleteOutcome.DiscardedStale)
+                || app.async_stale_source_discards != 1u64
+                || app.filtered_indices.len() != matches_after_b
+            {
+                core_mod.shutdown_bg_search_bus(bus, app~);
+                let _ = worker.wait();
+                return fail(9);
+            }
+
+            // Wait for snapshot #2 to install on worker.
+            let t1 = time.monotonic_ns();
+            while atomic_load_ordered(bus.snapshots_installed^, MemoryOrder.Acquire) < 2i64 {
+                if time.monotonic_ns() - t1 > 2000000000u64 {
+                    core_mod.shutdown_bg_search_bus(bus, app~);
+                    let _ = worker.wait();
+                    return fail(10);
+                }
+                task.sleep_ms(1u64);
+            }
+
+            // 18b. Start query on (a1, b42), wait until worker is busy, then SWAP recording A -> a2!
+            let rev_before_a = app.source_rev;
+            let gen_a_before_a = app.doc_a.source_gen;
+            let gen_b_before_a = app.doc_b.source_gen;
+            app.set_search_query(drv~, "渲染");
+            let rec_before_a = zui_data.QueryReceipt {
+                root: app.query_coord.root,
+                coordinator_id: app.query_coord.coordinator_id,
+                query_gen: app.query_coord.current_query_gen,
+                req_seq: app.query_coord.latest_req_seq,
+            };
+            core_mod.sync_bg_search_bus(bus, app~);
+            if !wait_bg_worker_busy(bus) {
+                core_mod.shutdown_bg_search_bus(bus, app~);
+                let _ = worker.wait();
+                return fail(11);
+            }
+
+            let sw_a = app.load_single_recording(drv~, pa2);
+            if !sw_a.ok || app.doc_a.len() != 300 {
+                core_mod.shutdown_bg_search_bus(bus, app~);
+                let _ = worker.wait();
+                return fail(12);
+            }
+            core_mod.sync_bg_search_bus(bus, app~);
+            let matches_after_a = app.filtered_indices.len();
+
+            // Inject late packet from pre-swap-A recording -> MUST be rejected!
+            let stale_a_pkt = core_mod.BgSearchResult {
+                job_seq: 2i64,
+                receipt: rec_before_a,
+                source_rev: rev_before_a,
+                doc_a_gen: gen_a_before_a,
+                doc_b_gen: gen_b_before_a,
+                submitted_ns: 0u64,
+                completed_ns: 0u64,
+                filter_result: zui_data.PairFilterResult {
+                    rows: Vec.new(),
+                    matched_indices: Vec.new(),
+                    result_rev: 11u64,
+                    total_scanned: 520,
+                    diff_count: 0,
+                    failed_count: 0,
+                },
+            };
+            let out_a = app.apply_bg_search_result(drv~, stale_a_pkt);
+            if !out_a.eq(zui_data.CompleteOutcome.DiscardedStale)
+                || app.async_stale_source_discards != 2u64
+                || app.filtered_indices.len() != matches_after_a
+            {
+                core_mod.shutdown_bg_search_bus(bus, app~);
+                let _ = worker.wait();
+                return fail(13);
+            }
+
+            // 18c. Fresh query on new recording A (300 events) succeeds cleanly!
+            app.bg_test_delay_ms = 0u64;
+            app.set_search_query(drv~, "渲染");
+            core_mod.sync_bg_search_bus(bus, app~);
+            if !wait_bg_search_idle(bus, app~, drv~) {
+                core_mod.shutdown_bg_search_bus(bus, app~);
+                let _ = worker.wait();
+                return fail(14);
+            }
+            let expected_a2 = zui_data.filter_replay_pair_bilateral(
+                app.doc_a^,
+                app.doc_b^,
+                app.diff_report^,
+                app.current_pair_filter()^,
+                1u64,
+            );
+            if app.filtered_indices.len() != expected_a2.rows.len() {
+                core_mod.shutdown_bg_search_bus(bus, app~);
+                let _ = worker.wait();
+                return fail(15);
+            }
+
+            core_mod.shutdown_bg_search_bus(bus, app~);
+            let stats = worker.wait();
+            if stats.snapshots_installed < 3i64 || stats.jobs_cancelled_in_flight < 2i64 {
+                return fail(16);
+            }
+        }
+    }
+
+    let _ = fs.remove_file(pa1);
+    let _ = fs.remove_file(pa2);
+    let _ = fs.remove_file(pb42);
+    let _ = fs.remove_file(pc108);
+    return 0;
+}
+
+// 19. G9.11: Window close mid-query cancels in-flight worker immediately, joins cleanly
+//     with zero hang/leak, and rejects any racing result packet after close!
+pub fn test_g911_bg_search_window_close_mid_query_clean_shutdown_no_publish() -> i32 {
+    var drv = make_driver(960.0, 540.0);
+    var app = core_mod.InspectorCore.new(drv~);
+    let before_count = app.filtered_indices.len();
+    if before_count != 520 { return fail(1); }
+
+    app.set_search_execution_mode(core_mod.SearchExecutionMode.ForceAsync);
+    app.bg_test_delay_ms = 250u64;
+
+    bus_s: {
+        let bus = core_mod.BgSearchBus.new()@bus_s;
+        w_s: {
+            let worker = go@w_s core_mod.bg_search_worker_loop(bus);
+            app.attach_bg_search(true);
+            core_mod.sync_bg_search_bus(bus, app~);
+
+            let t0 = time.monotonic_ns();
+            while atomic_load_ordered(bus.snapshots_installed^, MemoryOrder.Acquire) < 1i64 {
+                if time.monotonic_ns() - t0 > 2000000000u64 {
+                    core_mod.shutdown_bg_search_bus(bus, app~);
+                    let _ = worker.wait();
+                    return fail(2);
+                }
+                task.sleep_ms(1u64);
+            }
+
+            app.set_search_query(drv~, "渲染");
+            let in_flight_receipt = zui_data.QueryReceipt {
+                root: app.query_coord.root,
+                coordinator_id: app.query_coord.coordinator_id,
+                query_gen: app.query_coord.current_query_gen,
+                req_seq: app.query_coord.latest_req_seq,
+            };
+            let rev = app.source_rev;
+            let ga = app.doc_a.source_gen;
+            let gb = app.doc_b.source_gen;
+            core_mod.sync_bg_search_bus(bus, app~);
+            if !wait_bg_worker_busy(bus) {
+                core_mod.shutdown_bg_search_bus(bus, app~);
+                let _ = worker.wait();
+                return fail(3);
+            }
+
+            // Trigger window close while worker is mid-query!
+            let close_t0 = time.monotonic_ns();
+            core_mod.shutdown_bg_search_bus(bus, app~);
+            let stats = worker.wait();
+            let close_elapsed_ms = (time.monotonic_ns() - close_t0) / 1000000u64;
+
+            // Worker MUST abort promptly (< 100ms, NOT wait out the 250ms delay) and join cleanly!
+            if close_elapsed_ms >= 100u64 { return fail(4); }
+            if !app.closing || stats.jobs_cancelled_in_flight < 1i64 { return fail(5); }
+
+            // Any racing result packet arriving after close MUST NOT publish!
+            let racing_pkt = core_mod.BgSearchResult {
+                job_seq: 1i64,
+                receipt: in_flight_receipt,
+                source_rev: rev,
+                doc_a_gen: ga,
+                doc_b_gen: gb,
+                submitted_ns: 0u64,
+                completed_ns: 0u64,
+                filter_result: zui_data.PairFilterResult {
+                    rows: Vec.new(),
+                    matched_indices: Vec.new(),
+                    result_rev: 20u64,
+                    total_scanned: 520,
+                    diff_count: 0,
+                    failed_count: 0,
+                },
+            };
+            let out = app.apply_bg_search_result(drv~, racing_pkt);
+            if !out.eq(zui_data.CompleteOutcome.DiscardedCancelled)
+                || app.async_close_discards != 1u64
+                || app.filtered_indices.len() != before_count
+            {
+                return fail(6);
+            }
+        }
+    }
+    return 0;
+}
+
+// 20. G9.11 Deterministic Barrier Test 1 (First Input, ForceAsync, Built-in Data, "渲染"):
+//     Holds worker at pre-drain barrier while UI pushes InstallSnapshot(1) + RunQuery(1)
+//     in one sync, then releases -> MUST complete on first try without any second keystroke!
+pub fn test_g911_barrier_first_input_force_async_completes_on_first_try() -> i32 {
+    var drv = make_driver(960.0, 540.0);
+    var app = core_mod.InspectorCore.new(drv~);
+
+    // Compute exact synchronous reference count for "渲染".
+    app.set_search_query(drv~, "渲染");
+    let expected_matches = app.filtered_indices.len();
+    if expected_matches <= 0 || expected_matches >= 520 { return fail(1); }
+    app.set_search_query(drv~, "");
+    if app.filtered_indices.len() != 520 { return fail(2); }
+
+    app.set_search_execution_mode(core_mod.SearchExecutionMode.ForceAsync);
+
+    bus_s: {
+        let bus = core_mod.BgSearchBus.new()@bus_s;
+        bus.arm_test_barrier(1);
+        w_s: {
+            let worker = go@w_s core_mod.bg_search_worker_loop(bus);
+            if !bus.wait_test_barrier_reached(2000u64) {
+                core_mod.shutdown_bg_search_bus(bus, app~);
+                let _ = worker.wait();
+                return fail(3);
+            }
+
+            // While worker is deterministically paused before draining cmd_chan,
+            // attach bg search and submit first query "渲染" in one sync!
+            app.attach_bg_search(true);
+            app.set_search_query(drv~, "渲染");
+            core_mod.sync_bg_search_bus(bus, app~);
+            if !app.search_in_flight {
+                bus.release_test_barrier();
+                core_mod.shutdown_bg_search_bus(bus, app~);
+                let _ = worker.wait();
+                return fail(4);
+            }
+
+            // Release worker -> FIFO cmd_chan guarantees InstallSnapshot(1) precedes RunQuery(1).
+            bus.release_test_barrier();
+            if !core_mod.wait_bg_search_idle_bounded(bus, app~, drv~, 2000u64) {
+                core_mod.shutdown_bg_search_bus(bus, app~);
+                let _ = worker.wait();
+                return fail(5);
+            }
+
+            if app.search_in_flight || app.filtered_indices.len() != expected_matches {
+                core_mod.shutdown_bg_search_bus(bus, app~);
+                let _ = worker.wait();
+                return fail(6);
+            }
+
+            core_mod.shutdown_bg_search_bus(bus, app~);
+            let stats = worker.wait();
+            if stats.snapshots_installed != 1i64
+                || stats.jobs_started != 1i64
+                || stats.jobs_completed != 1i64
+                || stats.jobs_cancelled_queued != 0i64
+            {
+                return fail(7);
+            }
+        }
+    }
+    return 0;
+}
+
+// 21. G9.11 Deterministic Barrier Test 2 (Swap Recording + Immediate Input + Defense-in-Depth):
+//     (a) Worker installs rev=R1 and freezes at post-snapshot barrier while UI swaps recording
+//         to rev=R2 and immediately submits query rev=R2 -> releases -> installs R2 and runs
+//         query R2 on first try with zero lost query and zero second keystroke!
+//     (b) Defense-in-depth: even if RunQuery(R3) arrives in cmd_chan BEFORE InstallSnapshot(R3),
+//         worker MUST preserve pending_job intact until InstallSnapshot(R3) arrives, then run it!
+pub fn test_g911_barrier_swap_recording_and_immediate_input_zero_lost_query() -> i32 {
+    let a1 = zui_data.ReplayDocument.build_chinese_demo(1u64, 1u64, 520);
+    let b42 = zui_data.build_chinese_variant_diff_at(2u64, 1u64, 520, 42, false);
+    let c108 = zui_data.build_chinese_variant_diff_at(3u64, 1u64, 520, 108, true);
+    let pa1 = "/tmp/zui_g911_bar_a1.zrec";
+    let pb42 = "/tmp/zui_g911_bar_b42.zrec";
+    let pc108 = "/tmp/zui_g911_bar_c108.zrec";
+    if !zui_data.save_recording_file(pa1, a1^) { return fail(1); }
+    if !zui_data.save_recording_file(pb42, b42^) { return fail(2); }
+    if !zui_data.save_recording_file(pc108, c108^) { return fail(3); }
+
+    var drv = make_driver(960.0, 540.0);
+    var app = core_mod.InspectorCore.new(drv~);
+    let l1 = app.load_external_pair(drv~, pa1, pc108);
+    if !l1.ok || app.diff_report.first_diff_step() != 108 { return fail(4); }
+
+    app.set_search_execution_mode(core_mod.SearchExecutionMode.ForceAsync);
+
+    bus_s: {
+        let bus = core_mod.BgSearchBus.new()@bus_s;
+        bus.arm_test_barrier(2);
+        w_s: {
+            let worker = go@w_s core_mod.bg_search_worker_loop(bus);
+            app.attach_bg_search(true);
+            core_mod.sync_bg_search_bus(bus, app~);
+
+            // Worker installs rev=R1 and deterministically parks at barrier holding R1!
+            if !bus.wait_test_barrier_reached(2000u64) {
+                bus.release_test_barrier();
+                core_mod.shutdown_bg_search_bus(bus, app~);
+                let _ = worker.wait();
+                return fail(5);
+            }
+
+            // While worker holds R1 at barrier, swap B -> b42 (rev=R2) AND immediately type "渲染"!
+            let sw = app.swap_recording_b(drv~, pb42);
+            if !sw.ok || app.diff_report.first_diff_step() != 42 {
+                bus.release_test_barrier();
+                core_mod.shutdown_bg_search_bus(bus, app~);
+                let _ = worker.wait();
+                return fail(6);
+            }
+            let expected_r2 = zui_data.filter_replay_pair_bilateral(
+                app.doc_a^,
+                app.doc_b^,
+                app.diff_report^,
+                zui_data.PairFilterOptions.from_bytes("渲染", false, false, false, zui_data.category_mask_all())^,
+                1u64,
+            );
+            app.set_search_query(drv~, "渲染");
+            core_mod.sync_bg_search_bus(bus, app~);
+            if !app.search_in_flight {
+                bus.release_test_barrier();
+                core_mod.shutdown_bg_search_bus(bus, app~);
+                let _ = worker.wait();
+                return fail(7);
+            }
+
+            // Release worker -> installs R2 and immediately runs query R2 without losing it!
+            bus.release_test_barrier();
+            if !core_mod.wait_bg_search_idle_bounded(bus, app~, drv~, 2000u64) {
+                core_mod.shutdown_bg_search_bus(bus, app~);
+                let _ = worker.wait();
+                return fail(8);
+            }
+            if app.search_in_flight || app.filtered_indices.len() != expected_r2.rows.len() {
+                core_mod.shutdown_bg_search_bus(bus, app~);
+                let _ = worker.wait();
+                return fail(9);
+            }
+
+            // Part (b) Defense-in-depth: directly inject RunQuery(R3) BEFORE InstallSnapshot(R3)
+            // and prove worker keeps pending_job intact until InstallSnapshot(R3) arrives!
+            let sw2 = app.swap_recording_b(drv~, pc108);
+            if !sw2.ok || app.diff_report.first_diff_step() != 108 {
+                core_mod.shutdown_bg_search_bus(bus, app~);
+                let _ = worker.wait();
+                return fail(10);
+            }
+            let rev_r3 = app.source_rev;
+            let expected_r3 = zui_data.filter_replay_pair_bilateral(
+                app.doc_a^,
+                app.doc_b^,
+                app.diff_report^,
+                zui_data.PairFilterOptions.from_bytes("输入法", false, false, false, zui_data.category_mask_all())^,
+                1u64,
+            );
+            app.set_search_query(drv~, "输入法");
+            atomic_store_ordered(bus.latest_source_rev^, rev_r3, MemoryOrder.Release);
+            let job_r3 = app.take_pending_bg_job() match {
+                Option.Some(j) => j,
+                Option.None() => {
+                    core_mod.shutdown_bg_search_bus(bus, app~);
+                    let _ = worker.wait();
+                    return fail(11);
+                }
+            };
+            atomic_store_ordered(bus.latest_job_seq^, job_r3.job_seq, MemoryOrder.Release);
+            let _ = bus.cmd_chan.try_send(core_mod.BgSearchCommand.RunQuery(job_r3));
+            // Give worker time to wake, observe RunQuery(R3) against older snapshot R2, and park preserving it.
+            task.sleep_ms(15u64);
+            let mid_stats = bus.stats();
+            if mid_stats.jobs_cancelled_queued != 0i64 || mid_stats.jobs_started != 1i64 {
+                core_mod.shutdown_bg_search_bus(bus, app~);
+                let _ = worker.wait();
+                return fail(12);
+            }
+
+            // Now send matching InstallSnapshot(R3) via normal sync -> preserved job R3 runs immediately!
+            core_mod.sync_bg_search_bus(bus, app~);
+            if !core_mod.wait_bg_search_idle_bounded(bus, app~, drv~, 2000u64) {
+                core_mod.shutdown_bg_search_bus(bus, app~);
+                let _ = worker.wait();
+                return fail(13);
+            }
+            if app.search_in_flight || app.filtered_indices.len() != expected_r3.rows.len() {
+                core_mod.shutdown_bg_search_bus(bus, app~);
+                let _ = worker.wait();
+                return fail(14);
+            }
+
+            core_mod.shutdown_bg_search_bus(bus, app~);
+            let stats = worker.wait();
+            if stats.snapshots_installed != 3i64
+                || stats.jobs_started != 2i64
+                || stats.jobs_completed != 2i64
+                || stats.jobs_cancelled_queued != 0i64
+            {
+                return fail(15);
+            }
+        }
+    }
+
+    let _ = fs.remove_file(pa1);
+    let _ = fs.remove_file(pb42);
+    let _ = fs.remove_file(pc108);
+    return 0;
+}
+
+// 22. G9.11 Deterministic Barrier Test 3 (Close Mid-Flight):
+//     Freezes worker deterministically inside active job execution via mid-flight barrier (mode 3),
+//     invokes shutdown_bg_search_bus -> MUST abort promptly with zero publish, zero hang, and intact UI!
+pub fn test_g911_barrier_close_mid_flight_zero_publish_zero_hang() -> i32 {
+    var drv = make_driver(960.0, 540.0);
+    var app = core_mod.InspectorCore.new(drv~);
+    let before_count = app.filtered_indices.len();
+    if before_count != 520 { return fail(1); }
+
+    app.set_search_execution_mode(core_mod.SearchExecutionMode.ForceAsync);
+
+    bus_s: {
+        let bus = core_mod.BgSearchBus.new()@bus_s;
+        w_s: {
+            let worker = go@w_s core_mod.bg_search_worker_loop(bus);
+            app.attach_bg_search(true);
+            core_mod.sync_bg_search_bus(bus, app~);
+
+            let t0 = time.monotonic_ns();
+            while atomic_load_ordered(bus.snapshots_installed^, MemoryOrder.Acquire) < 1i64 {
+                if time.monotonic_ns() - t0 > 2000000000u64 {
+                    core_mod.shutdown_bg_search_bus(bus, app~);
+                    let _ = worker.wait();
+                    return fail(2);
+                }
+                task.sleep_ms(1u64);
+            }
+
+            bus.arm_test_barrier(3);
+            app.set_search_query(drv~, "渲染");
+            core_mod.sync_bg_search_bus(bus, app~);
+
+            if !bus.wait_test_barrier_reached(2000u64) {
+                bus.release_test_barrier();
+                core_mod.shutdown_bg_search_bus(bus, app~);
+                let _ = worker.wait();
+                return fail(3);
+            }
+
+            // Close deterministically mid-flight without releasing the barrier!
+            let close_t0 = time.monotonic_ns();
+            core_mod.shutdown_bg_search_bus(bus, app~);
+            let stats = worker.wait();
+            let elapsed_ms = (time.monotonic_ns() - close_t0) / 1000000u64;
+
+            if elapsed_ms >= 200u64 { return fail(4); }
+            if !app.closing || app.search_in_flight { return fail(5); }
+            if stats.jobs_started != 1i64
+                || stats.jobs_completed != 0i64
+                || stats.jobs_cancelled_in_flight != 1i64
+            {
+                return fail(6);
+            }
+
+            // Zero results published to result_chan and UI rows remain completely untouched!
+            let leaked_res = bus.try_recv_result() match {
+                Option.Some(_) => true,
+                Option.None() => false,
+            };
+            if leaked_res || app.filtered_indices.len() != before_count {
+                return fail(7);
+            }
+        }
+    }
+    return 0;
+}
