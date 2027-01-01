@@ -1,0 +1,280 @@
+name: ZUI Cross-Platform CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zui-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ZIL_REPO: zil-lang/zil
+  ZIL_COMMIT: 13c7834924255cf44cd15470f91b2196c4891b33
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux-x64:
+    name: Linux x64 (18-target CI + Win64 COFF gate + Weston Wayland smoke)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout ZUI repository
+        uses: actions/checkout@v4
+        with:
+          path: zui
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout pinned ZIL compiler (zil-lang/zil)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.ZIL_REPO }}
+          ref: ${{ env.ZIL_COMMIT }}
+          path: zil
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install Linux runtime, font, compiler, and Wayland/Weston dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            fonts-wqy-zenhei \
+            fonts-noto-cjk \
+            fonts-dejavu-core \
+            libfreetype6 \
+            libharfbuzz0b \
+            libx11-6 \
+            libwayland-client0 \
+            weston \
+            xvfb \
+            jq \
+            ripgrep
+          fc-cache -f
+
+      - name: Cache Cargo registry and ZIL Linux build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            zil/target
+          key: zil-linux-x64-v1-${{ env.ZIL_COMMIT }}-${{ hashFiles('zil/rust-toolchain.toml', 'zil/Cargo.lock') }}
+          restore-keys: |
+            zil-linux-x64-v1-${{ env.ZIL_COMMIT }}-
+            zil-linux-x64-v1-
+
+      - name: Build pinned ZIL compiler (Linux x64)
+        working-directory: zil
+        run: |
+          rustc -vV
+          cargo build --release --bin zil --no-default-features --features formal
+          ./target/release/zil version
+
+      - name: Run full ZUI CI suite (18 targets + boundaries + Win64 COFF purity gate)
+        working-directory: zui
+        run: |
+          ZIL="$GITHUB_WORKSPACE/zil/target/release/zil" ./tools/ci.sh
+
+      - name: Build O2 replay_inspector and run headless Weston Wayland live window smoke
+        working-directory: zui
+        run: |
+          set -euo pipefail
+          ZIL="$GITHUB_WORKSPACE/zil/target/release/zil"
+          BIN_PATH="$RUNNER_TEMP/replay_inspector"
+
+          "$ZIL" lock apps/replay_inspector
+          "$ZIL" build apps/replay_inspector --opt O2 -o "$BIN_PATH"
+          test -x "$BIN_PATH"
+
+          XDG_DIR="$(mktemp -d)"
+          chmod 700 "$XDG_DIR"
+          WESTON_PID=""
+          cleanup() {
+            if [[ -n "${WESTON_PID:-}" ]]; then
+              kill "$WESTON_PID" 2>/dev/null || true
+              wait "$WESTON_PID" 2>/dev/null || true
+            fi
+            rm -rf "$XDG_DIR"
+          }
+          trap cleanup EXIT
+
+          WAYLAND_SOCK="wayland-zui-ci"
+          XDG_RUNTIME_DIR="$XDG_DIR" \
+            weston --backend=headless --renderer=pixman --no-config \
+            --socket="$WAYLAND_SOCK" --idle-time=0 --width=1024 --height=768 \
+            >"$XDG_DIR/weston.log" 2>&1 &
+          WESTON_PID=$!
+
+          ready=0
+          for _ in $(seq 1 50); do
+            if [[ -S "$XDG_DIR/$WAYLAND_SOCK" ]]; then
+              ready=1
+              break
+            fi
+            sleep 0.1
+          done
+
+          if [[ "$ready" -ne 1 ]]; then
+            echo "FAIL: Headless Weston compositor socket did not appear at $XDG_DIR/$WAYLAND_SOCK" >&2
+            cat "$XDG_DIR/weston.log" >&2 || true
+            exit 1
+          fi
+
+          set +e
+          env -u DISPLAY \
+            XDG_RUNTIME_DIR="$XDG_DIR" \
+            WAYLAND_DISPLAY="$WAYLAND_SOCK" \
+            timeout 30 "$BIN_PATH" --live-window --max-events 1 \
+            >"$XDG_DIR/wayland_smoke.log" 2>&1
+          smoke_rc=$?
+          set -e
+
+          echo "--- Headless Weston Wayland smoke output (exit=$smoke_rc) ---"
+          cat "$XDG_DIR/wayland_smoke.log"
+
+          if [[ "$smoke_rc" -ne 0 ]]; then
+            echo "FAIL: Wayland live window smoke exited with status $smoke_rc" >&2
+            echo "--- weston.log ---" >&2
+            cat "$XDG_DIR/weston.log" >&2 || true
+            exit 1
+          fi
+
+          if ! grep -Fq "WAYLAND_LIVE_WINDOW_READY" "$XDG_DIR/wayland_smoke.log"; then
+            echo "FAIL: Expected WAYLAND_LIVE_WINDOW_READY in headless Weston smoke output!" >&2
+            echo "--- weston.log ---" >&2
+            cat "$XDG_DIR/weston.log" >&2 || true
+            exit 1
+          fi
+
+          echo "PASS: Headless Weston Wayland live window smoke verified (WAYLAND_LIVE_WINDOW_READY with DISPLAY unset)."
+
+  windows-x64:
+    name: Windows x64 (native inspector_win32_live O2 build + HWND smoke)
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout ZUI repository
+        uses: actions/checkout@v4
+        with:
+          path: zui
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout pinned ZIL compiler (zil-lang/zil)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.ZIL_REPO }}
+          ref: ${{ env.ZIL_COMMIT }}
+          path: zil
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Configure MSVC SDK and verify Clang / lld-link toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) {
+            $vsPath = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath).Trim()
+            if ($vsPath) {
+              $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+              if (Test-Path $vcvars) {
+                $envDump = cmd /c "`"$vcvars`" >nul && set"
+                foreach ($line in $envDump) {
+                  if ($line -match '^([^=]+)=(.*)$') {
+                    $k = $matches[1]
+                    $v = $matches[2]
+                    if ($k -in @('LIB', 'LIBPATH', 'INCLUDE', 'WindowsSdkDir', 'WindowsSDKVersion', 'VCToolsInstallDir', 'UniversalCRTSdkDir')) {
+                      "$k=$v" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+                    }
+                  }
+                }
+              }
+              $vsLlvmBin = Join-Path $vsPath "VC\Tools\Llvm\x64\bin"
+              if ((-not (Get-Command clang -ErrorAction SilentlyContinue)) -and (Test-Path (Join-Path $vsLlvmBin "clang.exe"))) {
+                $vsLlvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+                $env:PATH = "$vsLlvmBin;$env:PATH"
+              }
+            }
+          }
+
+          $stdLlvmBin = "C:\Program Files\LLVM\bin"
+          if (Test-Path (Join-Path $stdLlvmBin "clang.exe")) {
+            $stdLlvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            $env:PATH = "$stdLlvmBin;$env:PATH"
+          }
+
+          $clangCmd = Get-Command clang -ErrorAction Stop
+          $lldCmd = Get-Command lld-link -ErrorAction Stop
+          "ZIL_CLANG=$($clangCmd.Source)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          & $clangCmd.Source --version
+          & $lldCmd.Source --version
+
+      - name: Cache Cargo registry and ZIL Windows build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            zil/target
+          key: zil-windows-x64-v1-${{ env.ZIL_COMMIT }}-${{ hashFiles('zil/rust-toolchain.toml', 'zil/Cargo.lock') }}
+          restore-keys: |
+            zil-windows-x64-v1-${{ env.ZIL_COMMIT }}-
+            zil-windows-x64-v1-
+
+      - name: Build pinned ZIL compiler (Windows x64)
+        shell: pwsh
+        working-directory: zil
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustc -vV
+          cargo build --release --bin zil --no-default-features --features formal
+          .\target\release\zil.exe version
+
+      - name: Build native Win32 live inspector (O2)
+        shell: pwsh
+        working-directory: zui
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $zil = Join-Path $env:GITHUB_WORKSPACE "zil\target\release\zil.exe"
+          if (-not (Test-Path "apps\inspector_win32_live\Zil.toml")) {
+            throw "Expected apps/inspector_win32_live/Zil.toml to exist"
+          }
+          & $zil lock apps/inspector_win32_live
+          & $zil build apps/inspector_win32_live --opt O2 -o inspector_win32_live.exe
+          if (-not (Test-Path "inspector_win32_live.exe")) {
+            throw "Expected inspector_win32_live.exe to be created"
+          }
+
+      - name: Run native Windows x64 live HWND smoke test
+        shell: pwsh
+        working-directory: zui
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          $env:ZUI_WIN32_SMOKE = "1"
+          $out = (& .\inspector_win32_live.exe --smoke 2>&1 | Out-String)
+          $exitCode = $LASTEXITCODE
+          Write-Host $out
+          if ($exitCode -ne 0) {
+            throw "inspector_win32_live.exe --smoke failed with exit code $exitCode"
+          }
+          if ($out -notmatch "ZUI_INSPECTOR_WIN32_LIVE_OK") {
+            throw "Expected ZUI_INSPECTOR_WIN32_LIVE_OK in smoke output, got: $out"
+          }
+          Write-Host "PASS: Native Windows x64 HWND smoke verified (exit=0, ZUI_INSPECTOR_WIN32_LIVE_OK)."

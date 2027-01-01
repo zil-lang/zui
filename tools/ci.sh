@@ -23,6 +23,11 @@ if ! command -v python3 >/dev/null 2>&1; then
   exit 1
 fi
 
+if ! command -v rg >/dev/null 2>&1; then
+  echo "error: rg (ripgrep) is required for boundary and portability checks" >&2
+  exit 1
+fi
+
 echo "=== ZUI Continuous Integration ($("$ZIL" version)) ==="
 
 # 1. Host CJK font preflight check (fail fast instead of masking missing CJK glyphs)
@@ -118,7 +123,7 @@ python3 "$ROOT/tools/verify_ci_tests.py" \
 
 # 3. Architectural boundary check
 echo "--- Architectural Boundary Check: no shared/linux/app dependency on zui_platform_win32 ---"
-if rg -n "^\s*(import\s+zui_platform_win32|zui_platform_win32\s*=)" "$ROOT/packages" "$ROOT/apps/replay_inspector" --glob '!packages/zui_platform_win32/**'; then
+if (cd "$ROOT" && rg -n "^\s*(import\s+zui_platform_win32|zui_platform_win32\s*=)" packages apps --glob '!packages/zui_platform_win32/**' --glob '!apps/inspector_win32*/**'); then
   echo "FAIL: Forbidden dependency on zui_platform_win32 found outside win32 entry!" >&2
   exit 1
 fi
@@ -134,10 +139,6 @@ fi
 echo "PASS: Zero hardcoded machine-specific home paths found."
 
 # 5. Win64 cross-check & COFF symbol purity gate
-echo "--- Win64 Cross-Check & COFF Symbol Purity Gate (apps/inspector_win32) ---"
-"$ZIL" lock "$ROOT/apps/inspector_win32" >/dev/null
-"$ZIL" check "$ROOT/apps/inspector_win32" --target win64
-
 NM_BIN=""
 if command -v llvm-nm >/dev/null 2>&1; then
   NM_BIN="$(command -v llvm-nm)"
@@ -145,48 +146,97 @@ elif command -v nm >/dev/null 2>&1; then
   NM_BIN="$(command -v nm)"
 fi
 
-if command -v clang >/dev/null 2>&1 && [[ -n "$NM_BIN" ]]; then
-  WIN64_TMPDIR="$(mktemp -d)"
-  trap 'rm -rf "${WIN64_TMPDIR:-}"' EXIT
-
-  # On Linux hosts without Windows CRT/SDK libraries, the final link step is expected to fail
-  # after LLVM IR emission; verify that at least one *.ll unit is emitted and compiles cleanly
-  # to x86_64 Windows COFF with zero Linux dynamic-loader symbols.
-  "$ZIL" build "$ROOT/apps/inspector_win32" --target win64 \
-    --emit-dir "$WIN64_TMPDIR" -o "$WIN64_TMPDIR/app.exe" \
-    >"$WIN64_TMPDIR/win64_build.log" 2>&1 || true
-
-  shopt -s nullglob
-  win64_ll_files=("$WIN64_TMPDIR"/*.ll)
-  shopt -u nullglob
-
-  if [[ ${#win64_ll_files[@]} -eq 0 ]]; then
-    echo "FAIL: zil build apps/inspector_win32 --target win64 did not emit any LLVM IR (*.ll)!" >&2
-    cat "$WIN64_TMPDIR/win64_build.log" >&2
-    exit 1
-  fi
-
-  for ll_file in "${win64_ll_files[@]}"; do
-    obj_file="${ll_file%.ll}.obj"
-    clang -c -target x86_64-pc-windows-msvc "$ll_file" -o "$obj_file"
-    sym_table="$("$NM_BIN" "$obj_file")"
-    if [[ -z "$sym_table" ]]; then
-      echo "FAIL: $NM_BIN returned empty symbol table for $(basename "$obj_file")!" >&2
-      exit 1
-    fi
-    leaked_syms="$(printf '%s\n' "$sym_table" | grep -E '(^|[^A-Za-z0-9_])(__imp_)?(dlopen|dlsym|dlclose)($|[^A-Za-z0-9_])' || true)"
-    if [[ -n "$leaked_syms" ]]; then
-      echo "FAIL: Forbidden Linux dlopen/dlsym/dlclose symbol(s) leaked into Win64 COFF object $(basename "$obj_file"):" >&2
-      printf '%s\n' "$leaked_syms" >&2
-      exit 1
+WIN64_TMPDIRS=()
+cleanup_win64_tmpdirs() {
+  local d
+  for d in "${WIN64_TMPDIRS[@]:-}"; do
+    if [[ -n "$d" && -d "$d" ]]; then
+      rm -rf "$d"
     fi
   done
+}
+trap cleanup_win64_tmpdirs EXIT
 
-  echo "PASS: Win64 cross-check and COFF symbol purity verified (0 dlopen/dlsym/dlclose symbols across ${#win64_ll_files[@]} object(s))."
-  rm -rf "$WIN64_TMPDIR"
-  WIN64_TMPDIR=""
+verify_win64_target() {
+  local target_rel="$1"
+  shift
+  local required_syms=("$@")
+  local target_dir="$ROOT/$target_rel"
+
+  echo "--- Win64 Cross-Check & COFF Symbol Purity Gate ($target_rel) ---"
+  "$ZIL" lock "$target_dir" >/dev/null
+  "$ZIL" check "$target_dir" --target win64
+
+  if command -v clang >/dev/null 2>&1 && [[ -n "$NM_BIN" ]]; then
+    local win64_tmpdir
+    win64_tmpdir="$(mktemp -d)"
+    WIN64_TMPDIRS+=("$win64_tmpdir")
+
+    # On Linux hosts without Windows CRT/SDK libraries, the final link step is expected to fail
+    # after LLVM IR emission; verify that at least one *.ll unit is emitted and compiles cleanly
+    # to x86_64 Windows COFF with zero Linux dynamic-loader symbols (and all required Win32 imports).
+    "$ZIL" build "$target_dir" --target win64 \
+      --emit-dir "$win64_tmpdir" -o "$win64_tmpdir/app.exe" \
+      >"$win64_tmpdir/win64_build.log" 2>&1 || true
+
+    shopt -s nullglob
+    local win64_ll_files=("$win64_tmpdir"/*.ll)
+    shopt -u nullglob
+
+    if [[ ${#win64_ll_files[@]} -eq 0 ]]; then
+      echo "FAIL: zil build $target_rel --target win64 did not emit any LLVM IR (*.ll)!" >&2
+      cat "$win64_tmpdir/win64_build.log" >&2
+      exit 1
+    fi
+
+    local all_syms=""
+    local ll_file obj_file sym_table leaked_syms
+    for ll_file in "${win64_ll_files[@]}"; do
+      obj_file="${ll_file%.ll}.obj"
+      clang -c -target x86_64-pc-windows-msvc "$ll_file" -o "$obj_file"
+      sym_table="$("$NM_BIN" "$obj_file")"
+      if [[ -z "$sym_table" ]]; then
+        echo "FAIL: $NM_BIN returned empty symbol table for $(basename "$obj_file")!" >&2
+        exit 1
+      fi
+      leaked_syms="$(printf '%s\n' "$sym_table" | grep -E '(^|[^A-Za-z0-9_])(__imp_)?(dlopen|dlsym|dlclose)($|[^A-Za-z0-9_])' || true)"
+      if [[ -n "$leaked_syms" ]]; then
+        echo "FAIL: Forbidden Linux dlopen/dlsym/dlclose symbol(s) leaked into Win64 COFF object $(basename "$obj_file"):" >&2
+        printf '%s\n' "$leaked_syms" >&2
+        exit 1
+      fi
+      all_syms+="${sym_table}"$'\n'
+    done
+
+    if [[ ${#required_syms[@]} -gt 0 ]]; then
+      local req_sym
+      for req_sym in "${required_syms[@]}"; do
+        if ! printf '%s\n' "$all_syms" | grep -Eq "[[:space:]]U[[:space:]]+(__imp_)?${req_sym}([[:space:]]|\$)"; then
+          echo "FAIL: Required Win32 COFF symbol '$req_sym' not found in $target_rel!" >&2
+          exit 1
+        fi
+      done
+      echo "PASS: Win64 cross-check and COFF symbol purity verified for $target_rel (0 dlopen/dlsym/dlclose across ${#win64_ll_files[@]} object(s); required Win32 symbols present: ${required_syms[*]})."
+    else
+      echo "PASS: Win64 cross-check and COFF symbol purity verified for $target_rel (0 dlopen/dlsym/dlclose across ${#win64_ll_files[@]} object(s))."
+    fi
+
+    rm -rf "$win64_tmpdir"
+  else
+    if [[ ${#required_syms[@]} -gt 0 ]]; then
+      echo "PASS: Win64 zil check succeeded for $target_rel (clang or nm/llvm-nm not available on PATH; COFF symbol scan for ${required_syms[*]} skipped)."
+    else
+      echo "PASS: Win64 zil check succeeded for $target_rel (clang or nm/llvm-nm not available on PATH; COFF symbol scan skipped)."
+    fi
+  fi
+}
+
+verify_win64_target "apps/inspector_win32"
+
+if [[ -f "$ROOT/apps/inspector_win32_live/Zil.toml" ]]; then
+  verify_win64_target "apps/inspector_win32_live" CreateWindowExW StretchDIBits
 else
-  echo "PASS: Win64 zil check succeeded (clang or nm/llvm-nm not available on PATH; COFF symbol scan skipped)."
+  echo "--- Win64 Cross-Check (apps/inspector_win32_live): skipped (apps/inspector_win32_live/Zil.toml not present) ---"
 fi
 
 echo "=== ALL ZUI CHECKS PASSED ==="
