@@ -2940,24 +2940,36 @@ impl SharedTextEditor {
 fn apply_control_default_style(kind: ControlKind, rs: zui_style.ResolvedStyle, theme: zui_style.Theme^, hovered: bool, pressed: bool, selected: bool, disabled: bool) -> zui_style.ResolvedStyle {
     var out = rs;
     let ktag = control_kind_tag(kind);
-    let has_bg = out.bg_color.a > 0.001f32;
+    let has_bg = out.has_bg_color || out.bg_color.a > 0.001f32;
+    let has_fg = out.has_text_color;
     let has_pad = out.padding.horizontal() > 0.0 || out.padding.vertical() > 0.0;
 
     if ktag == 5 {
         // Button defaults: honor ResolvedStyle bg/border/text from ZSS recipes (`Act`, `Sec`, `TabAct`, `TabIdle`).
         // Fallback when no background/border is specified uses subtle secondary surface (`fore` + `line` border)
-        // rather than hardcoding bright blue on every button.
+        // rather than hardcoding bright blue on every button, or semantic selection tokens when `selected`.
         if !has_pad { out.padding = zui_abi.EdgeInsetsF.symmetric(12.0, 6.0); }
         if !has_bg && out.border_width <= 0.0 {
-            if pressed && !disabled {
-                out.bg_color = theme.line.active_shade();
-            } else if hovered && !disabled {
-                out.bg_color = theme.line.default_shade();
+            if selected && !disabled {
+                out.bg_color = theme.selected_bg_color();
+                if !has_fg {
+                    out.text_color = theme.selected_fg_color();
+                }
+                out.border_width = 1.0;
+                out.border_color = theme.main.default_shade();
             } else {
-                out.bg_color = theme.fore.default_shade();
+                if pressed && !disabled {
+                    out.bg_color = theme.line.active_shade();
+                } else if hovered && !disabled {
+                    out.bg_color = theme.line.default_shade();
+                } else {
+                    out.bg_color = theme.fore.default_shade();
+                }
+                out.border_width = 1.0;
+                out.border_color = theme.line.default_shade();
             }
-            out.border_width = 1.0;
-            out.border_color = theme.line.default_shade();
+        } else if !has_fg && out.bg_color.a > 0.001f32 && zui_abi.contrast_ratio(out.text_color, out.bg_color) < 4.5 {
+            out.text_color = theme.contrast_fg_for(out.bg_color);
         }
         if out.radius.is_zero() { out.radius = zui_abi.CornerRadiiF.all(6.0); }
         if !out.has_min_h && zui_style.size_mode_id(out.height_mode) == 0u16 {
@@ -2989,12 +3001,18 @@ fn apply_control_default_style(kind: ControlKind, rs: zui_style.ResolvedStyle, t
             out.min_w = 140.0;
         }
     } else if ktag == 8 {
-        // ListItem defaults
+        // ListItem defaults: selected rows use semantic selection surface + contrasting foreground
+        // so both light and dark themes exceed WCAG AA (>= 4.5:1) when caller did not override `tx-*`.
         if !has_pad { out.padding = zui_abi.EdgeInsetsF.symmetric(10.0, 6.0); }
         if !has_bg && selected {
-            out.bg_color = theme.main.hover_shade();
+            out.bg_color = theme.selected_bg_color();
+            if !has_fg {
+                out.text_color = theme.selected_fg_color();
+            }
         } else if !has_bg && hovered && !disabled {
             out.bg_color = theme.fore.hover_shade();
+        } else if !has_fg && out.bg_color.a > 0.001f32 && zui_abi.contrast_ratio(out.text_color, out.bg_color) < 4.5 {
+            out.text_color = theme.contrast_fg_for(out.bg_color);
         }
         if !out.has_min_h { out.has_min_h = true; out.min_h = 28.0; }
     } else if ktag == 10 {
@@ -3450,7 +3468,7 @@ fn paint_node_recursive(
             if n.checked {
                 draw_list.fill_rect(brect, bradii, theme.main.default_shade());
                 let inner_mark = zui_abi.RectF.new(bx + 4.0, by + 4.0, 8.0, 8.0);
-                draw_list.fill_rect(inner_mark, zui_abi.CornerRadiiF.all(1.5), theme.ink.default_shade());
+                draw_list.fill_rect(inner_mark, zui_abi.CornerRadiiF.all(1.5), theme.accent_fg_color());
             } else {
                 draw_list.fill_rect(brect, bradii, theme.fore.default_shade());
                 draw_list.stroke_rect(brect, bradii, 1.5, theme.line.default_shade());
@@ -3467,7 +3485,7 @@ fn paint_node_recursive(
             if ktag == 7 && n.sel_start_byte != n.sel_end_byte {
                 let srects = zui_text.selection_rects(np.layout^, n.sel_start_byte, n.sel_end_byte);
                 var si: i64 = 0;
-                let sel_c = theme.main.hover_shade();
+                let sel_c = theme.selected_bg_color();
                 while si < srects.len() {
                     draw_list.fill_rect(srects.as_slice()[si].translate(origin.x, origin.y), zui_abi.CornerRadiiF.zero(), sel_c);
                     si += 1;
