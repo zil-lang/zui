@@ -645,5 +645,169 @@ pub fn test_x11_keysym_to_utf8_ascii_cjk_and_shortcuts() -> i32 {
     return 0;
 }
 
+pub fn test_monotonic_clock_nonzero_and_non_decreasing() -> i32 {
+    let t1 = zlinux.monotonic_now_ns();
+    if t1 == 0u64 { return 1; }
+    let t2 = zlinux.monotonic_now_ns();
+    if t2 < t1 { return 2; }
+    var acc: u64 = 0u64;
+    var i: i64 = 0;
+    while i < 1000 {
+        acc = acc +% zlinux.monotonic_now_ns();
+        i += 1;
+    }
+    let t3 = zlinux.monotonic_now_ns();
+    if t3 < t2 || acc == 0u64 { return 3; }
+    return 0;
+}
+
+pub fn test_vulkan_checked_rejects_stale_surface_and_device_lost() -> i32 {
+    let probe = zlinux.probe_linux_runtime();
+    var host = zlinux.WaylandHost.new_desktop_wayland(1u64, 640.0, 480.0, 1.0, probe);
+    let dev = zui_abi.DeviceId.new(1u64, 1u64);
+    var vk = zlinux.VulkanBackend.new(dev, host.probe^);
+    let surf1 = host.driver.surface;
+    vk.device_state.attach_surface(surf1);
+
+    var dl = zui_2d.DrawList.new();
+    let fg = zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(80u8, 160u8, 240u8));
+    dl.fill_rect(zui_abi.RectF.new(0.0, 0.0, 640.0, 480.0), zui_abi.CornerRadiiF.zero(), fg);
+    var uploads: Vec<zui_gfx.PendingAtlasUpload> = Vec.new();
+
+    let opts_ok = zui_gfx.PrepareOptions.standalone_window(
+        host.driver.root,
+        surf1,
+        dev,
+        zui_abi.RectF.new(0.0, 0.0, 640.0, 480.0),
+        1.0
+    );
+    let frame_ok = zui_gfx.prepare_frame(dl^, uploads.as_slice(), opts_ok);
+
+    // 1. Live attached surface + matching device -> Accepted!
+    let r_ok = vk.submit_prepared_frame_outcome(frame_ok^);
+    if !r_ok.is_accepted() { return 1; }
+    if !host.driver.on_present_result(r_ok) { return 2; }
+    if host.driver.dirty_paint { return 3; }
+
+    // 2. Detach surf1 -> stale pre-detach PreparedFrame MUST be rejected with StaleSurface!
+    let _ = vk.device_state.detach_surface(surf1);
+    vk.compile_prepared_frame(frame_ok^) match {
+        .ok(_) => { return 4; }
+        .err(e) => {
+            e match {
+                zlinux.VkFrameCompileError.StaleSurface => {}
+                _ => { return 5; }
+            };
+        }
+    };
+    let r_stale = vk.submit_prepared_frame_outcome(frame_ok^);
+    if !r_stale.eq(zui_host.PresentOutcome.RejectedStaleSurface) { return 6; }
+    // Feeding rejected receipt into HostDriver MUST preserve dirty_paint!
+    if host.driver.on_present_result(r_stale) { return 7; }
+    if !host.driver.dirty_paint { return 8; }
+
+    // 3. Wrong DeviceId -> DeviceMismatch / RejectedDeviceLost!
+    vk.device_state.attach_surface(surf1);
+    let wrong_dev = zui_abi.DeviceId.new(1u64, 99u64);
+    let opts_wrong_dev = zui_gfx.PrepareOptions.standalone_window(
+        host.driver.root,
+        surf1,
+        wrong_dev,
+        zui_abi.RectF.new(0.0, 0.0, 640.0, 480.0),
+        1.0
+    );
+    let frame_wrong_dev = zui_gfx.prepare_frame(dl^, uploads.as_slice(), opts_wrong_dev);
+    vk.compile_prepared_frame(frame_wrong_dev^) match {
+        .ok(_) => { return 9; }
+        .err(e) => {
+            e match {
+                zlinux.VkFrameCompileError.DeviceMismatch => {}
+                _ => { return 10; }
+            };
+        }
+    };
+
+    // 4. After VK_ERROR_DEVICE_LOST, both compile_prepared_frame and compile_render_plan reject!
+    let _ = vk.handle_vk_result(host.driver~, zlinux.vk_error_device_lost(), 640.0, 480.0, 1.0);
+    let r_lost = vk.submit_prepared_frame_outcome(frame_ok^);
+    if !r_lost.eq(zui_host.PresentOutcome.RejectedDeviceLost) { return 11; }
+    vk.compile_render_plan(frame_ok.passes^) match {
+        .ok(_) => { return 12; }
+        .err(_) => {}
+    };
+    return 0;
+}
+
+pub fn test_x11_present_surface_checked_and_wait_for_event_deadline() -> i32 {
+    let probe = zlinux.probe_x11_runtime();
+    if !probe.x11_display_available {
+        // Without DISPLAY, verify headless monotonic clock + WlShm stale receipt path still hold.
+        let t0 = zlinux.monotonic_now_ns();
+        if t0 == 0u64 { return 1; }
+        let lp = zlinux.probe_linux_runtime();
+        var host = zlinux.WaylandHost.new_desktop_wayland(1u64, 100.0, 100.0, 1.0, lp);
+        host.driver.mark_frame_presented();
+        host.driver.detach_surface();
+        var surf = zui_2d.SoftwareSurface.new(16, 16, 1.0, zui_abi.SurfaceId.new(1u64, 99u64));
+        host.present_software(surf^, zui_abi.RectI.zero()) match {
+            Option.None() => {}
+            Option.Some(_) => { return 2; }
+        };
+        if !host.driver.dirty_paint { return 3; }
+        return 0;
+    }
+
+    var win = zlinux.X11LiveWindow.open("ZUI Present & Deadline Test", 256, 192) match {
+        Option.Some(w) => { w }
+        Option.None() => { return 4; }
+    };
+
+    var surf = zui_2d.SoftwareSurface.new(256, 192, 1.0, zui_abi.SurfaceId.new(1u64, 1u64));
+    surf.clear(zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(24u8, 32u8, 48u8)));
+
+    // 1. Live open X11 window -> present_surface_checked returns Accepted!
+    let ok_rcpt = win.present_surface_checked(surf^);
+    if !ok_rcpt.eq(zui_host.PresentOutcome.Accepted) { return 5; }
+    if win.presented_frames != 1 { return 6; }
+
+    // Drain initial Expose/Map events so socket is quiescent.
+    win.sync();
+    var drained: i64 = 0;
+    while drained < 64 {
+        let ev = win.poll_next_event(1u64);
+        let done = ev match { zlinux.X11OsEvent.None => true, _ => false };
+        if done { break; }
+        drained += 1;
+    }
+
+    // 2. Due/past deadline (earliest_deadline_ns <= now_ns) MUST return immediately (non-blocking)!
+    let t_due_start = zlinux.monotonic_now_ns();
+    let got_due = win.wait_for_event_deadline(t_due_start, t_due_start - 1000000u64, 500);
+    let t_due_end = zlinux.monotonic_now_ns();
+    if got_due { return 7; }
+    // Must not have slept anywhere near max_wait_ms (500ms); allow generous 100ms CI margin.
+    if (t_due_end - t_due_start) >= 100000000u64 { return 8; }
+
+    // 3. Future deadline (+10ms) with max_wait_ms=100 sleeps cleanly via kernel poll() and wakes on time.
+    let t_fut_start = zlinux.monotonic_now_ns();
+    let got_fut = win.wait_for_event_deadline(t_fut_start, t_fut_start + 10000000u64, 100);
+    let t_fut_end = zlinux.monotonic_now_ns();
+    if got_fut { return 9; }
+    if (t_fut_end - t_fut_start) < 5000000u64 { return 10; }
+    if (t_fut_end - t_fut_start) >= 200000000u64 { return 11; }
+
+    // 4. Unarmed deadline (0) delegates directly to poll(max_wait_ms).
+    if win.wait_for_event_deadline(t_fut_end, 0u64, 5) { return 12; }
+
+    // 5. Closed window -> present_surface_checked MUST return RejectedStaleSurface!
+    win.close();
+    let stale_rcpt = win.present_surface_checked(surf^);
+    if !stale_rcpt.eq(zui_host.PresentOutcome.RejectedStaleSurface) { return 13; }
+    if win.presented_frames != 1 { return 14; }
+    if win.wait_for_event_deadline(t_fut_end, t_fut_end + 10000000u64, 50) { return 15; }
+    return 0;
+}
+
+
 
 

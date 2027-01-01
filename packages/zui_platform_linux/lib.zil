@@ -25,9 +25,24 @@ extern "C" fn malloc(size: usize) -> c_handle;
 extern "C" fn free(ptr: c_handle);
 extern "C" fn memcpy(dst: c_handle, src: u8^&, n: usize) -> c_handle;
 extern "C" fn poll(fds: u8~&, nfds: u64, timeout: i32) -> i32;
+extern "C" fn clock_gettime(clk_id: i32, tp: i64~&) -> i32;
 
 pub fn package_version() -> u32 {
     return 602u32;
+}
+
+// Real Linux kernel monotonic clock via libc clock_gettime(CLOCK_MONOTONIC = 1).
+// Returns nanoseconds from struct timespec { tv_sec: i64, tv_nsec: i64 }.
+pub fn monotonic_now_ns() -> u64 {
+    var ts: [i64; 2] = [0, 0];
+    var rc: i32 = -1;
+    trust {
+        rc = clock_gettime(1, ts[0].~&);
+    }
+    if rc != 0 || ts[0] < 0 || ts[1] < 0 {
+        return 0u64;
+    }
+    return u64(ts[0]) *% 1000000000u64 +% u64(ts[1]);
 }
 
 // ============================================================================
@@ -940,6 +955,7 @@ impl WlShmPresenter {
         damage: zui_abi.RectI
     ) -> Option<WlShmFramePacket> {
         if !driver.surface_attached || !driver.surface.eq(surf.surface_id) {
+            let _ = driver.on_present_result(zui_host.PresentOutcome.RejectedStaleSurface);
             return Option.<WlShmFramePacket>.None();
         }
         let full = zui_abi.RectI.new(0, 0, surf.width, surf.height);
@@ -951,7 +967,7 @@ impl WlShmPresenter {
         let seq = self.next_frame_seq;
         self.next_frame_seq += 1u64;
         self.presented_frames += 1;
-        driver.mark_frame_presented();
+        let _ = driver.on_present_result(zui_host.PresentOutcome.Accepted);
 
         return Option.<WlShmFramePacket>.Some(WlShmFramePacket {
             surface: surf.surface_id,
@@ -1347,6 +1363,14 @@ pub enum VkResultAction {
     DeviceLostRetired(i64),
 }
 
+pub enum VkFrameCompileError {
+    DeviceLost,
+    StaleSurface,
+    DeviceMismatch,
+    FrameNotReady,
+    InvalidPlan(zui_gfx.PlanValidationError),
+}
+
 fn lower_vk_attachment(att: zui_gfx.AttachmentAccess, is_depth_stencil: bool) -> VkAttachmentDescription {
     let load_vk = map_load_op_to_vk(att.load_op);
     let store_vk = map_store_op_to_vk(att.store_op);
@@ -1407,13 +1431,16 @@ impl VulkanBackend {
         };
     }
 
-    // Validate RenderPlan first, lower to Vulkan, and emit VkAttachmentDescriptions
-    // preserving HUD LOAD, transient MSAA/stencil DONT_CARE + TRANSIENT_ATTACHMENT_BIT, and resolves.
+    // Validate RenderPlan first, reject if GPU device is lost, lower to Vulkan, and emit
+    // VkAttachmentDescriptions preserving HUD LOAD, transient MSAA/stencil, and resolves.
     pub fn compile_render_plan(
         self~,
         plan: zui_gfx.RenderPlan^
     ) -> VkCompiledPlan!zui_gfx.PlanValidationError {
         plan.validate()!;
+        if !self.device_state.alive {
+            return .err(zui_gfx.PlanValidationError.EmptyColorAttachments(0u64));
+        }
         let lowered = plan.lower_for_backend(zui_gfx.TargetBackend.Vulkan);
         var vk_passes: Vec<VkRenderPassRecord> = Vec.new();
         let ps = lowered.passes.as_slice();
@@ -1445,6 +1472,75 @@ impl VulkanBackend {
         return VkCompiledPlan {
             passes: vk_passes,
             barrier_count: lowered.dependency_count(),
+        };
+    }
+
+    // Lifecycle-checked plan compilation verifying device alive, device identity, and
+    // active surface attachment so stale pre-detach frames are rejected cleanly (§6.5).
+    pub fn compile_render_plan_checked(
+        self~,
+        surface: zui_abi.SurfaceId,
+        device: zui_abi.DeviceId,
+        plan: zui_gfx.RenderPlan^
+    ) -> VkCompiledPlan!VkFrameCompileError {
+        if !self.device_state.alive {
+            return .err(VkFrameCompileError.DeviceLost);
+        }
+        if !device.eq(self.device_state.device) {
+            return .err(VkFrameCompileError.DeviceMismatch);
+        }
+        if !self.device_state.is_surface_attached(surface) {
+            return .err(VkFrameCompileError.StaleSurface);
+        }
+        return self.compile_render_plan(plan) match {
+            .ok(compiled) => compiled,
+            .err(e) => .err(VkFrameCompileError.InvalidPlan(e)),
+        };
+    }
+
+    // Compile a full PreparedFrame verifying device liveness, device identity,
+    // surface attachment, readiness, and RenderPlan validity.
+    pub fn compile_prepared_frame(
+        self~,
+        frame: zui_gfx.PreparedFrame^
+    ) -> VkCompiledPlan!VkFrameCompileError {
+        if !self.device_state.alive {
+            return .err(VkFrameCompileError.DeviceLost);
+        }
+        if !frame.device.eq(self.device_state.device) {
+            return .err(VkFrameCompileError.DeviceMismatch);
+        }
+        if !self.device_state.is_surface_attached(frame.surface) {
+            return .err(VkFrameCompileError.StaleSurface);
+        }
+        let ready = frame.status match {
+            zui_gfx.PreparedStatus.Ready => true,
+            _ => false,
+        };
+        if !ready {
+            return .err(VkFrameCompileError.FrameNotReady);
+        }
+        return self.compile_render_plan(frame.passes^) match {
+            .ok(compiled) => compiled,
+            .err(e) => .err(VkFrameCompileError.InvalidPlan(e)),
+        };
+    }
+
+    // Contract 3 helper: submit PreparedFrame through lifecycle-checked Vulkan compilation
+    // and return an explicit PresentOutcome receipt.
+    pub fn submit_prepared_frame_outcome(
+        self~,
+        frame: zui_gfx.PreparedFrame^
+    ) -> zui_host.PresentOutcome {
+        return self.compile_prepared_frame(frame) match {
+            .ok(_) => zui_host.PresentOutcome.Accepted,
+            .err(e) => e match {
+                VkFrameCompileError.DeviceLost => zui_host.PresentOutcome.RejectedDeviceLost,
+                VkFrameCompileError.DeviceMismatch => zui_host.PresentOutcome.RejectedDeviceLost,
+                VkFrameCompileError.StaleSurface => zui_host.PresentOutcome.RejectedStaleSurface,
+                VkFrameCompileError.FrameNotReady => zui_host.PresentOutcome.DeferredBackpressure,
+                VkFrameCompileError.InvalidPlan(_) => zui_host.PresentOutcome.DeferredBackpressure,
+            },
         };
     }
 
@@ -2324,6 +2420,43 @@ impl X11LiveWindow {
         return rc > 0;
     }
 
+    // Deadline-aware kernel poll() wait on the X11 display socket.
+    // - If earliest_deadline_ns > 0 && earliest_deadline_ns <= now_ns: non-blocking check (timeout = 0).
+    // - If earliest_deadline_ns > now_ns: sleeps up to ceil((earliest_deadline_ns - now_ns) / 1ms)
+    //   clamped to [1, max_wait_ms] (or unclamped upper bound if max_wait_ms < 0).
+    // - If earliest_deadline_ns == 0: pure kernel poll(max_wait_ms).
+    pub fn wait_for_event_deadline(
+        self~,
+        now_ns: u64,
+        earliest_deadline_ns: u64,
+        max_wait_ms: i32
+    ) -> bool {
+        if !self.is_open || self.display == c_null() {
+            return false;
+        }
+        if earliest_deadline_ns == 0u64 {
+            return self.wait_for_event(max_wait_ms);
+        }
+        if earliest_deadline_ns <= now_ns {
+            return self.wait_for_event(0);
+        }
+        let delta_ns = earliest_deadline_ns - now_ns;
+        var delta_ms_u64 = (delta_ns + 999999u64) / 1000000u64;
+        if delta_ms_u64 > 2147483647u64 {
+            delta_ms_u64 = 2147483647u64;
+        }
+        var timeout_ms = i32(delta_ms_u64);
+        if timeout_ms < 1 {
+            timeout_ms = 1;
+        }
+        if max_wait_ms == 0 {
+            timeout_ms = 0;
+        } else if max_wait_ms > 0 && timeout_ms > max_wait_ms {
+            timeout_ms = max_wait_ms;
+        }
+        return self.wait_for_event(timeout_ms);
+    }
+
     pub fn flush(self~) {
         if self.is_open && self.display != c_null() && self.sym_x_flush != c_null() {
             let _ = call_x_flush(self.sym_x_flush, self.display);
@@ -2336,20 +2469,21 @@ impl X11LiveWindow {
         }
     }
 
-    // Present a zui_2d SoftwareSurface to the real X11 window via XCreateImage + XPutImage.
-    // Copies surface.to_bgra8() into a malloc-backed buffer so XDestroyImage frees cleanly
+    // Contract 3: Present a zui_2d SoftwareSurface to the real X11 window with a single
+    // BGRA conversion and an explicit PresentOutcome receipt.
+    // Copies surface.to_bgra8() ONCE into a malloc-backed buffer so XDestroyImage frees cleanly
     // without ever touching ZIL Vec memory (zero leaks, zero double-free).
-    pub fn present_surface(self~, surface: zui_2d.SoftwareSurface^) -> bool {
+    pub fn present_surface_checked(self~, surface: zui_2d.SoftwareSurface^) -> zui_host.PresentOutcome {
         if !self.is_open || self.display == c_null() || self.window == 0u64 {
-            return false;
+            return zui_host.PresentOutcome.RejectedStaleSurface;
         }
         if surface.width <= 0 || surface.height <= 0 {
-            return false;
+            return zui_host.PresentOutcome.RejectedStaleSurface;
         }
         let bgra = surface.to_bgra8();
         let expected_len = surface.width * surface.height * 4;
         if expected_len <= 0 || bgra.len() < expected_len {
-            return false;
+            return zui_host.PresentOutcome.RejectedStaleSurface;
         }
 
         var buf = c_null();
@@ -2357,7 +2491,7 @@ impl X11LiveWindow {
             buf = malloc(usize(expected_len));
         }
         if buf == c_null() {
-            return false;
+            return zui_host.PresentOutcome.DeferredBackpressure;
         }
 
         let bgra_sl = bgra.as_slice();
@@ -2380,7 +2514,7 @@ impl X11LiveWindow {
         );
         if img == c_null() {
             trust { free(buf); }
-            return false;
+            return zui_host.PresentOutcome.DeferredBackpressure;
         }
 
         let _ = call_x_put_image(
@@ -2400,7 +2534,13 @@ impl X11LiveWindow {
         // XDestroyImage frees both XImage metadata and the malloc-owned pixel buffer `buf`.
         let _ = call_x_destroy_image(self.sym_x_destroy_image, img);
         self.presented_frames += 1;
-        return true;
+        return zui_host.PresentOutcome.Accepted;
+    }
+
+    // Backwards-compatible wrapper returning whether present_surface_checked was accepted.
+    pub fn present_surface(self~, surface: zui_2d.SoftwareSurface^) -> bool {
+        let outcome = self.present_surface_checked(surface);
+        return outcome.is_accepted();
     }
 
     // Non-blocking OS event poll using XPending + XNextEvent.

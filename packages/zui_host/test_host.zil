@@ -2,6 +2,7 @@
 
 import std.string;
 import zui_abi;
+import zui_core;
 import lib as zui_host;
 
 pub fn test_text_session_chinese_ime_and_surface_host_recovery() -> i32 {
@@ -160,5 +161,107 @@ pub fn test_cross_surface_pointer_and_idle_step_and_popup_anchor() -> i32 {
     let anchor = zui_abi.PopupAnchor.below(zui_abi.RectF.new(350.0, 270.0, 40.0, 24.0));
     let placed = host.open_popup(1u64, zui_abi.BindingId.new(host.root, 1u32, 1u64, 1u64), anchor, zui_abi.SizeF.new(120.0, 80.0));
     if placed.right() > 400.0 || placed.bottom() > 300.0 || placed.y >= 270.0 { return 5; }
+    return 0;
+}
+
+pub fn test_scheduler_deadlines_budget_and_wake_timeout() -> i32 {
+    var host = zui_host.HostDriver.new_headless(1u64, 800.0, 600.0, 1.0);
+    host.mark_frame_presented();
+
+    // 1. Clean idle step: no frame needed, no deadline armed, full idle timeout returned.
+    let s0 = host.step(10000000u64, 16);
+    if s0.needs_frame || s0.earliest_deadline_ns != 0u64 || s0.processed_events != 0 || s0.remaining_work != 0 {
+        return 1;
+    }
+    if host.next_wake_timeout_ms(10000000u64, 100) != 100 { return 2; }
+    if host.next_wake_timeout_ms(10000000u64, -1) != -1 { return 3; }
+
+    // 2. Schedule two future deadlines (50ms and 20ms) -> earliest is 20ms; at 10ms neither fires.
+    host.schedule_wake_at(50000000u64);
+    host.schedule_wake_at(20000000u64);
+    let s1 = host.step(10000000u64, 16);
+    if s1.needs_frame || s1.earliest_deadline_ns != 20000000u64 || s1.processed_events != 0 {
+        return 4;
+    }
+    if host.next_wake_timeout_ms(10000000u64, 100) != 10 { return 5; }
+    if host.next_wake_timeout_ms(10000000u64, 5) != 5 { return 6; }
+    if host.next_wake_timeout_ms(10000000u64, -1) != 10 { return 7; }
+
+    // 3. Advance monotonic clock to 20ms -> 20ms timer fires, 50ms remains earliest future deadline.
+    let s2 = host.step(20000000u64, 16);
+    if !s2.needs_frame || s2.processed_events < 1 || s2.earliest_deadline_ns != 50000000u64 || !host.dirty_paint {
+        return 8;
+    }
+    if !host.on_present_result(zui_host.PresentOutcome.Accepted) { return 9; }
+
+    // Between 20ms and 50ms: strictly idle with 50ms deadline still armed.
+    let s3 = host.step(30000000u64, 16);
+    if s3.needs_frame || s3.earliest_deadline_ns != 50000000u64 { return 10; }
+    if host.next_wake_timeout_ms(30000000u64, 100) != 20 { return 11; }
+
+    // At 50ms: second timer fires and no future deadlines remain.
+    let s4 = host.step(50000000u64, 16);
+    if !s4.needs_frame || s4.earliest_deadline_ns != 0u64 || s4.processed_events < 1 { return 12; }
+    if !host.on_present_result(zui_host.PresentOutcome.Accepted) { return 13; }
+
+    // 4. Bounded budget_steps: 4 dirty targets with budget 2 processes 2 and leaves remaining_work == 2.
+    host.scheduler.mark_target_dirty(101u64, zui_core.wake_paint());
+    host.scheduler.mark_target_dirty(102u64, zui_core.wake_paint());
+    host.scheduler.mark_target_dirty(103u64, zui_core.wake_paint());
+    host.scheduler.mark_target_dirty(104u64, zui_core.wake_paint());
+
+    let sb1 = host.step(60000000u64, 2);
+    if !sb1.needs_frame || sb1.processed_events != 2 || sb1.remaining_work != 2 { return 14; }
+    if host.next_wake_timeout_ms(60000000u64, 100) != 0 { return 15; }
+
+    let sb2 = host.step(60000000u64, 10);
+    if !sb2.needs_frame || sb2.processed_events < 2 || sb2.remaining_work != 0 { return 16; }
+
+    // After accepting present, next step is cleanly idle.
+    if !host.on_present_result(zui_host.PresentOutcome.Accepted) { return 17; }
+    let s_idle = host.step(60000000u64, 10);
+    if s_idle.needs_frame || s_idle.remaining_work != 0 || s_idle.processed_events != 0 { return 18; }
+    return 0;
+}
+
+pub fn test_present_outcome_receipt_preserves_damage_on_rejection() -> i32 {
+    let o_acc = zui_host.PresentOutcome.Accepted;
+    let o_stale = zui_host.PresentOutcome.RejectedStaleSurface;
+    let o_lost = zui_host.PresentOutcome.RejectedDeviceLost;
+    let o_back = zui_host.PresentOutcome.DeferredBackpressure;
+    if !o_acc.is_accepted() { return 1; }
+    if o_stale.is_accepted() { return 2; }
+    if o_lost.is_accepted() { return 3; }
+    if o_back.is_accepted() { return 4; }
+    if !o_stale.eq(zui_host.PresentOutcome.RejectedStaleSurface) { return 5; }
+    if o_acc.eq(zui_host.PresentOutcome.DeferredBackpressure) { return 6; }
+
+    var host = zui_host.HostDriver.new_headless(1u64, 640.0, 480.0, 1.0);
+    // Initial host has dirty_layout and dirty_paint set.
+    if !host.dirty_paint || !host.dirty_layout { return 7; }
+
+    // RejectedStaleSurface MUST NOT clear dirty_paint or dirty_layout!
+    if host.on_present_result(zui_host.PresentOutcome.RejectedStaleSurface) { return 8; }
+    if !host.dirty_paint || !host.dirty_layout { return 9; }
+
+    // RejectedDeviceLost MUST NOT clear dirty_paint or dirty_layout!
+    if host.on_present_result(zui_host.PresentOutcome.RejectedDeviceLost) { return 10; }
+    if !host.dirty_paint || !host.dirty_layout { return 11; }
+
+    // DeferredBackpressure MUST preserve dirty_paint AND arm pending_wake so loop retries!
+    host.pending_wake = false;
+    if host.on_present_result(zui_host.PresentOutcome.DeferredBackpressure) { return 12; }
+    if !host.dirty_paint || !host.pending_wake { return 13; }
+    if host.next_wake_timeout_ms(1000u64, 100) != 0 { return 14; }
+
+    // Next step MUST still demand a frame because damage was preserved!
+    let retry_step = host.step(1000u64, 16);
+    if !retry_step.needs_frame { return 15; }
+
+    // Only Accepted clears dirty flags & pending_wake!
+    if !host.on_present_result(zui_host.PresentOutcome.Accepted) { return 16; }
+    if host.dirty_paint || host.dirty_layout || host.pending_wake { return 17; }
+    let idle_step = host.step(1000u64, 16);
+    if idle_step.needs_frame { return 18; }
     return 0;
 }
