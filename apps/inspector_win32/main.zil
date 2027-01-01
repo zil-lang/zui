@@ -245,7 +245,10 @@ pub fn run_win32_dual_host_verification() -> VerificationSummary {
     }
 
     // 2. Instantiate shared cross-platform InspectorCore (520 Chinese demo events, offline first diff @ step 42)
-    var core = zui_inspector_core.InspectorCore.new(host.driver~);
+    var core = zui_inspector_core.InspectorCore.new_with_fonts(
+        host.driver~,
+        win32.create_win32_font_registry(),
+    );
     let first_diff = core.diff_report.first_diff_step();
     if core.doc_a.len() != 520 || first_diff != 42 {
         return empty_summary(1);
@@ -674,7 +677,10 @@ pub fn run_win32_standalone_window(
     }
 
     var host = win32.Win32Host.new(1u64, spec.width_logical, spec.height_logical, spec.initial_dpi);
-    var core = zui_inspector_core.InspectorCore.new(host.driver~);
+    var core = zui_inspector_core.InspectorCore.new_with_fonts(
+        host.driver~,
+        win32.create_win32_font_registry(),
+    );
 
     if path_a.len() > 0 && path_b.len() > 0 {
         let lout = core.load_external_pair(host.driver~, path_a, path_b);
