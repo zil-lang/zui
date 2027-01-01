@@ -546,6 +546,192 @@ impl ControlTree {
         }
         return changed;
     }
+
+    // Key-stable virtual list slot reconciliation:
+    // Preserves exact `node_id` and `BindingId` for visible items whose `ItemKey` stays in `desired_keys`,
+    // revokes old bindings on departing slots, assigns free slots to newly entering keys, and reorders
+    // `parent.children` in-place to match `desired_keys` order followed by hidden unused slots and `trailing_child_ids`.
+    pub fn reconcile_virtual_list_slots(
+        self~,
+        parent_node_id: u64,
+        slot_node_ids: [u64]^,
+        trailing_child_ids: [u64]^,
+        desired_keys: [zui_abi.ItemKey]^,
+    ) -> ReconciledListResult {
+        var res = ReconciledListResult {
+            mounted_node_ids: Vec.new(),
+            revoked_bindings: Vec.new(),
+            reused_count: 0,
+            rebound_count: 0,
+        };
+
+        let parent_idx = self.find_index_by_node_id(parent_node_id);
+        if parent_idx < 0 {
+            return res;
+        }
+
+        let scount = slot_node_ids.len();
+        var slot_indices: Vec<i64> = Vec.new();
+        var slot_used: Vec<bool> = Vec.new();
+        var slot_revoked: Vec<bool> = Vec.new();
+        var valid_slot_count: i64 = 0;
+
+        var s: i64 = 0;
+        while s < scount {
+            let sidx = self.find_index_by_node_id(slot_node_ids[s]);
+            slot_indices.push(sidx);
+            slot_used.push(false);
+            slot_revoked.push(false);
+            if sidx >= 0 {
+                valid_slot_count += 1;
+            }
+            s += 1;
+        }
+
+        let dcount = zui_abi.i64_min(desired_keys.len(), valid_slot_count);
+        var desired_slot: Vec<i64> = Vec.new();
+        var k: i64 = 0;
+        while k < dcount {
+            desired_slot.push(-1);
+            k += 1;
+        }
+
+        // Pass 1: Keep every slot that ALREADY holds a valid ItemKey present in desired_keys
+        // with its exact node_id and exact BindingId untouched (ZERO rebind_node!).
+        s = 0;
+        while s < scount {
+            let sidx = slot_indices.as_slice()[s];
+            if sidx >= 0 {
+                let cur_key = self.nodes.as_slice()[sidx].item_key;
+                if cur_key.is_valid() {
+                    k = 0;
+                    while k < dcount {
+                        if desired_slot.as_slice()[k] < 0 && cur_key.eq(desired_keys[k]) {
+                            desired_slot.as_mut_slice()[k] = s;
+                            slot_used.as_mut_slice()[s] = true;
+                            self.nodes.as_mut_slice()[sidx].hidden = false;
+                            res.reused_count += 1;
+                            break;
+                        }
+                        k += 1;
+                    }
+                }
+            }
+            s += 1;
+        }
+
+        // Pass 2: Collect free slots; for any that held a valid ItemKey before,
+        // record old BindingId in revoked_bindings and call rebind_node once!
+        var free_slots: Vec<i64> = Vec.new();
+        s = 0;
+        while s < scount {
+            let sidx = slot_indices.as_slice()[s];
+            if sidx >= 0 && !slot_used.as_slice()[s] {
+                let cur_key = self.nodes.as_slice()[sidx].item_key;
+                if cur_key.is_valid() {
+                    let old_b = self.nodes.as_slice()[sidx].binding;
+                    res.revoked_bindings.push(old_b);
+                    let _ = self.rebind_node(slot_node_ids[s]);
+                    slot_revoked.as_mut_slice()[s] = true;
+                }
+                free_slots.push(s);
+            }
+            s += 1;
+        }
+
+        // Pass 3: Assign free slots to newly entering desired_keys[k].
+        var free_cursor: i64 = 0;
+        k = 0;
+        while k < dcount {
+            if desired_slot.as_slice()[k] < 0 && free_cursor < free_slots.len() {
+                let fs = free_slots.as_slice()[free_cursor];
+                free_cursor += 1;
+                let sidx = slot_indices.as_slice()[fs];
+                let snid = slot_node_ids[fs];
+                if !slot_revoked.as_slice()[fs] {
+                    let old_b = self.nodes.as_slice()[sidx].binding;
+                    res.revoked_bindings.push(old_b);
+                    let _ = self.rebind_node(snid);
+                    slot_revoked.as_mut_slice()[fs] = true;
+                }
+                self.nodes.as_mut_slice()[sidx].item_key = desired_keys[k];
+                self.nodes.as_mut_slice()[sidx].hidden = false;
+                self.nodes.as_mut_slice()[sidx].selected = false;
+                desired_slot.as_mut_slice()[k] = fs;
+                slot_used.as_mut_slice()[fs] = true;
+                res.rebound_count += 1;
+            }
+            k += 1;
+        }
+
+        // Hide any remaining unused free slots and clear stale item_key/selection.
+        while free_cursor < free_slots.len() {
+            let fs = free_slots.as_slice()[free_cursor];
+            free_cursor += 1;
+            let sidx = slot_indices.as_slice()[fs];
+            self.nodes.as_mut_slice()[sidx].hidden = true;
+            self.nodes.as_mut_slice()[sidx].selected = false;
+            self.nodes.as_mut_slice()[sidx].pressed = false;
+            self.nodes.as_mut_slice()[sidx].item_key = zui_abi.ItemKey.invalid();
+        }
+
+        // Pass 4: Populate mounted_node_ids aligned 1:1 with desired_keys and reorder parent.children in-place:
+        // [mounted_node_ids in desired_keys order ..., hidden unused slot indices ..., trailing_child_ids ...]
+        var new_children: Vec<i64> = Vec.new();
+
+        k = 0;
+        while k < dcount {
+            let fs = desired_slot.as_slice()[k];
+            if fs >= 0 {
+                res.mounted_node_ids.push(slot_node_ids[fs]);
+                let sidx = slot_indices.as_slice()[fs];
+                self.nodes.as_mut_slice()[sidx].parent_id = parent_node_id;
+                new_children.push(sidx);
+            }
+            k += 1;
+        }
+
+        s = 0;
+        while s < scount {
+            let sidx = slot_indices.as_slice()[s];
+            if sidx >= 0 && !slot_used.as_slice()[s] {
+                self.nodes.as_mut_slice()[sidx].parent_id = parent_node_id;
+                new_children.push(sidx);
+            }
+            s += 1;
+        }
+
+        var t: i64 = 0;
+        while t < trailing_child_ids.len() {
+            let tidx = self.find_index_by_node_id(trailing_child_ids[t]);
+            if tidx >= 0 {
+                var dup = false;
+                var ci: i64 = 0;
+                while ci < new_children.len() {
+                    if new_children.as_slice()[ci] == tidx {
+                        dup = true;
+                        break;
+                    }
+                    ci += 1;
+                }
+                if !dup {
+                    self.nodes.as_mut_slice()[tidx].parent_id = parent_node_id;
+                    new_children.push(tidx);
+                }
+            }
+            t += 1;
+        }
+
+        self.nodes.as_mut_slice()[parent_idx].children = new_children;
+        return res;
+    }
+}
+
+pub struct ReconciledListResult {
+    pub mounted_node_ids: Vec<u64>,
+    pub revoked_bindings: Vec<zui_abi.BindingId>,
+    pub reused_count: i64,
+    pub rebound_count: i64,
 }
 
 pub struct UiBuilder {
@@ -1092,11 +1278,13 @@ pub struct ModalEntry {
     pub modal_node_id: u64,
     pub restore_focus_node_id: u64,
     pub restore_focus_binding: zui_abi.BindingId,
+    pub restore_focus_item_key: zui_abi.ItemKey,
 }
 
 pub struct FocusManager {
     pub focused_node_id: u64,
     pub focused_binding: zui_abi.BindingId,
+    pub focused_item_key: zui_abi.ItemKey,
     pub modal_stack: Vec<ModalEntry>,
 }
 
@@ -1105,6 +1293,7 @@ impl FocusManager {
         return FocusManager {
             focused_node_id: 0u64,
             focused_binding: zui_abi.BindingId.invalid(),
+            focused_item_key: zui_abi.ItemKey.invalid(),
             modal_stack: Vec.new(),
         };
     }
@@ -1155,6 +1344,7 @@ impl FocusManager {
     pub fn clear_focus(self~, tree: ControlTree~) {
         self.focused_node_id = 0u64;
         self.focused_binding = zui_abi.BindingId.invalid();
+        self.focused_item_key = zui_abi.ItemKey.invalid();
         self.apply_focus_flags(tree);
     }
 
@@ -1165,8 +1355,23 @@ impl FocusManager {
         }
         self.focused_node_id = node_id;
         self.focused_binding = tree.nodes.as_slice()[idx].binding;
+        self.focused_item_key = tree.nodes.as_slice()[idx].item_key;
         self.apply_focus_flags(tree);
         return true;
+    }
+
+    pub fn focus_by_item_key(self~, tree: ControlTree~, key: zui_abi.ItemKey) -> bool {
+        if !key.is_valid() { return false; }
+        let ncount = tree.nodes.len();
+        var i: i64 = 0;
+        while i < ncount {
+            if tree.nodes.as_slice()[i].item_key.eq(key) && self.can_focus(tree.*^, i) {
+                let nid = tree.nodes.as_slice()[i].node_id;
+                return self.focus_node(tree, nid);
+            }
+            i += 1;
+        }
+        return false;
     }
 
     fn collect_focusable_order(self^, tree: ControlTree^, root_idx: i64, out: Vec<i64>~) {
@@ -1223,6 +1428,7 @@ impl FocusManager {
         let target_id = tree.nodes.as_slice()[target_idx].node_id;
         self.focused_node_id = target_id;
         self.focused_binding = tree.nodes.as_slice()[target_idx].binding;
+        self.focused_item_key = tree.nodes.as_slice()[target_idx].item_key;
         self.apply_focus_flags(tree);
         return target_id;
     }
@@ -1233,6 +1439,7 @@ impl FocusManager {
             modal_node_id: modal_node_id,
             restore_focus_node_id: self.focused_node_id,
             restore_focus_binding: self.focused_binding,
+            restore_focus_item_key: self.focused_item_key,
         });
         let midx = tree.find_index_by_node_id(modal_node_id);
         if midx >= 0 {
@@ -1242,6 +1449,7 @@ impl FocusManager {
         // Move focus inside the modal immediately
         self.focused_node_id = 0u64;
         self.focused_binding = zui_abi.BindingId.invalid();
+        self.focused_item_key = zui_abi.ItemKey.invalid();
         let _ = self.move_focus(tree, true);
     }
 
@@ -1270,10 +1478,29 @@ impl FocusManager {
             tree.active_modal_idx = -1;
         }
 
-        // Restore focus to still-live trigger node (verifying live BindingId!)
-        if entry.restore_focus_node_id != 0u64 {
+        // Restore focus to still-live trigger node (verifying live BindingId and ItemKey!)
+        if entry.restore_focus_item_key.is_valid() {
+            if entry.restore_focus_node_id != 0u64 {
+                let tidx = tree.find_index_by_node_id(entry.restore_focus_node_id);
+                if tidx >= 0
+                    && tree.nodes.as_slice()[tidx].binding.eq(entry.restore_focus_binding)
+                    && tree.nodes.as_slice()[tidx].item_key.eq(entry.restore_focus_item_key)
+                    && self.can_focus(tree.*^, tidx)
+                {
+                    let _ = self.focus_node(tree, entry.restore_focus_node_id);
+                    return true;
+                }
+            }
+            if self.focus_by_item_key(tree, entry.restore_focus_item_key) {
+                return true;
+            }
+        } else if entry.restore_focus_node_id != 0u64 {
             let tidx = tree.find_index_by_node_id(entry.restore_focus_node_id);
-            if tidx >= 0 && tree.nodes.as_slice()[tidx].binding.eq(entry.restore_focus_binding) && self.can_focus(tree.*^, tidx) {
+            if tidx >= 0
+                && tree.nodes.as_slice()[tidx].binding.eq(entry.restore_focus_binding)
+                && !tree.nodes.as_slice()[tidx].item_key.is_valid()
+                && self.can_focus(tree.*^, tidx)
+            {
                 let _ = self.focus_node(tree, entry.restore_focus_node_id);
                 return true;
             }
@@ -1284,13 +1511,48 @@ impl FocusManager {
     }
 
     pub fn reconcile_after_rebuild(self~, tree: ControlTree~) {
-        if self.focused_node_id != 0u64 {
-            let idx = tree.find_index_by_node_id(self.focused_node_id);
-            if !self.can_focus(tree.*^, idx) {
+        if self.focused_item_key.is_valid() {
+            // Preserve focus strictly by ItemKey identity; NEVER adopt an unrelated item reusing the old slot!
+            var found_idx: i64 = -1;
+            if self.focused_node_id != 0u64 {
+                let cur_idx = tree.find_index_by_node_id(self.focused_node_id);
+                if cur_idx >= 0
+                    && tree.nodes.as_slice()[cur_idx].item_key.eq(self.focused_item_key)
+                    && self.can_focus(tree.*^, cur_idx)
+                {
+                    found_idx = cur_idx;
+                }
+            }
+            if found_idx < 0 {
+                let ncount = tree.nodes.len();
+                var i: i64 = 0;
+                while i < ncount {
+                    if tree.nodes.as_slice()[i].item_key.eq(self.focused_item_key)
+                        && self.can_focus(tree.*^, i)
+                    {
+                        found_idx = i;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            if found_idx >= 0 {
+                self.focused_node_id = tree.nodes.as_slice()[found_idx].node_id;
+                self.focused_binding = tree.nodes.as_slice()[found_idx].binding;
+            } else {
                 self.focused_node_id = 0u64;
                 self.focused_binding = zui_abi.BindingId.invalid();
-            } else {
-                self.focused_binding = tree.nodes.as_slice()[idx].binding;
+                self.focused_item_key = zui_abi.ItemKey.invalid();
+            }
+        } else if self.focused_node_id != 0u64 {
+            let idx = tree.find_index_by_node_id(self.focused_node_id);
+            if idx < 0
+                || !self.can_focus(tree.*^, idx)
+                || !tree.nodes.as_slice()[idx].binding.eq(self.focused_binding)
+            {
+                self.focused_node_id = 0u64;
+                self.focused_binding = zui_abi.BindingId.invalid();
+                self.focused_item_key = zui_abi.ItemKey.invalid();
             }
         }
         self.apply_focus_flags(tree);
@@ -1732,6 +1994,15 @@ impl GestureArena {
                 self.pointers.as_mut_slice()[i].state = GestureState.Cancelled;
                 self.clear_pressed_for(tree, nid);
             }
+            i += 1;
+        }
+    }
+
+    // Batch-cancel captures for every revoked BindingId returned by `reconcile_virtual_list_slots`.
+    pub fn cancel_revoked_bindings(self~, tree: ControlTree~, revoked: [zui_abi.BindingId]^) {
+        var i: i64 = 0;
+        while i < revoked.len() {
+            self.on_node_rebound(tree, revoked[i]);
             i += 1;
         }
     }
@@ -2715,6 +2986,98 @@ pub fn layout_controls(
     }
 }
 
+// Targeted single-node paragraph relayout: re-shapes ONLY `node_id`'s text/placeholder into
+// `tree.paragraphs` using its existing `rect` and `resolved_style` (matching `layout_controls` centering/caret logic).
+// Updates `caret_rect` / `has_caret` on focused `TextInput`.
+// Returns `true` ONLY if intrinsic content exceeds existing auto-sized inner box (signaling parent relayout needed),
+// `false` if it fit cleanly in-place with ZERO full `layout_controls` run!
+pub fn relayout_node_paragraph(
+    tree: ControlTree~,
+    node_id: u64,
+    env: zui_abi.LayoutEnv^,
+    fonts: zui_text.FontRegistry~,
+    provider: zui_text.UnicodeProvider^,
+) -> bool {
+    let node_idx = tree.find_index_by_node_id(node_id);
+    if node_idx < 0 || tree.is_effectively_hidden(node_idx) {
+        return false;
+    }
+    let rect = tree.nodes.as_slice()[node_idx].rect;
+    if rect.is_empty() {
+        return false;
+    }
+    let kind = tree.nodes.as_slice()[node_idx].kind;
+    let ktag = control_kind_tag(kind);
+    if ktag != 4 && ktag != 5 && ktag != 6 && ktag != 7 && ktag != 8 {
+        return false;
+    }
+
+    let rs = tree.nodes.as_slice()[node_idx].resolved_style;
+    let pad = rs.padding;
+    let extra_left = node_text_left_inset(kind);
+    let raw_inner_w = rect.w - pad.horizontal() - rs.border_width * 2.0 - extra_left;
+    let inner_x = rect.x + pad.left + rs.border_width + extra_left;
+    let inner_w = zui_abi.f64_max(16.0, raw_inner_w);
+    let inner_h = zui_abi.f64_max(0.0, rect.h - pad.vertical() - rs.border_width * 2.0);
+
+    let has_val = tree.nodes.as_slice()[node_idx].text.len() > 0;
+    let is_ph = !has_val && tree.nodes.as_slice()[node_idx].placeholder.len() > 0;
+    let txt_bytes = if has_val {
+        clone_bytes(tree.nodes.as_slice()[node_idx].text.as_slice())
+    } else {
+        clone_bytes(tree.nodes.as_slice()[node_idx].placeholder.as_slice())
+    };
+
+    var ts = rs.to_text_style();
+    if ktag == 5 || ktag == 6 || ktag == 7 || ktag == 8 {
+        ts.wrap = zui_abi.TextWrap.NoWrap;
+    }
+    let para = zui_text.layout_paragraph(
+        txt_bytes.as_slice(),
+        tree.round,
+        ts,
+        inner_w,
+        env.direction,
+        fonts,
+        provider,
+    );
+
+    let v_off = if ktag == 4 { 0.0 } else { zui_abi.f64_max(0.0, (inner_h - para.metrics.height) * 0.5) };
+    let h_off = if ktag == 5 { zui_abi.f64_max(0.0, (inner_w - para.metrics.width) * 0.5) } else { 0.0 };
+    let text_x = inner_x + h_off;
+    let inner_y = rect.y + pad.top + rs.border_width + v_off;
+
+    if ktag == 7 && tree.nodes.as_slice()[node_idx].focused {
+        let caret_off = if has_val { tree.nodes.as_slice()[node_idx].sel_end_byte } else { 0 };
+        let cr = zui_text.caret_rect(para^, caret_off, false).translate(text_x, inner_y);
+        tree.nodes.as_mut_slice()[node_idx].caret_rect = cr;
+        tree.nodes.as_mut_slice()[node_idx].has_caret = true;
+    } else {
+        tree.nodes.as_mut_slice()[node_idx].has_caret = false;
+    }
+
+    let auto_w = zui_style.size_mode_id(rs.width_mode) == 0u16;
+    let auto_h = zui_style.size_mode_id(rs.height_mode) == 0u16;
+    let avail_w = zui_abi.f64_max(0.0, raw_inner_w);
+    let needs_parent_relayout = (auto_w && para.metrics.width > avail_w + 0.5)
+        || (auto_h && para.metrics.height > inner_h + 0.5);
+
+    let np = NodeParagraph {
+        node_idx: node_idx,
+        origin: zui_abi.PointF.new(text_x, inner_y),
+        is_placeholder: is_ph,
+        layout: para,
+    };
+    let pidx = tree.find_paragraph_index(node_idx);
+    if pidx >= 0 {
+        tree.paragraphs.as_mut_slice()[pidx] = np;
+    } else {
+        tree.paragraphs.push(np);
+    }
+
+    return needs_parent_relayout;
+}
+
 // Re-resolve `resolved_style` on every visible node in-place for theme/hover/pressed/selected/focused changes
 // WITHOUT rebuilding `ControlTree` or re-running `LayoutTree`!
 // Also updates `caret_rect` / `has_caret` on focused `TextInput` nodes using existing `tree.paragraphs` if present.
@@ -3022,3 +3385,10 @@ pub fn sync_semantics(tree: ControlTree^, a11y_tree: zui_host.SemanticsTree~) ->
     }
     return a11y_tree.publish_snapshot();
 }
+
+// Live semantics sync callable independently of `layout_controls` whenever focus, text, or
+// control states change (prevents a11y focus lag on shortcuts like Ctrl+F or in-place label updates).
+pub fn sync_semantics_live(tree: ControlTree^, a11y_tree: zui_host.SemanticsTree~) -> zui_host.SemanticsUpdateSummary {
+    return sync_semantics(tree, a11y_tree);
+}
+
