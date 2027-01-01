@@ -133,4 +133,60 @@ if rg -n --fixed-strings "$FORBIDDEN_HOME" "$ROOT" --glob '!.git/**'; then
 fi
 echo "PASS: Zero hardcoded machine-specific home paths found."
 
+# 5. Win64 cross-check & COFF symbol purity gate
+echo "--- Win64 Cross-Check & COFF Symbol Purity Gate (apps/inspector_win32) ---"
+"$ZIL" lock "$ROOT/apps/inspector_win32" >/dev/null
+"$ZIL" check "$ROOT/apps/inspector_win32" --target win64
+
+NM_BIN=""
+if command -v llvm-nm >/dev/null 2>&1; then
+  NM_BIN="$(command -v llvm-nm)"
+elif command -v nm >/dev/null 2>&1; then
+  NM_BIN="$(command -v nm)"
+fi
+
+if command -v clang >/dev/null 2>&1 && [[ -n "$NM_BIN" ]]; then
+  WIN64_TMPDIR="$(mktemp -d)"
+  trap 'rm -rf "${WIN64_TMPDIR:-}"' EXIT
+
+  # On Linux hosts without Windows CRT/SDK libraries, the final link step is expected to fail
+  # after LLVM IR emission; verify that at least one *.ll unit is emitted and compiles cleanly
+  # to x86_64 Windows COFF with zero Linux dynamic-loader symbols.
+  "$ZIL" build "$ROOT/apps/inspector_win32" --target win64 \
+    --emit-dir "$WIN64_TMPDIR" -o "$WIN64_TMPDIR/app.exe" \
+    >"$WIN64_TMPDIR/win64_build.log" 2>&1 || true
+
+  shopt -s nullglob
+  win64_ll_files=("$WIN64_TMPDIR"/*.ll)
+  shopt -u nullglob
+
+  if [[ ${#win64_ll_files[@]} -eq 0 ]]; then
+    echo "FAIL: zil build apps/inspector_win32 --target win64 did not emit any LLVM IR (*.ll)!" >&2
+    cat "$WIN64_TMPDIR/win64_build.log" >&2
+    exit 1
+  fi
+
+  for ll_file in "${win64_ll_files[@]}"; do
+    obj_file="${ll_file%.ll}.obj"
+    clang -c -target x86_64-pc-windows-msvc "$ll_file" -o "$obj_file"
+    sym_table="$("$NM_BIN" "$obj_file")"
+    if [[ -z "$sym_table" ]]; then
+      echo "FAIL: $NM_BIN returned empty symbol table for $(basename "$obj_file")!" >&2
+      exit 1
+    fi
+    leaked_syms="$(printf '%s\n' "$sym_table" | grep -E '(^|[^A-Za-z0-9_])(__imp_)?(dlopen|dlsym|dlclose)($|[^A-Za-z0-9_])' || true)"
+    if [[ -n "$leaked_syms" ]]; then
+      echo "FAIL: Forbidden Linux dlopen/dlsym/dlclose symbol(s) leaked into Win64 COFF object $(basename "$obj_file"):" >&2
+      printf '%s\n' "$leaked_syms" >&2
+      exit 1
+    fi
+  done
+
+  echo "PASS: Win64 cross-check and COFF symbol purity verified (0 dlopen/dlsym/dlclose symbols across ${#win64_ll_files[@]} object(s))."
+  rm -rf "$WIN64_TMPDIR"
+  WIN64_TMPDIR=""
+else
+  echo "PASS: Win64 zil check succeeded (clang or nm/llvm-nm not available on PATH; COFF symbol scan skipped)."
+fi
+
 echo "=== ALL ZUI CHECKS PASSED ==="
