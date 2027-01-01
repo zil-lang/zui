@@ -516,6 +516,8 @@ impl InspectorApp {
         var running = true;
         var close_requested = false;
         var handled: i64 = 0;
+        var smoke_internal_clicks: i64 = 0;
+        var smoke_failed = false;
         var idle_waits: i64 = 0;
         var smoke_done = false;
         let max_events_per_batch: i64 = 16;
@@ -594,12 +596,15 @@ impl InspectorApp {
                         }
                     }
 
-                    // Headless compositor smoke mode: dispatch a real pointer click onto "仅看差异"
-                    // checkbox from live ControlTree, commit frame 2 waiting on wl_buffer.release, and close!
+                    // Headless compositor smoke mode: dispatch an explicit internal smoke click onto
+                    // "仅看差异" (counted separately from external OS events), sync & boundedly await
+                    // any async background search result, then commit frame 2 and boundedly wait for
+                    // wl_buffer.release before closing!
                     if wayland_smoke && !smoke_done && !close_requested {
                         smoke_done = true;
                         let cidx = self.core.tree.find_index_by_node_id(self.core.only_diff_el.node_id);
                         if cidx >= 0 {
+                            let _ = io.println("WAYLAND_SMOKE_INTERNAL_CLICK");
                             let crect = self.core.tree.nodes.as_slice()[cidx].rect;
                             let cpt = zui_abi.PointF.new(crect.x + crect.w * 0.5, crect.y + crect.h * 0.5);
                             let erev = self.host.driver.env.rev;
@@ -613,9 +618,45 @@ impl InspectorApp {
                                 zui_abi.PointerEvent.mouse(zui_abi.PointerPhase.Up, cpt, erev, 1u64, 2000u64, 0u32),
                             );
                             self.handle_input_result(r_up, 2000u64);
-                            handled += 2;
-                            let _ = self.present_live_wayland_frame(win~);
+                            smoke_internal_clicks += 1;
+
+                            // Sync background worker and boundedly wait (<= 500ms) for async query
+                            // result to arrive and commit BEFORE rendering & presenting frame 2!
+                            zui_inspector_core.sync_bg_search_bus(bg_bus, self.core~);
+                            if self.core.search_in_flight {
+                                let settled = zui_inspector_core.wait_bg_search_idle_bounded(
+                                    bg_bus,
+                                    self.core~,
+                                    self.host.driver~,
+                                    500u64,
+                                );
+                                if !settled {
+                                    smoke_failed = true;
+                                }
+                            }
+
+                            let po2 = self.present_live_wayland_frame(win~);
                             let _ = win.roundtrip();
+                            if !po2.is_accepted() {
+                                smoke_failed = true;
+                            } else {
+                                let rel_deadline = zui_platform_linux.monotonic_now_ns() +% 500000000u64;
+                                while win.buffers_released_count == 0u64 {
+                                    let _ = win.poll_next_event(self.host.driver.env.rev);
+                                    if win.buffers_released_count > 0u64 {
+                                        break;
+                                    }
+                                    if zui_platform_linux.monotonic_now_ns() >= rel_deadline {
+                                        break;
+                                    }
+                                    let _ = win.wait_for_event(10);
+                                }
+                                if win.buffers_released_count == 0u64 {
+                                    smoke_failed = true;
+                                }
+                            }
+                        } else {
+                            smoke_failed = true;
                         }
                         win.request_close();
                         close_requested = true;
@@ -646,7 +687,7 @@ impl InspectorApp {
                         if post_step.needs_frame && !close_requested {
                             let _ = self.present_live_wayland_frame(win~);
                         } else if batch_events < max_events_per_batch {
-                            let max_wait_ms: i32 = if self.core.search_in_flight { 4 } else if max_events > 0 { 100 } else { 250 };
+                            let max_wait_ms: i32 = if self.core.search_in_flight { 1 } else if max_events > 0 { 100 } else { 250 };
                             let got_ev = win.wait_for_event_deadline(after_ns, post_step.earliest_deadline_ns, max_wait_ms);
                             if !got_ev && max_events > 0 && !self.core.search_in_flight {
                                 idle_waits += 1;
@@ -681,6 +722,9 @@ impl InspectorApp {
         win.close();
 
         print_kv_i64("Wayland 实窗处理事件数: ", handled);
+        if wayland_smoke {
+            print_kv_i64("Wayland 实窗内部自检点击数: ", smoke_internal_clicks);
+        }
         print_kv_u64("Wayland 实窗 configure 应答次数: ", acks);
         print_kv_u64("Wayland 实窗提交帧数: ", committed);
         print_kv_u64("Wayland 实窗 wl_buffer.release 回收次数: ", released);
@@ -694,6 +738,10 @@ impl InspectorApp {
         if proto_errs > 0u64 {
             let _ = io.println("错误: Wayland 合成器报告协议错误");
             return 7;
+        }
+        if smoke_failed {
+            let _ = io.println("错误: Wayland 内部自检未能完成异步搜索结果渲染或 wl_buffer.release 回收");
+            return 8;
         }
         if ppm_failed {
             let _ = io.println("错误: 无法写出 PPM 截图（Wayland 实窗退出路径）");
@@ -900,7 +948,7 @@ impl InspectorApp {
                         if post_step.needs_frame && !close_requested {
                             self.present_live_x11_frame(win~);
                         } else if batch_events < max_events_per_batch {
-                            let max_wait_ms: i32 = if self.core.search_in_flight { 4 } else if max_events > 0 { 100 } else { 250 };
+                            let max_wait_ms: i32 = if self.core.search_in_flight { 1 } else if max_events > 0 { 100 } else { 250 };
                             let got_ev = win.wait_for_event_deadline(after_ns, post_step.earliest_deadline_ns, max_wait_ms);
                             if !got_ev && max_events > 0 && !self.core.search_in_flight {
                                 idle_waits += 1;

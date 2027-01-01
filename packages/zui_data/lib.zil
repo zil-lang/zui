@@ -3763,14 +3763,47 @@ pub fn build_bilateral_search_snapshot(
 
     var meta: Vec<SearchStepMeta> = Vec.new();
     let _ = meta.reserve(total);
-    var text_pool: Vec<u8> = Vec.new();
-    if total > 0 {
-        // Typical Chinese replay event is ~115 bytes across title+detail+hit_target.
-        let _ = text_pool.reserve(total * 128);
-    }
 
     let diffs = report.diffs.as_slice();
     let diff_n = diffs.len();
+
+    // Exact byte-length pre-pass so text_pool does ONE exact allocation with zero
+    // Vec doubling reallocations or transient 2x peak RSS spikes on 100k+ recordings.
+    var exact_text_bytes: i64 = 0;
+    var p_diff_cur: i64 = 0;
+    var pi: i64 = 0;
+    while pi < total {
+        let has_a = pi < len_a;
+        let has_b = b_present && pi < len_b;
+        while p_diff_cur < diff_n && diffs[p_diff_cur].step_index < pi {
+            p_diff_cur += 1;
+        }
+        let is_cmp_diff = p_diff_cur < diff_n && diffs[p_diff_cur].step_index == pi;
+        if has_a {
+            let ev_a = doc_a.events.at(pi);
+            exact_text_bytes += string.as_bytes(ev_a.title^).len()
+                + string.as_bytes(ev_a.detail^).len()
+                + string.as_bytes(ev_a.hit_target^).len()
+                + 2;
+        }
+        if has_b && (!has_a || is_cmp_diff || !report_compared) {
+            if has_a {
+                exact_text_bytes += 1;
+            }
+            let ev_b = doc_b.events.at(pi);
+            exact_text_bytes += string.as_bytes(ev_b.title^).len()
+                + string.as_bytes(ev_b.detail^).len()
+                + string.as_bytes(ev_b.hit_target^).len()
+                + 2;
+        }
+        pi += 1;
+    }
+
+    var text_pool: Vec<u8> = Vec.new();
+    if exact_text_bytes > 0 {
+        let _ = text_pool.reserve(exact_text_bytes);
+    }
+
     var diff_cur: i64 = 0;
     var any_nul = false;
 
