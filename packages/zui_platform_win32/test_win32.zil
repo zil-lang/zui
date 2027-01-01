@@ -12,10 +12,10 @@ pub fn test_win32_fractional_dpi_dib_and_popup_overflow() -> i32 {
     // 120 DPI = 1.25x, 144 DPI = 1.5x
     var host = win32.Win32Host.new(1u64, 400.0, 300.0, 120u32);
     if host.dpi.scale_factor() != 1.25 { return 1; }
-    host.on_dpi_changed(144u32, 400.0, 300.0);
+    host.on_dpi_changed(144u32, 100.0, 50.0);
     if host.dpi.scale_factor() != 1.5 { return 2; }
 
-    // Render with zui_2d and package top-down BGRA DIB packet.
+    // Render with zui_2d and package top-down BGRA DIB packet matching 100x50 @ 1.5x = 150x75 px.
     var dl = zui_2d.DrawList.new();
     dl.fill_rect(
         zui_abi.RectF.new(0.0, 0.0, 100.0, 50.0),
@@ -24,9 +24,13 @@ pub fn test_win32_fractional_dpi_dib_and_popup_overflow() -> i32 {
     );
     var surf = zui_2d.SoftwareSurface.new(150, 75, 1.5, host.driver.surface);
     surf.rasterize(dl^);
-    let pkt = host.present_frame(surf^);
+    let pkt = host.present_frame(surf^) match {
+        Option.Some(p) => p,
+        Option.None() => { return 3; }
+    };
     // Top-down DIB must have negative bi_height and valid BGRA byte length (150 * 75 * 4).
     if pkt.header.bi_height != -75 || pkt.bgra_bytes.len() != 45000 { return 3; }
+    if !pkt.surface_id.eq(host.driver.surface) || host.frames_presented != 1 { return 6; }
 
     // GM Rule #1: Parent-relative PopupAnchor converted to monitor screen coords ONLY inside Win32 adapter,
     // flipping above anchor when near bottom of monitor work area.
@@ -367,4 +371,149 @@ pub fn test_d3d12_bounded_512_frame_reclamation_and_stale_completion_safety() ->
     if d3d.device_state.total_completed_tickets != 513u64 { return 20; }
     return 0;
 }
+
+// Round-6 GPT-6 Counterexample:
+// Old 64x48 software surface detached and rebound to 96x72 MUST be rejected by BOTH
+// `present_frame` and `present_frame_checked` without tagging old pixels as the new surface,
+// without incrementing `frames_presented`, and without clearing `dirty_layout`/`dirty_paint`/`pending_wake`.
+pub fn test_r6_win32_software_rejects_stale_64x48_after_detach_rebind_96x72() -> i32 {
+    var host = win32.Win32Host.new(1u64, 64.0, 48.0, 96u32);
+    let old_sid = host.driver.surface;
+    let old_env_rev = host.driver.env.rev;
+
+    var dl_old = zui_2d.DrawList.new();
+    dl_old.fill_rect(
+        zui_abi.RectF.new(0.0, 0.0, 64.0, 48.0),
+        zui_abi.CornerRadiiF.zero(),
+        zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(220u8, 60u8, 40u8)),
+    );
+    var old_surf = zui_2d.SoftwareSurface.new(64, 48, 1.0, old_sid);
+    old_surf.rasterize(dl_old^);
+    let old_cand = host.capture_present_candidate();
+
+    // Detach 64x48 surface and rebind to 96x72 (new surface gen, advanced env_rev, dirty flags all true).
+    host.driver.detach_surface();
+    let new_sid = host.driver.attach_surface(96.0, 72.0, 1.0);
+    if !new_sid.is_valid() || new_sid.eq(old_sid) || host.driver.env.rev <= old_env_rev { return 1; }
+    if !host.driver.dirty_layout || !host.driver.dirty_paint || !host.driver.pending_wake { return 2; }
+
+    // 1. Legacy/direct `present_frame(old_surf^)` MUST reject and leave state completely intact!
+    host.present_frame(old_surf^) match {
+        Option.None() => {}
+        Option.Some(_) => { return 3; }
+    };
+    if host.frames_presented != 0 || host.last_dib_checksum != 0u64 { return 4; }
+    if !host.driver.dirty_layout || !host.driver.dirty_paint || !host.driver.pending_wake { return 5; }
+    if host.driver.late_present_receipts != 1u64 { return 6; }
+
+    // 2. Checked `present_frame_checked(old_cand, old_surf^)` MUST reject with RejectedStaleSurface!
+    let rej_old = host.present_frame_checked(old_cand, old_surf^);
+    if !rej_old.0.eq(zui_host.PresentOutcome.RejectedStaleSurface) { return 7; }
+    rej_old.1 match {
+        Option.None() => {}
+        Option.Some(_) => { return 8; }
+    };
+    if host.frames_presented != 0 || host.last_dib_checksum != 0u64 { return 9; }
+    if !host.driver.dirty_layout || !host.driver.dirty_paint || !host.driver.pending_wake { return 10; }
+    if host.driver.late_present_receipts != 2u64 { return 11; }
+
+    // 3. Even pairing a fresh 96x72 candidate with the old 64x48 surface MUST reject (no relabeling!).
+    let mismatch_cand = host.capture_present_candidate();
+    let rej_mismatch = host.present_frame_checked(mismatch_cand, old_surf^);
+    if !rej_mismatch.0.eq(zui_host.PresentOutcome.RejectedStaleSurface) { return 12; }
+    rej_mismatch.1 match {
+        Option.None() => {}
+        Option.Some(_) => { return 13; }
+    };
+    if host.frames_presented != 0 { return 14; }
+    if !host.driver.dirty_layout || !host.driver.dirty_paint || !host.driver.pending_wake { return 15; }
+
+    // 4. Render valid 96x72 surface on `new_sid` with fresh PresentCandidate -> MUST ACCEPT and clear dirty flags!
+    var dl_new = zui_2d.DrawList.new();
+    dl_new.fill_rect(
+        zui_abi.RectF.new(0.0, 0.0, 96.0, 72.0),
+        zui_abi.CornerRadiiF.zero(),
+        zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(40u8, 180u8, 90u8)),
+    );
+    var new_surf = zui_2d.SoftwareSurface.new(96, 72, 1.0, new_sid);
+    new_surf.rasterize(dl_new^);
+    let cand_new = host.capture_present_candidate();
+
+    let acc = host.present_frame_checked(cand_new, new_surf^);
+    if !acc.0.eq(zui_host.PresentOutcome.Accepted) { return 16; }
+    let pkt = acc.1 match {
+        Option.Some(p) => p,
+        Option.None() => { return 17; }
+    };
+    if !pkt.surface_id.eq(new_sid)
+        || pkt.width != 96
+        || pkt.height != 72
+        || pkt.header.bi_height != -72
+        || pkt.bgra_bytes.len() != 96 * 72 * 4
+    {
+        return 18;
+    }
+    if host.frames_presented != 1 || host.last_dib_checksum != pkt.checksum { return 19; }
+    if host.driver.dirty_layout || host.driver.dirty_paint || host.driver.pending_wake { return 20; }
+
+    // 5. Late stale candidate arriving AFTER 96x72 is clean MUST reject WITHOUT re-dirtying 96x72!
+    let late_rej = host.present_frame_checked(old_cand, old_surf^);
+    if !late_rej.0.eq(zui_host.PresentOutcome.RejectedStaleSurface) { return 21; }
+    late_rej.1 match {
+        Option.None() => {}
+        Option.Some(_) => { return 22; }
+    };
+    if host.frames_presented != 1 { return 23; }
+    if host.driver.dirty_layout || host.driver.dirty_paint || host.driver.pending_wake { return 24; }
+
+    // 6. Duplicate/non-monotonic output_seq on active 96x72 target MUST reject without incrementing count!
+    let dup_rej = host.present_frame_checked(cand_new, new_surf^);
+    if !dup_rej.0.eq(zui_host.PresentOutcome.RejectedStaleEnv) { return 25; }
+    dup_rej.1 match {
+        Option.None() => {}
+        Option.Some(_) => { return 26; }
+    };
+    if host.frames_presented != 1 { return 27; }
+    if host.driver.dirty_layout || host.driver.dirty_paint || host.driver.pending_wake { return 28; }
+
+    // 7. Device lost -> both `present_frame` and `present_frame_checked` reject cleanly!
+    host.driver.on_device_lost();
+    host.present_frame(new_surf^) match {
+        Option.None() => {}
+        Option.Some(_) => { return 29; }
+    };
+    let lost_cand = host.capture_present_candidate();
+    let lost_rej = host.present_frame_checked(lost_cand, new_surf^);
+    if !lost_rej.0.eq(zui_host.PresentOutcome.RejectedDeviceLost) { return 30; }
+    if host.frames_presented != 1 { return 31; }
+    return 0;
+}
+
+pub fn test_win32_standalone_window_contract_honest_on_non_windows() -> i32 {
+    if win32.Win32StandaloneWindowHost.live_window_runtime_available() { return 1; }
+
+    let bad_spec = win32.Win32StandaloneWindowSpec.desktop_default(0.0, 0.0);
+    win32.Win32StandaloneWindowHost.try_open(1u64, bad_spec) match {
+        .ok(_) => { return 2; }
+        .err(e) => {
+            e match {
+                win32.Win32WindowOpenError.InvalidViewport => {}
+                _ => { return 3; }
+            };
+        }
+    };
+
+    let valid_spec = win32.Win32StandaloneWindowSpec.desktop_default(960.0, 540.0);
+    win32.Win32StandaloneWindowHost.try_open(1u64, valid_spec) match {
+        .ok(_) => { return 4; }
+        .err(e) => {
+            e match {
+                win32.Win32WindowOpenError.UnsupportedNonWindowsHost => {}
+                _ => { return 5; }
+            };
+        }
+    };
+    return 0;
+}
+
 

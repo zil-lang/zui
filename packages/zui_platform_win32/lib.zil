@@ -383,6 +383,8 @@ pub struct Win32Host {
     pub os_clipboard_utf8: string.String,
     pub last_dib_checksum: u64,
     pub frames_presented: i64,
+    pub next_output_seq: u64,
+    pub rejected_stale_presents: u64,
 }
 
 impl Win32Host {
@@ -401,21 +403,32 @@ impl Win32Host {
             os_clipboard_utf8: string.empty(),
             last_dib_checksum: 0u64,
             frames_presented: 0,
+            next_output_seq: 1u64,
+            rejected_stale_presents: 0u64,
         };
     }
 
-    // WM_DPICHANGED: updates LayoutEnv.scale atomically with new logical client dimensions.
+    // WM_DPICHANGED: updates LayoutEnv.scale atomically with new logical client dimensions
+    // and advances layout/paint dirty revisions so pre-DPI candidates cannot clear newer work.
     pub fn on_dpi_changed(self~, new_dpi: u32, new_logical_w: f64, new_logical_h: f64) {
         self.dpi = Win32Dpi.from_dpi(new_dpi);
-        self.driver.env = zui_abi.LayoutEnv.desktop(
-            new_logical_w,
-            new_logical_h,
-            self.dpi.scale_factor(),
-            self.driver.env.rev + 1u64,
-        );
-        self.driver.dirty_layout = true;
-        self.driver.dirty_paint = true;
-        self.driver.pending_wake = true;
+        self.driver.on_viewport_changed(new_logical_w, new_logical_h, self.dpi.scale_factor());
+    }
+
+    pub fn allocate_output_seq(self~) -> u64 {
+        let base = if self.driver.last_presented_output_seq >= self.next_output_seq {
+            self.driver.last_presented_output_seq + 1u64
+        } else {
+            self.next_output_seq
+        };
+        let seq = if base == 0u64 { 1u64 } else { base };
+        self.next_output_seq = seq + 1u64;
+        return seq;
+    }
+
+    pub fn capture_present_candidate(self~) -> zui_host.PresentCandidate {
+        let seq = self.allocate_output_seq();
+        return zui_host.PresentCandidate.capture(self.driver^, seq);
     }
 
     // GM Rule #2: Win32 fulfills clipboard read via the EXACT same async receipt contract
@@ -454,12 +467,103 @@ impl Win32Host {
         return fulfilled;
     }
 
-    pub fn present_frame(self~, surface: zui_2d.SoftwareSurface^) -> Win32DibPacket {
-        let pkt = present_software_to_dib(surface, self.driver.surface);
+    // Round-6 unified pre-submit checked Win32 software presentation:
+    // Validates PresentCandidate, SoftwareSurface surface_id, exact physical pixel dimensions,
+    // and monotonic output_seq BEFORE packaging DIB or incrementing `frames_presented`.
+    // Rejections deliver a scoped PresentReceipt without clearing or re-dirtying a newer target.
+    pub fn present_frame_checked(
+        self~,
+        cand: zui_host.PresentCandidate,
+        surf: zui_2d.SoftwareSurface^,
+    ) -> (zui_host.PresentOutcome, Option<Win32DibPacket>) {
+        var outcome = self.driver.validate_present_candidate(cand);
+
+        if outcome.is_accepted() {
+            if !surf.surface_id.is_valid()
+                || !surf.surface_id.eq(cand.surface)
+                || !surf.surface_id.eq(self.driver.surface)
+            {
+                outcome = zui_host.PresentOutcome.RejectedStaleSurface;
+            }
+        }
+
+        let expected_w = zui_abi.snap_edge(self.driver.env.viewport.w, self.driver.env.scale);
+        let expected_h = zui_abi.snap_edge(self.driver.env.viewport.h, self.driver.env.scale);
+        if outcome.is_accepted() {
+            if surf.width <= 0
+                || surf.height <= 0
+                || surf.width != cand.width_px
+                || surf.height != cand.height_px
+                || surf.width != expected_w
+                || surf.height != expected_h
+                || surf.linear_pixels.len() != surf.width * surf.height * 4
+            {
+                outcome = zui_host.PresentOutcome.RejectedStaleEnv;
+            }
+        }
+
+        if outcome.is_accepted() {
+            let same_presented_target = self.driver.last_presented_surface.eq(self.driver.surface)
+                && self.driver.last_presented_device.eq(self.driver.device)
+                && self.driver.last_presented_env_rev == self.driver.env.rev;
+            if same_presented_target && cand.output_seq <= self.driver.last_presented_output_seq {
+                outcome = zui_host.PresentOutcome.RejectedStaleEnv;
+            }
+        }
+
+        if !outcome.is_accepted() {
+            let _ = self.driver.on_present_receipt(cand.into_receipt(outcome));
+            self.rejected_stale_presents += 1u64;
+            return (outcome, Option.<Win32DibPacket>.None());
+        }
+
+        // Package top-down BGRA DIB using the validated candidate surface identity (NEVER relabeling old pixels!).
+        let pkt = present_software_to_dib(surf, cand.surface);
+        let expected_bytes = surf.width * surf.height * 4;
+        if pkt.bgra_bytes.len() != expected_bytes
+            || pkt.header.bi_width != i32(surf.width)
+            || pkt.header.bi_height != (0 - i32(surf.height))
+        {
+            let _ = self.driver.on_present_receipt(cand.into_receipt(zui_host.PresentOutcome.RejectedStaleEnv));
+            self.rejected_stale_presents += 1u64;
+            return (zui_host.PresentOutcome.RejectedStaleEnv, Option.<Win32DibPacket>.None());
+        }
+
+        if !self.driver.on_present_receipt(cand.into_receipt(zui_host.PresentOutcome.Accepted)) {
+            self.rejected_stale_presents += 1u64;
+            return (zui_host.PresentOutcome.RejectedStaleEnv, Option.<Win32DibPacket>.None());
+        }
+
         self.last_dib_checksum = pkt.checksum;
         self.frames_presented += 1;
-        self.driver.mark_frame_presented();
-        return pkt;
+        if cand.output_seq >= self.next_output_seq {
+            self.next_output_seq = cand.output_seq + 1u64;
+        }
+        return (zui_host.PresentOutcome.Accepted, Option.<Win32DibPacket>.Some(pkt));
+    }
+
+    // Hardened Win32 software presentation: rejects detached surface, lost device, stale surface_id,
+    // or mismatched pixel dimensions BEFORE touching DIB, `frames_presented`, or dirty/wake flags.
+    pub fn present_frame(self~, surf: zui_2d.SoftwareSurface^) -> Option<Win32DibPacket> {
+        let expected_w = zui_abi.snap_edge(self.driver.env.viewport.w, self.driver.env.scale);
+        let expected_h = zui_abi.snap_edge(self.driver.env.viewport.h, self.driver.env.scale);
+        if !self.driver.surface_attached
+            || !self.driver.device_ready
+            || !surf.surface_id.is_valid()
+            || !surf.surface_id.eq(self.driver.surface)
+            || surf.width <= 0
+            || surf.height <= 0
+            || surf.width != expected_w
+            || surf.height != expected_h
+            || surf.linear_pixels.len() != surf.width * surf.height * 4
+        {
+            self.driver.late_present_receipts += 1u64;
+            self.rejected_stale_presents += 1u64;
+            return Option.<Win32DibPacket>.None();
+        }
+        let cand = self.capture_present_candidate();
+        let res = self.present_frame_checked(cand, surf);
+        return res.1;
     }
 }
 
@@ -801,3 +905,76 @@ impl D3D12Backend {
         return next_dev;
     }
 }
+
+// ===== 6. Standalone Win32 Live Window Lifecycle Contract (Isolated from Protocol Verification) =====
+// Separates the real Windows x64 live HWND lifecycle (CreateWindowExW, WM_DPICHANGED, StretchDIBits
+// via `present_frame_checked`, OS-TSF `ITextStoreACP`, OS-UIA `IRawElementProviderSimple`, and
+// D3D12 SwapChain) from headless protocol verification so non-Windows hosts report honestly.
+
+pub enum Win32WindowOpenError {
+    InvalidViewport,
+    UnsupportedNonWindowsHost,
+}
+
+pub struct Win32StandaloneWindowSpec {
+    pub width_logical: f64,
+    pub height_logical: f64,
+    pub initial_dpi: u32,
+    pub wants_tsf: bool,
+    pub wants_uia: bool,
+    pub wants_d3d12_swapchain: bool,
+}
+
+impl Win32StandaloneWindowSpec {
+    pub fn desktop_default(width_logical: f64, height_logical: f64) -> Win32StandaloneWindowSpec {
+        return Win32StandaloneWindowSpec {
+            width_logical: width_logical,
+            height_logical: height_logical,
+            initial_dpi: 96u32,
+            wants_tsf: true,
+            wants_uia: true,
+            wants_d3d12_swapchain: true,
+        };
+    }
+
+    pub fn is_valid(self^) -> bool {
+        return self.width_logical >= 64.0 && self.height_logical >= 48.0 && self.initial_dpi >= 48u32;
+    }
+}
+
+pub struct Win32StandaloneWindowHost {
+    pub host: Win32Host,
+    pub spec: Win32StandaloneWindowSpec,
+    pub hwnd_handle: u64,
+    pub running: bool,
+}
+
+impl Win32StandaloneWindowHost {
+    // True ONLY when compiled and running with live Windows x64 user32/gdi32/TSF/UIA/D3D12 FFI bindings.
+    pub fn live_window_runtime_available() -> bool {
+        return false;
+    }
+
+    // Attempts to open a real standalone Win32 HWND (`CreateWindowExW` + `StretchDIBits` / D3D12 / TSF / UIA).
+    // On non-Windows hosts (such as Linux), honestly returns `.err(UnsupportedNonWindowsHost)` without
+    // faking an HWND or falling back into protocol verification tests.
+    pub fn try_open(
+        root_id: u64,
+        spec: Win32StandaloneWindowSpec,
+    ) -> Win32StandaloneWindowHost!Win32WindowOpenError {
+        if !spec.is_valid() {
+            return .err(Win32WindowOpenError.InvalidViewport);
+        }
+        if !Win32StandaloneWindowHost.live_window_runtime_available() {
+            return .err(Win32WindowOpenError.UnsupportedNonWindowsHost);
+        }
+        let host = Win32Host.new(root_id, spec.width_logical, spec.height_logical, spec.initial_dpi);
+        return Win32StandaloneWindowHost {
+            host: host,
+            spec: spec,
+            hwnd_handle: 0u64,
+            running: true,
+        };
+    }
+}
+

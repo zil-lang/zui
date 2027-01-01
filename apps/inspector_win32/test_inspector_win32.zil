@@ -23,6 +23,7 @@ pub fn test_win32_dual_host_full_pipeline() -> i32 {
     if s.diff_filter_matches <= 0 { return 103; }
     if s.dib_125_checksum == 0u64 || s.dib_150_checksum == 0u64 { return 104; }
     if s.dib_150_bi_height >= 0 { return 105; }
+    if !s.sw_stale_frame_rejected { return 114; }
     if !s.tsf_nolayout_verified { return 106; }
     if s.uia_node_count < 8 || !s.uia_invoke_accepted || !s.uia_stale_rejected { return 107; }
     if !s.popup_flipped_inside_work_area { return 108; }
@@ -46,8 +47,14 @@ pub fn test_win32_dpi_transition_and_dib_packet() -> i32 {
     var core = zui_inspector_core.InspectorCore.new(host.driver~);
     core.set_search_query(host.driver~, "差异");
 
+    let c1 = host.capture_present_candidate();
     let b1 = core.render_frame_bundle(host.driver~, "");
-    let p1 = host.present_frame(b1.surface^);
+    let r1 = host.present_frame_checked(c1, b1.surface^);
+    if !r1.0.is_accepted() { return 2; }
+    let p1 = r1.1 match {
+        Option.Some(p) => p,
+        Option.None() => { return 2; }
+    };
     if p1.header.bi_height != (0 - i32(b1.surface.height)) || p1.checksum != b1.surface.checksum_u64() || p1.checksum == 0u64 {
         return 3;
     }
@@ -56,8 +63,18 @@ pub fn test_win32_dpi_transition_and_dib_packet() -> i32 {
     host.on_dpi_changed(144u32, 960.0, 540.0);
     if host.dpi.scale_factor() != 1.5 { return 4; }
     core.mark_layout_dirty(host.driver~);
+    // Stale 125% surface MUST be rejected after WM_DPICHANGED to 150%!
+    host.present_frame(b1.surface^) match {
+        Option.None() => {}
+        Option.Some(_) => { return 8; }
+    };
+    if host.frames_presented != 1 { return 9; }
+
     let b2 = core.render_frame_bundle(host.driver~, "");
-    let p2 = host.present_frame(b2.surface^);
+    let p2 = host.present_frame(b2.surface^) match {
+        Option.Some(p) => p,
+        Option.None() => { return 5; }
+    };
     if p2.header.bi_height != (0 - i32(b2.surface.height))
         || p2.checksum != b2.surface.checksum_u64()
         || p2.bgra_bytes.len() != b2.surface.width * b2.surface.height * 4 {
@@ -211,3 +228,29 @@ pub fn test_shared_action_id_parity_with_inspector_core() -> i32 {
     }
     return 0;
 }
+
+// Test 7: Standalone Win32 window entrypoint (`--live-window`) is cleanly separated from `--verify-protocol`.
+pub fn test_win32_standalone_window_entry_separated_from_protocol_verification() -> i32 {
+    // 1. `--b` without `--a` is rejected explicitly with error code 4.
+    if app.run_win32_standalone_window(960.0, 540.0, "", "candidate.zrec") != 4 {
+        return 1;
+    }
+    // 2. Invalid viewport dimensions (< 64x48) are rejected with error code 3.
+    if app.run_win32_standalone_window(32.0, 24.0, "", "") != 3 {
+        return 2;
+    }
+    // 3. Valid standalone window request on non-Windows Linux prints honest diagnostic and returns clean 0
+    //    without faking a live HWND or running protocol verification tests.
+    if win32.Win32StandaloneWindowHost.live_window_runtime_available() {
+        return 3;
+    }
+    if app.run_win32_standalone_window(960.0, 540.0, "", "") != 0 {
+        return 4;
+    }
+    // 4. Separate protocol verification entrypoint passes cleanly.
+    if app.run_win32_protocol_verification() != 0 {
+        return 5;
+    }
+    return 0;
+}
+
