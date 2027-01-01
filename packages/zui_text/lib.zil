@@ -2342,7 +2342,7 @@ impl FontRegistry {
                     let btop = i64(read_i32_le(slot_buf[0..304]^, 196));
 
                     if rows <= 0 || width <= 0 || buf_ptr == c_null() {
-                        return zui_abi.GlyphMask.empty(face_id, glyph_id);
+                        return zui_abi.GlyphMask.empty_sized(face_id, glyph_id, zui_abi.quantize_glyph_pixel_size_q4(sz));
                     }
 
                     let abs_pitch = if pitch < 0 { -pitch } else { pitch };
@@ -2385,6 +2385,7 @@ impl FontRegistry {
                     return zui_abi.GlyphMask {
                         font: face_id,
                         glyph_id: glyph_id,
+                        pixel_size_q4: zui_abi.quantize_glyph_pixel_size_q4(sz),
                         width: width,
                         height: rows,
                         bearing_x: bleft,
@@ -2414,7 +2415,7 @@ fn reverse_shaped_glyphs(glyphs: Vec<ShapedGlyph>~) {
 
 fn procedural_rasterize_glyph(face_id: zui_abi.FontFaceId, glyph_id: u32, cp: u32, font_size: f64) -> zui_abi.GlyphMask {
     if cp == 0x0020u32 || cp == 0x0009u32 || cp == 0x000Au32 || cp == 0x000Du32 || is_zero_width_scalar(cp) {
-        return zui_abi.GlyphMask.empty(face_id, glyph_id);
+        return zui_abi.GlyphMask.empty_sized(face_id, glyph_id, zui_abi.quantize_glyph_pixel_size_q4(font_size));
     }
     let h = zui_abi.i64_clamp(i64(zui_abi.f64_round(font_size * 0.75)), 5, 64);
     let w = if is_cjk_wide(cp) {
@@ -2445,6 +2446,7 @@ fn procedural_rasterize_glyph(face_id: zui_abi.FontFaceId, glyph_id: u32, cp: u3
     return zui_abi.GlyphMask {
         font: face_id,
         glyph_id: glyph_id,
+        pixel_size_q4: zui_abi.quantize_glyph_pixel_size_q4(font_size),
         width: w,
         height: h,
         bearing_x: 1,
@@ -3370,18 +3372,18 @@ pub struct GlyphCacheKey {
 
 impl GlyphCacheKey {
     pub fn from_font_size(font: zui_abi.FontFaceId, glyph_id: u32, font_size: f64) -> GlyphCacheKey {
-        let q = zui_abi.i64_clamp(i64(zui_abi.f64_round(font_size * 16.0)), 16, 65535);
         return GlyphCacheKey {
             font: font,
             glyph_id: glyph_id,
-            pixel_size_q4: u32(q),
+            pixel_size_q4: zui_abi.quantize_glyph_pixel_size_q4(font_size),
         };
     }
 
     pub fn eq(self^, other: GlyphCacheKey) -> bool {
-        return self.font.eq(other.font)
-            && self.glyph_id == other.glyph_id
-            && self.pixel_size_q4 == other.pixel_size_q4;
+        return zui_abi.glyph_raster_key_eq(
+            self.font, self.glyph_id, self.pixel_size_q4,
+            other.font, other.glyph_id, other.pixel_size_q4
+        );
     }
 }
 
@@ -3405,6 +3407,7 @@ fn clone_glyph_mask(m: zui_abi.GlyphMask^) -> zui_abi.GlyphMask {
     return zui_abi.GlyphMask {
         font: m.font,
         glyph_id: m.glyph_id,
+        pixel_size_q4: m.pixel_size_q4,
         width: m.width,
         height: m.height,
         bearing_x: m.bearing_x,
@@ -3505,7 +3508,8 @@ impl GlyphRasterCache {
         codepoint: u32,
         font_size: f64,
     ) -> zui_abi.GlyphMask {
-        let key = GlyphCacheKey.from_font_size(face_id, glyph_id, font_size);
+        let sz = if font_size > 1.0 { font_size } else { 14.0 };
+        let key = GlyphCacheKey.from_font_size(face_id, glyph_id, sz);
         self.tick += 1u64;
         let now = self.tick;
 
@@ -3528,7 +3532,8 @@ impl GlyphRasterCache {
 
         // 2. Miss: rasterize via FontRegistry
         self.misses += 1u64;
-        let mask = fonts.rasterize_glyph(face_id, glyph_id, codepoint, font_size);
+        var mask = fonts.rasterize_glyph(face_id, glyph_id, codepoint, sz);
+        mask.pixel_size_q4 = key.pixel_size_q4;
         let cost = zui_abi.i64_max(64, mask.pixels.len() + 64);
 
         if cost > self.max_bytes {
@@ -3577,4 +3582,21 @@ impl GlyphRasterCache {
         self.live_count += 1;
         return mask;
     }
+}
+
+pub fn rasterize_glyph_demands(
+    demands: [zui_abi.GlyphRasterDemand]^,
+    fonts: FontRegistry~,
+    cache: GlyphRasterCache~,
+) -> Vec<zui_abi.GlyphMask> {
+    var out: Vec<zui_abi.GlyphMask> = Vec.new();
+    let _ = out.reserve(demands.len());
+    var i: i64 = 0;
+    while i < demands.len() {
+        let d = demands[i];
+        let mask = cache.get_or_rasterize(fonts, d.font, d.glyph_id, d.codepoint, d.pixel_size_px);
+        out.push(mask);
+        i += 1;
+    }
+    return out;
 }
