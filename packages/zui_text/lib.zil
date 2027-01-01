@@ -2385,6 +2385,7 @@ impl FontRegistry {
                     return zui_abi.GlyphMask {
                         font: face_id,
                         glyph_id: glyph_id,
+                        pixel_size_q4: zui_abi.quantize_glyph_pixel_size_q4(sz),
                         width: width,
                         height: rows,
                         bearing_x: bleft,
@@ -2445,6 +2446,7 @@ fn procedural_rasterize_glyph(face_id: zui_abi.FontFaceId, glyph_id: u32, cp: u3
     return zui_abi.GlyphMask {
         font: face_id,
         glyph_id: glyph_id,
+        pixel_size_q4: zui_abi.quantize_glyph_pixel_size_q4(font_size),
         width: w,
         height: h,
         bearing_x: 1,
@@ -3370,18 +3372,18 @@ pub struct GlyphCacheKey {
 
 impl GlyphCacheKey {
     pub fn from_font_size(font: zui_abi.FontFaceId, glyph_id: u32, font_size: f64) -> GlyphCacheKey {
-        let q = zui_abi.i64_clamp(i64(zui_abi.f64_round(font_size * 16.0)), 16, 65535);
         return GlyphCacheKey {
             font: font,
             glyph_id: glyph_id,
-            pixel_size_q4: u32(q),
+            pixel_size_q4: zui_abi.quantize_glyph_pixel_size_q4(font_size),
         };
     }
 
     pub fn eq(self^, other: GlyphCacheKey) -> bool {
-        return self.font.eq(other.font)
-            && self.glyph_id == other.glyph_id
-            && self.pixel_size_q4 == other.pixel_size_q4;
+        return zui_abi.glyph_raster_key_eq(
+            self.font, self.glyph_id, self.pixel_size_q4,
+            other.font, other.glyph_id, other.pixel_size_q4
+        );
     }
 }
 
@@ -3405,6 +3407,7 @@ fn clone_glyph_mask(m: zui_abi.GlyphMask^) -> zui_abi.GlyphMask {
     return zui_abi.GlyphMask {
         font: m.font,
         glyph_id: m.glyph_id,
+        pixel_size_q4: m.pixel_size_q4,
         width: m.width,
         height: m.height,
         bearing_x: m.bearing_x,

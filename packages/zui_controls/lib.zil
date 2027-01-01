@@ -3497,7 +3497,8 @@ fn paint_node_recursive(
             var gi: i64 = 0;
             while gi < gs.len() {
                 let g = gs[gi];
-                if g.font.is_valid() && draw_list.find_mask_index(g.font, g.glyph_id) < 0 {
+                let px_q4 = zui_abi.quantize_glyph_pixel_size_q4(f64(g.font_size_px));
+                if g.font.is_valid() && draw_list.find_mask_index(g.font, g.glyph_id, px_q4) < 0 {
                     let mask = raster_cache.get_or_rasterize(fonts, g.font, g.glyph_id, g.codepoint, f64(g.font_size_px));
                     let _ = draw_list.push_mask(mask);
                 }

@@ -782,6 +782,7 @@ pub fn glyph_gpu_state_eq(a: GlyphGpuState, b: GlyphGpuState) -> bool {
 pub struct AtlasGlyphEntry {
     pub font: zui_abi.FontFaceId,
     pub glyph_id: u32,
+    pub pixel_size_q4: u32,
     pub x: i64,
     pub y: i64,
     pub w: i64,
@@ -848,11 +849,14 @@ impl GlyphAtlasCpu {
         };
     }
 
-    pub fn find_glyph(self^, font: zui_abi.FontFaceId, glyph_id: u32) -> i64 {
+    pub fn find_glyph(self^, font: zui_abi.FontFaceId, glyph_id: u32, pixel_size_q4: u32) -> i64 {
         let es = self.entries.as_slice();
         var i: i64 = 0;
         while i < es.len() {
-            if es[i].font.eq(font) && es[i].glyph_id == glyph_id {
+            if zui_abi.glyph_raster_key_eq(
+                es[i].font, es[i].glyph_id, es[i].pixel_size_q4,
+                font, glyph_id, pixel_size_q4
+            ) {
                 return i;
             }
             i += 1;
@@ -861,13 +865,14 @@ impl GlyphAtlasCpu {
     }
 
     // Returns entry index ONLY when the glyph's upload fence has completed (`GpuCommitted`).
-    pub fn find_committed_gpu_glyph(self^, font: zui_abi.FontFaceId, glyph_id: u32) -> i64 {
+    pub fn find_committed_gpu_glyph(self^, font: zui_abi.FontFaceId, glyph_id: u32, pixel_size_q4: u32) -> i64 {
         let es = self.entries.as_slice();
         var i: i64 = 0;
         while i < es.len() {
-            if es[i].font.eq(font)
-                && es[i].glyph_id == glyph_id
-                && glyph_gpu_state_eq(es[i].gpu_state, GlyphGpuState.GpuCommitted)
+            if zui_abi.glyph_raster_key_eq(
+                es[i].font, es[i].glyph_id, es[i].pixel_size_q4,
+                font, glyph_id, pixel_size_q4
+            ) && glyph_gpu_state_eq(es[i].gpu_state, GlyphGpuState.GpuCommitted)
             {
                 return i;
             }
@@ -877,17 +882,21 @@ impl GlyphAtlasCpu {
     }
 
     // Returns entry index when globally `GpuCommitted` OR `PendingUpload` owned by the exact same `lease`.
-    // NEVER exposes another frame's unsubmitted/in-flight `PendingUpload` glyph!
+    // NEVER exposes another frame's unsubmitted/in-flight `PendingUpload` glyph or a different pixel size!
     pub fn find_gpu_ready_for_lease(
         self^,
         font: zui_abi.FontFaceId,
         glyph_id: u32,
+        pixel_size_q4: u32,
         lease: GpuFrameLease
     ) -> i64 {
         let es = self.entries.as_slice();
         var i: i64 = 0;
         while i < es.len() {
-            if es[i].font.eq(font) && es[i].glyph_id == glyph_id {
+            if zui_abi.glyph_raster_key_eq(
+                es[i].font, es[i].glyph_id, es[i].pixel_size_q4,
+                font, glyph_id, pixel_size_q4
+            ) {
                 if glyph_gpu_state_eq(es[i].gpu_state, GlyphGpuState.GpuCommitted) {
                     return i;
                 }
@@ -993,10 +1002,10 @@ impl GlyphAtlasCpu {
     }
 
     pub fn insert_mask(self~, mask: zui_abi.GlyphMask^) -> bool {
-        if mask.width <= 0 || mask.height <= 0 || mask.pixels.len() < mask.width * mask.height {
+        if mask.pixel_size_q4 == 0u32 || mask.width <= 0 || mask.height <= 0 || mask.pixels.len() < mask.width * mask.height {
             return false;
         }
-        if self.find_glyph(mask.font, mask.glyph_id) >= 0 {
+        if self.find_glyph(mask.font, mask.glyph_id, mask.pixel_size_q4) >= 0 {
             return true;
         }
         let pad: i64 = 2;
@@ -1031,6 +1040,7 @@ impl GlyphAtlasCpu {
         self.entries.push(AtlasGlyphEntry {
             font: mask.font,
             glyph_id: mask.glyph_id,
+            pixel_size_q4: mask.pixel_size_q4,
             x: gx,
             y: gy,
             w: mask.width,
@@ -1122,14 +1132,16 @@ pub fn create_linux_font_registry() -> zui_text.FontRegistry {
     return reg;
 }
 
-// Helper to append real shaped & rasterized text glyphs + masks into a `zui_2d.DrawList`.
-pub fn append_shaped_text_to_draw_list(
+// Helper to append real shaped & rasterized text glyphs + masks into a `zui_2d.DrawList`
+// using the effective physical raster pixel size (`font_size * raster_scale`).
+pub fn append_shaped_text_to_draw_list_scaled(
     dl: zui_2d.DrawList~,
     fonts: zui_text.FontRegistry~,
     text: [u8]^,
     origin_x: f64,
     origin_y: f64,
     font_size: f64,
+    raster_scale: f64,
     color: zui_abi.LinearRgba
 ) {
     let provider = zui_text.UnicodeProvider.builtin();
@@ -1143,13 +1155,17 @@ pub fn append_shaped_text_to_draw_list(
     let gs = para.glyphs.as_slice();
     if gs.len() == 0 { return; }
 
+    let eff_scale = if raster_scale > 0.0 { raster_scale } else { 1.0 };
+    let raster_px = font_size * eff_scale;
+    let mask_px_q4 = zui_abi.quantize_glyph_pixel_size_q4(raster_px);
+
     var placed: Vec<zui_abi.PlacedGlyph> = Vec.new();
     var i: i64 = 0;
     while i < gs.len() {
         let g = gs[i];
         placed.push(g);
-        if dl.find_mask_index(g.font, g.glyph_id) < 0 {
-            let mask = fonts.rasterize_glyph(g.font, g.glyph_id, g.codepoint, font_size);
+        if dl.find_mask_index(g.font, g.glyph_id, mask_px_q4) < 0 {
+            let mask = fonts.rasterize_glyph(g.font, g.glyph_id, g.codepoint, raster_px);
             if mask.width > 0 && mask.height > 0 {
                 let _ = dl.push_mask(mask);
             }
@@ -1157,6 +1173,19 @@ pub fn append_shaped_text_to_draw_list(
         i += 1;
     }
     dl.append_glyph_run(zui_abi.PointF.new(origin_x, origin_y), placed.as_slice(), color);
+}
+
+// Helper to append real shaped & rasterized text glyphs + masks into a `zui_2d.DrawList` at 1.0x raster scale.
+pub fn append_shaped_text_to_draw_list(
+    dl: zui_2d.DrawList~,
+    fonts: zui_text.FontRegistry~,
+    text: [u8]^,
+    origin_x: f64,
+    origin_y: f64,
+    font_size: f64,
+    color: zui_abi.LinearRgba
+) {
+    append_shaped_text_to_draw_list_scaled(dl, fonts, text, origin_x, origin_y, font_size, 1.0, color);
 }
 
 // ============================================================================
@@ -1230,6 +1259,28 @@ impl UploadRingSlot {
     }
 }
 
+pub enum RendererDestroyStatus {
+    Destroyed,
+    BusyInFlightDeferred,
+    DestroyedAfterDeviceIdle,
+    DestroyedOnDeviceLost,
+    AlreadyDestroyed,
+}
+
+pub fn renderer_destroy_status_tag(s: RendererDestroyStatus) -> u32 {
+    s match {
+        RendererDestroyStatus.Destroyed => { return 1u32; }
+        RendererDestroyStatus.BusyInFlightDeferred => { return 2u32; }
+        RendererDestroyStatus.DestroyedAfterDeviceIdle => { return 3u32; }
+        RendererDestroyStatus.DestroyedOnDeviceLost => { return 4u32; }
+        RendererDestroyStatus.AlreadyDestroyed => { return 5u32; }
+    };
+}
+
+pub fn renderer_destroy_status_eq(a: RendererDestroyStatus, b: RendererDestroyStatus) -> bool {
+    return renderer_destroy_status_tag(a) == renderer_destroy_status_tag(b);
+}
+
 pub struct ZuiVulkanRenderer {
     pub initialized: bool,
     pub color_format: u32,
@@ -1268,6 +1319,9 @@ pub struct ZuiVulkanRenderer {
     pub max_glyph_instances_per_slot: u64,
     device_idle_failed: bool,
     pub destroy_skipped_in_flight: bool,
+    pub destroy_deferred: bool,
+    pub destroyed_gpu_resources: bool,
+    pub device_lost_teardown: bool,
 
     // Verifiable invariant & timing telemetry
     pub cold_pipeline_create_us: u64,
@@ -1654,6 +1708,9 @@ impl ZuiVulkanRenderer {
             max_glyph_instances_per_slot: 4096u64,
             device_idle_failed: false,
             destroy_skipped_in_flight: false,
+            destroy_deferred: false,
+            destroyed_gpu_resources: false,
+            device_lost_teardown: false,
             cold_pipeline_create_us: 0u64,
             pipelines_created_count: 0u64,
             pipeline_cache_hits: 0u64,
@@ -1991,6 +2048,9 @@ impl ZuiVulkanRenderer {
         if !self.initialized || ticket_id == 0u64 {
             return PreparedGpuFrame.failed(zui_gfx.GpuPrepareStatus.InvalidState);
         }
+        if self.destroy_deferred {
+            return PreparedGpuFrame.failed(zui_gfx.GpuPrepareStatus.RendererClosing);
+        }
         if !gpu_batches.valid {
             return PreparedGpuFrame.failed(gpu_batches.status);
         }
@@ -2014,13 +2074,17 @@ impl ZuiVulkanRenderer {
         var gi_chk: i64 = 0;
         while gi_chk < greqs.len() {
             let committed_idx = if self.atlas_gpu_committed {
-                self.atlas_cpu.find_committed_gpu_glyph(greqs[gi_chk].font, greqs[gi_chk].glyph_id)
+                self.atlas_cpu.find_committed_gpu_glyph(
+                    greqs[gi_chk].font, greqs[gi_chk].glyph_id, greqs[gi_chk].pixel_size_q4
+                )
             } else {
                 -1
             };
             if committed_idx < 0 {
                 has_uncommitted_requested_glyph = true;
-                if self.atlas_cpu.find_glyph(greqs[gi_chk].font, greqs[gi_chk].glyph_id) >= 0 {
+                if self.atlas_cpu.find_glyph(
+                    greqs[gi_chk].font, greqs[gi_chk].glyph_id, greqs[gi_chk].pixel_size_q4
+                ) >= 0 {
                     has_pending_or_cpu_requested_glyph = true;
                 }
             }
@@ -2032,9 +2096,9 @@ impl ZuiVulkanRenderer {
             var mi_chk: i64 = 0;
             while mi_chk < masks.len() {
                 let m = masks[mi_chk]^;
-                if m.width > 0 && m.height > 0 && m.pixels.len() >= m.width * m.height {
+                if m.pixel_size_q4 > 0u32 && m.width > 0 && m.height > 0 && m.pixels.len() >= m.width * m.height {
                     if !self.atlas_gpu_committed
-                        || self.atlas_cpu.find_committed_gpu_glyph(m.font, m.glyph_id) < 0
+                        || self.atlas_cpu.find_committed_gpu_glyph(m.font, m.glyph_id, m.pixel_size_q4) < 0
                     {
                         has_uncommitted_mask = true;
                         break;
@@ -2175,7 +2239,7 @@ impl ZuiVulkanRenderer {
         }
 
         // 3. Resolve `PreparedGpuBatches.glyph_requests` strictly against glyphs ready for THIS `lease`
-        //    (`GpuCommitted` globally OR `PendingUpload` owned by THIS exact `lease`).
+        //    matching exact `(font, glyph_id, pixel_size_q4)` (`GpuCommitted` globally OR `PendingUpload` owned by `lease`).
         var glyph_bytes: Vec<u8> = Vec.new();
         let _ = glyph_bytes.reserve(greqs.len() * 64);
         var gpu_ready_glyphs: u32 = 0u32;
@@ -2183,7 +2247,9 @@ impl ZuiVulkanRenderer {
         var gi: i64 = 0;
         while gi < greqs.len() {
             let req = greqs[gi];
-            let atlas_idx = self.atlas_cpu.find_gpu_ready_for_lease(req.font, req.glyph_id, lease);
+            let atlas_idx = self.atlas_cpu.find_gpu_ready_for_lease(
+                req.font, req.glyph_id, req.pixel_size_q4, lease
+            );
             if atlas_idx >= 0 {
                 let ae = self.atlas_cpu.entries.as_slice()[atlas_idx];
                 let gx = req.baseline_x_px + f64(ae.bearing_x);
@@ -2290,7 +2356,7 @@ impl ZuiVulkanRenderer {
         viewport_h: u32,
         prepared: PreparedGpuFrame^
     ) -> bool {
-        if !prepared.valid || cmd_buf == c_null() {
+        if !prepared.valid || cmd_buf == c_null() || self.destroy_deferred {
             return false;
         }
         let lease = prepared.lease;
@@ -2401,9 +2467,9 @@ impl ZuiVulkanRenderer {
 
     // Lifecycle step 1 (lease-only): Call ONLY AFTER `vkQueueSubmit` succeeds!
     // Validates exact `(renderer_id, device_id, ticket_id, generation, slot_index)` and transitions
-    // slot from Reserved/Prepared (1) -> InFlight (2).
+    // slot from Reserved/Prepared (1) -> InFlight (2). Rejects new submissions once closing!
     pub fn mark_frame_submitted(self~, lease: GpuFrameLease) -> bool {
-        if !self.validate_lease_slot(lease, 1u32) {
+        if self.destroy_deferred || !self.validate_lease_slot(lease, 1u32) {
             return false;
         }
         let idx = lease.slot_index;
@@ -2417,6 +2483,8 @@ impl ZuiVulkanRenderer {
     // Validates exact `(renderer_id, device_id, ticket_id, generation, slot_index)`, promotes ONLY
     // `PendingUpload` glyphs owned by `lease` -> `GpuCommitted`, releases staging lock if held,
     // and safely reclaims the upload slot.
+    // Remains active while `destroy_deferred == true`, and automatically finalizes deferred GPU
+    // resource destruction as soon as the last in-flight frame completes!
     pub fn on_host_fence_completed(self~, lease: GpuFrameLease) -> bool {
         if !self.validate_lease_slot(lease, 2u32) {
             return false;
@@ -2438,22 +2506,22 @@ impl ZuiVulkanRenderer {
         ss[idx].holds_atlas_staging = false;
         self.completed_frames += 1u64;
         self.reclaimed_slots += 1u64;
+        if self.destroy_deferred && self.in_flight_slot_count() == 0 {
+            self.destroy_gpu_handles_now();
+        }
         return true;
     }
 
-    // Called by host if both `vkWaitForFences` and `vkDeviceWaitIdle` fail so `destroy()`
-    // refuses to free GPU-referenced buffers/images still potentially in use by the device!
+    // Called by host if both `vkWaitForFences` and `vkDeviceWaitIdle` fail so teardown paths
+    // record that device idle was not confirmed.
     pub fn mark_device_wait_failed(self~) {
         self.device_idle_failed = true;
     }
 
-    // Frees ONLY ZUI-owned resources; NEVER destroys borrowed host VkDevice or VkRenderPass!
-    // Refuses to destroy in-use buffers/images if host failed to confirm device idle while slots are in-flight.
-    pub fn destroy(self~) {
-        if self.borrowed_device == c_null() { return; }
-        if self.device_idle_failed && self.in_flight_slot_count() > 0 {
-            self.destroy_skipped_in_flight = true;
+    fn destroy_gpu_handles_now(self~) {
+        if self.borrowed_device == c_null() || self.destroyed_gpu_resources {
             self.initialized = false;
+            self.destroy_deferred = false;
             return;
         }
         let dev = self.borrowed_device;
@@ -2490,7 +2558,60 @@ impl ZuiVulkanRenderer {
         self.atlas_gpu_committed = false;
         self.atlas_staging_in_flight = false;
         self.atlas_staging_owner_lease = GpuFrameLease.empty();
+        self.destroy_deferred = false;
+        self.destroyed_gpu_resources = true;
         self.initialized = false;
+    }
+
+    // Safe normal close: frees ONLY ZUI-owned resources and NEVER destroys borrowed host VkDevice
+    // or VkRenderPass. If ANY frame is still InFlight (regardless of `device_idle_failed`), refuses
+    // to free GPU handles or clear in-flight slots: marks `destroy_deferred = true` (rejecting new
+    // prepares with `RendererClosing`), returns `BusyInFlightDeferred`, and keeps accepting
+    // `on_host_fence_completed(lease)` until all in-flight frames finish and auto-finalize teardown!
+    pub fn try_destroy(self~) -> RendererDestroyStatus {
+        if self.borrowed_device == c_null() || self.destroyed_gpu_resources {
+            return RendererDestroyStatus.AlreadyDestroyed;
+        }
+        if self.in_flight_slot_count() > 0 {
+            self.destroy_deferred = true;
+            self.destroy_skipped_in_flight = true;
+            return RendererDestroyStatus.BusyInFlightDeferred;
+        }
+        self.destroy_gpu_handles_now();
+        return RendererDestroyStatus.Destroyed;
+    }
+
+    pub fn destroy(self~) {
+        let _ = self.try_destroy();
+    }
+
+    // Explicit teardown path after host confirms `vkDeviceWaitIdle == VK_SUCCESS`.
+    // If `host_confirmed_idle == false` while frames remain in-flight, refuses teardown and defers!
+    pub fn destroy_after_device_idle(self~, host_confirmed_idle: bool) -> RendererDestroyStatus {
+        if self.borrowed_device == c_null() || self.destroyed_gpu_resources {
+            return RendererDestroyStatus.AlreadyDestroyed;
+        }
+        if !host_confirmed_idle {
+            if self.in_flight_slot_count() > 0 {
+                self.destroy_deferred = true;
+                self.destroy_skipped_in_flight = true;
+                return RendererDestroyStatus.BusyInFlightDeferred;
+            }
+            self.destroy_gpu_handles_now();
+            return RendererDestroyStatus.Destroyed;
+        }
+        self.destroy_gpu_handles_now();
+        return RendererDestroyStatus.DestroyedAfterDeviceIdle;
+    }
+
+    // Explicit teardown path after host confirms `VK_ERROR_DEVICE_LOST`.
+    pub fn destroy_on_device_lost(self~) -> RendererDestroyStatus {
+        if self.borrowed_device == c_null() || self.destroyed_gpu_resources {
+            return RendererDestroyStatus.AlreadyDestroyed;
+        }
+        self.device_lost_teardown = true;
+        self.destroy_gpu_handles_now();
+        return RendererDestroyStatus.DestroyedOnDeviceLost;
     }
 }
 
@@ -3443,6 +3564,23 @@ impl VulkanHostHarness {
     pub fn readback_rgba(self^) -> Vec<u8> {
         let total = i64(self.width) * i64(self.height) * 4;
         return copy_mapped_to_vec(self.readback_buf.mapped, total);
+    }
+
+    pub fn cmd_buf_handle(self^) -> c_handle {
+        return self.cmd_buf;
+    }
+
+    pub fn begin_frame_cmd(self~) -> bool {
+        if !self.ready { return false; }
+        return self.begin_cmd();
+    }
+
+    pub fn begin_clear_render_pass(self~, clear_r: f32, clear_g: f32, clear_b: f32, clear_a: f32) {
+        self.begin_render_pass(clear_r, clear_g, clear_b, clear_a);
+    }
+
+    pub fn finish_pass_copy_submit_and_wait(self~, zui: ZuiVulkanRenderer~, lease: GpuFrameLease) -> bool {
+        return self.end_pass_copy_submit_and_wait(zui, lease);
     }
 
     pub fn destroy(self~) {

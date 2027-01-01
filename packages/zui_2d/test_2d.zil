@@ -172,6 +172,7 @@ pub fn test_glyph_mask_line_and_external_surface() -> i32 {
     let mask = zui_abi.GlyphMask {
         font: font,
         glyph_id: 65u32,
+        pixel_size_q4: zui_abi.quantize_glyph_pixel_size_q4(14.0),
         width: 2,
         height: 2,
         bearing_x: 0,
@@ -327,4 +328,54 @@ pub fn test_nested_opacity_rounded_clip_and_inlist_fragment() -> i32 {
     if surf_f.get_srgb8(9, 2).a != 0u8 { return 6; }
     return 0;
 }
+
+pub fn test_draw_list_and_raster_glyph_mask_size_keyed() -> i32 {
+    let font = zui_abi.FontFaceId.new(2u64, 1u64);
+    let q18 = zui_abi.quantize_glyph_pixel_size_q4(18.0);
+    let q48 = zui_abi.quantize_glyph_pixel_size_q4(48.0);
+
+    var px_small: Vec<u8> = Vec.new();
+    var i: i64 = 0;
+    while i < 4 { px_small.push(255u8); i += 1; }
+    var px_big: Vec<u8> = Vec.new();
+    i = 0;
+    while i < 36 { px_big.push(255u8); i += 1; }
+
+    var dl = zui_2d.DrawList.new();
+    let idx18 = dl.push_mask(zui_abi.GlyphMask {
+        font: font, glyph_id: 90u32, pixel_size_q4: q18,
+        width: 2, height: 2, bearing_x: 0, bearing_y: 2, pixels: px_small,
+    });
+    if dl.find_mask_index(font, 90u32, q18) != idx18 { return 1; }
+    if dl.find_mask_index(font, 90u32, q48) >= 0 { return 2; }
+
+    let idx48 = dl.push_mask(zui_abi.GlyphMask {
+        font: font, glyph_id: 90u32, pixel_size_q4: q48,
+        width: 6, height: 6, bearing_x: 0, bearing_y: 6, pixels: px_big,
+    });
+    if dl.find_mask_index(font, 90u32, q18) != idx18 { return 3; }
+    if dl.find_mask_index(font, 90u32, q48) != idx48 { return 4; }
+
+    let g1 = dl.push_glyph(zui_abi.PlacedGlyph {
+        font: font, glyph_id: 90u32, codepoint: 90u32,
+        x: 2.0, y: 10.0, advance: 8.0, byte_start: 0, byte_end: 1, font_size_px: 18.0f32,
+    });
+    let g2 = dl.push_glyph(zui_abi.PlacedGlyph {
+        font: font, glyph_id: 90u32, codepoint: 90u32,
+        x: 16.0, y: 10.0, advance: 20.0, byte_start: 1, byte_end: 2, font_size_px: 48.0f32,
+    });
+    let white = zui_abi.LinearRgba.from_straight(1.0f32, 1.0f32, 1.0f32, 1.0f32);
+    dl.glyph_run(zui_abi.PointF.new(0.0, 0.0), g1, 2, white);
+
+    var surf = zui_2d.SoftwareSurface.new(32, 16, 1.0, zui_abi.SurfaceId.new(12u64, 1u64));
+    surf.clear(zui_abi.LinearRgba.transparent());
+    surf.rasterize(dl^);
+
+    // 18px mask covers (2..4, 8..10) -> 2x2 only (so (5, 8) is transparent)
+    if surf.get_srgb8(2, 8).a != 255u8 || surf.get_srgb8(5, 8).a != 0u8 { return 5; }
+    // 48px mask covers (16..22, 4..10) -> 6x6 (so (21, 5) is opaque)
+    if surf.get_srgb8(16, 4).a != 255u8 || surf.get_srgb8(21, 5).a != 255u8 { return 6; }
+    return 0;
+}
+
 

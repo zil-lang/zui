@@ -134,9 +134,12 @@ pub fn test_vulkan_atlas_packer_and_degraded_missing_glyph() -> i32 {
         px.push(255u8);
         i += 1;
     }
+    let px18_q4 = zui_abi.quantize_glyph_pixel_size_q4(18.0);
+    let px48_q4 = zui_abi.quantize_glyph_pixel_size_q4(48.0);
     let mask = zui_abi.GlyphMask {
         font: fid,
         glyph_id: 42u32,
+        pixel_size_q4: px18_q4,
         width: 8,
         height: 8,
         bearing_x: 1,
@@ -146,11 +149,13 @@ pub fn test_vulkan_atlas_packer_and_degraded_missing_glyph() -> i32 {
     if !atlas.insert_mask(mask^) { return 1; }
     if atlas.entries.len() != 1 || !atlas.dirty { return 2; }
     let gen1 = atlas.generation;
-    // Inserting same glyph again is an idempotent hit (does not duplicate or advance gen)
+    // Inserting same glyph+size again is an idempotent hit (does not duplicate or advance gen)
     if !atlas.insert_mask(mask^) { return 3; }
     if atlas.entries.len() != 1 || atlas.generation != gen1 { return 4; }
-    let idx = atlas.find_glyph(fid, 42u32);
+    let idx = atlas.find_glyph(fid, 42u32, px18_q4);
     if idx != 0 { return 5; }
+    // Different pixel size MUST NOT hit 18px entry!
+    if atlas.find_glyph(fid, 42u32, px48_q4) >= 0 { return 51; }
 
     let lease_a = zui_vk.GpuFrameLease {
         renderer_id: 10u64,
@@ -168,17 +173,18 @@ pub fn test_vulkan_atlas_packer_and_degraded_missing_glyph() -> i32 {
     };
 
     // CPU packing (`CpuOnly`) MUST NOT claim GPU readiness for ANY lease!
-    if atlas.find_committed_gpu_glyph(fid, 42u32) >= 0 { return 6; }
-    if atlas.find_gpu_ready_for_lease(fid, 42u32, lease_a) >= 0 { return 61; }
+    if atlas.find_committed_gpu_glyph(fid, 42u32, px18_q4) >= 0 { return 6; }
+    if atlas.find_gpu_ready_for_lease(fid, 42u32, px18_q4, lease_a) >= 0 { return 61; }
     let e = atlas.entries.as_slice()[0];
     if !e.cpu_packed || !zui_vk.glyph_gpu_state_eq(e.gpu_state, zui_vk.GlyphGpuState.CpuOnly) { return 7; }
     if e.u1 <= e.u0 || e.v1 <= e.v0 { return 8; }
 
     // Transition CpuOnly -> PendingUpload owned by lease_a: visible ONLY to lease_a, NOT to lease_b or global committed!
     if atlas.mark_cpu_only_as_pending_upload(lease_a) != 1 { return 9; }
-    if atlas.dirty || atlas.find_gpu_ready_for_lease(fid, 42u32, lease_a) != 0 { return 91; }
-    if atlas.find_gpu_ready_for_lease(fid, 42u32, lease_b) >= 0 { return 92; }
-    if atlas.find_committed_gpu_glyph(fid, 42u32) >= 0 { return 93; }
+    if atlas.dirty || atlas.find_gpu_ready_for_lease(fid, 42u32, px18_q4, lease_a) != 0 { return 91; }
+    if atlas.find_gpu_ready_for_lease(fid, 42u32, px48_q4, lease_a) >= 0 { return 96; }
+    if atlas.find_gpu_ready_for_lease(fid, 42u32, px18_q4, lease_b) >= 0 { return 92; }
+    if atlas.find_committed_gpu_glyph(fid, 42u32, px18_q4) >= 0 { return 93; }
 
     // Wrong lease cannot revert or commit lease_a's PendingUpload!
     if atlas.revert_pending_upload_for_lease(lease_b) != 0 { return 94; }
@@ -186,13 +192,14 @@ pub fn test_vulkan_atlas_packer_and_degraded_missing_glyph() -> i32 {
 
     // Reverting with exact lease_a transitions PendingUpload -> CpuOnly!
     if atlas.revert_pending_upload_for_lease(lease_a) != 1 { return 10; }
-    if !atlas.dirty || atlas.find_gpu_ready_for_lease(fid, 42u32, lease_a) >= 0 { return 101; }
+    if !atlas.dirty || atlas.find_gpu_ready_for_lease(fid, 42u32, px18_q4, lease_a) >= 0 { return 101; }
 
     // Re-upload for lease_a then commit on fence completion -> GpuCommitted (visible to lease_b & global!)
     if atlas.mark_cpu_only_as_pending_upload(lease_a) != 1 { return 11; }
     if atlas.commit_pending_upload_for_lease(lease_a) != 1 { return 12; }
-    if atlas.find_committed_gpu_glyph(fid, 42u32) != 0 { return 13; }
-    if atlas.find_gpu_ready_for_lease(fid, 42u32, lease_b) != 0 { return 14; }
+    if atlas.find_committed_gpu_glyph(fid, 42u32, px18_q4) != 0 { return 13; }
+    if atlas.find_gpu_ready_for_lease(fid, 42u32, px18_q4, lease_b) != 0 { return 14; }
+    if atlas.find_committed_gpu_glyph(fid, 42u32, px48_q4) >= 0 { return 15; }
     return 0;
 }
 
@@ -206,6 +213,7 @@ fn make_test_mask(font: zui_abi.FontFaceId, glyph_id: u32) -> zui_abi.GlyphMask 
     return zui_abi.GlyphMask {
         font: font,
         glyph_id: glyph_id,
+        pixel_size_q4: zui_abi.quantize_glyph_pixel_size_q4(18.0),
         width: 8,
         height: 8,
         bearing_x: 1,
@@ -800,5 +808,404 @@ pub fn test_r13_unsubmitted_prepass_upload_isolated_until_fence_commit() -> i32 
     host.destroy();
     return 0;
 }
+
+struct WhiteRegionStats {
+    count: i64,
+    bbox_w: i64,
+    bbox_h: i64,
+}
+
+fn measure_white_region(rgba: [u8]^, img_w: i64, img_h: i64, x0: i64, y0: i64, x1: i64, y1: i64) -> WhiteRegionStats {
+    var cnt: i64 = 0;
+    var min_x: i64 = img_w;
+    var min_y: i64 = img_h;
+    var max_x: i64 = -1;
+    var max_y: i64 = -1;
+    var y = y0;
+    while y < y1 && y < img_h {
+        var x = x0;
+        while x < x1 && x < img_w {
+            let at = (y * img_w + x) * 4;
+            if at + 3 < rgba.len() {
+                let r = rgba[at];
+                let g = rgba[at + 1];
+                let b = rgba[at + 2];
+                if r > 175u8 && g > 175u8 && b > 175u8 {
+                    cnt += 1;
+                    if x < min_x { min_x = x; }
+                    if y < min_y { min_y = y; }
+                    if x > max_x { max_x = x; }
+                    if y > max_y { max_y = y; }
+                }
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    if cnt == 0 {
+        return WhiteRegionStats { count: 0, bbox_w: 0, bbox_h: 0 };
+    }
+    return WhiteRegionStats {
+        count: cnt,
+        bbox_w: max_x - min_x + 1,
+        bbox_h: max_y - min_y + 1,
+    };
+}
+
+fn render_live_ui_frame(
+    host: zui_vk.VulkanHostHarness~,
+    zui: zui_vk.ZuiVulkanRenderer~,
+    dl: zui_2d.DrawList^,
+    scale: f64,
+    ticket_id: u64,
+    allow_upload: bool,
+    out_uploads: u64~,
+    out_ready: u32~,
+    out_degraded: u64~
+) -> (bool, Vec<u8>) {
+    if !host.begin_frame_cmd() {
+        return (false, Vec.new());
+    }
+    let w_f = f64(host.width) / (if scale > 0.0 { scale } else { 1.0 });
+    let h_f = f64(host.height) / (if scale > 0.0 { scale } else { 1.0 });
+    let prep = zui.prepare_frame_before_pass(
+        host.cmd_buf_handle(), dl, w_f, h_f, scale, ticket_id, allow_upload
+    );
+    if !prep.valid {
+        let _ = host.end_prepass_cmd_buf();
+        return (false, Vec.new());
+    }
+    out_uploads.* = prep.prepass_uploads_this_frame;
+    out_ready.* = prep.gpu_ready_glyphs;
+    out_degraded.* = prep.degraded_missing_glyphs;
+
+    host.begin_clear_render_pass(0.0f32, 0.0f32, 0.0f32, 1.0f32);
+    if !zui.record_into_borrowed_render_pass(host.cmd_buf_handle(), host.width, host.height, prep^) {
+        let _ = zui.cancel_prepared_frame(prep.lease);
+        return (false, Vec.new());
+    }
+    if !host.finish_pass_copy_submit_and_wait(zui, prep.lease) {
+        return (false, Vec.new());
+    }
+    return (true, host.readback_rgba());
+}
+
+// Round-14 Fix 1: GPT-6 exact live Vulkan GPU readback counterexample!
+//   1. 18px 'Z' -> 48px 'Z' (both allow_upload=true) vs 48px 'Z' -> 48px 'Z' control:
+//      MUST upload BOTH sizes (2 uploads total), and Frame 2 GPU readback white pixel count & bbox
+//      MUST match the 48px control EXACTLY (NEVER reusing the 11x13 18px bitmap!).
+//   2. Downscale Frame 3 back to 18px 'Z' with allow_upload=false:
+//      MUST HIT the still-retained 18px GPU atlas entry with 0 uploads & 0 degraded (proves no per-frame cache flush!).
+//   3. Missing 32px 'Z' without upload:
+//      MUST NOT reuse 18px or 48px; allow_upload=true + null cmd -> NeedsUpload; allow_upload=false -> degraded=1, gpu_ready=0.
+//   4. Same-frame mixed 18px + 48px 'Z' side-by-side on a fresh renderer -> BOTH sizes render accurately in ONE frame.
+//   5. Scaled 18px @ 2.0x (= 36px effective) MUST NOT reuse 18px; missing -> degrade, with 36px mask -> true 36px pixels!
+pub fn test_r14_cross_font_size_18px_to_48px_downscale_mixed_and_degrade() -> i32 {
+    var host = zui_vk.VulkanHostHarness.create(256u32, 160u32, "shaders/compiled");
+    if !host.ready { host.destroy(); return 1; }
+
+    var fonts = zui_vk.create_linux_font_registry();
+    let white = zui_abi.LinearRgba.from_straight(1.0f32, 1.0f32, 1.0f32, 1.0f32);
+
+    var dl_18 = zui_2d.DrawList.new();
+    zui_vk.append_shaped_text_to_draw_list(dl_18~, fonts~, "Z", 40.0, 90.0, 18.0, white);
+
+    var dl_48 = zui_2d.DrawList.new();
+    zui_vk.append_shaped_text_to_draw_list(dl_48~, fonts~, "Z", 40.0, 90.0, 48.0, white);
+
+    var dl_32 = zui_2d.DrawList.new();
+    zui_vk.append_shaped_text_to_draw_list(dl_32~, fonts~, "Z", 40.0, 90.0, 32.0, white);
+
+    // --- Run A: 18px -> 48px (both allow_upload=true) ---
+    var zui_a = host.create_borrowed_zui_renderer("shaders/compiled");
+    if !zui_a.initialized { zui_a.destroy(); host.destroy(); return 2; }
+
+    var up1: u64 = 0u64;
+    var rd1: u32 = 0u32;
+    var dg1: u64 = 0u64;
+    let r_a1 = render_live_ui_frame(host~, zui_a~, dl_18^, 1.0, 1u64, true, up1~, rd1~, dg1~);
+    if !r_a1.0 || up1 != 1u64 || rd1 != 1u32 || dg1 != 0u64 {
+        zui_a.destroy(); host.destroy(); return 3;
+    }
+    let stats_a1_18 = measure_white_region(r_a1.1.as_slice(), 256, 160, 0, 0, 256, 160);
+    if stats_a1_18.count < 30 || stats_a1_18.bbox_w > 18 || stats_a1_18.bbox_h > 20 {
+        zui_a.destroy(); host.destroy(); return 4;
+    }
+
+    var up2: u64 = 0u64;
+    var rd2: u32 = 0u32;
+    var dg2: u64 = 0u64;
+    let r_a2 = render_live_ui_frame(host~, zui_a~, dl_48^, 1.0, 2u64, true, up2~, rd2~, dg2~);
+    if !r_a2.0 || up2 != 1u64 || rd2 != 1u32 || dg2 != 0u64 || zui_a.prepass_uploads_count != 2u64 {
+        zui_a.destroy(); host.destroy(); return 5;
+    }
+    let stats_a2_48 = measure_white_region(r_a2.1.as_slice(), 256, 160, 0, 0, 256, 160);
+
+    // --- Control Run B: 48px -> 48px (fresh renderer) ---
+    var zui_b = host.create_borrowed_zui_renderer("shaders/compiled");
+    if !zui_b.initialized { zui_b.destroy(); zui_a.destroy(); host.destroy(); return 6; }
+
+    var cup1: u64 = 0u64;
+    var crd1: u32 = 0u32;
+    var cdg1: u64 = 0u64;
+    let r_b1 = render_live_ui_frame(host~, zui_b~, dl_48^, 1.0, 11u64, true, cup1~, crd1~, cdg1~);
+    if !r_b1.0 || cup1 != 1u64 || crd1 != 1u32 || cdg1 != 0u64 {
+        zui_b.destroy(); zui_a.destroy(); host.destroy(); return 7;
+    }
+
+    var cup2: u64 = 0u64;
+    var crd2: u32 = 0u32;
+    var cdg2: u64 = 0u64;
+    let r_b2 = render_live_ui_frame(host~, zui_b~, dl_48^, 1.0, 12u64, true, cup2~, crd2~, cdg2~);
+    if !r_b2.0 || cup2 != 0u64 || crd2 != 1u32 || cdg2 != 0u64 || zui_b.prepass_uploads_count != 1u64 {
+        zui_b.destroy(); zui_a.destroy(); host.destroy(); return 8;
+    }
+    let stats_ctrl_48 = measure_white_region(r_b2.1.as_slice(), 256, 160, 0, 0, 256, 160);
+    zui_b.destroy();
+
+    // Exact match between 18px->48px Frame 2 and 48px->48px Control Frame 2!
+    if stats_a2_48.count != stats_ctrl_48.count
+        || stats_a2_48.bbox_w != stats_ctrl_48.bbox_w
+        || stats_a2_48.bbox_h != stats_ctrl_48.bbox_h
+    {
+        zui_a.destroy(); host.destroy(); return 9;
+    }
+    if stats_a2_48.count < 450 || stats_a2_48.bbox_w < 25 || stats_a2_48.bbox_h < 30 {
+        zui_a.destroy(); host.destroy(); return 10;
+    }
+
+    // --- Frame 3 on Run A: Downscale back to 18px with allow_upload=false (cache retained, 0 uploads!) ---
+    var up3: u64 = 99u64;
+    var rd3: u32 = 0u32;
+    var dg3: u64 = 99u64;
+    let r_a3 = render_live_ui_frame(host~, zui_a~, dl_18^, 1.0, 3u64, false, up3~, rd3~, dg3~);
+    if !r_a3.0 || up3 != 0u64 || rd3 != 1u32 || dg3 != 0u64 || zui_a.prepass_uploads_count != 2u64 {
+        zui_a.destroy(); host.destroy(); return 11;
+    }
+    let stats_a3_18 = measure_white_region(r_a3.1.as_slice(), 256, 160, 0, 0, 256, 160);
+    if stats_a3_18.count != stats_a1_18.count
+        || stats_a3_18.bbox_w != stats_a1_18.bbox_w
+        || stats_a3_18.bbox_h != stats_a1_18.bbox_h
+    {
+        zui_a.destroy(); host.destroy(); return 12;
+    }
+
+    // --- Frame 4 on Run A: Missing 32px 'Z' MUST NOT reuse 18px or 48px! ---
+    let p_32_null = zui_a.prepare_frame_before_pass(c_null(), dl_32^, 256.0, 160.0, 1.0, 4u64, true);
+    if p_32_null.valid || !zui_gfx.gpu_prepare_status_eq(p_32_null.status, zui_gfx.GpuPrepareStatus.NeedsUpload) {
+        zui_a.destroy(); host.destroy(); return 13;
+    }
+    if zui_a.occupied_slot_count() != 0 {
+        zui_a.destroy(); host.destroy(); return 14;
+    }
+    let p_32_deg = zui_a.prepare_frame_before_pass(c_null(), dl_32^, 256.0, 160.0, 1.0, 4u64, false);
+    if !p_32_deg.valid || p_32_deg.degraded_missing_glyphs != 1u64 || p_32_deg.gpu_ready_glyphs != 0u32 || p_32_deg.prepass_uploads_this_frame != 0u64 {
+        zui_a.destroy(); host.destroy(); return 15;
+    }
+    if !zui_a.cancel_prepared_frame(p_32_deg.lease) {
+        zui_a.destroy(); host.destroy(); return 16;
+    }
+
+    // --- Scaled 18px @ scale=2.0 (= 36px effective) MUST NOT reuse 18px! ---
+    var dl_18_in_s2_vp = zui_2d.DrawList.new();
+    zui_vk.append_shaped_text_to_draw_list(dl_18_in_s2_vp~, fonts~, "Z", 20.0, 45.0, 18.0, white);
+    let p_s2_deg = zui_a.prepare_frame_before_pass(c_null(), dl_18_in_s2_vp^, 128.0, 80.0, 2.0, 5u64, false);
+    if !p_s2_deg.valid || p_s2_deg.degraded_missing_glyphs != 1u64 || p_s2_deg.gpu_ready_glyphs != 0u32 {
+        zui_a.destroy(); host.destroy(); return 17;
+    }
+    if !zui_a.cancel_prepared_frame(p_s2_deg.lease) {
+        zui_a.destroy(); host.destroy(); return 18;
+    }
+
+    var dl_18_s2 = zui_2d.DrawList.new();
+    zui_vk.append_shaped_text_to_draw_list_scaled(dl_18_s2~, fonts~, "Z", 20.0, 45.0, 18.0, 2.0, white);
+    var up_s2: u64 = 0u64;
+    var rd_s2: u32 = 0u32;
+    var dg_s2: u64 = 0u64;
+    let r_s2 = render_live_ui_frame(host~, zui_a~, dl_18_s2^, 2.0, 6u64, true, up_s2~, rd_s2~, dg_s2~);
+    if !r_s2.0 || up_s2 != 1u64 || rd_s2 != 1u32 || dg_s2 != 0u64 {
+        zui_a.destroy(); host.destroy(); return 19;
+    }
+    let stats_36 = measure_white_region(r_s2.1.as_slice(), 256, 160, 0, 0, 256, 160);
+    if stats_36.count <= stats_a1_18.count || stats_36.count >= stats_ctrl_48.count {
+        zui_a.destroy(); host.destroy(); return 20;
+    }
+    if stats_36.bbox_h <= stats_a1_18.bbox_h || stats_36.bbox_h >= stats_ctrl_48.bbox_h {
+        zui_a.destroy(); host.destroy(); return 21;
+    }
+    zui_a.destroy();
+
+    // --- Frame 5 on fresh Renderer C: Same-frame mixed 18px + 48px 'Z' side by side ---
+    var zui_c = host.create_borrowed_zui_renderer("shaders/compiled");
+    if !zui_c.initialized { zui_c.destroy(); host.destroy(); return 22; }
+
+    var dl_mixed = zui_2d.DrawList.new();
+    zui_vk.append_shaped_text_to_draw_list(dl_mixed~, fonts~, "Z", 24.0, 90.0, 18.0, white);
+    zui_vk.append_shaped_text_to_draw_list(dl_mixed~, fonts~, "Z", 140.0, 90.0, 48.0, white);
+    if dl_mixed.mask_count() != 2 {
+        zui_c.destroy(); host.destroy(); return 23;
+    }
+
+    var up_m: u64 = 0u64;
+    var rd_m: u32 = 0u32;
+    var dg_m: u64 = 0u64;
+    let r_mix = render_live_ui_frame(host~, zui_c~, dl_mixed^, 1.0, 21u64, true, up_m~, rd_m~, dg_m~);
+    if !r_mix.0 || up_m != 1u64 || rd_m != 2u32 || dg_m != 0u64 {
+        zui_c.destroy(); host.destroy(); return 24;
+    }
+    let mix_left_18 = measure_white_region(r_mix.1.as_slice(), 256, 160, 0, 0, 110, 160);
+    let mix_right_48 = measure_white_region(r_mix.1.as_slice(), 256, 160, 110, 0, 256, 160);
+    if mix_left_18.count != stats_a1_18.count
+        || mix_left_18.bbox_w != stats_a1_18.bbox_w
+        || mix_left_18.bbox_h != stats_a1_18.bbox_h
+    {
+        zui_c.destroy(); host.destroy(); return 25;
+    }
+    if mix_right_48.count != stats_ctrl_48.count
+        || mix_right_48.bbox_w != stats_ctrl_48.bbox_w
+        || mix_right_48.bbox_h != stats_ctrl_48.bbox_h
+    {
+        zui_c.destroy(); host.destroy(); return 26;
+    }
+
+    zui_c.destroy();
+    host.destroy();
+    return 0;
+}
+
+// Round-14 Fix 2: GPT-6 exact counterexample — Safe `destroy()` while in-flight frames exist!
+//   1. Prepare rect frame -> mark_frame_submitted(lease) -> in_flight == 1.
+//      WITHOUT completion and WITHOUT calling mark_device_wait_failed(), call `destroy()` / `try_destroy()`:
+//      - MUST return `BusyInFlightDeferred`
+//      - `in_flight_slot_count()` MUST remain 1 (slots NOT cleared!)
+//      - `destroyed_gpu_resources` MUST remain false, `destroy_deferred` == true, `initialized` == true
+//      - New `prepare_frame_before_pass` MUST be rejected with `RendererClosing`
+//      - Original `on_host_fence_completed(lease)` MUST return `true`, drain in-flight to 0,
+//        AND automatically finalize deferred GPU resource destruction (`destroyed_gpu_resources == true`)!
+//   2. Multi-frame (2 in-flight) deferred drain waits until BOTH leases complete!
+//   3. Explicit `destroy_after_device_idle(false)` refuses while in-flight; `destroy_after_device_idle(true)` tears down!
+//   4. Explicit `destroy_on_device_lost()` tears down with `DestroyedOnDeviceLost` and `device_lost_teardown == true`!
+//   5. Normal idle `try_destroy()` (0 in-flight) tears down immediately with `Destroyed`!
+pub fn test_r14_destroy_deferred_while_in_flight_accepts_completion_and_explicit_idle_lost() -> i32 {
+    var host = zui_vk.VulkanHostHarness.create(256u32, 256u32, "shaders/compiled");
+    if !host.ready { host.destroy(); return 1; }
+
+    let white = zui_abi.LinearRgba.from_straight(1.0f32, 1.0f32, 1.0f32, 1.0f32);
+    var dl = zui_2d.DrawList.new();
+    dl.fill_rect(zui_abi.RectF.new(12.0, 12.0, 48.0, 32.0), zui_abi.CornerRadiiF.zero(), white);
+
+    // 1. Exact GPT-6 counterexample: 1 in-flight frame, NO mark_device_wait_failed(), call destroy()!
+    var r1 = host.create_borrowed_zui_renderer("shaders/compiled");
+    if !r1.initialized { r1.destroy(); host.destroy(); return 2; }
+    let p1 = r1.prepare_frame_before_pass(c_null(), dl^, 256.0, 256.0, 1.0, 71u64, false);
+    if !p1.valid || !r1.mark_frame_submitted(p1.lease) || r1.in_flight_slot_count() != 1 {
+        r1.destroy_after_device_idle(true); host.destroy(); return 3;
+    }
+
+    // Call `destroy()` directly (without calling `mark_device_wait_failed()`!)
+    r1.destroy();
+    if !r1.destroy_deferred || r1.destroyed_gpu_resources || !r1.initialized || r1.in_flight_slot_count() != 1 {
+        r1.destroy_after_device_idle(true); host.destroy(); return 4;
+    }
+    // Calling `try_destroy()` again while still in-flight returns `BusyInFlightDeferred`!
+    let st_busy = r1.try_destroy();
+    if !zui_vk.renderer_destroy_status_eq(st_busy, zui_vk.RendererDestroyStatus.BusyInFlightDeferred) {
+        r1.destroy_after_device_idle(true); host.destroy(); return 5;
+    }
+    // New prepares MUST be rejected with `RendererClosing` while closing!
+    let p_reject = r1.prepare_frame_before_pass(c_null(), dl^, 256.0, 256.0, 1.0, 72u64, false);
+    if p_reject.valid || !zui_gfx.gpu_prepare_status_eq(p_reject.status, zui_gfx.GpuPrepareStatus.RendererClosing) {
+        r1.destroy_after_device_idle(true); host.destroy(); return 6;
+    }
+    if r1.in_flight_slot_count() != 1 || r1.occupied_slot_count() != 1 {
+        r1.destroy_after_device_idle(true); host.destroy(); return 7;
+    }
+
+    // Original lease completion MUST still succeed, drain in-flight to 0, and finalize deferred teardown!
+    if !r1.on_host_fence_completed(p1.lease) {
+        r1.destroy_after_device_idle(true); host.destroy(); return 8;
+    }
+    if r1.in_flight_slot_count() != 0 || r1.completed_frames != 1u64 {
+        r1.destroy_after_device_idle(true); host.destroy(); return 9;
+    }
+    if !r1.destroyed_gpu_resources || r1.destroy_deferred || r1.initialized {
+        r1.destroy_after_device_idle(true); host.destroy(); return 10;
+    }
+    // Subsequent try_destroy returns AlreadyDestroyed; duplicate completion returns false!
+    if !zui_vk.renderer_destroy_status_eq(r1.try_destroy(), zui_vk.RendererDestroyStatus.AlreadyDestroyed) {
+        host.destroy(); return 11;
+    }
+    if r1.on_host_fence_completed(p1.lease) {
+        host.destroy(); return 12;
+    }
+
+    // 2. Two in-flight frames: deferred teardown waits until BOTH leases complete!
+    var r2 = host.create_borrowed_zui_renderer("shaders/compiled");
+    if !r2.initialized { r2.destroy(); host.destroy(); return 13; }
+    let pa = r2.prepare_frame_before_pass(c_null(), dl^, 256.0, 256.0, 1.0, 81u64, false);
+    let pb = r2.prepare_frame_before_pass(c_null(), dl^, 256.0, 256.0, 1.0, 82u64, false);
+    if !pa.valid || !pb.valid || !r2.mark_frame_submitted(pa.lease) || !r2.mark_frame_submitted(pb.lease) {
+        r2.destroy_after_device_idle(true); host.destroy(); return 14;
+    }
+    let st2 = r2.try_destroy();
+    if !zui_vk.renderer_destroy_status_eq(st2, zui_vk.RendererDestroyStatus.BusyInFlightDeferred) || r2.in_flight_slot_count() != 2 {
+        r2.destroy_after_device_idle(true); host.destroy(); return 15;
+    }
+    if !r2.on_host_fence_completed(pa.lease) || r2.in_flight_slot_count() != 1 || r2.destroyed_gpu_resources || !r2.destroy_deferred {
+        r2.destroy_after_device_idle(true); host.destroy(); return 16;
+    }
+    if !r2.on_host_fence_completed(pb.lease) || r2.in_flight_slot_count() != 0 || !r2.destroyed_gpu_resources || r2.destroy_deferred {
+        r2.destroy_after_device_idle(true); host.destroy(); return 17;
+    }
+
+    // 3. Explicit `destroy_after_device_idle(false)` refuses; `destroy_after_device_idle(true)` destroys!
+    var r3 = host.create_borrowed_zui_renderer("shaders/compiled");
+    if !r3.initialized { r3.destroy(); host.destroy(); return 18; }
+    let p3 = r3.prepare_frame_before_pass(c_null(), dl^, 256.0, 256.0, 1.0, 91u64, false);
+    if !p3.valid || !r3.mark_frame_submitted(p3.lease) {
+        r3.destroy_after_device_idle(true); host.destroy(); return 19;
+    }
+    let st_no_idle = r3.destroy_after_device_idle(false);
+    if !zui_vk.renderer_destroy_status_eq(st_no_idle, zui_vk.RendererDestroyStatus.BusyInFlightDeferred)
+        || r3.destroyed_gpu_resources
+        || r3.in_flight_slot_count() != 1
+    {
+        r3.destroy_after_device_idle(true); host.destroy(); return 20;
+    }
+    let st_idle = r3.destroy_after_device_idle(true);
+    if !zui_vk.renderer_destroy_status_eq(st_idle, zui_vk.RendererDestroyStatus.DestroyedAfterDeviceIdle)
+        || !r3.destroyed_gpu_resources
+        || r3.in_flight_slot_count() != 0
+    {
+        host.destroy(); return 21;
+    }
+
+    // 4. Explicit `destroy_on_device_lost()` tears down with `DestroyedOnDeviceLost`!
+    var r4 = host.create_borrowed_zui_renderer("shaders/compiled");
+    if !r4.initialized { r4.destroy(); host.destroy(); return 22; }
+    let p4 = r4.prepare_frame_before_pass(c_null(), dl^, 256.0, 256.0, 1.0, 92u64, false);
+    if !p4.valid || !r4.mark_frame_submitted(p4.lease) {
+        r4.destroy_after_device_idle(true); host.destroy(); return 23;
+    }
+    let st_lost = r4.destroy_on_device_lost();
+    if !zui_vk.renderer_destroy_status_eq(st_lost, zui_vk.RendererDestroyStatus.DestroyedOnDeviceLost)
+        || !r4.device_lost_teardown
+        || !r4.destroyed_gpu_resources
+    {
+        host.destroy(); return 24;
+    }
+
+    // 5. Normal idle `try_destroy()` (0 in-flight) destroys immediately with `Destroyed`!
+    var r5 = host.create_borrowed_zui_renderer("shaders/compiled");
+    if !r5.initialized { r5.destroy(); host.destroy(); return 25; }
+    let st_ok = r5.try_destroy();
+    if !zui_vk.renderer_destroy_status_eq(st_ok, zui_vk.RendererDestroyStatus.Destroyed) || !r5.destroyed_gpu_resources {
+        host.destroy(); return 26;
+    }
+
+    host.destroy();
+    return 0;
+}
+
 
 

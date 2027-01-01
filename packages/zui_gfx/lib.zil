@@ -2373,6 +2373,7 @@ pub enum GpuPrepareStatus {
     DuplicateActiveTicket,
     NoFreeSlot,
     InvalidState,
+    RendererClosing,
 }
 
 pub fn gpu_prepare_status_tag(s: GpuPrepareStatus) -> u32 {
@@ -2384,6 +2385,7 @@ pub fn gpu_prepare_status_tag(s: GpuPrepareStatus) -> u32 {
         GpuPrepareStatus.DuplicateActiveTicket => { return 5u32; }
         GpuPrepareStatus.NoFreeSlot => { return 6u32; }
         GpuPrepareStatus.InvalidState => { return 7u32; }
+        GpuPrepareStatus.RendererClosing => { return 8u32; }
     };
 }
 
@@ -2422,6 +2424,7 @@ pub struct GpuGlyphRequest {
     pub baseline_x_px: f64,
     pub baseline_y_px: f64,
     pub font_size_px: f64,
+    pub pixel_size_q4: u32,
     pub color: zui_abi.LinearRgba,
 }
 
@@ -2614,13 +2617,17 @@ pub fn prepare_gpu_batches_from_draw_list(
                                 let base_pt = active_tx.apply_point(zui_abi.PointF.new(
                                     gop.origin.x + pg.x, gop.origin.y + pg.y
                                 ));
+                                let tx_scale = active_tx.effective_raster_scale();
+                                let eff_font_px = f64(pg.font_size_px) * eff_scale * tx_scale;
+                                let eff_px_q4 = zui_abi.quantize_glyph_pixel_size_q4(eff_font_px);
                                 glyph_requests.push(GpuGlyphRequest {
                                     font: pg.font,
                                     glyph_id: pg.glyph_id,
                                     codepoint: pg.codepoint,
                                     baseline_x_px: base_pt.x * eff_scale,
                                     baseline_y_px: base_pt.y * eff_scale,
-                                    font_size_px: f64(pg.font_size_px) * eff_scale,
+                                    font_size_px: eff_font_px,
+                                    pixel_size_q4: eff_px_q4,
                                     color: gop.color,
                                 });
                                 glyph_count += 1u32;

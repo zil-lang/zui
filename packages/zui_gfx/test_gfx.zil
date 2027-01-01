@@ -1062,6 +1062,43 @@ pub fn test_shared_prepare_gpu_batches_clipping_ordering_and_overflow() -> i32 {
     if fail_g.required_glyph_instances != 9u64 || fail_g.glyph_requests.len() != 0 || fail_g.batches.len() != 0 {
         return 13;
     }
+
+    // 4. Effective raster pixel size (`pixel_size_q4`) propagates accurately across font sizes, DPI scale, and Transform2D.scale!
+    if pb.glyph_requests.as_slice()[0].pixel_size_q4 != zui_abi.quantize_glyph_pixel_size_q4(18.0) {
+        return 14;
+    }
+    var dl_scaled = zui_2d.DrawList.new();
+    let fid = zui_abi.FontFaceId.new(1u64, 1u64);
+    var g18: Vec<zui_abi.PlacedGlyph> = Vec.new();
+    g18.push(zui_abi.PlacedGlyph {
+        font: fid, glyph_id: 90u32, codepoint: 90u32,
+        x: 0.0, y: 0.0, advance: 12.0, byte_start: 0, byte_end: 1, font_size_px: 18.0f32,
+    });
+    var g48: Vec<zui_abi.PlacedGlyph> = Vec.new();
+    g48.push(zui_abi.PlacedGlyph {
+        font: fid, glyph_id: 90u32, codepoint: 90u32,
+        x: 0.0, y: 0.0, advance: 32.0, byte_start: 0, byte_end: 1, font_size_px: 48.0f32,
+    });
+    dl_scaled.append_glyph_run(zui_abi.PointF.new(10.0, 40.0), g18.as_slice(), white);
+    dl_scaled.append_glyph_run(zui_abi.PointF.new(60.0, 80.0), g48.as_slice(), white);
+    dl_scaled.push_transform(zui_abi.Transform2D.scale(2.0, 2.0));
+    dl_scaled.append_glyph_run(zui_abi.PointF.new(10.0, 60.0), g18.as_slice(), white);
+    dl_scaled.pop_transform();
+
+    let pb_s1 = zui_gfx.prepare_gpu_batches_from_draw_list(dl_scaled^, 256.0, 256.0, 1.0, 4096u64, 4096u64);
+    if !pb_s1.valid || pb_s1.glyph_requests.len() != 3 { return 15; }
+    let gr1 = pb_s1.glyph_requests.as_slice();
+    if gr1[0].pixel_size_q4 != zui_abi.quantize_glyph_pixel_size_q4(18.0) { return 16; }
+    if gr1[1].pixel_size_q4 != zui_abi.quantize_glyph_pixel_size_q4(48.0) { return 17; }
+    if gr1[2].pixel_size_q4 != zui_abi.quantize_glyph_pixel_size_q4(36.0) { return 18; }
+
+    let pb_s2 = zui_gfx.prepare_gpu_batches_from_draw_list(dl_scaled^, 256.0, 256.0, 1.5, 4096u64, 4096u64);
+    if !pb_s2.valid || pb_s2.glyph_requests.len() != 3 { return 19; }
+    let gr2 = pb_s2.glyph_requests.as_slice();
+    if gr2[0].pixel_size_q4 != zui_abi.quantize_glyph_pixel_size_q4(27.0) { return 20; }
+    if gr2[1].pixel_size_q4 != zui_abi.quantize_glyph_pixel_size_q4(72.0) { return 21; }
+    if gr2[2].pixel_size_q4 != zui_abi.quantize_glyph_pixel_size_q4(54.0) { return 22; }
     return 0;
 }
+
 

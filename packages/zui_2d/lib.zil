@@ -192,6 +192,7 @@ fn clone_glyph_mask(src: zui_abi.GlyphMask^) -> zui_abi.GlyphMask {
     return zui_abi.GlyphMask {
         font: src.font,
         glyph_id: src.glyph_id,
+        pixel_size_q4: src.pixel_size_q4,
         width: src.width,
         height: src.height,
         bearing_x: src.bearing_x,
@@ -246,11 +247,14 @@ impl DrawList {
         return idx;
     }
 
-    pub fn find_mask_index(self^, font: zui_abi.FontFaceId, glyph_id: u32) -> i64 {
+    pub fn find_mask_index(self^, font: zui_abi.FontFaceId, glyph_id: u32, pixel_size_q4: u32) -> i64 {
         let ms = self.masks.as_slice();
         var i: i64 = 0;
         while i < ms.len() {
-            if ms[i].font.eq(font) && ms[i].glyph_id == glyph_id {
+            if zui_abi.glyph_raster_key_eq(
+                ms[i].font, ms[i].glyph_id, ms[i].pixel_size_q4,
+                font, glyph_id, pixel_size_q4
+            ) {
                 return i;
             }
             i += 1;
@@ -802,10 +806,13 @@ fn blit_glyph_mask(
     }
 }
 
-fn find_mask_in_slice(masks: [zui_abi.GlyphMask]^, font: zui_abi.FontFaceId, glyph_id: u32) -> i64 {
+fn find_mask_in_slice(masks: [zui_abi.GlyphMask]^, font: zui_abi.FontFaceId, glyph_id: u32, pixel_size_q4: u32) -> i64 {
     var i: i64 = 0;
     while i < masks.len() {
-        if masks[i].font.eq(font) && masks[i].glyph_id == glyph_id {
+        if zui_abi.glyph_raster_key_eq(
+            masks[i].font, masks[i].glyph_id, masks[i].pixel_size_q4,
+            font, glyph_id, pixel_size_q4
+        ) {
             return i;
         }
         i += 1;
@@ -831,6 +838,7 @@ fn raster_glyph_run(
     let list_masks = list.masks.as_slice();
     let start = zui_abi.i64_max(0, op.glyph_start);
     let end = zui_abi.i64_min(glyphs.len(), op.glyph_start + op.glyph_count);
+    let tx_scale = tx.effective_raster_scale();
 
     var i = start;
     while i < end {
@@ -838,8 +846,9 @@ fn raster_glyph_run(
         let world_pt = tx.apply_point(zui_abi.PointF.new(op.origin.x + g.x, op.origin.y + g.y));
         let base_x = zui_abi.snap_edge(world_pt.x, scale);
         let base_y = zui_abi.snap_edge(world_pt.y, scale);
+        let eff_px_q4 = zui_abi.quantize_glyph_pixel_size_q4(f64(g.font_size_px) * scale * tx_scale);
 
-        let idx_local = find_mask_in_slice(list_masks, g.font, g.glyph_id);
+        let idx_local = find_mask_in_slice(list_masks, g.font, g.glyph_id, eff_px_q4);
         if idx_local >= 0 {
             let mask_ref = list_masks[idx_local]^;
             blit_glyph_mask(
@@ -847,7 +856,7 @@ fn raster_glyph_run(
                 base_x + mask_ref.bearing_x, base_y - mask_ref.bearing_y, mask_ref, op.color
             );
         } else {
-            let idx_ext = find_mask_in_slice(extra_masks, g.font, g.glyph_id);
+            let idx_ext = find_mask_in_slice(extra_masks, g.font, g.glyph_id, eff_px_q4);
             if idx_ext >= 0 {
                 let mask_ref = extra_masks[idx_ext]^;
                 blit_glyph_mask(
