@@ -36,6 +36,7 @@ for pkg in \
   packages/zui_ts_bridge \
   packages/zui_web_mobile \
   packages/zui_devtools \
+  packages/zui_inspector_core \
   apps/replay_inspector \
   apps/inspector_win32
 do
