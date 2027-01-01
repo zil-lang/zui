@@ -707,4 +707,87 @@ pub fn test_button_and_tab_hierarchy_recipes() -> i32 {
     return 0;
 }
 
+pub fn test_compact_and_regular_toolbar_metrics_and_style_tokens() -> i32 {
+    // 1. Density classification threshold (< 780.0 => Compact, >= 780.0 => Regular)
+    let d_640 = zui_style.density_for_width(640.0);
+    let d_779 = zui_style.density_for_width(779.9);
+    let d_780 = zui_style.density_for_width(780.0);
+    let d_960 = zui_style.density_for_width(960.0);
+    if !d_640.is_compact() || !d_779.is_compact() { return 1; }
+    if d_780.is_compact() || d_960.is_compact() { return 2; }
+    if !d_640.eq(d_779) || !d_780.eq(d_960) { return 3; }
+    if d_640.eq(d_960) { return 4; }
+
+    // 2. Compact 640px toolbar metrics: exact sum & strict fit inside 640.0px with >= 120px badge room
+    let m640 = zui_style.compute_toolbar_metrics(640.0);
+    if !m640.is_compact() || !m640.density.eq(zui_style.ChromeDensity.Compact) { return 5; }
+    if !approx_eq(m640.margin_x, 10.0, 0.001) || !approx_eq(m640.control_gap, 4.0, 0.001) { return 6; }
+    if !approx_eq(m640.button_pad_x, 6.0, 0.001) || !approx_eq(m640.font_size, 12.0, 0.001) { return 7; }
+    if !approx_eq(m640.search_w, 124.0, 0.001) || !approx_eq(m640.btn_filter_w, 42.0, 0.001) { return 8; }
+    if !approx_eq(m640.btn_locate_w, 54.0, 0.001) || !approx_eq(m640.btn_swap_w, 46.0, 0.001) { return 9; }
+    if !approx_eq(m640.btn_copy_w, 46.0, 0.001) || !approx_eq(m640.btn_theme_w, 46.0, 0.001) || !approx_eq(m640.btn_popup_w, 46.0, 0.001) {
+        return 10;
+    }
+    // 10 + 124 + 4 + 42 + 4 + 54 + 4 + 46 + 4 + 46 + 4 + 46 + 4 + 46 == 438.0
+    let ctrl_span_640 = m640.toolbar_controls_width();
+    if !approx_eq(ctrl_span_640, 438.0, 0.001) { return 11; }
+    let badge_avail_640 = m640.badge_avail_width(640.0);
+    if !approx_eq(badge_avail_640, 188.0, 0.001) || badge_avail_640 < 120.0 { return 12; }
+    // Total width including minimum 120px badge + gap + right margin fits strictly inside 640.0px
+    let total_with_min_badge = ctrl_span_640 + m640.control_gap + 120.0 + m640.margin_x;
+    if total_with_min_badge > 640.0 { return 13; }
+
+    // Filter-bar checkboxes fit compact 3-CJK labels ("仅差异"/"仅标记"/"仅失败") with >= 400px left for hint
+    if !approx_eq(m640.checkbox_diff_w, 80.0, 0.001) || !approx_eq(m640.checkbox_fail_w, 80.0, 0.001) { return 14; }
+    let hint_avail_640 = m640.filter_hint_avail_width(640.0);
+    if hint_avail_640 < 400.0 || !approx_eq(hint_avail_640, 452.0, 0.001) { return 15; }
+
+    // 3. Regular 960px toolbar metrics preserve comfortable desktop widths
+    let m960 = zui_style.compute_toolbar_metrics(960.0);
+    if m960.is_compact() || !m960.density.eq(zui_style.ChromeDensity.Regular) { return 16; }
+    if !approx_eq(m960.search_w, 200.0, 0.001) || !approx_eq(m960.btn_filter_w, 64.0, 0.001) { return 17; }
+    if !approx_eq(m960.btn_locate_w, 84.0, 0.001) || !approx_eq(m960.btn_swap_w, 74.0, 0.001) { return 18; }
+    if !approx_eq(m960.btn_copy_w, 84.0, 0.001) || !approx_eq(m960.btn_theme_w, 84.0, 0.001) || !approx_eq(m960.btn_popup_w, 84.0, 0.001) {
+        return 19;
+    }
+    if !approx_eq(m960.checkbox_diff_w, 112.0, 0.001) || !approx_eq(m960.checkbox_fail_w, 104.0, 0.001) { return 20; }
+    if !approx_eq(m960.font_size, 13.0, 0.001) || !approx_eq(m960.control_gap, 6.0, 0.001) { return 21; }
+    if m960.badge_avail_width(960.0) < 120.0 { return 22; }
+
+    // 4. Generated compact & regular ZSS tokens parse cleanly with ZERO unknown tokens and resolve exact style values
+    var reg = zui_style.StyleRegistry.new();
+    let theme = zui_style.Theme.dark();
+    let st = zui_style.StyleState.normal(true, false);
+    let empty_ov = zui_style.DynamicOverrides.new();
+
+    let c_btn_tok = zui_style.format_sized_tokens(m640.button_style_prefix(false), m640.btn_copy_w, m640.toolbar_h);
+    let r_btn_tok = zui_style.format_sized_tokens(m960.button_style_prefix(true), m960.btn_locate_w, m960.toolbar_h);
+    let c_chk_tok = zui_style.format_sized_tokens(m640.checkbox_style_prefix(), m640.checkbox_diff_w, 24.0);
+    let r_chk_tok = zui_style.format_sized_tokens(m960.checkbox_style_prefix(), m960.checkbox_diff_w, 24.0);
+
+    if reg.parse_uncached(c_btn_tok.as_slice()).unknown_token_count != 0 { return 23; }
+    if reg.parse_uncached(r_btn_tok.as_slice()).unknown_token_count != 0 { return 24; }
+    if reg.parse_uncached(c_chk_tok.as_slice()).unknown_token_count != 0 { return 25; }
+    if reg.parse_uncached(r_chk_tok.as_slice()).unknown_token_count != 0 { return 26; }
+    if reg.parse_uncached(m640.toolbar_row_tokens()).unknown_token_count != 0 { return 27; }
+    if reg.parse_uncached(m960.toolbar_row_tokens()).unknown_token_count != 0 { return 28; }
+    if reg.parse_uncached(m640.filter_bar_row_tokens()).unknown_token_count != 0 { return 29; }
+    if reg.parse_uncached(m960.filter_bar_row_tokens()).unknown_token_count != 0 { return 30; }
+
+    let rs_c_btn = reg.resolve_tokens(c_btn_tok.as_slice(), theme^, 16.0, st, empty_ov^);
+    if !approx_eq(rs_c_btn.padding.left, 6.0, 0.001) || !approx_eq(rs_c_btn.font_size, 12.0, 0.001) { return 31; }
+    if !approx_eq(rs_c_btn.width, 46.0, 0.001) || !approx_eq(rs_c_btn.height, 32.0, 0.001) { return 32; }
+
+    let rs_r_btn = reg.resolve_tokens(r_btn_tok.as_slice(), theme^, 16.0, st, empty_ov^);
+    if !approx_eq(rs_r_btn.padding.left, 10.0, 0.001) || !approx_eq(rs_r_btn.font_size, 13.0, 0.001) { return 33; }
+    if !approx_eq(rs_r_btn.width, 84.0, 0.001) || !approx_eq(rs_r_btn.height, 36.0, 0.001) { return 34; }
+
+    let rs_c_row = reg.resolve_tokens(m640.toolbar_row_tokens(), theme^, 16.0, st, empty_ov^);
+    let rs_r_row = reg.resolve_tokens(m960.toolbar_row_tokens(), theme^, 16.0, st, empty_ov^);
+    if !approx_eq(rs_c_row.gap, 4.0, 0.001) || !approx_eq(rs_r_row.gap, 6.0, 0.001) { return 35; }
+
+    return 0;
+}
+
+
 

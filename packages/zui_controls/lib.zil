@@ -390,6 +390,58 @@ impl ControlTree {
         return true;
     }
 
+    // Update `node.text` in-place by `node_id` without ever replacing `node_id`, `slot`,
+    // `BindingId`, focus, or selection identity. Returns `false` if missing or unchanged.
+    pub fn update_node_text_in_place(self~, node_id: u64, new_text: [u8]^) -> bool {
+        let idx = self.find_index_by_node_id(node_id);
+        if idx < 0 { return false; }
+        if bytes_eq(self.nodes.as_slice()[idx].text.as_slice(), new_text) {
+            return false;
+        }
+        self.nodes.as_mut_slice()[idx].text = clone_bytes(new_text);
+        return true;
+    }
+
+    // Atomically align a node's ZSS `style_tokens` and `text` in-place (e.g. Regular <-> Compact
+    // density transitions on resize) while preserving exact `node_id`, `slot`, `BindingId`, focus,
+    // and selection identity. Returns `true` if either `style_tokens` or `text` changed.
+    pub fn sync_node_style_and_text_in_place(
+        self~,
+        node_id: u64,
+        style_tokens: [u8]^,
+        new_text: [u8]^,
+    ) -> bool {
+        let idx = self.find_index_by_node_id(node_id);
+        if idx < 0 { return false; }
+        let style_changed = self.set_node_style_tokens(node_id, style_tokens);
+        let text_changed = self.update_node_text_in_place(node_id, new_text);
+        return style_changed || text_changed;
+    }
+
+    // Update a single node's label text in-place and re-shape ONLY that node's paragraph via
+    // `relayout_node_paragraph` (no full `layout_controls`, no tree rebuild), preserving exact
+    // `node_id`, `slot`, `BindingId`, focus, and selection identity.
+    // Returns `false` on unknown `node_id` or redundant identical text when `!force_relayout`.
+    pub fn sync_node_label_and_relayout(
+        self~,
+        node_id: u64,
+        new_text: [u8]^,
+        force_relayout: bool,
+        env: zui_abi.LayoutEnv^,
+        fonts: zui_text.FontRegistry~,
+        unicode: zui_text.UnicodeProvider^,
+    ) -> bool {
+        let idx = self.find_index_by_node_id(node_id);
+        if idx < 0 { return false; }
+        let text_changed = self.update_node_text_in_place(node_id, new_text);
+        if !text_changed && !force_relayout {
+            return false;
+        }
+        let _ = relayout_node_paragraph(self, node_id, env, fonts, unicode);
+        return true;
+    }
+
+
     pub fn set_node_placeholder(self~, node_id: u64, placeholder: [u8]^) -> bool {
         let idx = self.find_index_by_node_id(node_id);
         if idx < 0 { return false; }

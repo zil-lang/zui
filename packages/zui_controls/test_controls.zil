@@ -1726,3 +1726,254 @@ pub fn test_restore_focus_checked_dynamic_rebound_slot_and_static_binding() -> i
 
     return 0;
 }
+
+fn check_node_paragraph_fits_box(tree: zui_controls.ControlTree^, node_id: u64, extra_left: f64) -> bool {
+    let idx = tree.find_index_by_node_id(node_id);
+    if idx < 0 { return false; }
+    let pidx = tree.find_paragraph_index(idx);
+    if pidx < 0 { return false; }
+    let nd = tree.nodes.as_slice()[idx]^;
+    let rs = nd.resolved_style;
+    let inner_w = nd.rect.w - rs.padding.horizontal() - rs.border_width * 2.0 - extra_left;
+    let para_w = tree.paragraphs.as_slice()[pidx].layout.metrics.width;
+    return para_w > 0.0 && para_w <= inner_w + 0.5;
+}
+
+// Test 20 (R6-B): `sync_node_label_and_relayout` updates button label "复制位置" -> "复制" -> "复制位置"
+// in-place while preserving exact `node_id`, `slot`, `BindingId`, `focused`, and `selected`,
+// returning `false` on redundant identical updates and updating shaped glyphs without full `layout_controls`!
+pub fn test_sync_node_label_and_relayout_preserves_identity_and_noop() -> i32 {
+    let root = zui_abi.RootId.new(1u64, 1u64);
+    var u = zui_controls.UiBuilder.begin(root, 1u64);
+
+    let copy_btn = u.btn("Sec px-6 py-4 fs-12 lh-16 w-84 h-32", "复制位置", 2001u32);
+    let sibling_btn = u.btn("Sec px-6 py-4 fs-12 lh-16 w-64 h-32", "筛选", 2002u32);
+    let root_el = u.row2("p-8 gap-6", copy_btn, sibling_btn);
+
+    var tree = u.finish_build(root_el) match {
+        .ok(t) => t,
+        .err(_) => { return 1; }
+    };
+
+    var focus = zui_controls.FocusManager.new();
+    if !focus.focus_node(tree~, copy_btn.node_id) { return 2; }
+    let _ = tree.set_node_selected(copy_btn.node_id, true);
+
+    let env = zui_abi.LayoutEnv.desktop(320.0, 80.0, 1.0, 1u64);
+    var styles = zui_style.StyleRegistry.new();
+    let theme = zui_style.Theme.dark();
+    var fonts = zui_text.FontRegistry.with_default_linux_fonts();
+    let provider = zui_text.UnicodeProvider.builtin();
+    zui_controls.layout_controls(tree~, env^, styles~, theme^, fonts~, provider^);
+
+    let idx = tree.find_index_by_node_id(copy_btn.node_id);
+    if idx < 0 { return 3; }
+    let orig_node_id = tree.nodes.as_slice()[idx].node_id;
+    let orig_slot = tree.nodes.as_slice()[idx].slot;
+    let orig_binding = tree.nodes.as_slice()[idx].binding;
+    let orig_rect = tree.nodes.as_slice()[idx].rect;
+
+    // 1. "复制位置" -> "复制": returns true, preserves identity/focus/selected/rect, updates paragraph glyphs!
+    let changed1 = tree.sync_node_label_and_relayout(copy_btn.node_id, "复制", false, env^, fonts~, provider^);
+    if !changed1 { return 4; }
+    if tree.nodes.as_slice()[idx].node_id != orig_node_id { return 5; }
+    if tree.nodes.as_slice()[idx].slot != orig_slot { return 6; }
+    if !tree.nodes.as_slice()[idx].binding.eq(orig_binding) { return 7; }
+    if !tree.nodes.as_slice()[idx].focused || !tree.nodes.as_slice()[idx].selected { return 8; }
+    if !bytes_match(tree.nodes.as_slice()[idx].text.as_slice(), "复制") { return 9; }
+    if tree.nodes.as_slice()[idx].rect.w != orig_rect.w { return 10; }
+
+    let pidx1 = tree.find_paragraph_index(idx);
+    if pidx1 < 0 { return 11; }
+    let gs1 = tree.paragraphs.as_slice()[pidx1].layout.glyphs.as_slice();
+    var saw_fu = false;
+    var saw_zhi = false;
+    var gi: i64 = 0;
+    while gi < gs1.len() {
+        if gs1[gi].codepoint == 0x590Du32 { saw_fu = true; }  // '复'
+        if gs1[gi].codepoint == 0x5236u32 { saw_zhi = true; } // '制'
+        if gs1[gi].codepoint == 0x4F4Du32 { return 12; }      // '位' must be gone!
+        gi += 1;
+    }
+    if !saw_fu || !saw_zhi { return 13; }
+
+    // 2. Redundant identical update ("复制" -> "复制", force_relayout=false) MUST return false (no-op)!
+    if tree.sync_node_label_and_relayout(copy_btn.node_id, "复制", false, env^, fonts~, provider^) {
+        return 14;
+    }
+    if tree.update_node_text_in_place(copy_btn.node_id, "复制") {
+        return 15;
+    }
+    if !tree.nodes.as_slice()[idx].binding.eq(orig_binding) { return 16; }
+
+    // 3. "复制" -> "复制位置": returns true, restores full 4-glyph label while keeping exact node_id & BindingId!
+    let changed2 = tree.sync_node_label_and_relayout(copy_btn.node_id, "复制位置", false, env^, fonts~, provider^);
+    if !changed2 { return 17; }
+    if tree.nodes.as_slice()[idx].node_id != orig_node_id || !tree.nodes.as_slice()[idx].binding.eq(orig_binding) {
+        return 18;
+    }
+    if !bytes_match(tree.nodes.as_slice()[idx].text.as_slice(), "复制位置") { return 19; }
+    let pidx2 = tree.find_paragraph_index(idx);
+    if pidx2 < 0 { return 20; }
+    let gs2 = tree.paragraphs.as_slice()[pidx2].layout.glyphs.as_slice();
+    var saw_wei = false;
+    gi = 0;
+    while gi < gs2.len() {
+        if gs2[gi].codepoint == 0x4F4Du32 { saw_wei = true; } // '位' restored!
+        gi += 1;
+    }
+    if !saw_wei { return 21; }
+
+    // 4. Redundant identical update with `force_relayout=true` re-shapes in-place and returns true;
+    //    missing `node_id` always returns false even with `force_relayout=true`.
+    if !tree.sync_node_label_and_relayout(copy_btn.node_id, "复制位置", true, env^, fonts~, provider^) {
+        return 22;
+    }
+    if tree.sync_node_label_and_relayout(999999u64, "复制", true, env^, fonts~, provider^) {
+        return 23;
+    }
+    if !tree.nodes.as_slice()[idx].binding.eq(orig_binding) || !tree.nodes.as_slice()[idx].focused {
+        return 24;
+    }
+
+    return 0;
+}
+
+// Test 21 (R6-B): Resizing a persistent toolbar + filter bar from 960x600 (Regular) -> 640x400 (Compact) -> 960x600
+// using `zui_style.compute_toolbar_metrics` and `sync_node_style_and_text_in_place` preserves EVERY node_id,
+// BindingId, and focus with ZERO horizontal clipping on every button, badge, and checkbox!
+pub fn test_compact_640x400_resize_updates_controls_in_place_without_clipping() -> i32 {
+    let root = zui_abi.RootId.new(1u64, 1u64);
+    let m960 = zui_style.compute_toolbar_metrics(960.0);
+    let m640 = zui_style.compute_toolbar_metrics(640.0);
+
+    var u = zui_controls.UiBuilder.begin(root, 1u64);
+    let t_search = zui_style.format_sized_tokens("Ctl fs-13 lh-18", m960.search_w, m960.toolbar_h);
+    let t_filter = zui_style.format_sized_tokens(m960.button_style_prefix(false), m960.btn_filter_w, m960.toolbar_h);
+    let t_locate = zui_style.format_sized_tokens(m960.button_style_prefix(true), m960.btn_locate_w, m960.toolbar_h);
+    let t_swap = zui_style.format_sized_tokens(m960.button_style_prefix(false), m960.btn_swap_w, m960.toolbar_h);
+    let t_copy = zui_style.format_sized_tokens(m960.button_style_prefix(false), m960.btn_copy_w, m960.toolbar_h);
+    let t_theme = zui_style.format_sized_tokens(m960.button_style_prefix(false), m960.btn_theme_w, m960.toolbar_h);
+    let t_popup = zui_style.format_sized_tokens(m960.button_style_prefix(false), m960.btn_popup_w, m960.toolbar_h);
+    let t_badge = zui_style.format_sized_tokens("fs-13 lh-18", m960.badge_avail_width(960.0), m960.toolbar_h - 4.0);
+
+    let search_el = u.inp(t_search.as_slice(), "", "搜索", 2101u32);
+    let filter_el = u.btn(t_filter.as_slice(), "筛选", 2102u32);
+    let locate_el = u.btn(t_locate.as_slice(), "定位首差", 2103u32);
+    let swap_el = u.btn(t_swap.as_slice(), "切换B", 2104u32);
+    let copy_el = u.btn(t_copy.as_slice(), "复制位置", 2105u32);
+    let theme_el = u.btn(t_theme.as_slice(), "切换浅色", 2106u32);
+    let popup_el = u.btn(t_popup.as_slice(), "详情弹窗", 2107u32);
+    let badge_el = u.txt(t_badge.as_slice(), "共 520/520 条");
+    let tb_items: [zui_controls.El; 8] = [search_el, filter_el, locate_el, swap_el, copy_el, theme_el, popup_el, badge_el];
+    let toolbar_el = u.row(m960.toolbar_row_tokens(), tb_items[0..8]^);
+
+    let t_diff = zui_style.format_sized_tokens(m960.checkbox_style_prefix(), m960.checkbox_diff_w, 24.0);
+    let t_fail = zui_style.format_sized_tokens(m960.checkbox_style_prefix(), m960.checkbox_fail_w, 24.0);
+    let t_hint = zui_style.format_sized_tokens("tx-mut fs-13 lh-18", m960.filter_hint_avail_width(960.0), 22.0);
+    let diff_el = u.check(t_diff.as_slice(), "仅看差异", false, 2108u32);
+    let fail_el = u.check(t_fail.as_slice(), "仅看失败", false, 2109u32);
+    let hint_el = u.txt(t_hint.as_slice(), "比对: 键/类/级/哈希/标题/目标/详情");
+    let filter_bar_el = u.row3(m960.filter_bar_row_tokens(), diff_el, fail_el, hint_el);
+
+    let root_el = u.col2("p-6 gap-4", toolbar_el, filter_bar_el);
+    var tree = u.finish_build(root_el) match {
+        .ok(t) => t,
+        .err(_) => { return 1; }
+    };
+
+    var focus = zui_controls.FocusManager.new();
+    if !focus.focus_node(tree~, copy_el.node_id) { return 2; }
+
+    let i_copy = tree.find_index_by_node_id(copy_el.node_id);
+    let i_diff = tree.find_index_by_node_id(diff_el.node_id);
+    let i_fail = tree.find_index_by_node_id(fail_el.node_id);
+    let i_badge = tree.find_index_by_node_id(badge_el.node_id);
+    let b_copy = tree.nodes.as_slice()[i_copy].binding;
+    let b_diff = tree.nodes.as_slice()[i_diff].binding;
+    let b_fail = tree.nodes.as_slice()[i_fail].binding;
+
+    var styles = zui_style.StyleRegistry.new();
+    let theme = zui_style.Theme.dark();
+    var fonts = zui_text.FontRegistry.with_default_linux_fonts();
+    let provider = zui_text.UnicodeProvider.builtin();
+
+    // 1. Layout at 960x600 (Regular) -> all regular labels fit with zero clipping
+    let env960 = zui_abi.LayoutEnv.desktop(960.0, 600.0, 1.0, 1u64);
+    zui_controls.layout_controls(tree~, env960^, styles~, theme^, fonts~, provider^);
+    if tree.nodes.as_slice()[i_badge].rect.right() > 960.0 { return 3; }
+    if !check_node_paragraph_fits_box(tree^, filter_el.node_id, 0.0) { return 4; }
+    if !check_node_paragraph_fits_box(tree^, locate_el.node_id, 0.0) { return 5; }
+    if !check_node_paragraph_fits_box(tree^, swap_el.node_id, 0.0) { return 6; }
+    if !check_node_paragraph_fits_box(tree^, copy_el.node_id, 0.0) { return 7; }
+    if !check_node_paragraph_fits_box(tree^, theme_el.node_id, 0.0) { return 8; }
+    if !check_node_paragraph_fits_box(tree^, popup_el.node_id, 0.0) { return 9; }
+    if !check_node_paragraph_fits_box(tree^, badge_el.node_id, 0.0) { return 10; }
+    if !check_node_paragraph_fits_box(tree^, diff_el.node_id, 24.0) { return 11; }
+    if !check_node_paragraph_fits_box(tree^, fail_el.node_id, 24.0) { return 12; }
+
+    // 2. Resize in-place to 640x400 (Compact) WITHOUT rebuilding ControlTree!
+    let c_search = zui_style.format_sized_tokens("Ctl fs-12 lh-16", m640.search_w, m640.toolbar_h);
+    let c_filter = zui_style.format_sized_tokens(m640.button_style_prefix(false), m640.btn_filter_w, m640.toolbar_h);
+    let c_locate = zui_style.format_sized_tokens(m640.button_style_prefix(true), m640.btn_locate_w, m640.toolbar_h);
+    let c_swap = zui_style.format_sized_tokens(m640.button_style_prefix(false), m640.btn_swap_w, m640.toolbar_h);
+    let c_copy = zui_style.format_sized_tokens(m640.button_style_prefix(false), m640.btn_copy_w, m640.toolbar_h);
+    let c_theme = zui_style.format_sized_tokens(m640.button_style_prefix(false), m640.btn_theme_w, m640.toolbar_h);
+    let c_popup = zui_style.format_sized_tokens(m640.button_style_prefix(false), m640.btn_popup_w, m640.toolbar_h);
+    let c_badge = zui_style.format_sized_tokens("fs-12 lh-16", m640.badge_avail_width(640.0), m640.toolbar_h - 4.0);
+    let c_diff = zui_style.format_sized_tokens(m640.checkbox_style_prefix(), m640.checkbox_diff_w, 24.0);
+    let c_fail = zui_style.format_sized_tokens(m640.checkbox_style_prefix(), m640.checkbox_fail_w, 24.0);
+    let c_hint = zui_style.format_sized_tokens("tx-mut fs-12 lh-16", m640.filter_hint_avail_width(640.0), 22.0);
+
+    let _ = tree.set_node_style_tokens(toolbar_el.node_id, m640.toolbar_row_tokens());
+    let _ = tree.set_node_style_tokens(filter_bar_el.node_id, m640.filter_bar_row_tokens());
+    let _ = tree.set_node_style_tokens(search_el.node_id, c_search.as_slice());
+    let _ = tree.sync_node_style_and_text_in_place(filter_el.node_id, c_filter.as_slice(), "筛选");
+    let _ = tree.sync_node_style_and_text_in_place(locate_el.node_id, c_locate.as_slice(), "首差");
+    let _ = tree.sync_node_style_and_text_in_place(swap_el.node_id, c_swap.as_slice(), "切B");
+    if !tree.sync_node_style_and_text_in_place(copy_el.node_id, c_copy.as_slice(), "复制") { return 13; }
+    // Redundant compact update MUST return false!
+    if tree.sync_node_style_and_text_in_place(copy_el.node_id, c_copy.as_slice(), "复制") { return 14; }
+    let _ = tree.sync_node_style_and_text_in_place(theme_el.node_id, c_theme.as_slice(), "浅色");
+    let _ = tree.sync_node_style_and_text_in_place(popup_el.node_id, c_popup.as_slice(), "弹窗");
+    let _ = tree.set_node_style_tokens(badge_el.node_id, c_badge.as_slice());
+    let _ = tree.sync_node_style_and_text_in_place(diff_el.node_id, c_diff.as_slice(), "仅差异");
+    let _ = tree.sync_node_style_and_text_in_place(fail_el.node_id, c_fail.as_slice(), "仅失败");
+    let _ = tree.set_node_style_tokens(hint_el.node_id, c_hint.as_slice());
+
+    let env640 = zui_abi.LayoutEnv.desktop(640.0, 400.0, 1.0, 2u64);
+    zui_controls.layout_controls(tree~, env640^, styles~, theme^, fonts~, provider^);
+    focus.reconcile_after_rebuild(tree~);
+
+    // Every mounted identity & focus MUST stay intact!
+    if !tree.nodes.as_slice()[i_copy].binding.eq(b_copy) || focus.focused_node_id != copy_el.node_id { return 15; }
+    if !tree.nodes.as_slice()[i_diff].binding.eq(b_diff) || !tree.nodes.as_slice()[i_fail].binding.eq(b_fail) { return 16; }
+
+    // Entire toolbar fits strictly within 640.0px AND every compact control fits its shaped glyphs cleanly!
+    if tree.nodes.as_slice()[i_badge].rect.right() > 640.0 { return 17; }
+    if !check_node_paragraph_fits_box(tree^, filter_el.node_id, 0.0) { return 18; }
+    if !check_node_paragraph_fits_box(tree^, locate_el.node_id, 0.0) { return 19; }
+    if !check_node_paragraph_fits_box(tree^, swap_el.node_id, 0.0) { return 20; }
+    if !check_node_paragraph_fits_box(tree^, copy_el.node_id, 0.0) { return 21; }
+    if !check_node_paragraph_fits_box(tree^, theme_el.node_id, 0.0) { return 22; }
+    if !check_node_paragraph_fits_box(tree^, popup_el.node_id, 0.0) { return 23; }
+    if !check_node_paragraph_fits_box(tree^, badge_el.node_id, 0.0) { return 24; }
+    if !check_node_paragraph_fits_box(tree^, diff_el.node_id, 24.0) { return 25; }
+    if !check_node_paragraph_fits_box(tree^, fail_el.node_id, 24.0) { return 26; }
+
+    // 3. Resize back to 960x600 (Regular) in-place -> full labels & identity preserved!
+    let _ = tree.sync_node_style_and_text_in_place(copy_el.node_id, t_copy.as_slice(), "复制位置");
+    let _ = tree.sync_node_style_and_text_in_place(diff_el.node_id, t_diff.as_slice(), "仅看差异");
+    let _ = tree.sync_node_style_and_text_in_place(fail_el.node_id, t_fail.as_slice(), "仅看失败");
+    let env960_2 = zui_abi.LayoutEnv.desktop(960.0, 600.0, 1.0, 3u64);
+    zui_controls.layout_controls(tree~, env960_2^, styles~, theme^, fonts~, provider^);
+    focus.reconcile_after_rebuild(tree~);
+
+    if !tree.nodes.as_slice()[i_copy].binding.eq(b_copy) || focus.focused_node_id != copy_el.node_id { return 27; }
+    if !check_node_paragraph_fits_box(tree^, copy_el.node_id, 0.0) { return 28; }
+    if !check_node_paragraph_fits_box(tree^, diff_el.node_id, 24.0) { return 29; }
+    if !check_node_paragraph_fits_box(tree^, fail_el.node_id, 24.0) { return 30; }
+
+    return 0;
+}
+

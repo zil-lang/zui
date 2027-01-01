@@ -3976,3 +3976,202 @@ pub fn layout_tree_with_demands<F: Fn~(LayoutTree~, [ViewportDemand]^) -> bool>(
         demands: prev_demands,
     };
 }
+
+// ============================================================================
+// PART 4: Responsive Compact-Density Chrome & Toolbar Metrics
+// ============================================================================
+
+pub enum ChromeDensity {
+    Regular,
+    Compact,
+}
+
+pub fn density_for_width(viewport_w: f64) -> ChromeDensity {
+    if viewport_w < 780.0 {
+        return ChromeDensity.Compact;
+    }
+    return ChromeDensity.Regular;
+}
+
+impl ChromeDensity {
+    pub fn is_compact(self^) -> bool {
+        self.* match {
+            ChromeDensity.Compact => { return true; }
+            ChromeDensity.Regular => { return false; }
+        };
+        return false;
+    }
+
+    pub fn eq(self^, other: ChromeDensity) -> bool {
+        return self.is_compact() == other.is_compact();
+    }
+}
+
+pub struct ToolbarMetrics {
+    pub density: ChromeDensity,
+    pub margin_x: f64,
+    pub toolbar_h: f64,
+    pub filter_bar_h: f64,
+    pub button_pad_x: f64,
+    pub control_gap: f64,
+    pub font_size: f64,
+    pub search_w: f64,
+    pub btn_filter_w: f64,
+    pub btn_locate_w: f64,
+    pub btn_swap_w: f64,
+    pub btn_copy_w: f64,
+    pub btn_theme_w: f64,
+    pub btn_popup_w: f64,
+    pub checkbox_diff_w: f64,
+    pub checkbox_fail_w: f64,
+}
+
+pub fn compute_toolbar_metrics(viewport_w: f64) -> ToolbarMetrics {
+    let density = density_for_width(viewport_w);
+    if density.is_compact() {
+        return ToolbarMetrics {
+            density: ChromeDensity.Compact,
+            margin_x: 10.0,
+            toolbar_h: 32.0,
+            filter_bar_h: 28.0,
+            button_pad_x: 6.0,
+            control_gap: 4.0,
+            font_size: 12.0,
+            search_w: 124.0,
+            btn_filter_w: 42.0,
+            btn_locate_w: 54.0,
+            btn_swap_w: 46.0,
+            btn_copy_w: 46.0,
+            btn_theme_w: 46.0,
+            btn_popup_w: 46.0,
+            checkbox_diff_w: 80.0,
+            checkbox_fail_w: 80.0,
+        };
+    }
+    return ToolbarMetrics {
+        density: ChromeDensity.Regular,
+        margin_x: 10.0,
+        toolbar_h: 36.0,
+        filter_bar_h: 32.0,
+        button_pad_x: 10.0,
+        control_gap: 6.0,
+        font_size: 13.0,
+        search_w: 200.0,
+        btn_filter_w: 64.0,
+        btn_locate_w: 84.0,
+        btn_swap_w: 74.0,
+        btn_copy_w: 84.0,
+        btn_theme_w: 84.0,
+        btn_popup_w: 84.0,
+        checkbox_diff_w: 112.0,
+        checkbox_fail_w: 104.0,
+    };
+}
+
+fn push_slice_bytes(dst: Vec<u8>~, src: [u8]^) {
+    var i: i64 = 0;
+    while i < src.len() {
+        dst.push(src[i]);
+        i += 1;
+    }
+}
+
+fn push_nonneg_i64_digits(dst: Vec<u8>~, val: i64) {
+    let clamped = if val < 0 { 0 } else { val };
+    if clamped == 0 {
+        dst.push(48u8);
+        return;
+    }
+    var rev: Vec<u8> = Vec.new();
+    var x = clamped;
+    while x > 0 {
+        rev.push(u8(48 + (x % 10)));
+        x = x / 10;
+    }
+    var i = rev.len() - 1;
+    while i >= 0 {
+        dst.push(rev.as_slice()[i]);
+        i -= 1;
+    }
+}
+
+// Build canonical ZSS sized token string `"<prefix> w-<w> h-<h>"` (or `"w-<w> h-<h>"` if prefix is empty)
+// so construction-time and update-time style tokens stay 100% aligned across density transitions.
+pub fn format_sized_tokens(prefix: [u8]^, w: f64, h: f64) -> Vec<u8> {
+    var out: Vec<u8> = Vec.new();
+    if prefix.len() > 0 {
+        push_slice_bytes(out~, prefix);
+        out.push(32u8);
+    }
+    push_slice_bytes(out~, "w-");
+    push_nonneg_i64_digits(out~, i64(zui_abi.f64_floor(zui_abi.f64_max(0.0, w + 0.5))));
+    push_slice_bytes(out~, " h-");
+    push_nonneg_i64_digits(out~, i64(zui_abi.f64_floor(zui_abi.f64_max(0.0, h + 0.5))));
+    return out;
+}
+
+impl ToolbarMetrics {
+    pub fn is_compact(self^) -> bool {
+        return self.density.is_compact();
+    }
+
+    // Horizontal span from left viewport edge through the rightmost toolbar button (popup):
+    // margin_x + search + gap + filter + gap + locate + gap + swap + gap + copy + gap + theme + gap + popup.
+    pub fn toolbar_controls_width(self^) -> f64 {
+        return self.margin_x
+            + self.search_w
+            + self.control_gap + self.btn_filter_w
+            + self.control_gap + self.btn_locate_w
+            + self.control_gap + self.btn_swap_w
+            + self.control_gap + self.btn_copy_w
+            + self.control_gap + self.btn_theme_w
+            + self.control_gap + self.btn_popup_w;
+    }
+
+    // Remaining horizontal room for the match-count badge inside `viewport_w` after
+    // `toolbar_controls_width()`, the gap before the badge, and right `margin_x`.
+    pub fn badge_avail_width(self^, viewport_w: f64) -> f64 {
+        return zui_abi.f64_max(0.0, viewport_w - self.toolbar_controls_width() - self.control_gap - self.margin_x);
+    }
+
+    // Horizontal span from left viewport edge through both filter-bar checkboxes.
+    pub fn filter_controls_width(self^) -> f64 {
+        return self.margin_x + self.checkbox_diff_w + self.control_gap + self.checkbox_fail_w;
+    }
+
+    // Remaining horizontal room for the filter-bar scope hint inside `viewport_w`.
+    pub fn filter_hint_avail_width(self^, viewport_w: f64) -> f64 {
+        return zui_abi.f64_max(0.0, viewport_w - self.filter_controls_width() - self.control_gap - self.margin_x);
+    }
+
+    // Canonical ZSS token prefixes shared by construction and in-place resize updates
+    // so compact/regular buttons and filter-bar checkboxes stay aligned without rebuilding.
+    pub fn button_style_prefix(self^, primary: bool) -> [u8]^ {
+        if self.is_compact() {
+            return if primary { "Act px-6 py-4 fs-12 lh-16" } else { "Sec px-6 py-4 fs-12 lh-16" };
+        }
+        return if primary { "Act px-10 py-6 fs-13 lh-18" } else { "Sec px-10 py-6 fs-13 lh-18" };
+    }
+
+    pub fn checkbox_style_prefix(self^) -> [u8]^ {
+        if self.is_compact() {
+            return "px-4 py-2 fs-12 lh-16";
+        }
+        return "px-4 py-2 fs-13 lh-18";
+    }
+
+    pub fn toolbar_row_tokens(self^) -> [u8]^ {
+        if self.is_compact() {
+            return "p-4 gap-4 items-center";
+        }
+        return "p-4 gap-6 items-center";
+    }
+
+    pub fn filter_bar_row_tokens(self^) -> [u8]^ {
+        if self.is_compact() {
+            return "px-4 py-2 gap-4 items-center";
+        }
+        return "px-6 py-2 gap-6 items-center";
+    }
+}
+
