@@ -2,6 +2,8 @@
 
 import std.fs;
 import std.string;
+import std.task;
+import std.time;
 import zui_abi;
 import zui_core;
 import zui_style;
@@ -996,7 +998,108 @@ pub fn test_ui4_r12_linux_dangling_symlink_collisions_and_controls() -> i32 {
     return 0;
 }
 
-// Stage 8 (Round 10 UI-5):
+// Stage 11 (G9.11): End-to-End InspectorApp + Real Background Search Worker (Rapid Typing Burst,
+// Real FreeType/HarfBuzz Frame Render After Commit, Swap-B Stale Rejection & Clean Shutdown).
+pub fn test_g911_inspector_app_bg_search_e2e_burst_and_render() -> i32 {
+    var app = inspector.InspectorApp.new(640.0, 400.0, 1.0);
+    app.sync_ui();
+
+    // Sync reference count for "输入法"
+    app.core.set_search_query(app.host.driver~, "输入法");
+    let expected_ime = app.core.filtered_indices.len();
+    if expected_ime != 87 { return fail(1); }
+    app.core.set_search_query(app.host.driver~, "");
+
+    app.core.set_search_execution_mode(zui_inspector_core.SearchExecutionMode.ForceAsync);
+    app.core.bg_test_delay_ms = 10u64;
+
+    bus_s: {
+        let bus = zui_inspector_core.BgSearchBus.new()@bus_s;
+        w_s: {
+            let worker = go@w_s zui_inspector_core.bg_search_worker_loop(bus);
+            app.core.attach_bg_search(true);
+            zui_inspector_core.sync_bg_search_bus(bus, app.core~);
+
+            let t0 = time.monotonic_ns();
+            while atomic_load_ordered(bus.snapshots_installed^, MemoryOrder.Acquire) < 1i64 {
+                if time.monotonic_ns() - t0 > 2000000000u64 {
+                    zui_inspector_core.shutdown_bg_search_bus(bus, app.core~);
+                    let _ = worker.wait();
+                    return fail(2);
+                }
+                task.sleep_ms(1u64);
+            }
+
+            // Focus search box via real Ctrl+F and type "输" -> "入" -> "法"
+            let ctrl_f = zui_abi.KeyEvent {
+                intent: zui_abi.KeyIntent.Find,
+                physical_key: 41u32,
+                pressed: true,
+                repeat: false,
+                modifiers: zui_abi.Modifiers.new(false, true, false, false),
+                timestamp_ns: 100u64,
+            };
+            let _ = app.core.handle_key_and_text(app.host.driver~, ctrl_f, 102u64, "");
+            if !app.core.is_search_focused() {
+                zui_inspector_core.shutdown_bg_search_bus(bus, app.core~);
+                let _ = worker.wait();
+                return fail(3);
+            }
+
+            let plain_key = zui_abi.KeyEvent {
+                intent: zui_abi.KeyIntent.None,
+                physical_key: 0u32,
+                pressed: true,
+                repeat: false,
+                modifiers: zui_abi.Modifiers.none(),
+                timestamp_ns: 200u64,
+            };
+            let _ = app.core.handle_key_and_text(app.host.driver~, plain_key, 0u64, "输");
+            zui_inspector_core.sync_bg_search_bus(bus, app.core~);
+            let _ = app.core.handle_key_and_text(app.host.driver~, plain_key, 0u64, "入");
+            zui_inspector_core.sync_bg_search_bus(bus, app.core~);
+            let _ = app.core.handle_key_and_text(app.host.driver~, plain_key, 0u64, "法");
+            zui_inspector_core.sync_bg_search_bus(bus, app.core~);
+
+            // Poll until final query commits
+            let t1 = time.monotonic_ns();
+            while app.core.search_in_flight {
+                let _ = zui_inspector_core.poll_bg_search_bus(bus, app.core~, app.host.driver~);
+                if app.core.search_in_flight {
+                    if time.monotonic_ns() - t1 > 3000000000u64 {
+                        zui_inspector_core.shutdown_bg_search_bus(bus, app.core~);
+                        let _ = worker.wait();
+                        return fail(4);
+                    }
+                    task.sleep_ms(1u64);
+                }
+            }
+
+            if app.core.filtered_indices.len() != expected_ime {
+                zui_inspector_core.shutdown_bg_search_bus(bus, app.core~);
+                let _ = worker.wait();
+                return fail(5);
+            }
+
+            // Render real FreeType/HarfBuzz frame after async commit
+            let out = app.render_frame("");
+            if out.checksum_u64 == 0u64 || out.glyph_count < 40 {
+                zui_inspector_core.shutdown_bg_search_bus(bus, app.core~);
+                let _ = worker.wait();
+                return fail(6);
+            }
+
+            zui_inspector_core.shutdown_bg_search_bus(bus, app.core~);
+            let stats = worker.wait();
+            if stats.snapshots_installed != 1i64 || stats.jobs_completed < 1i64 {
+                return fail(7);
+            }
+        }
+    }
+    return 0;
+}
+
+// Stage 12 (Round 10 UI-5):
 // Verify run_live_wayland_window fails closed with exit code 8 when initial frame commit
 // fails due to compositor disconnect (EOF) or protocol error (wl_display.error).
 pub fn test_r10_wayland_first_frame_failure_returns_exit_8() -> i32 {
@@ -1070,7 +1173,11 @@ fn read_u32_le_slice(b: [u8]^, off: i64) -> u32 {
         | (u32(b[off + 3]) << 24u32);
 }
 
-fn run_mock_wayland_smoke_peer(server_fd: i32, fail_on_frame2: bool) {
+// peer_mode:
+//   0 = send delayed async wl_buffer.release (~15ms after frame 2 roundtrip)
+//   1 = inject wl_display.error on frame 2 roundtrip and disconnect
+//   2 = frame 2 roundtrip succeeds, never send wl_buffer.release (keep socket open until client closes)
+fn run_mock_wayland_smoke_peer(server_fd: i32, peer_mode: i32) {
     var hdr: Vec<u8> = Vec.new();
     var h_i: i64 = 0;
     while h_i < 8 {
@@ -1105,7 +1212,7 @@ fn run_mock_wayland_smoke_peer(server_fd: i32, fail_on_frame2: bool) {
         if obj_id == 1u32 && opcode == 0u32 && payload_len >= 4 {
             let cb_id = read_u32_le_slice(payload.as_slice(), 0);
             sync_count += 1;
-            if sync_count == 2 && fail_on_frame2 {
+            if sync_count == 2 && peer_mode == 1 {
                 // Inject wl_display.error on frame 2 roundtrip and disconnect!
                 var err_pkt: Vec<u8> = Vec.new();
                 zui_platform_linux.wl_encode_wire_header(err_pkt~, 1u32, 20u32, 0u32);
@@ -1123,7 +1230,7 @@ fn run_mock_wayland_smoke_peer(server_fd: i32, fail_on_frame2: bool) {
             if !zui_platform_linux.wl_send_wire_packet(server_fd, done_pkt.as_slice()) {
                 break;
             }
-            if sync_count == 2 && !fail_on_frame2 {
+            if sync_count == 2 && peer_mode == 0 {
                 // Simulate Weston 14 async wl_buffer.release arriving 15ms AFTER frame 2 roundtrip!
                 trust { let _ = usleep(15000u32); }
                 var rel_pkt: Vec<u8> = Vec.new();
@@ -1138,10 +1245,12 @@ fn run_mock_wayland_smoke_peer(server_fd: i32, fail_on_frame2: bool) {
     zui_platform_linux.wl_close_fd(server_fd);
 }
 
-// Stage 9 (Round 11 UI-5):
+// Stage 10 (Round 11/12 UI-5 + G9.11):
 // 1. In --wayland-smoke, if frame 2 fails (protocol error / disconnect), return exit code 8!
 // 2. In --wayland-smoke, when wl_buffer.release arrives asynchronously ~15ms after frame 2 roundtrip,
 //    bounded wait captures the release and exits cleanly with exit code 0 without waiting 500ms!
+// 3. In --wayland-smoke, when wl_buffer.release never arrives within 500ms (0 releases),
+//    unified release wait fails closed with exit code 8!
 pub fn test_r11_wayland_smoke_frame2_failure_and_delayed_release() -> i32 {
     // 1. Frame 2 failure -> MUST return exit code 8!
     let (c_fd1, s_fd1) = zui_platform_linux.wl_create_unix_socketpair();
@@ -1155,7 +1264,7 @@ pub fn test_r11_wayland_smoke_frame2_failure_and_delayed_release() -> i32 {
     }
     if pid1 == 0 {
         zui_platform_linux.wl_close_fd(c_fd1);
-        run_mock_wayland_smoke_peer(s_fd1, true);
+        run_mock_wayland_smoke_peer(s_fd1, 1);
         trust { _exit(0); }
     }
     zui_platform_linux.wl_close_fd(s_fd1);
@@ -1168,7 +1277,7 @@ pub fn test_r11_wayland_smoke_frame2_failure_and_delayed_release() -> i32 {
     trust { let _ = waitpid(pid1, st1.~&, 0); }
     if rc1 != 8 { return fail(3); }
 
-    // 2. Delayed async wl_buffer.release (~15ms after frame 2 roundtrip) -> MUST exit 0 immediately (< 350ms)!
+    // 2. Delayed async wl_buffer.release (~15ms after frame 2 roundtrip) -> MUST exit 0 immediately (< 450ms)!
     let (c_fd2, s_fd2) = zui_platform_linux.wl_create_unix_socketpair();
     if c_fd2 < 0 || s_fd2 < 0 { return fail(4); }
     var pid2: i32 = -1;
@@ -1180,7 +1289,7 @@ pub fn test_r11_wayland_smoke_frame2_failure_and_delayed_release() -> i32 {
     }
     if pid2 == 0 {
         zui_platform_linux.wl_close_fd(c_fd2);
-        run_mock_wayland_smoke_peer(s_fd2, false);
+        run_mock_wayland_smoke_peer(s_fd2, 0);
         trust { _exit(0); }
     }
     zui_platform_linux.wl_close_fd(s_fd2);
@@ -1196,5 +1305,33 @@ pub fn test_r11_wayland_smoke_frame2_failure_and_delayed_release() -> i32 {
     if rc2 != 0 { return fail(6); }
     // Note: elapsed includes rendering two 320x240 frames + ~15ms wait, should finish well below 450ms!
     if t_elapsed >= 450000000u64 { return fail(7); }
+
+    // 3. Timeout with 0 wl_buffer.release -> MUST fail closed with exit code 8 after bounded 500ms wait!
+    let (c_fd3, s_fd3) = zui_platform_linux.wl_create_unix_socketpair();
+    if c_fd3 < 0 || s_fd3 < 0 { return fail(8); }
+    var pid3: i32 = -1;
+    trust { pid3 = fork(); }
+    if pid3 < 0 {
+        zui_platform_linux.wl_close_fd(c_fd3);
+        zui_platform_linux.wl_close_fd(s_fd3);
+        return fail(9);
+    }
+    if pid3 == 0 {
+        zui_platform_linux.wl_close_fd(c_fd3);
+        run_mock_wayland_smoke_peer(s_fd3, 2);
+        trust { _exit(0); }
+    }
+    zui_platform_linux.wl_close_fd(s_fd3);
+    let win3 = zui_platform_linux.WaylandLiveWindow.attach_connected_socket_for_wire_test(
+        c_fd3, 4u32, 5u32, 6u32, 7u32, 320, 240,
+    );
+    var app3 = inspector.InspectorApp.new(320.0, 240.0, 1.0);
+    let t_start3 = zui_platform_linux.monotonic_now_ns();
+    let rc3 = app3.run_live_wayland_window(win3, 0, "", true);
+    let t_elapsed3 = zui_platform_linux.monotonic_now_ns() - t_start3;
+    var st3: i32 = 0;
+    trust { let _ = waitpid(pid3, st3.~&, 0); }
+    if rc3 != 8 { return fail(10); }
+    if t_elapsed3 < 450000000u64 { return fail(11); }
     return 0;
 }

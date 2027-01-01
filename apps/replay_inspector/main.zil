@@ -903,158 +903,215 @@ impl InspectorApp {
         var external_pointer_events: i64 = 0;
         var external_key_events: i64 = 0;
         var internal_smoke_events: i64 = 0;
+        var smoke_failed = false;
+        var smoke_fail_reason: i32 = 0;
         var idle_waits: i64 = 0;
         var smoke_done = false;
         let max_events_per_batch: i64 = 16;
 
-        while running {
-            var need_redraw = false;
-            var drained_any = false;
-            var draining = true;
-            var batch_events: i64 = 0;
+        bg_bus_scope: {
+            let bg_bus = zui_inspector_core.BgSearchBus.new()@bg_bus_scope;
+            bg_worker_scope: {
+                let bg_worker = go@bg_worker_scope zui_inspector_core.bg_search_worker_loop(bg_bus);
+                self.core.attach_bg_search(true);
+                zui_inspector_core.sync_bg_search_bus(bg_bus, self.core~);
 
-            while draining && !close_requested && batch_events < max_events_per_batch {
-                let ev = win.poll_next_event(self.host.driver.env.rev);
-                ev match {
-                    zui_platform_linux.WaylandOsEvent.None => {
-                        draining = false;
-                    },
-                    zui_platform_linux.WaylandOsEvent.Configure(nw, nh) => {
-                        handled += 1;
-                        batch_events += 1;
-                        drained_any = true;
-                        if nw > 0 && nh > 0 {
-                            self.core.on_viewport_resized(self.host.driver~, f64(nw), f64(nh));
-                            self.vulkan.on_env_changed(self.host.driver.env.rev);
-                            need_redraw = true;
+                while running {
+                    var need_redraw = false;
+                    var drained_any = false;
+                    var draining = true;
+                    var batch_events: i64 = 0;
+
+                    while draining && !close_requested && batch_events < max_events_per_batch {
+                        let ev = win.poll_next_event(self.host.driver.env.rev);
+                        ev match {
+                            zui_platform_linux.WaylandOsEvent.None => {
+                                draining = false;
+                            },
+                            zui_platform_linux.WaylandOsEvent.Configure(nw, nh) => {
+                                handled += 1;
+                                batch_events += 1;
+                                drained_any = true;
+                                if nw > 0 && nh > 0 {
+                                    self.core.on_viewport_resized(self.host.driver~, f64(nw), f64(nh));
+                                    self.vulkan.on_env_changed(self.host.driver.env.rev);
+                                    need_redraw = true;
+                                }
+                            },
+                            zui_platform_linux.WaylandOsEvent.Pointer(pe) => {
+                                handled += 1;
+                                external_pointer_events += 1;
+                                batch_events += 1;
+                                drained_any = true;
+                                let r = self.core.handle_pointer_event(self.host.driver~, pe);
+                                self.handle_input_result(r, pe.timestamp_ns);
+                                if r.needs_redraw {
+                                    need_redraw = true;
+                                }
+                            },
+                            zui_platform_linux.WaylandOsEvent.Scroll(_, dy, _, _) => {
+                                handled += 1;
+                                external_pointer_events += 1;
+                                batch_events += 1;
+                                drained_any = true;
+                                if self.core.scroll_list_by(self.host.driver~, dy) {
+                                    need_redraw = true;
+                                }
+                            },
+                            zui_platform_linux.WaylandOsEvent.KeyInput(ki) => {
+                                handled += 1;
+                                external_key_events += 1;
+                                batch_events += 1;
+                                drained_any = true;
+                                let r = self.core.handle_key_and_text(
+                                    self.host.driver~,
+                                    ki.key,
+                                    ki.keysym,
+                                    ki.text_utf8.as_slice(),
+                                );
+                                self.handle_input_result(r, ki.key.timestamp_ns);
+                                if r.needs_redraw {
+                                    need_redraw = true;
+                                }
+                            },
+                            zui_platform_linux.WaylandOsEvent.CloseRequested => {
+                                handled += 1;
+                                close_requested = true;
+                                running = false;
+                            },
+                        };
+                        if max_events > 0 && handled >= max_events {
+                            close_requested = true;
+                            running = false;
                         }
-                    },
-                    zui_platform_linux.WaylandOsEvent.Pointer(pe) => {
-                        handled += 1;
-                        external_pointer_events += 1;
-                        batch_events += 1;
-                        drained_any = true;
-                        let r = self.core.handle_pointer_event(self.host.driver~, pe);
-                        self.handle_input_result(r, pe.timestamp_ns);
-                        if r.needs_redraw {
-                            need_redraw = true;
+                    }
+
+                    // Headless compositor smoke mode: dispatch an internal simulated pointer click onto
+                    // "仅看差异" checkbox from live ControlTree (counted separately from external wl_pointer),
+                    // sync & boundedly await any async background search result, verify frame 2 commit,
+                    // wait boundedly on wl_buffer.release (failing closed with exit 8 on timeout/error), and close!
+                    if wayland_smoke && !smoke_done && !close_requested {
+                        smoke_done = true;
+                        let cidx = self.core.tree.find_index_by_node_id(self.core.only_diff_el.node_id);
+                        if cidx >= 0 {
+                            let _ = io.println("WAYLAND_SMOKE_INTERNAL_CLICK: 仅用于无头合成器自检，不等同于外部 wl_pointer 输入");
+                            let crect = self.core.tree.nodes.as_slice()[cidx].rect;
+                            let cpt = zui_abi.PointF.new(crect.x + crect.w * 0.5, crect.y + crect.h * 0.5);
+                            let erev = self.host.driver.env.rev;
+                            let r_dn = self.core.handle_pointer_event(
+                                self.host.driver~,
+                                zui_abi.PointerEvent.mouse(zui_abi.PointerPhase.Down, cpt, erev, 1u64, 1000u64, 1u32),
+                            );
+                            self.handle_input_result(r_dn, 1000u64);
+                            let r_up = self.core.handle_pointer_event(
+                                self.host.driver~,
+                                zui_abi.PointerEvent.mouse(zui_abi.PointerPhase.Up, cpt, erev, 1u64, 2000u64, 0u32),
+                            );
+                            self.handle_input_result(r_up, 2000u64);
+                            internal_smoke_events += 2;
+                            handled += 2;
+
+                            // Sync background worker and boundedly wait (<= 500ms) for async query
+                            // result to arrive and commit BEFORE rendering & presenting frame 2!
+                            zui_inspector_core.sync_bg_search_bus(bg_bus, self.core~);
+                            if self.core.search_in_flight {
+                                let settled = zui_inspector_core.wait_bg_search_idle_bounded(
+                                    bg_bus,
+                                    self.core~,
+                                    self.host.driver~,
+                                    500u64,
+                                );
+                                if !settled || self.core.search_in_flight {
+                                    smoke_failed = true;
+                                    smoke_fail_reason = 1;
+                                }
+                            }
+
+                            if !smoke_failed {
+                                let p2 = self.present_live_wayland_frame(win~);
+                                let rt2_ok = if p2.is_accepted() { win.roundtrip() } else { false };
+                                if !p2.is_accepted() || !rt2_ok || win.protocol_errors_count > 0u64 {
+                                    smoke_failed = true;
+                                    smoke_fail_reason = 2;
+                                } else {
+                                    // Bounded event-dispatch loop (<= 500ms, 0% CPU poll(2), no fixed sleep):
+                                    // stops immediately on first wl_buffer.release, protocol error, CloseRequested/EOF, or deadline.
+                                    let rel_ok = win.wait_for_buffer_release_bounded(1u64, 500000000u64, erev);
+                                    if !rel_ok || win.buffers_released_count == 0u64 || win.protocol_errors_count > 0u64 {
+                                        smoke_failed = true;
+                                        smoke_fail_reason = 3;
+                                    }
+                                }
+                            }
+                        } else {
+                            smoke_failed = true;
+                            smoke_fail_reason = 4;
                         }
-                    },
-                    zui_platform_linux.WaylandOsEvent.Scroll(_, dy, _, _) => {
-                        handled += 1;
-                        external_pointer_events += 1;
-                        batch_events += 1;
-                        drained_any = true;
-                        if self.core.scroll_list_by(self.host.driver~, dy) {
-                            need_redraw = true;
+                        if !smoke_failed {
+                            win.request_close();
                         }
-                    },
-                    zui_platform_linux.WaylandOsEvent.KeyInput(ki) => {
-                        handled += 1;
-                        external_key_events += 1;
-                        batch_events += 1;
-                        drained_any = true;
-                        let r = self.core.handle_key_and_text(
-                            self.host.driver~,
-                            ki.key,
-                            ki.keysym,
-                            ki.text_utf8.as_slice(),
-                        );
-                        self.handle_input_result(r, ki.key.timestamp_ns);
-                        if r.needs_redraw {
-                            need_redraw = true;
-                        }
-                    },
-                    zui_platform_linux.WaylandOsEvent.CloseRequested => {
-                        handled += 1;
                         close_requested = true;
                         running = false;
-                    },
-                };
-                if max_events > 0 && handled >= max_events {
-                    close_requested = true;
-                    running = false;
-                }
-            }
-
-            // Headless compositor smoke mode: dispatch an internal simulated pointer click onto "仅看差异"
-            // checkbox from live ControlTree, verify frame 2 commit, wait boundedly on wl_buffer.release, and close!
-            if wayland_smoke && !smoke_done && !close_requested {
-                smoke_done = true;
-                var smoke_commit_failed = false;
-                let cidx = self.core.tree.find_index_by_node_id(self.core.only_diff_el.node_id);
-                if cidx >= 0 {
-                    let _ = io.println("WAYLAND_SMOKE_INTERNAL_CLICK: 仅用于无头合成器自检，不等同于外部 wl_pointer 输入");
-                    let crect = self.core.tree.nodes.as_slice()[cidx].rect;
-                    let cpt = zui_abi.PointF.new(crect.x + crect.w * 0.5, crect.y + crect.h * 0.5);
-                    let erev = self.host.driver.env.rev;
-                    let r_dn = self.core.handle_pointer_event(
-                        self.host.driver~,
-                        zui_abi.PointerEvent.mouse(zui_abi.PointerPhase.Down, cpt, erev, 1u64, 1000u64, 1u32),
-                    );
-                    self.handle_input_result(r_dn, 1000u64);
-                    let r_up = self.core.handle_pointer_event(
-                        self.host.driver~,
-                        zui_abi.PointerEvent.mouse(zui_abi.PointerPhase.Up, cpt, erev, 1u64, 2000u64, 0u32),
-                    );
-                    self.handle_input_result(r_up, 2000u64);
-                    internal_smoke_events += 2;
-                    handled += 2;
-                    let p2 = self.present_live_wayland_frame(win~);
-                    let rt2_ok = if p2.is_accepted() { win.roundtrip() } else { false };
-                    if !p2.is_accepted() || !rt2_ok || win.protocol_errors_count > 0u64 {
-                        smoke_commit_failed = true;
-                    } else {
-                        // Bounded event-dispatch loop (<= 500ms, 0% CPU poll(2), no fixed sleep):
-                        // stops immediately on first wl_buffer.release, protocol error, CloseRequested/EOF, or deadline.
-                        let _ = win.wait_for_buffer_release_bounded(1u64, 500000000u64, erev);
                     }
-                } else {
-                    smoke_commit_failed = true;
-                }
-                if smoke_commit_failed {
-                    let _ = io.println("错误: Wayland 实窗 smoke 第二帧提交失败或合成器断开/协议错误");
-                    win.close();
-                    return 8;
-                }
-                win.request_close();
-                close_requested = true;
-                running = false;
-            }
 
-            if !running {
-                break;
-            }
+                    if !running {
+                        break;
+                    }
 
-            let now_ns = zui_platform_linux.monotonic_now_ns();
-            let step_out = self.host.driver.step(now_ns, 16);
-            if need_redraw || step_out.needs_frame {
-                let _ = self.present_live_wayland_frame(win~);
-                idle_waits = 0;
-            } else if drained_any {
-                idle_waits = 0;
-            }
+                    zui_inspector_core.sync_bg_search_bus(bg_bus, self.core~);
+                    if zui_inspector_core.poll_bg_search_bus(bg_bus, self.core~, self.host.driver~) > 0 {
+                        need_redraw = true;
+                    }
 
-            if !close_requested {
-                let after_ns = zui_platform_linux.monotonic_now_ns();
-                let post_step = self.host.driver.step(after_ns, 16);
-                if post_step.needs_frame && !close_requested {
-                    let _ = self.present_live_wayland_frame(win~);
-                } else if batch_events < max_events_per_batch {
-                    let max_wait_ms: i32 = if max_events > 0 { 100 } else { 250 };
-                    let got_ev = win.wait_for_event_deadline(after_ns, post_step.earliest_deadline_ns, max_wait_ms);
-                    if !got_ev {
-                        if !win.is_connected() {
-                            running = false;
-                        } else if max_events > 0 {
-                            idle_waits += 1;
-                            if idle_waits >= 5 {
-                                running = false;
+                    let now_ns = zui_platform_linux.monotonic_now_ns();
+                    let step_out = self.host.driver.step(now_ns, 16);
+                    if need_redraw || step_out.needs_frame {
+                        let _ = self.present_live_wayland_frame(win~);
+                        idle_waits = 0;
+                    } else if drained_any {
+                        idle_waits = 0;
+                    }
+
+                    if !close_requested {
+                        let after_ns = zui_platform_linux.monotonic_now_ns();
+                        let post_step = self.host.driver.step(after_ns, 16);
+                        if post_step.needs_frame && !close_requested {
+                            let _ = self.present_live_wayland_frame(win~);
+                        } else if batch_events < max_events_per_batch {
+                            let max_wait_ms: i32 = if self.core.search_in_flight { 1 } else if max_events > 0 { 100 } else { 250 };
+                            let got_ev = win.wait_for_event_deadline(after_ns, post_step.earliest_deadline_ns, max_wait_ms);
+                            if !got_ev {
+                                if !win.is_connected() {
+                                    running = false;
+                                } else if max_events > 0 && !self.core.search_in_flight {
+                                    idle_waits += 1;
+                                    if idle_waits >= 5 {
+                                        running = false;
+                                    }
+                                }
                             }
                         }
                     }
                 }
+
+                zui_inspector_core.shutdown_bg_search_bus(bg_bus, self.core~);
+                let _ = bg_worker.wait();
+                self.core.attach_bg_search(false);
             }
+        }
+
+        if smoke_failed {
+            if smoke_fail_reason == 1 {
+                let _ = io.println("错误: Wayland 实窗 smoke 异步搜索超时未完成");
+            } else if smoke_fail_reason == 2 {
+                let _ = io.println("错误: Wayland 实窗 smoke 第二帧提交失败或合成器断开/协议错误");
+            } else if smoke_fail_reason == 3 {
+                let _ = io.println("错误: Wayland 实窗 smoke 等待 wl_buffer.release 超时或发生协议错误/断开");
+            } else {
+                let _ = io.println("错误: Wayland 实窗 smoke 未找到“仅看差异”控件或内部自检失败");
+            }
+            win.close();
+            return 8;
         }
 
         // Write final live screenshot ONLY if --ppm <path> was explicitly requested.
@@ -1169,132 +1226,152 @@ impl InspectorApp {
         var idle_waits: i64 = 0;
         let max_events_per_batch: i64 = 16;
 
-        while running {
-            var need_redraw = false;
-            var drained_any = false;
-            var draining = true;
-            var batch_events: i64 = 0;
+        bg_bus_scope: {
+            let bg_bus = zui_inspector_core.BgSearchBus.new()@bg_bus_scope;
+            bg_worker_scope: {
+                let bg_worker = go@bg_worker_scope zui_inspector_core.bg_search_worker_loop(bg_bus);
+                self.core.attach_bg_search(true);
+                zui_inspector_core.sync_bg_search_bus(bg_bus, self.core~);
 
-            // 1. Drain a bounded batch (<= 16) of OS events so rapid input never starves rendering.
-            while draining && !close_requested && batch_events < max_events_per_batch {
-                let ev = win.poll_next_event(self.host.driver.env.rev);
-                ev match {
-                    zui_platform_linux.X11OsEvent.None => {
-                        draining = false;
-                    },
-                    zui_platform_linux.X11OsEvent.Expose => {
-                        handled += 1;
-                        batch_events += 1;
-                        drained_any = true;
-                        self.core.mark_paint_dirty(self.host.driver~);
-                        need_redraw = true;
-                    },
-                    zui_platform_linux.X11OsEvent.Resized(nw, nh) => {
-                        handled += 1;
-                        batch_events += 1;
-                        drained_any = true;
-                        self.core.on_viewport_resized(self.host.driver~, f64(nw), f64(nh));
-                        self.vulkan.on_env_changed(self.host.driver.env.rev);
-                        need_redraw = true;
-                    },
-                    zui_platform_linux.X11OsEvent.Pointer(pe) => {
-                        handled += 1;
-                        batch_events += 1;
-                        drained_any = true;
-                        let r = self.core.handle_pointer_event(self.host.driver~, pe);
-                        self.handle_input_result(r, pe.timestamp_ns);
-                        if r.needs_redraw {
+                while running {
+                    var need_redraw = false;
+                    var drained_any = false;
+                    var draining = true;
+                    var batch_events: i64 = 0;
+
+                    // 1. Drain a bounded batch (<= 16) of OS events so rapid input never starves rendering.
+                    while draining && !close_requested && batch_events < max_events_per_batch {
+                        let ev = win.poll_next_event(self.host.driver.env.rev);
+                        ev match {
+                            zui_platform_linux.X11OsEvent.None => {
+                                draining = false;
+                            },
+                            zui_platform_linux.X11OsEvent.Expose => {
+                                handled += 1;
+                                batch_events += 1;
+                                drained_any = true;
+                                self.core.mark_paint_dirty(self.host.driver~);
+                                need_redraw = true;
+                            },
+                            zui_platform_linux.X11OsEvent.Resized(nw, nh) => {
+                                handled += 1;
+                                batch_events += 1;
+                                drained_any = true;
+                                self.core.on_viewport_resized(self.host.driver~, f64(nw), f64(nh));
+                                self.vulkan.on_env_changed(self.host.driver.env.rev);
+                                need_redraw = true;
+                            },
+                            zui_platform_linux.X11OsEvent.Pointer(pe) => {
+                                handled += 1;
+                                batch_events += 1;
+                                drained_any = true;
+                                let r = self.core.handle_pointer_event(self.host.driver~, pe);
+                                self.handle_input_result(r, pe.timestamp_ns);
+                                if r.needs_redraw {
+                                    need_redraw = true;
+                                }
+                            },
+                            zui_platform_linux.X11OsEvent.Scroll(_, dy, _, _) => {
+                                handled += 1;
+                                batch_events += 1;
+                                drained_any = true;
+                                if self.core.scroll_list_by(self.host.driver~, dy) {
+                                    need_redraw = true;
+                                }
+                            },
+                            zui_platform_linux.X11OsEvent.KeyInput(ki) => {
+                                handled += 1;
+                                batch_events += 1;
+                                drained_any = true;
+                                let r = self.core.handle_key_and_text(
+                                    self.host.driver~,
+                                    ki.key,
+                                    ki.keysym,
+                                    ki.text_utf8.as_slice(),
+                                );
+                                self.handle_input_result(r, ki.key.timestamp_ns);
+                                if r.needs_redraw {
+                                    need_redraw = true;
+                                }
+                            },
+                            zui_platform_linux.X11OsEvent.Key(ke) => {
+                                handled += 1;
+                                batch_events += 1;
+                                drained_any = true;
+                                let r = self.core.handle_key_and_text(self.host.driver~, ke, 0u64, "");
+                                self.handle_input_result(r, ke.timestamp_ns);
+                                if r.needs_redraw {
+                                    need_redraw = true;
+                                }
+                            },
+                            zui_platform_linux.X11OsEvent.FocusLost => {
+                                handled += 1;
+                                batch_events += 1;
+                                drained_any = true;
+                                self.core.arena.on_surface_detached(self.core.tree~);
+                                self.core.mark_paint_dirty(self.host.driver~);
+                                need_redraw = true;
+                            },
+                            zui_platform_linux.X11OsEvent.CloseRequested => {
+                                handled += 1;
+                                batch_events += 1;
+                                drained_any = true;
+                                close_requested = true;
+                                running = false;
+                            },
+                        };
+                        if max_events > 0 && handled >= max_events {
+                            draining = false;
+                        }
+                    }
+
+                    if drained_any {
+                        idle_waits = 0;
+                    }
+
+                    if !close_requested {
+                        zui_inspector_core.sync_bg_search_bus(bg_bus, self.core~);
+                        if zui_inspector_core.poll_bg_search_bus(bg_bus, self.core~, self.host.driver~) > 0 {
                             need_redraw = true;
                         }
-                    },
-                    zui_platform_linux.X11OsEvent.Scroll(_, dy, _, _) => {
-                        handled += 1;
-                        batch_events += 1;
-                        drained_any = true;
-                        if self.core.scroll_list_by(self.host.driver~, dy) {
-                            need_redraw = true;
-                        }
-                    },
-                    zui_platform_linux.X11OsEvent.KeyInput(ki) => {
-                        handled += 1;
-                        batch_events += 1;
-                        drained_any = true;
-                        let r = self.core.handle_key_and_text(
-                            self.host.driver~,
-                            ki.key,
-                            ki.keysym,
-                            ki.text_utf8.as_slice(),
-                        );
-                        self.handle_input_result(r, ki.key.timestamp_ns);
-                        if r.needs_redraw {
-                            need_redraw = true;
-                        }
-                    },
-                    zui_platform_linux.X11OsEvent.Key(ke) => {
-                        handled += 1;
-                        batch_events += 1;
-                        drained_any = true;
-                        let r = self.core.handle_key_and_text(self.host.driver~, ke, 0u64, "");
-                        self.handle_input_result(r, ke.timestamp_ns);
-                        if r.needs_redraw {
-                            need_redraw = true;
-                        }
-                    },
-                    zui_platform_linux.X11OsEvent.FocusLost => {
-                        handled += 1;
-                        batch_events += 1;
-                        drained_any = true;
-                        self.core.arena.on_surface_detached(self.core.tree~);
-                        self.core.mark_paint_dirty(self.host.driver~);
-                        need_redraw = true;
-                    },
-                    zui_platform_linux.X11OsEvent.CloseRequested => {
-                        handled += 1;
-                        batch_events += 1;
-                        drained_any = true;
-                        close_requested = true;
+                    }
+
+                    // 2. Step real HostDriver scheduler with real CLOCK_MONOTONIC time & budget.
+                    let now_ns = zui_platform_linux.monotonic_now_ns();
+                    let step = self.host.driver.step(now_ns, 16);
+
+                    // 3. Render & present ONCE through X11LiveWindow (single BGRA conversion, real receipt).
+                    if (need_redraw || step.needs_frame) && !close_requested {
+                        self.present_live_x11_frame(win~);
+                    }
+
+                    // 4. Respect scripted --max-events exit condition after presenting final frame.
+                    if max_events > 0 && handled >= max_events {
                         running = false;
-                    },
-                };
-                if max_events > 0 && handled >= max_events {
-                    draining = false;
-                }
-            }
+                    }
 
-            if drained_any {
-                idle_waits = 0;
-            }
-
-            // 2. Step real HostDriver scheduler with real CLOCK_MONOTONIC time & budget.
-            let now_ns = zui_platform_linux.monotonic_now_ns();
-            let step = self.host.driver.step(now_ns, 16);
-
-            // 3. Render & present ONCE through X11LiveWindow (single BGRA conversion, real receipt).
-            if (need_redraw || step.needs_frame) && !close_requested {
-                self.present_live_x11_frame(win~);
-            }
-
-            // 4. Respect scripted --max-events exit condition after presenting final frame.
-            if max_events > 0 && handled >= max_events {
-                running = false;
-            }
-
-            // 5. Deadline-driven kernel poll() sleep when idle -> ~0.00s CPU usage!
-            if running {
-                let after_ns = zui_platform_linux.monotonic_now_ns();
-                let post_step = self.host.driver.step(after_ns, 4);
-                if post_step.needs_frame && !close_requested {
-                    self.present_live_x11_frame(win~);
-                } else if batch_events < max_events_per_batch {
-                    let max_wait_ms: i32 = if max_events > 0 { 100 } else { 250 };
-                    let got_ev = win.wait_for_event_deadline(after_ns, post_step.earliest_deadline_ns, max_wait_ms);
-                    if !got_ev && max_events > 0 {
-                        idle_waits += 1;
-                        if idle_waits >= 50 {
-                            running = false;
+                    // 5. Deadline-driven kernel poll() sleep when idle -> ~0.00s CPU usage!
+                    if running {
+                        let after_ns = zui_platform_linux.monotonic_now_ns();
+                        let post_step = self.host.driver.step(after_ns, 4);
+                        if post_step.needs_frame && !close_requested {
+                            self.present_live_x11_frame(win~);
+                        } else if batch_events < max_events_per_batch {
+                            let max_wait_ms: i32 = if self.core.search_in_flight { 1 } else if max_events > 0 { 100 } else { 250 };
+                            let got_ev = win.wait_for_event_deadline(after_ns, post_step.earliest_deadline_ns, max_wait_ms);
+                            if !got_ev && max_events > 0 && !self.core.search_in_flight {
+                                idle_waits += 1;
+                                if idle_waits >= 50 {
+                                    running = false;
+                                }
+                            }
                         }
                     }
                 }
+
+                zui_inspector_core.shutdown_bg_search_bus(bg_bus, self.core~);
+                let _ = bg_worker.wait();
+                self.core.attach_bg_search(false);
             }
         }
 
@@ -1408,6 +1485,7 @@ pub fn main() -> i32 {
         Option.Some(v) => bytes_eq(v.as_slice(), "1") || bytes_eq(v.as_slice(), "true"),
         Option.None() => false,
     };
+    var search_mode_arg: Vec<u8> = Vec.new();
     var max_events: i64 = 0;
     var win_w: f64 = 960.0;
     var win_h: f64 = 540.0;
@@ -1449,6 +1527,9 @@ pub fn main() -> i32 {
                     live_window = true;
                 } else if bytes_eq(s, "--wayland-smoke") {
                     wayland_smoke = true;
+                } else if bytes_eq(s, "--search-mode") && i + 1 < argc {
+                    i += 1;
+                    env.arg(i) match { Option.Some(v) => { search_mode_arg = v; }, Option.None() => {} };
                 } else if bytes_eq(s, "--max-events") && i + 1 < argc {
                     i += 1;
                     env.arg(i) match { Option.Some(v) => { max_events = parse_i64_ascii(v.as_slice()); }, Option.None() => {} };
@@ -1577,6 +1658,19 @@ pub fn main() -> i32 {
     var first_diff: i64 = app.core.diff_report.first_diff_step();
     if do_locate_diff {
         first_diff = app.core.locate_first_diff(app.host.driver~);
+    }
+
+    if search_mode_arg.len() > 0 {
+        let sm = search_mode_arg.as_slice();
+        if bytes_eq(sm, "sync") {
+            app.core.set_search_execution_mode(zui_inspector_core.SearchExecutionMode.ForceSync);
+        } else if bytes_eq(sm, "sync-snapshot") {
+            app.core.set_search_execution_mode(zui_inspector_core.SearchExecutionMode.ForceSyncSnapshot);
+        } else if bytes_eq(sm, "async") {
+            app.core.set_search_execution_mode(zui_inspector_core.SearchExecutionMode.ForceAsync);
+        } else if bytes_eq(sm, "auto") {
+            app.core.set_search_execution_mode(zui_inspector_core.SearchExecutionMode.Auto);
+        }
     }
 
     if live_window {
