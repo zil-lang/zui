@@ -603,9 +603,10 @@ impl InspectorApp {
             }
 
             // Headless compositor smoke mode: dispatch an internal simulated pointer click onto "仅看差异"
-            // checkbox from live ControlTree, commit frame 2 waiting on wl_buffer.release, and close!
+            // checkbox from live ControlTree, verify frame 2 commit, wait boundedly on wl_buffer.release, and close!
             if wayland_smoke && !smoke_done && !close_requested {
                 smoke_done = true;
+                var smoke_commit_failed = false;
                 let cidx = self.core.tree.find_index_by_node_id(self.core.only_diff_el.node_id);
                 if cidx >= 0 {
                     let _ = io.println("WAYLAND_SMOKE_INTERNAL_CLICK: 仅用于无头合成器自检，不等同于外部 wl_pointer 输入");
@@ -624,8 +625,22 @@ impl InspectorApp {
                     self.handle_input_result(r_up, 2000u64);
                     internal_smoke_events += 2;
                     handled += 2;
-                    let _ = self.present_live_wayland_frame(win~);
-                    let _ = win.roundtrip();
+                    let p2 = self.present_live_wayland_frame(win~);
+                    let rt2_ok = if p2.is_accepted() { win.roundtrip() } else { false };
+                    if !p2.is_accepted() || !rt2_ok || win.protocol_errors_count > 0u64 {
+                        smoke_commit_failed = true;
+                    } else {
+                        // Bounded event-dispatch loop (<= 500ms, 0% CPU poll(2), no fixed sleep):
+                        // stops immediately on first wl_buffer.release, protocol error, CloseRequested/EOF, or deadline.
+                        let _ = win.wait_for_buffer_release_bounded(1u64, 500000000u64, erev);
+                    }
+                } else {
+                    smoke_commit_failed = true;
+                }
+                if smoke_commit_failed {
+                    let _ = io.println("错误: Wayland 实窗 smoke 第二帧提交失败或合成器断开/协议错误");
+                    win.close();
+                    return 8;
                 }
                 win.request_close();
                 close_requested = true;
@@ -653,10 +668,14 @@ impl InspectorApp {
                 } else if batch_events < max_events_per_batch {
                     let max_wait_ms: i32 = if max_events > 0 { 100 } else { 250 };
                     let got_ev = win.wait_for_event_deadline(after_ns, post_step.earliest_deadline_ns, max_wait_ms);
-                    if !got_ev && max_events > 0 {
-                        idle_waits += 1;
-                        if idle_waits >= 5 {
+                    if !got_ev {
+                        if !win.is_connected() {
                             running = false;
+                        } else if max_events > 0 {
+                            idle_waits += 1;
+                            if idle_waits >= 5 {
+                                running = false;
+                            }
                         }
                     }
                 }
@@ -672,7 +691,9 @@ impl InspectorApp {
             }
         }
 
-        let _ = win.roundtrip();
+        if win.is_connected() {
+            let _ = win.roundtrip();
+        }
         let acks = win.configure_acks_count;
         let committed = win.frames_committed_count;
         let released = win.buffers_released_count;

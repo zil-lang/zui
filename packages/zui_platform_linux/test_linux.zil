@@ -10,6 +10,11 @@ import zui_host;
 import zui_text;
 import std.string as string;
 
+extern "C" fn fork() -> i32;
+extern "C" fn _exit(status: i32);
+extern "C" fn waitpid(pid: i32, status: i32~&, options: i32) -> i32;
+extern "C" fn usleep(usec: u32) -> i32;
+
 fn bytes_eq(a: [u8]^, b: [u8]^) -> bool {
     if a.len() != b.len() { return false; }
     var i: i64 = 0;
@@ -2061,5 +2066,164 @@ pub fn test_r10_wayland_present_failure_does_not_increment_frames() -> i32 {
 
     win2.close();
     zlinux.wl_close_fd(s_fd2);
+    return 0;
+}
+
+pub fn test_r11_wayland_bounded_release_wait_delayed_eof_and_error() -> i32 {
+    // 1. Delayed async wl_buffer.release (~15ms from forked peer over real AF_UNIX socketpair):
+    //    MUST wake immediately upon release (< 250ms, never waiting out 500ms!) and clear slot_busy[0].
+    let (c_fd1, s_fd1) = zlinux.wl_create_unix_socketpair();
+    if c_fd1 < 0 || s_fd1 < 0 { return 1; }
+    var pid1: i32 = -1;
+    trust { pid1 = fork(); }
+    if pid1 < 0 {
+        zlinux.wl_close_fd(c_fd1);
+        zlinux.wl_close_fd(s_fd1);
+        return 2;
+    }
+    if pid1 == 0 {
+        zlinux.wl_close_fd(c_fd1);
+        trust { let _ = usleep(15000u32); }
+        var rel_pkt: Vec<u8> = Vec.new();
+        zlinux.wl_encode_wire_header(rel_pkt~, 8u32, 8u32, 0u32);
+        let sent = zlinux.wl_send_wire_packet(s_fd1, rel_pkt.as_slice());
+        zlinux.wl_close_fd(s_fd1);
+        trust { _exit(if sent { 0 } else { 1 }); }
+    }
+    zlinux.wl_close_fd(s_fd1);
+    var win1 = zlinux.WaylandLiveWindow.attach_connected_socket_for_wire_test(c_fd1, 4u32, 5u32, 6u32, 7u32, 320, 240);
+    win1.set_test_buffer_ids(8u32, 9u32);
+    win1.slot_busy[0] = true;
+    let t1_start = zlinux.monotonic_now_ns();
+    let ok1 = win1.wait_for_buffer_release_bounded(1u64, 500000000u64, 1u64);
+    let t1_elapsed = zlinux.monotonic_now_ns() - t1_start;
+    var st1: i32 = 0;
+    trust { let _ = waitpid(pid1, st1.~&, 0); }
+    if !ok1 || win1.buffers_released_count != 1u64 || win1.slot_busy[0] || win1.protocol_errors_count != 0u64 {
+        win1.close();
+        return 3;
+    }
+    if t1_elapsed < 5000000u64 || t1_elapsed >= 250000000u64 {
+        win1.close();
+        return 4;
+    }
+    win1.close();
+
+    // 2. Delayed peer disconnect (EOF after ~10ms, no release):
+    //    MUST detect recv==0 -> disconnected and stop immediately (< 250ms, never hanging for 500ms!).
+    let (c_fd2, s_fd2) = zlinux.wl_create_unix_socketpair();
+    if c_fd2 < 0 || s_fd2 < 0 { return 5; }
+    var pid2: i32 = -1;
+    trust { pid2 = fork(); }
+    if pid2 < 0 {
+        zlinux.wl_close_fd(c_fd2);
+        zlinux.wl_close_fd(s_fd2);
+        return 6;
+    }
+    if pid2 == 0 {
+        zlinux.wl_close_fd(c_fd2);
+        trust { let _ = usleep(10000u32); }
+        zlinux.wl_close_fd(s_fd2);
+        trust { _exit(0); }
+    }
+    zlinux.wl_close_fd(s_fd2);
+    var win2 = zlinux.WaylandLiveWindow.attach_connected_socket_for_wire_test(c_fd2, 4u32, 5u32, 6u32, 7u32, 320, 240);
+    let t2_start = zlinux.monotonic_now_ns();
+    let ok2 = win2.wait_for_buffer_release_bounded(1u64, 500000000u64, 1u64);
+    let t2_elapsed = zlinux.monotonic_now_ns() - t2_start;
+    var st2: i32 = 0;
+    trust { let _ = waitpid(pid2, st2.~&, 0); }
+    if ok2 || win2.is_connected() || win2.buffers_released_count != 0u64 {
+        win2.close();
+        return 7;
+    }
+    if t2_elapsed >= 250000000u64 {
+        win2.close();
+        return 8;
+    }
+    win2.close();
+
+    // 3. Delayed wl_display.error followed immediately by peer close (~10ms):
+    //    MUST dispatch the protocol error even when EOF arrives together, and stop immediately!
+    let (c_fd3, s_fd3) = zlinux.wl_create_unix_socketpair();
+    if c_fd3 < 0 || s_fd3 < 0 { return 9; }
+    var pid3: i32 = -1;
+    trust { pid3 = fork(); }
+    if pid3 < 0 {
+        zlinux.wl_close_fd(c_fd3);
+        zlinux.wl_close_fd(s_fd3);
+        return 10;
+    }
+    if pid3 == 0 {
+        zlinux.wl_close_fd(c_fd3);
+        trust { let _ = usleep(10000u32); }
+        var err_pkt: Vec<u8> = Vec.new();
+        zlinux.wl_encode_wire_header(err_pkt~, 1u32, 20u32, 0u32);
+        zlinux.wl_encode_u32_le(err_pkt~, 8u32);
+        zlinux.wl_encode_u32_le(err_pkt~, 2u32);
+        zlinux.wl_encode_u32_le(err_pkt~, 1u32);
+        zlinux.wl_encode_u32_le(err_pkt~, 0u32);
+        let sent = zlinux.wl_send_wire_packet(s_fd3, err_pkt.as_slice());
+        zlinux.wl_close_fd(s_fd3);
+        trust { _exit(if sent { 0 } else { 1 }); }
+    }
+    zlinux.wl_close_fd(s_fd3);
+    var win3 = zlinux.WaylandLiveWindow.attach_connected_socket_for_wire_test(c_fd3, 4u32, 5u32, 6u32, 7u32, 320, 240);
+    let t3_start = zlinux.monotonic_now_ns();
+    let ok3 = win3.wait_for_buffer_release_bounded(1u64, 500000000u64, 1u64);
+    let t3_elapsed = zlinux.monotonic_now_ns() - t3_start;
+    var st3: i32 = 0;
+    trust { let _ = waitpid(pid3, st3.~&, 0); }
+    if ok3 || win3.protocol_errors_count != 1u64 || win3.last_error_object_id != 8u32 || win3.last_error_code != 2u32 {
+        win3.close();
+        return 11;
+    }
+    if t3_elapsed >= 250000000u64 {
+        win3.close();
+        return 12;
+    }
+    win3.close();
+
+    // 4. Compositor sends xdg_toplevel.close without release -> stops immediately!
+    let (c_fd4, s_fd4) = zlinux.wl_create_unix_socketpair();
+    if c_fd4 < 0 || s_fd4 < 0 { return 13; }
+    var close_pkt: Vec<u8> = Vec.new();
+    zlinux.wl_encode_wire_header(close_pkt~, 7u32, 8u32, 1u32);
+    if !zlinux.wl_send_wire_packet(s_fd4, close_pkt.as_slice()) {
+        zlinux.wl_close_fd(c_fd4);
+        zlinux.wl_close_fd(s_fd4);
+        return 14;
+    }
+    var win4 = zlinux.WaylandLiveWindow.attach_connected_socket_for_wire_test(c_fd4, 4u32, 5u32, 6u32, 7u32, 320, 240);
+    let t4_start = zlinux.monotonic_now_ns();
+    let ok4 = win4.wait_for_buffer_release_bounded(1u64, 500000000u64, 1u64);
+    let t4_elapsed = zlinux.monotonic_now_ns() - t4_start;
+    if ok4 || !win4.close_requested || win4.compositor_close_events_count != 1u64 || t4_elapsed >= 100000000u64 {
+        win4.close();
+        zlinux.wl_close_fd(s_fd4);
+        return 15;
+    }
+    win4.close();
+    zlinux.wl_close_fd(s_fd4);
+
+    // 5. Silent peer hits bounded monotonic deadline cleanly (~25ms) while staying connected.
+    let (c_fd5, s_fd5) = zlinux.wl_create_unix_socketpair();
+    if c_fd5 < 0 || s_fd5 < 0 { return 16; }
+    var win5 = zlinux.WaylandLiveWindow.attach_connected_socket_for_wire_test(c_fd5, 4u32, 5u32, 6u32, 7u32, 320, 240);
+    let t5_start = zlinux.monotonic_now_ns();
+    let ok5 = win5.wait_for_buffer_release_bounded(1u64, 25000000u64, 1u64);
+    let t5_elapsed = zlinux.monotonic_now_ns() - t5_start;
+    if ok5 || !win5.is_connected() || win5.buffers_released_count != 0u64 {
+        win5.close();
+        zlinux.wl_close_fd(s_fd5);
+        return 17;
+    }
+    if t5_elapsed < 18000000u64 || t5_elapsed >= 200000000u64 {
+        win5.close();
+        zlinux.wl_close_fd(s_fd5);
+        return 18;
+    }
+    win5.close();
+    zlinux.wl_close_fd(s_fd5);
     return 0;
 }

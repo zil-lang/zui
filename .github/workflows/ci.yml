@@ -174,7 +174,7 @@ jobs:
           filtered_events="$(awk -F': ' '/^Wayland 实窗过滤匹配事件数: / {print $2; exit}' "$XDG_DIR/wayland_smoke.log")"
           smoke_events="$(awk -F': ' '/^Wayland 实窗内部模拟事件数\(smoke\): / {print $2; exit}' "$XDG_DIR/wayland_smoke.log")"
           ext_pointer_events="$(awk -F': ' '/^Wayland 实窗外部指针事件数: / {print $2; exit}' "$XDG_DIR/wayland_smoke.log")"
-          server_proto_errors="$(grep -Ec 'wl_display@1\.error' "$XDG_DIR/weston.log" || true)"
+          server_proto_errors="$(grep -Ec 'wl_display[@#]1\.error' "$XDG_DIR/weston.log" || true)"
 
           if [[ ! "$committed_frames" =~ ^[0-9]+$ ]] || (( committed_frames < 2 )); then
             echo "FAIL: Expected Wayland 实窗提交帧数 >= 2, got '${committed_frames}'" >&2
@@ -189,8 +189,8 @@ jobs:
             exit 1
           fi
           if [[ "$server_proto_errors" != "0" ]]; then
-            echo "FAIL: Expected Weston WAYLAND_DEBUG=server wl_display@1.error count == 0, got '${server_proto_errors}'" >&2
-            grep -E 'wl_display@1\.error' "$XDG_DIR/weston.log" >&2 || true
+            echo "FAIL: Expected Weston WAYLAND_DEBUG=server wl_display[@#]1.error count == 0, got '${server_proto_errors}'" >&2
+            grep -E 'wl_display[@#]1\.error' "$XDG_DIR/weston.log" >&2 || true
             exit 1
           fi
           if [[ "$filtered_events" != "1" ]]; then
