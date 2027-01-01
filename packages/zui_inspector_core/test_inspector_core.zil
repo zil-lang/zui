@@ -327,7 +327,7 @@ pub fn test_r4_p0_malformed_row_and_bilateral_symmetry_and_zero_match() -> i32 {
 
     let r_1v3 = app.load_external_pair(drv~, "/tmp/zui_r4_1.zrec", "/tmp/zui_r4_3.zrec");
     if !r_1v3.ok || app.diff_report.total_diff_steps != 2 || app.diff_report.first_diff_step() != 1 { return fail(7); }
-    app.only_diff = true;
+    app.set_only_diff(true);
     app.run_filter_sync(drv~);
     if app.filtered_indices.len() != 2 || app.filtered_indices.as_slice()[0] != 1 || app.filtered_indices.as_slice()[1] != 2 {
         return fail(8);
@@ -346,7 +346,7 @@ pub fn test_r4_p0_malformed_row_and_bilateral_symmetry_and_zero_match() -> i32 {
     }
 
     // 4c. Zero-match query + locate_first_diff -> selected_step MUST remain -1 (never leak #108 into empty filtered list)!
-    app.only_diff = false;
+    app.set_only_diff(false);
     let _ = app.load_external_pair(drv~, "/tmp/zui_r4_a.zrec", "/tmp/zui_r4_c108.zrec");
     app.set_search_query(drv~, "不存在的事件");
     let _ = app.locate_first_diff(drv~);
@@ -853,7 +853,7 @@ pub fn test_r6_p0_2_collision_free_detail_identity_and_prefs_persistence() -> i3
     var drv = make_driver(960.0, 540.0);
     var app = core_mod.InspectorCore.new(drv~);
     let _ = app.load_external_pair(drv~, "/tmp/zui_r6_det_a.zrec", "/tmp/zui_r6_det_b9.zrec");
-    app.only_diff = true;
+    app.set_only_diff(true);
     app.run_filter_sync(drv~);
     let _ = app.locate_first_diff(drv~);
     let _ = app.render_frame_bundle(drv~, "");
@@ -1617,6 +1617,108 @@ pub fn test_ui4_r12_dangling_symlink_and_indeterminate_fail_closed() -> i32 {
         "", empty_id^, "/tmp/no_such_dir_r12/shot.ppm", id_no_parent^,
     ).ok { return fail(8); }
 
+    return 0;
+}
+// Test 19 (W1): Real call-site proof in InspectorCore:
+// 1. Theme toggle via mouse AND keyboard flips label + a11y name + theme colors with
+//    tree_rebuilds == 0, layout_runs == 0, binding_paint_only_updates >= 1, binding_zss_reparses == 0!
+// 2. Compact viewport width + single-file mode updates theme & only_diff labels from single declarations!
+// 3. Controlled `only_diff` switch parity across mouse & keyboard Space with visual + semantics sync!
+pub fn test_w1_inspector_declarative_theme_and_only_diff_call_sites() -> i32 {
+    var drv = make_driver(960.0, 540.0);
+    var app = core_mod.InspectorCore.new(drv~);
+    let b_init = app.render_frame_bundle(drv~, "");
+
+    // Verify theme button & only_diff switch are declaratively bound (2 active bindings).
+    if app.tree.active_binding_count() != 2 { return fail(1); }
+    let tidx = app.tree.find_index_by_node_id(app.theme_btn_el.node_id);
+    let oidx = app.tree.find_index_by_node_id(app.only_diff_el.node_id);
+    if tidx < 0 || oidx < 0 { return fail(2); }
+    if !bytes_eq(app.tree.nodes.as_slice()[tidx].text.as_slice(), "切换浅色") { return fail(3); }
+    if !bytes_eq(app.tree.nodes.as_slice()[tidx].a11y_name.as_slice(), "切换浅色") { return fail(4); }
+    if !bytes_eq(app.tree.nodes.as_slice()[oidx].text.as_slice(), "仅看差异") { return fail(5); }
+
+    let rebuilds0 = app.tree_rebuilds;
+    let layouts0 = app.layout_runs;
+    let paint_upd0 = app.binding_paint_only_updates;
+    let zss_rep0 = app.binding_zss_reparses;
+    let parse_cnt0 = app.styles.zss_parse_count();
+
+    // 1. Toggle theme via real MOUSE click -> light theme ("切换深色"), 0 rebuilds, 0 layouts, >= 1 paint_only, 0 ZSS reparses!
+    let trect = app.tree.nodes.as_slice()[tidx].rect;
+    let tpt = zui_abi.PointF.new(trect.x + trect.w * 0.5, trect.y + trect.h * 0.5);
+    let rev1 = drv.env.rev;
+    let _ = app.handle_pointer_event(drv~, zui_abi.PointerEvent.mouse(zui_abi.PointerPhase.Down, tpt, rev1, 1u64, 100u64, 1u32));
+    let up_t = app.handle_pointer_event(drv~, zui_abi.PointerEvent.mouse(zui_abi.PointerPhase.Up, tpt, rev1, 1u64, 120u64, 0u32));
+    if !up_t.handled || up_t.activated_action_id != core_mod.act_toggle_theme() { return fail(6); }
+    let b_light = app.render_frame_bundle(drv~, "");
+
+    if app.dark_theme { return fail(7); }
+    if app.tree_rebuilds != rebuilds0 || app.layout_runs != layouts0 { return fail(8); }
+    if app.binding_paint_only_updates <= paint_upd0 { return fail(9); }
+    if app.binding_zss_reparses != zss_rep0 || app.styles.zss_parse_count() != parse_cnt0 { return fail(10); }
+    if !bytes_eq(app.tree.nodes.as_slice()[tidx].text.as_slice(), "切换深色") { return fail(11); }
+    if !bytes_eq(app.tree.nodes.as_slice()[tidx].a11y_name.as_slice(), "切换深色") { return fail(12); }
+    if b_light.metrics.checksum_u64 == b_init.metrics.checksum_u64 { return fail(13); }
+
+    // 2. Toggle theme BACK via KEYBOARD Space on focused theme button -> dark theme ("切换浅色"), STILL 0 rebuilds, 0 layouts, 0 ZSS reparses!
+    let paint_upd1 = app.binding_paint_only_updates;
+    let space_key = zui_abi.KeyEvent {
+        intent: zui_abi.KeyIntent.Space,
+        physical_key: 65u32,
+        pressed: true,
+        repeat: false,
+        modifiers: zui_abi.Modifiers.none(),
+        timestamp_ns: 200u64,
+    };
+    let kb_t = app.handle_key_and_text(drv~, space_key, 32u64, " ");
+    if !kb_t.handled || kb_t.activated_action_id != core_mod.act_toggle_theme() { return fail(14); }
+    let _ = app.render_frame_bundle(drv~, "");
+    if !app.dark_theme { return fail(15); }
+    if app.tree_rebuilds != rebuilds0 || app.layout_runs != layouts0 { return fail(16); }
+    if app.binding_paint_only_updates <= paint_upd1 { return fail(17); }
+    if app.binding_zss_reparses != zss_rep0 || app.styles.zss_parse_count() != parse_cnt0 { return fail(18); }
+    if !bytes_eq(app.tree.nodes.as_slice()[tidx].text.as_slice(), "切换浅色") { return fail(19); }
+    if !bytes_eq(app.tree.nodes.as_slice()[tidx].a11y_name.as_slice(), "切换浅色") { return fail(20); }
+
+    // 3. Compact viewport toggle updates BOTH theme & only_diff labels from their single declarations!
+    app.on_viewport_resized(drv~, 640.0, 400.0);
+    let _ = app.render_frame_bundle(drv~, "");
+    if !bytes_eq(app.tree.nodes.as_slice()[tidx].text.as_slice(), "浅色") { return fail(21); }
+    if !bytes_eq(app.tree.nodes.as_slice()[oidx].text.as_slice(), "仅差异") { return fail(22); }
+
+    // Toggle theme while compact -> "深色", still 0 rebuilds, 0 layouts!
+    let layouts_cmp = app.layout_runs;
+    let _ = app.focus.focus_node(app.tree~, app.theme_btn_el.node_id);
+    let _ = app.handle_key_and_text(drv~, space_key, 32u64, " ");
+    let _ = app.render_frame_bundle(drv~, "");
+    if app.layout_runs != layouts_cmp || app.tree_rebuilds != rebuilds0 { return fail(23); }
+    if !bytes_eq(app.tree.nodes.as_slice()[tidx].text.as_slice(), "深色") { return fail(24); }
+
+    // 4. Controlled `only_diff` switch: keyboard Space & mouse click toggle `sig_only_diff` + visual + semantics!
+    let _ = app.focus.focus_node(app.tree~, app.only_diff_el.node_id);
+    let kb_od = app.handle_key_and_text(drv~, space_key, 32u64, " ");
+    if !kb_od.handled || kb_od.activated_action_id != core_mod.act_toggle_only_diff() { return fail(25); }
+    let _ = app.render_frame_bundle(drv~, "");
+    if !app.is_only_diff() || !app.tree.nodes.as_slice()[oidx].checked { return fail(26); }
+
+    // Same-batch double-toggle without painting in between: ON -> OFF -> ON!
+    let _ = app.handle_key_and_text(drv~, space_key, 32u64, " ");
+    if app.is_only_diff() || app.tree.nodes.as_slice()[oidx].checked { return fail(30); }
+    let _ = app.handle_key_and_text(drv~, space_key, 32u64, " ");
+    if !app.is_only_diff() || !app.tree.nodes.as_slice()[oidx].checked { return fail(31); }
+
+    // Single-file mode updates `only_diff` label to "仅标记" (compact) and "仅看录制标记" (regular)!
+    let single_txt = "ZUI_REPLAY_V1\n# name=single_w1\n0\t1\t1000\t0\t0\t11111\t0\t事件0\t详情0\trow_0\n";
+    let _ = fs.write_bytes("/tmp/zui_w1_single.zrec", single_txt);
+    let r_sf = app.load_single_recording(drv~, "/tmp/zui_w1_single.zrec");
+    if !r_sf.ok { return fail(27); }
+    let _ = app.render_frame_bundle(drv~, "");
+    if !bytes_eq(app.tree.nodes.as_slice()[oidx].text.as_slice(), "仅标记") { return fail(28); }
+    app.on_viewport_resized(drv~, 960.0, 540.0);
+    let _ = app.render_frame_bundle(drv~, "");
+    if !bytes_eq(app.tree.nodes.as_slice()[oidx].text.as_slice(), "仅看录制标记") { return fail(29); }
+    let _ = fs.remove_file("/tmp/zui_w1_single.zrec");
     return 0;
 }
 
@@ -2434,3 +2536,292 @@ pub fn test_g911_barrier_close_mid_flight_zero_publish_zero_hang() -> i32 {
     }
     return 0;
 }
+
+// 27. W1 + G9.11 Integration Test:
+//     Declarative single-source controlled `only_diff` switch (`sig_only_diff`) composed with
+//     `ForceAsync` BgSearchBus worker + mid-flight candidate-B recording swap (`b42` -> `c108`)
+//     + keyboard Space toggle:
+//     1. Mouse click on declarative controlled `"仅看差异"` switch -> `sig_only_diff == true`,
+//        node `checked == true` immediately, `search_in_flight == true`, async result arrives
+//        with `filtered_indices.len() == 1` and step `#42` selected.
+//     2. Click `"仅看差异"` again while worker parks deterministically at barrier 3 (mid-flight),
+//        then swap candidate B -> `c108` -> stale result from old recording/old `only_diff`
+//        is strictly discarded, fresh async result on `c108` commits with `filtered_indices.len() == 520`.
+//     3. Toggle `"仅看差异"` back ON via keyboard Space -> async search returns 1 match at `#108`
+//        with `#108` selected and `only_diff` node `checked == true`; stale ticket from an earlier
+//        `only_diff` query is strictly rejected; worker shuts down cleanly with zero hang/leak.
+pub fn test_w1_g911_controlled_only_diff_with_async_search_and_swap() -> i32 {
+    let a = zui_data.ReplayDocument.build_chinese_demo(1u64, 1u64, 520);
+    let b42 = zui_data.build_chinese_variant_diff_at(2u64, 1u64, 520, 42, false);
+    let c108 = zui_data.build_chinese_variant_diff_at(3u64, 1u64, 520, 108, true);
+    let pa = "/tmp/zui_w1_g911_baseline_a.zrec";
+    let pb42 = "/tmp/zui_w1_g911_candidate_b_diff42.zrec";
+    let pc108 = "/tmp/zui_w1_g911_candidate_c_diff108.zrec";
+    if !zui_data.save_recording_file(pa, a^) { return fail(1); }
+    if !zui_data.save_recording_file(pb42, b42^) { return fail(2); }
+    if !zui_data.save_recording_file(pc108, c108^) { return fail(3); }
+
+    var drv = make_driver(960.0, 540.0);
+    var app = core_mod.InspectorCore.new(drv~);
+    let l1 = app.load_external_pair(drv~, pa, pb42);
+    if !l1.ok || app.diff_report.first_diff_step() != 42 { return fail(4); }
+    let _ = app.render_frame_bundle(drv~, "");
+
+    let oidx = app.tree.find_index_by_node_id(app.only_diff_el.node_id);
+    if oidx < 0 { return fail(5); }
+    if app.is_only_diff() || app.tree.nodes.as_slice()[oidx].checked || app.filtered_indices.len() != 520 {
+        return fail(6);
+    }
+
+    app.set_search_execution_mode(core_mod.SearchExecutionMode.ForceAsync);
+
+    bus_s: {
+        let bus = core_mod.BgSearchBus.new()@bus_s;
+        w_s: {
+            let worker = go@w_s core_mod.bg_search_worker_loop(bus);
+            app.attach_bg_search(true);
+            core_mod.sync_bg_search_bus(bus, app~);
+
+            let t0 = time.monotonic_ns();
+            while atomic_load_ordered(bus.snapshots_installed^, MemoryOrder.Acquire) < 1i64 {
+                if time.monotonic_ns() - t0 > 2000000000u64 {
+                    core_mod.shutdown_bg_search_bus(bus, app~);
+                    let _ = worker.wait();
+                    return fail(7);
+                }
+                task.sleep_ms(1u64);
+            }
+
+            // 1. Click declarative controlled "仅看差异" switch via handle_pointer_event (Down + Up).
+            let orect = app.tree.nodes.as_slice()[oidx].rect;
+            let opt = zui_abi.PointF.new(orect.x + orect.w * 0.5, orect.y + orect.h * 0.5);
+            let rev1 = drv.env.rev;
+            let _ = app.handle_pointer_event(
+                drv~,
+                zui_abi.PointerEvent.mouse(zui_abi.PointerPhase.Down, opt, rev1, 1u64, 1000u64, 1u32),
+            );
+            let r_up1 = app.handle_pointer_event(
+                drv~,
+                zui_abi.PointerEvent.mouse(zui_abi.PointerPhase.Up, opt, rev1, 1u64, 2000u64, 0u32),
+            );
+            if !r_up1.handled || r_up1.activated_action_id != core_mod.act_toggle_only_diff() {
+                core_mod.shutdown_bg_search_bus(bus, app~);
+                let _ = worker.wait();
+                return fail(8);
+            }
+            if !app.is_only_diff()
+                || !app.only_diff
+                || !app.tree.nodes.as_slice()[oidx].checked
+                || !app.search_in_flight
+            {
+                core_mod.shutdown_bg_search_bus(bus, app~);
+                let _ = worker.wait();
+                return fail(9);
+            }
+
+            core_mod.sync_bg_search_bus(bus, app~);
+            if !core_mod.wait_bg_search_idle_bounded(bus, app~, drv~, 2000u64) {
+                core_mod.shutdown_bg_search_bus(bus, app~);
+                let _ = worker.wait();
+                return fail(10);
+            }
+            if app.search_in_flight
+                || app.filtered_indices.len() != 1
+                || app.filtered_indices.as_slice()[0] != 42
+                || app.selected_step != 42
+                || !app.is_only_diff()
+                || !app.tree.nodes.as_slice()[oidx].checked
+                || app.async_results_accepted != 1u64
+            {
+                core_mod.shutdown_bg_search_bus(bus, app~);
+                let _ = worker.wait();
+                return fail(11);
+            }
+
+            // 2. Immediately click "仅看差异" again (OFF) while worker deterministically parks mid-flight
+            //    at barrier 3, THEN swap candidate B -> candidate_c_diff108 while async query is in flight!
+            bus.arm_test_barrier(3);
+            let rev_before_swap = app.source_rev;
+            let gen_a_before_swap = app.doc_a.source_gen;
+            let gen_b_before_swap = app.doc_b.source_gen;
+            let _ = app.handle_pointer_event(
+                drv~,
+                zui_abi.PointerEvent.mouse(zui_abi.PointerPhase.Down, opt, rev1, 1u64, 3000u64, 1u32),
+            );
+            let r_up2 = app.handle_pointer_event(
+                drv~,
+                zui_abi.PointerEvent.mouse(zui_abi.PointerPhase.Up, opt, rev1, 1u64, 4000u64, 0u32),
+            );
+            if !r_up2.handled
+                || r_up2.activated_action_id != core_mod.act_toggle_only_diff()
+                || app.is_only_diff()
+                || app.tree.nodes.as_slice()[oidx].checked
+                || !app.search_in_flight
+            {
+                bus.release_test_barrier();
+                core_mod.shutdown_bg_search_bus(bus, app~);
+                let _ = worker.wait();
+                return fail(12);
+            }
+            let rec_before_swap = zui_data.QueryReceipt {
+                root: app.query_coord.root,
+                coordinator_id: app.query_coord.coordinator_id,
+                query_gen: app.query_coord.current_query_gen,
+                req_seq: app.query_coord.latest_req_seq,
+            };
+
+            core_mod.sync_bg_search_bus(bus, app~);
+            if !bus.wait_test_barrier_reached(2000u64) {
+                bus.release_test_barrier();
+                core_mod.shutdown_bg_search_bus(bus, app~);
+                let _ = worker.wait();
+                return fail(13);
+            }
+
+            // Swap candidate B -> c108 while the previous only_diff query is mid-flight on b42!
+            let sw = app.swap_recording_b(drv~, pc108);
+            if !sw.ok || app.diff_report.first_diff_step() != 108 {
+                bus.release_test_barrier();
+                core_mod.shutdown_bg_search_bus(bus, app~);
+                let _ = worker.wait();
+                return fail(14);
+            }
+            // Request a fresh async filter on c108 with only_diff == false and sync bus
+            // (bumps latest_source_rev -> immediately aborts mid-flight b42 job and installs c108 snapshot!).
+            app.request_filter_update(drv~);
+            core_mod.sync_bg_search_bus(bus, app~);
+
+            // Inject late racing result from pre-swap b42 / old only_diff -> MUST be strictly discarded!
+            let stale_swap_pkt = core_mod.BgSearchResult {
+                job_seq: 2i64,
+                receipt: rec_before_swap,
+                source_rev: rev_before_swap,
+                doc_a_gen: gen_a_before_swap,
+                doc_b_gen: gen_b_before_swap,
+                submitted_ns: 0u64,
+                completed_ns: 0u64,
+                filter_result: zui_data.PairFilterResult {
+                    rows: Vec.new(),
+                    matched_indices: Vec.new(),
+                    result_rev: 99u64,
+                    total_scanned: 520,
+                    diff_count: 1,
+                    failed_count: 0,
+                },
+            };
+            let stale_out = app.apply_bg_search_result(drv~, stale_swap_pkt);
+            if !stale_out.eq(zui_data.CompleteOutcome.DiscardedStale)
+                || app.async_stale_source_discards != 1u64
+            {
+                core_mod.shutdown_bg_search_bus(bus, app~);
+                let _ = worker.wait();
+                return fail(15);
+            }
+
+            if !core_mod.wait_bg_search_idle_bounded(bus, app~, drv~, 2000u64) {
+                core_mod.shutdown_bg_search_bus(bus, app~);
+                let _ = worker.wait();
+                return fail(16);
+            }
+            if app.search_in_flight
+                || app.is_only_diff()
+                || app.tree.nodes.as_slice()[oidx].checked
+                || app.filtered_indices.len() != 520
+                || app.async_results_accepted != 2u64
+            {
+                core_mod.shutdown_bg_search_bus(bus, app~);
+                let _ = worker.wait();
+                return fail(17);
+            }
+
+            // 3. Toggle "仅看差异" back ON via keyboard Space -> async search on c108 returns 1 match at #108!
+            let rec_c108_off = zui_data.QueryReceipt {
+                root: app.query_coord.root,
+                coordinator_id: app.query_coord.coordinator_id,
+                query_gen: app.query_coord.current_query_gen,
+                req_seq: app.query_coord.latest_req_seq,
+            };
+            let _ = app.focus.focus_node(app.tree~, app.only_diff_el.node_id);
+            let space_key = zui_abi.KeyEvent {
+                intent: zui_abi.KeyIntent.Space,
+                physical_key: 65u32,
+                pressed: true,
+                repeat: false,
+                modifiers: zui_abi.Modifiers.none(),
+                timestamp_ns: 5000u64,
+            };
+            let kb = app.handle_key_and_text(drv~, space_key, 32u64, " ");
+            if !kb.handled
+                || kb.activated_action_id != core_mod.act_toggle_only_diff()
+                || !app.is_only_diff()
+                || !app.tree.nodes.as_slice()[oidx].checked
+                || !app.search_in_flight
+            {
+                core_mod.shutdown_bg_search_bus(bus, app~);
+                let _ = worker.wait();
+                return fail(18);
+            }
+
+            // Also verify Gate 3: a stale result on the SAME c108 source_rev but older only_diff=false ticket
+            // is strictly discarded and never clobbers the pending only_diff=true search!
+            let stale_toggle_pkt = core_mod.BgSearchResult {
+                job_seq: 3i64,
+                receipt: rec_c108_off,
+                source_rev: app.source_rev,
+                doc_a_gen: app.doc_a.source_gen,
+                doc_b_gen: app.doc_b.source_gen,
+                submitted_ns: 0u64,
+                completed_ns: 0u64,
+                filter_result: zui_data.PairFilterResult {
+                    rows: Vec.new(),
+                    matched_indices: Vec.new(),
+                    result_rev: 100u64,
+                    total_scanned: 520,
+                    diff_count: 1,
+                    failed_count: 0,
+                },
+            };
+            let stale_toggle_out = app.apply_bg_search_result(drv~, stale_toggle_pkt);
+            if !stale_toggle_out.eq(zui_data.CompleteOutcome.DiscardedStale)
+                || app.async_stale_query_discards != 1u64
+                || !app.search_in_flight
+            {
+                core_mod.shutdown_bg_search_bus(bus, app~);
+                let _ = worker.wait();
+                return fail(19);
+            }
+
+            core_mod.sync_bg_search_bus(bus, app~);
+            if !core_mod.wait_bg_search_idle_bounded(bus, app~, drv~, 2000u64) {
+                core_mod.shutdown_bg_search_bus(bus, app~);
+                let _ = worker.wait();
+                return fail(20);
+            }
+            if app.search_in_flight
+                || app.filtered_indices.len() != 1
+                || app.filtered_indices.as_slice()[0] != 108
+                || app.selected_step != 108
+                || !app.is_only_diff()
+                || !app.tree.nodes.as_slice()[oidx].checked
+                || app.async_results_accepted != 3u64
+            {
+                core_mod.shutdown_bg_search_bus(bus, app~);
+                let _ = worker.wait();
+                return fail(21);
+            }
+
+            // 4. Clean shutdown of BgSearchBus + worker thread.
+            core_mod.shutdown_bg_search_bus(bus, app~);
+            let stats = worker.wait();
+            if stats.snapshots_installed < 2i64 || stats.jobs_cancelled_in_flight < 1i64 {
+                return fail(22);
+            }
+        }
+    }
+
+    let _ = fs.remove_file(pa);
+    let _ = fs.remove_file(pb42);
+    let _ = fs.remove_file(pc108);
+    return 0;
+}
+

@@ -107,6 +107,7 @@ pub enum ColorSlot {
     Err,
     Tone,
     Transparent,
+    Dis,
 }
 
 pub fn color_slot_id(slot: ColorSlot) -> u16 {
@@ -122,6 +123,7 @@ pub fn color_slot_id(slot: ColorSlot) -> u16 {
         ColorSlot.Err => { return 8u16; }
         ColorSlot.Tone => { return 9u16; }
         ColorSlot.Transparent => { return 10u16; }
+        ColorSlot.Dis => { return 11u16; }
     };
     return 0u16;
 }
@@ -403,6 +405,7 @@ impl Theme {
             ColorSlot.Err => { return self.err; }
             ColorSlot.Tone => { return self.main; }
             ColorSlot.Transparent => { return ColorRamp.solid(zui_abi.LinearRgba.transparent()); }
+            ColorSlot.Dis => { return ColorRamp.solid(self.disabled_bg_color()); }
         };
         return self.main;
     }
@@ -451,6 +454,76 @@ impl Theme {
         return if c_light >= c_dark { light_fg } else { dark_fg };
     }
 
+    // Dedicated high-readability disabled surface, foreground, and border tokens:
+    // Guarantees visibly muted disabled appearance WITH >= 4.5:1 fg-vs-bg WCAG contrast
+    // in BOTH dark and light (and high-contrast) themes so disabled labels never vanish!
+    pub fn disabled_bg_color(self^) -> zui_abi.LinearRgba {
+        let forced = high_contrast_is_forced(self.high_contrast);
+        if self.is_dark() {
+            return if forced {
+                zui_abi.Oklch.new(0.14, 0.0, 0.0, 1.0).to_linear_rgba()
+            } else {
+                zui_abi.Oklch.new(0.24, 0.012, 260.0, 1.0).to_linear_rgba()
+            };
+        }
+        return if forced {
+            zui_abi.Oklch.new(0.90, 0.0, 0.0, 1.0).to_linear_rgba()
+        } else {
+            zui_abi.Oklch.new(0.89, 0.008, 255.0, 1.0).to_linear_rgba()
+        };
+    }
+
+    pub fn disabled_fg_color(self^) -> zui_abi.LinearRgba {
+        let forced = high_contrast_is_forced(self.high_contrast);
+        if self.is_dark() {
+            return if forced {
+                zui_abi.Oklch.new(0.78, 0.0, 0.0, 1.0).to_linear_rgba()
+            } else {
+                zui_abi.Oklch.new(0.72, 0.012, 255.0, 1.0).to_linear_rgba()
+            };
+        }
+        return if forced {
+            zui_abi.Oklch.new(0.30, 0.0, 0.0, 1.0).to_linear_rgba()
+        } else {
+            zui_abi.Oklch.new(0.42, 0.012, 255.0, 1.0).to_linear_rgba()
+        };
+    }
+
+    pub fn disabled_border_color(self^) -> zui_abi.LinearRgba {
+        let forced = high_contrast_is_forced(self.high_contrast);
+        if self.is_dark() {
+            return if forced {
+                zui_abi.Oklch.new(0.55, 0.0, 0.0, 1.0).to_linear_rgba()
+            } else {
+                zui_abi.Oklch.new(0.36, 0.014, 255.0, 1.0).to_linear_rgba()
+            };
+        }
+        return if forced {
+            zui_abi.Oklch.new(0.45, 0.0, 0.0, 1.0).to_linear_rgba()
+        } else {
+            zui_abi.Oklch.new(0.75, 0.010, 255.0, 1.0).to_linear_rgba()
+        };
+    }
+
+    pub fn disabled_contrast(self^) -> f64 {
+        return zui_abi.contrast_ratio(self.disabled_fg_color(), self.disabled_bg_color());
+    }
+
+    // Pick a muted-yet-readable disabled foreground with >= 3.5:1 contrast on any given `bg`
+    // (prevents `dis:bg-mut` + `dis:tx-mut` from ever collapsing to identical/unreadable RGB!).
+    pub fn disabled_fg_for(self^, bg: zui_abi.LinearRgba) -> zui_abi.LinearRgba {
+        let light_dis = zui_abi.Oklch.new(0.90, 0.006, 255.0, 1.0).to_linear_rgba();
+        let dark_dis = zui_abi.Oklch.new(0.22, 0.010, 255.0, 1.0).to_linear_rgba();
+        let c_light = zui_abi.contrast_ratio(light_dis, bg);
+        let c_dark = zui_abi.contrast_ratio(dark_dis, bg);
+        let best_muted = if c_light >= c_dark { light_dis } else { dark_dis };
+        let best_ratio = if c_light >= c_dark { c_light } else { c_dark };
+        if best_ratio >= 3.5 {
+            return best_muted;
+        }
+        return self.contrast_fg_for(bg);
+    }
+
     // Semantic selection surface & contrasting foreground tokens (selected list rows, selected controls).
     pub fn selected_bg_color(self^) -> zui_abi.LinearRgba {
         return self.main.hover_shade();
@@ -473,14 +546,16 @@ impl Theme {
         return zui_abi.contrast_ratio(self.accent_fg_color(), self.main.default_shade());
     }
 
-    // WCAG 2.x AA contrast check (>= 4.5 for primary ink, muted ink on Back/Fore, selected, and accent).
+    // WCAG 2.x AA contrast check (>= 4.5 for primary ink, muted ink on Back/Fore, selected, accent,
+    // and >= 3.0 for disabled fg-vs-bg readability).
     pub fn verify_wcag_aa(self^) -> bool {
         return self.ink_on_back_contrast() >= 4.5
             && self.ink_on_fore_contrast() >= 4.5
             && self.muted_on_back_contrast() >= 4.5
             && self.muted_on_fore_contrast() >= 4.5
             && self.selected_contrast() >= 4.5
-            && self.accent_contrast() >= 4.5;
+            && self.accent_contrast() >= 4.5
+            && self.disabled_contrast() >= 3.0;
     }
 }
 
@@ -1091,6 +1166,20 @@ impl DynamicOverrides {
         });
     }
 
+    pub fn set_size(self~, prop: StyleProp, mode: SizeMode, val: f64, variant: DynamicVariant) {
+        self.upsert(DynamicOverride {
+            prop: prop,
+            variant: variant,
+            active: true,
+            num_val: val,
+            enum_val: size_mode_id(mode),
+            color_slot: ColorSlot.Transparent,
+            color_shade: 500u16,
+            has_direct_color: false,
+            direct_color: zui_abi.LinearRgba.transparent(),
+        });
+    }
+
     // §4.2 Rule 3: `clear` removes the binding and causes re-evaluation from recipe & state.
     pub fn clear(self~, prop: StyleProp) {
         self.clear_variant(prop, DynamicVariant.Normal);
@@ -1111,6 +1200,106 @@ impl DynamicOverrides {
 
     pub fn clear_all(self~) {
         self.items.truncate(0);
+    }
+}
+
+// Typed continuous style parameters (W1): drives continuous drag/resize/color/opacity updates
+// through plain typed numeric fields with ZERO ZSS string concatenation and ZERO ZSS re-parsing.
+// All fields apply at `DynamicVariant.Normal` precedence so explicit ZSS `dis:` declarations
+// ALWAYS win when `state.disabled == true`.
+pub struct DynamicStyleParams {
+    pub has_width: bool,
+    pub width: f64,
+    pub has_height: bool,
+    pub height: f64,
+    pub has_bg_override: bool,
+    pub bg_override: zui_abi.LinearRgba,
+    pub has_fg_override: bool,
+    pub fg_override: zui_abi.LinearRgba,
+    pub has_border_override: bool,
+    pub border_override: zui_abi.LinearRgba,
+    pub has_opacity: bool,
+    pub opacity: f32,
+}
+
+impl DynamicStyleParams {
+    pub fn none() -> DynamicStyleParams {
+        return DynamicStyleParams {
+            has_width: false,
+            width: 0.0,
+            has_height: false,
+            height: 0.0,
+            has_bg_override: false,
+            bg_override: zui_abi.LinearRgba.transparent(),
+            has_fg_override: false,
+            fg_override: zui_abi.LinearRgba.transparent(),
+            has_border_override: false,
+            border_override: zui_abi.LinearRgba.transparent(),
+            has_opacity: false,
+            opacity: 1.0f32,
+        };
+    }
+
+    pub fn with_size(width: f64, height: f64) -> DynamicStyleParams {
+        var p = DynamicStyleParams.none();
+        p.has_width = true;
+        p.width = width;
+        p.has_height = true;
+        p.height = height;
+        return p;
+    }
+
+    pub fn is_empty(self^) -> bool {
+        return !self.has_width
+            && !self.has_height
+            && !self.has_bg_override
+            && !self.has_fg_override
+            && !self.has_border_override
+            && !self.has_opacity;
+    }
+
+    pub fn eq(self^, other: DynamicStyleParams) -> bool {
+        if self.has_width != other.has_width { return false; }
+        if self.has_width && zui_abi.f64_abs(self.width - other.width) > 1.0e-6 { return false; }
+        if self.has_height != other.has_height { return false; }
+        if self.has_height && zui_abi.f64_abs(self.height - other.height) > 1.0e-6 { return false; }
+        if self.has_bg_override != other.has_bg_override { return false; }
+        if self.has_bg_override && !linear_rgba_approx_eq(self.bg_override, other.bg_override, 0.00001) { return false; }
+        if self.has_fg_override != other.has_fg_override { return false; }
+        if self.has_fg_override && !linear_rgba_approx_eq(self.fg_override, other.fg_override, 0.00001) { return false; }
+        if self.has_border_override != other.has_border_override { return false; }
+        if self.has_border_override && !linear_rgba_approx_eq(self.border_override, other.border_override, 0.00001) { return false; }
+        if self.has_opacity != other.has_opacity { return false; }
+        if self.has_opacity && zui_abi.f64_abs(f64(self.opacity) - f64(other.opacity)) > 1.0e-5 { return false; }
+        return true;
+    }
+
+    pub fn to_overrides_for_root_font(self^, root_font_px: f64) -> DynamicOverrides {
+        var ov = DynamicOverrides.new();
+        let rem = if root_font_px > 0.0 { root_font_px / 16.0 } else { 1.0 };
+        if self.has_width {
+            ov.set_size(StyleProp.Width, SizeMode.Fixed, self.width / rem, DynamicVariant.Normal);
+        }
+        if self.has_height {
+            ov.set_size(StyleProp.Height, SizeMode.Fixed, self.height / rem, DynamicVariant.Normal);
+        }
+        if self.has_bg_override {
+            ov.set_color(StyleProp.BgColor, self.bg_override, DynamicVariant.Normal);
+        }
+        if self.has_fg_override {
+            ov.set_color(StyleProp.TextColor, self.fg_override, DynamicVariant.Normal);
+        }
+        if self.has_border_override {
+            ov.set_color(StyleProp.BorderColor, self.border_override, DynamicVariant.Normal);
+        }
+        if self.has_opacity {
+            ov.set_number(StyleProp.Opacity, zui_abi.f64_clamp(f64(self.opacity), 0.0, 1.0), DynamicVariant.Normal);
+        }
+        return ov;
+    }
+
+    pub fn to_overrides(self^) -> DynamicOverrides {
+        return self.to_overrides_for_root_font(16.0);
     }
 }
 
@@ -1271,6 +1460,7 @@ fn parse_color_slot_name(s: [u8]^) -> Option<ColorSlot> {
     if bytes_eq(s, "err") { return Option.Some(ColorSlot.Err); }
     if bytes_eq(s, "tone") { return Option.Some(ColorSlot.Tone); }
     if bytes_eq(s, "none") { return Option.Some(ColorSlot.Transparent); }
+    if bytes_eq(s, "dis") { return Option.Some(ColorSlot.Dis); }
     return Option.None();
 }
 
@@ -1843,6 +2033,7 @@ impl StyleRegistry {
     pub fn cache_len(self^) -> i64 { return self.cache.len(); }
     pub fn cache_hits(self^) -> u64 { return self.cache_hits; }
     pub fn cache_misses(self^) -> u64 { return self.cache_misses; }
+    pub fn zss_parse_count(self^) -> u64 { return self.cache_misses; }
 
     fn find_custom_rule(self^, name: [u8]^) -> i64 {
         let n = self.custom_rules.len();
@@ -2160,6 +2351,32 @@ impl StyleRegistry {
         let pack = self.cached_pack(idx);
         return resolve_style(pack, theme, root_font_px, state, overrides);
     }
+
+    // Single ZSS rule + typed continuous `DynamicStyleParams` (ZERO string re-parse on drag/resize/color change!).
+    pub fn resolve_tokens_with_params(
+        self~,
+        input: [u8]^,
+        theme: Theme^,
+        root_font_px: f64,
+        state: StyleState,
+        params: DynamicStyleParams^,
+    ) -> ResolvedStyle {
+        let idx = self.parse_cached_index(input);
+        let pack = self.cached_pack(idx);
+        return resolve_style_with_params(pack, theme, root_font_px, state, params);
+    }
+
+    pub fn resolve_cached_with_params(
+        self^,
+        idx: i64,
+        theme: Theme^,
+        root_font_px: f64,
+        state: StyleState,
+        params: DynamicStyleParams^,
+    ) -> ResolvedStyle {
+        let pack = self.cached_pack(idx);
+        return resolve_style_with_params(pack, theme, root_font_px, state, params);
+    }
 }
 
 // --- Exact §4.2 Precedence & `dis:` Protection Resolver ---
@@ -2378,9 +2595,19 @@ fn resolve_prop(
     return best;
 }
 
-fn winner_to_color(w: WinnerValue, theme: Theme^, local_tone: ColorSlot) -> zui_abi.LinearRgba {
+fn winner_to_color_for_prop(prop: StyleProp, w: WinnerValue, theme: Theme^, local_tone: ColorSlot) -> zui_abi.LinearRgba {
     if w.has_direct_color {
         return w.direct_color;
+    }
+    if color_slot_eq(w.color_slot, ColorSlot.Dis) {
+        let pid = style_prop_id(prop);
+        if pid == style_prop_id(StyleProp.BgColor) {
+            return theme.disabled_bg_color();
+        }
+        if pid == style_prop_id(StyleProp.BorderColor) {
+            return theme.disabled_border_color();
+        }
+        return theme.disabled_fg_color();
     }
     return theme.resolve_color(w.color_slot, w.color_shade, local_tone);
 }
@@ -2457,16 +2684,16 @@ pub fn resolve_style(
     // Step 5: Visual & Typography
     let w_bg = resolve_prop(pack, StyleProp.BgColor, state, overrides);
     if w_bg.found {
-        out.bg_color = winner_to_color(w_bg, theme, local_tone);
+        out.bg_color = winner_to_color_for_prop(StyleProp.BgColor, w_bg, theme, local_tone);
         out.has_bg_color = true;
     }
     let w_tx = resolve_prop(pack, StyleProp.TextColor, state, overrides);
     if w_tx.found {
-        out.text_color = winner_to_color(w_tx, theme, local_tone);
+        out.text_color = winner_to_color_for_prop(StyleProp.TextColor, w_tx, theme, local_tone);
         out.has_text_color = true;
     }
     let w_bd = resolve_prop(pack, StyleProp.BorderColor, state, overrides);
-    if w_bd.found { out.border_color = winner_to_color(w_bd, theme, local_tone); }
+    if w_bd.found { out.border_color = winner_to_color_for_prop(StyleProp.BorderColor, w_bd, theme, local_tone); }
     let w_bw = resolve_prop(pack, StyleProp.BorderWidth, state, overrides);
     if w_bw.found { out.border_width = zui_abi.f64_max(0.0, w_bw.num_val); }
     let w_r = resolve_prop(pack, StyleProp.Radius, state, overrides);
@@ -2480,7 +2707,37 @@ pub fn resolve_style(
     let w_fw = resolve_prop(pack, StyleProp.FontWeight, state, overrides);
     if w_fw.found { out.font_weight = w_fw.enum_val; }
 
+    // Disabled readability invariant:
+    // Disabled text MUST NEVER collapse onto its disabled surface color (e.g. `dis:bg-mut dis:tx-mut`);
+    // enforce WCAG contrast >= 3.0:1 against effective disabled background in BOTH dark and light themes!
+    if state.disabled {
+        let eff_bg = if out.has_bg_color && out.bg_color.a > 0.01f32 {
+            out.bg_color
+        } else {
+            theme.fore.default_shade()
+        };
+        if zui_abi.contrast_ratio(out.text_color, eff_bg) < 3.0 {
+            out.text_color = theme.disabled_fg_for(eff_bg);
+            out.has_text_color = true;
+        }
+    }
+
     return out;
+}
+
+// Resolve a single cached `StylePack` with typed continuous `DynamicStyleParams`.
+// Explicit ZSS `dis:` declarations strictly win over normal `DynamicStyleParams` overrides
+// and hover/active states whenever `state.disabled == true`.
+pub fn resolve_style_with_params(
+    pack: StylePack^,
+    theme: Theme^,
+    root_font_px: f64,
+    state: StyleState,
+    params: DynamicStyleParams^,
+) -> ResolvedStyle {
+    let eff_root = if root_font_px > 0.0 { root_font_px } else { theme.root_font_px };
+    let ov = params.to_overrides_for_root_font(eff_root);
+    return resolve_style(pack, theme, root_font_px, state, ov^);
 }
 
 // ============================================================================
