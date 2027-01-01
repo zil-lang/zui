@@ -469,6 +469,242 @@ impl InspectorApp {
         return out;
     }
 
+    fn present_live_wayland_frame(self~, win: zui_platform_linux.WaylandLiveWindow~) -> zui_host.PresentOutcome {
+        var cand = zui_host.PresentCandidate.capture(self.host.driver^, self.core.last_output_seq + 1u64);
+        let (surf, _) = self.render_surface_for_target("", false);
+        cand.output_seq = self.core.last_output_seq;
+        cand.width_px = surf.width;
+        cand.height_px = surf.height;
+        let pre_ok = self.host.driver.validate_present_candidate(cand);
+        if !pre_ok.is_accepted() {
+            let _ = self.host.driver.on_present_receipt(cand.into_receipt(pre_ok));
+            return pre_ok;
+        }
+        let po = win.present_surface_checked(surf^);
+        let _ = self.host.driver.on_present_receipt(cand.into_receipt(po));
+        return po;
+    }
+
+    // ========================================================================
+    // UI-2/UI-3: Real-Clock, Bounded-Batch, Single-Present Native Wayland Loop
+    // Uses real `xdg_toplevel` configure/ack_configure, `wl_shm` double-buffered
+    // `wl_buffer.release` reuse, `wl_seat` pointer/keyboard input, and 0% idle poll.
+    // ========================================================================
+
+    pub fn run_live_wayland_window(
+        self~,
+        win_in: zui_platform_linux.WaylandLiveWindow,
+        max_events: i64,
+        write_ppm_path: [u8]^,
+        wayland_smoke: bool,
+    ) -> i32 {
+        var win = win_in;
+        if win.width > 0 && win.height > 0 {
+            let cur_w = zui_abi.snap_edge(self.host.driver.env.viewport.w, 1.0);
+            let cur_h = zui_abi.snap_edge(self.host.driver.env.viewport.h, 1.0);
+            if win.width != cur_w || win.height != cur_h {
+                self.core.on_viewport_resized(self.host.driver~, f64(win.width), f64(win.height));
+                self.vulkan.on_env_changed(self.host.driver.env.rev);
+            }
+        }
+
+        // Initial render + Wayland wl_shm frame commit + roundtrip!
+        let _ = self.present_live_wayland_frame(win~);
+        let _ = win.roundtrip();
+        let _ = io.println("WAYLAND_LIVE_WINDOW_READY");
+
+        var running = true;
+        var close_requested = false;
+        var handled: i64 = 0;
+        var idle_waits: i64 = 0;
+        var smoke_done = false;
+        let max_events_per_batch: i64 = 16;
+
+        while running {
+            var need_redraw = false;
+            var drained_any = false;
+            var draining = true;
+            var batch_events: i64 = 0;
+
+            while draining && !close_requested && batch_events < max_events_per_batch {
+                let ev = win.poll_next_event(self.host.driver.env.rev);
+                ev match {
+                    zui_platform_linux.WaylandOsEvent.None => {
+                        draining = false;
+                    },
+                    zui_platform_linux.WaylandOsEvent.Configure(nw, nh) => {
+                        handled += 1;
+                        batch_events += 1;
+                        drained_any = true;
+                        if nw > 0 && nh > 0 {
+                            self.core.on_viewport_resized(self.host.driver~, f64(nw), f64(nh));
+                            self.vulkan.on_env_changed(self.host.driver.env.rev);
+                            need_redraw = true;
+                        }
+                    },
+                    zui_platform_linux.WaylandOsEvent.Pointer(pe) => {
+                        handled += 1;
+                        batch_events += 1;
+                        drained_any = true;
+                        let r = self.core.handle_pointer_event(self.host.driver~, pe);
+                        self.handle_input_result(r, pe.timestamp_ns);
+                        if r.needs_redraw {
+                            need_redraw = true;
+                        }
+                    },
+                    zui_platform_linux.WaylandOsEvent.Scroll(_, dy, _, _) => {
+                        handled += 1;
+                        batch_events += 1;
+                        drained_any = true;
+                        if self.core.scroll_list_by(self.host.driver~, dy) {
+                            need_redraw = true;
+                        }
+                    },
+                    zui_platform_linux.WaylandOsEvent.KeyInput(ki) => {
+                        handled += 1;
+                        batch_events += 1;
+                        drained_any = true;
+                        let r = self.core.handle_key_and_text(
+                            self.host.driver~,
+                            ki.key,
+                            ki.keysym,
+                            ki.text_utf8.as_slice(),
+                        );
+                        self.handle_input_result(r, ki.key.timestamp_ns);
+                        if r.needs_redraw {
+                            need_redraw = true;
+                        }
+                    },
+                    zui_platform_linux.WaylandOsEvent.CloseRequested => {
+                        handled += 1;
+                        close_requested = true;
+                        running = false;
+                    },
+                };
+                if max_events > 0 && handled >= max_events {
+                    close_requested = true;
+                    running = false;
+                }
+            }
+
+            // Headless compositor smoke mode: dispatch a real pointer click onto "仅看差异"
+            // checkbox from live ControlTree, commit frame 2 waiting on wl_buffer.release, and close!
+            if wayland_smoke && !smoke_done && !close_requested {
+                smoke_done = true;
+                let cidx = self.core.tree.find_index_by_node_id(self.core.only_diff_el.node_id);
+                if cidx >= 0 {
+                    let crect = self.core.tree.nodes.as_slice()[cidx].rect;
+                    let cpt = zui_abi.PointF.new(crect.x + crect.w * 0.5, crect.y + crect.h * 0.5);
+                    let erev = self.host.driver.env.rev;
+                    let r_dn = self.core.handle_pointer_event(
+                        self.host.driver~,
+                        zui_abi.PointerEvent.mouse(zui_abi.PointerPhase.Down, cpt, erev, 1u64, 1000u64, 1u32),
+                    );
+                    self.handle_input_result(r_dn, 1000u64);
+                    let r_up = self.core.handle_pointer_event(
+                        self.host.driver~,
+                        zui_abi.PointerEvent.mouse(zui_abi.PointerPhase.Up, cpt, erev, 2u64, 2000u64, 0u32),
+                    );
+                    self.handle_input_result(r_up, 2000u64);
+                    handled += 2;
+                    let _ = self.present_live_wayland_frame(win~);
+                    let _ = win.roundtrip();
+                }
+                win.request_close();
+                close_requested = true;
+                running = false;
+            }
+
+            if !running {
+                break;
+            }
+
+            let now_ns = zui_platform_linux.monotonic_now_ns();
+            let step_out = self.host.driver.step(now_ns, 16);
+            if need_redraw || step_out.needs_frame {
+                let _ = self.present_live_wayland_frame(win~);
+                idle_waits = 0;
+            } else if drained_any {
+                idle_waits = 0;
+            }
+
+            if !close_requested {
+                let after_ns = zui_platform_linux.monotonic_now_ns();
+                let post_step = self.host.driver.step(after_ns, 16);
+                if post_step.needs_frame && !close_requested {
+                    let _ = self.present_live_wayland_frame(win~);
+                } else if batch_events < max_events_per_batch {
+                    let max_wait_ms: i32 = if max_events > 0 { 100 } else { 250 };
+                    let got_ev = win.wait_for_event_deadline(after_ns, post_step.earliest_deadline_ns, max_wait_ms);
+                    if !got_ev && max_events > 0 {
+                        idle_waits += 1;
+                        if idle_waits >= 5 {
+                            running = false;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Write final live screenshot ONLY if --ppm <path> was explicitly requested.
+        var ppm_failed = false;
+        if write_ppm_path.len() > 0 {
+            let ppm_out = self.render_frame(write_ppm_path);
+            if !ppm_out.ppm_written {
+                ppm_failed = true;
+            }
+        }
+
+        let _ = win.roundtrip();
+        let acks = win.configure_acks_count;
+        let committed = win.frames_committed_count;
+        let released = win.buffers_released_count;
+        let proto_errs = win.protocol_errors_count;
+        win.close();
+
+        print_kv_i64("Wayland 实窗处理事件数: ", handled);
+        print_kv_u64("Wayland 实窗 configure 应答次数: ", acks);
+        print_kv_u64("Wayland 实窗提交帧数: ", committed);
+        print_kv_u64("Wayland 实窗 wl_buffer.release 回收次数: ", released);
+        print_kv_u64("Wayland 实窗协议错误数: ", proto_errs);
+        print_kv_i64("Wayland 实窗过滤匹配事件数: ", self.core.filtered_indices.len());
+        print_kv_i64("Wayland 实窗结束时选中步骤: #", self.core.selected_step);
+        print_kv_i64("Wayland 实窗离线首差步骤: #", self.core.diff_report.first_diff_step());
+        print_kv_u64("控件树重建次数(tree_rebuilds): ", self.core.tree_rebuilds);
+        print_kv_u64("布局运行次数(layout_runs): ", self.core.layout_runs);
+        print_kv_u64("绘制运行次数(paint_runs): ", self.core.paint_runs);
+        if proto_errs > 0u64 {
+            let _ = io.println("错误: Wayland 合成器报告协议错误");
+            return 7;
+        }
+        if ppm_failed {
+            let _ = io.println("错误: 无法写出 PPM 截图（Wayland 实窗退出路径）");
+            return 6;
+        }
+        return 0;
+    }
+
+    // Unified live window entrypoint: tries native Wayland (`WAYLAND_DISPLAY`) FIRST,
+    // falls back to native X11 (`DISPLAY`), and explicitly reports `WINDOWLESS_FALLBACK`
+    // only when neither display server is available!
+    pub fn run_live_window(
+        self~,
+        max_events: i64,
+        write_ppm_path: [u8]^,
+        wayland_smoke: bool,
+    ) -> i32 {
+        let vp = self.host.driver.env.viewport;
+        let w_px = zui_abi.snap_edge(vp.w, 1.0);
+        let h_px = zui_abi.snap_edge(vp.h, 1.0);
+        zui_platform_linux.WaylandLiveWindow.open("ZUI 中文回放检查器 v0.6.2", w_px, h_px) match {
+            Option.Some(wl_win) => {
+                return self.run_live_wayland_window(wl_win, max_events, write_ppm_path, wayland_smoke);
+            },
+            Option.None() => {},
+        };
+        return self.run_live_x11_window(max_events, write_ppm_path);
+    }
+
     fn present_live_x11_frame(self~, win: zui_platform_linux.X11LiveWindow~) {
         var cand = zui_host.PresentCandidate.capture(self.host.driver^, self.core.last_output_seq + 1u64);
         let (surf, _) = self.render_surface_for_target("", false);
@@ -495,7 +731,7 @@ impl InspectorApp {
         var win = zui_platform_linux.X11LiveWindow.open("ZUI 中文回放检查器 v0.6.2", w_px, h_px) match {
             Option.Some(w) => w,
             Option.None() => {
-                let _ = io.println("提示: 未检测到可用 X11 DISPLAY，跳过实窗并退回无窗渲染。");
+                let _ = io.println("WINDOWLESS_FALLBACK: 未检测到可用 Wayland (WAYLAND_DISPLAY) 或 X11 (DISPLAY)，跳过实窗并退回无窗渲染。");
                 let fb_out = self.render_frame(write_ppm_path);
                 if write_ppm_path.len() > 0 && !fb_out.ppm_written {
                     let _ = io.println("错误: 无法写出 PPM 截图（无窗回退路径）");
@@ -750,6 +986,10 @@ pub fn main() -> i32 {
     var locate_flag_set = false;
     var locate_flag_val = false;
     var live_window = false;
+    var wayland_smoke = env.get("ZUI_WAYLAND_SMOKE") match {
+        Option.Some(v) => bytes_eq(v.as_slice(), "1") || bytes_eq(v.as_slice(), "true"),
+        Option.None() => false,
+    };
     var max_events: i64 = 0;
     var win_w: f64 = 960.0;
     var win_h: f64 = 540.0;
@@ -789,6 +1029,8 @@ pub fn main() -> i32 {
                     locate_flag_val = false;
                 } else if bytes_eq(s, "--live-window") {
                     live_window = true;
+                } else if bytes_eq(s, "--wayland-smoke") {
+                    wayland_smoke = true;
                 } else if bytes_eq(s, "--max-events") && i + 1 < argc {
                     i += 1;
                     env.arg(i) match { Option.Some(v) => { max_events = parse_i64_ascii(v.as_slice()); }, Option.None() => {} };
@@ -909,7 +1151,7 @@ pub fn main() -> i32 {
     }
 
     if live_window {
-        let rc_live = app.run_live_x11_window(max_events, ppm_arg.as_slice());
+        let rc_live = app.run_live_window(max_events, ppm_arg.as_slice(), wayland_smoke);
         print_kv_i64("X11 实窗深色主题(dark_theme): ", if app.core.dark_theme { 1 } else { 0 });
         if prefs_arg.len() > 0 {
             let cur_a = canonicalize_linux_path(cwd.as_slice(), string.as_bytes(app.core.path_a^));
