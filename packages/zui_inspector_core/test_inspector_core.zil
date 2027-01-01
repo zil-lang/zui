@@ -9,6 +9,60 @@ import zui_controls;
 import lib as core_mod;
 
 extern "C" fn exit(code: i32);
+extern "C" fn openat(dirfd: i32, path: u8^&, flags: i32, mode: u32) -> i32;
+extern "C" fn write(fd: i32, buf: u8^&, count: usize) -> i64;
+extern "C" fn close(fd: i32) -> i32;
+extern "C" fn unlink(path: u8^&) -> i32;
+extern "C" fn zil_glibc_errno_exchange(next: i32) -> i32;
+
+fn posix_exclusive_create_file(tmp_path: [u8]^, data: [u8]^) -> i32 {
+    if tmp_path.len() == 0 { return 2; }
+    var c_path: Vec<u8> = Vec.new();
+    var i: i64 = 0;
+    while i < tmp_path.len() {
+        if tmp_path[i] == 0u8 { return 2; }
+        c_path.push(tmp_path[i]);
+        i += 1;
+    }
+    c_path.push(0u8);
+    let ps = c_path.as_slice();
+    var fd: i32 = -1;
+    var err: i32 = 0;
+    trust {
+        let _ = zil_glibc_errno_exchange(0);
+        fd = openat(-100, ps[0].^&, 524481, 384u32);
+        if fd < 0 { err = zil_glibc_errno_exchange(0); }
+    }
+    if fd < 0 {
+        if err == 17 { return 1; }
+        return 2;
+    }
+    var off: i64 = 0;
+    var ok = true;
+    while off < data.len() {
+        var chunk: i64 = 0;
+        var werr: i32 = 0;
+        trust {
+            let _ = zil_glibc_errno_exchange(0);
+            chunk = write(fd, data[off].^&, usize(data.len() - off));
+            if chunk < 0 { werr = zil_glibc_errno_exchange(0); }
+        }
+        if chunk < 0 {
+            if werr == 4 { continue; }
+            ok = false;
+            break;
+        }
+        if chunk == 0 { ok = false; break; }
+        off += chunk;
+    }
+    var crc: i32 = 0;
+    trust { crc = close(fd); }
+    if !ok || crc != 0 {
+        trust { let _ = unlink(ps[0].^&); }
+        return 2;
+    }
+    return 0;
+}
 
 fn fail(code: i32) -> i32 {
     trust { exit(code); }
@@ -186,7 +240,7 @@ pub fn test_ui3_persistent_tree_incremental_paint_and_640x400_responsive_layout(
     var app = core_mod.InspectorCore.new(drv~);
 
     let b1 = app.render_frame_bundle(drv~, "");
-    let b2 = app.render_frame_bundle(drv~, "/tmp/zui_core_single_path.ppm");
+    let b2 = app.render_frame_bundle_with_writer(drv~, "/tmp/zui_core_single_path.ppm", posix_exclusive_create_file);
     // Exact same render path -> identical framebuffer checksum between live surface and PPM export!
     if b1.metrics.checksum_u64 == 0u64 || b1.metrics.checksum_u64 != b2.metrics.checksum_u64 { return fail(1); }
     if !b2.metrics.ppm_written || b2.metrics.render_passes < 1 { return fail(2); }
@@ -822,7 +876,7 @@ pub fn test_r6_p0_2_collision_free_detail_identity_and_prefs_persistence() -> i3
     prefs.only_diff = true;
     prefs.filter_panel_open = false;
     prefs.active_tab = core_mod.tab_key_diff();
-    if !core_mod.save_prefs_file("/tmp/zui_r6_prefs.ini", prefs) { return fail(6); }
+    if !core_mod.save_prefs_file_checked_with("/tmp/zui_r6_prefs.ini", prefs, posix_exclusive_create_file).is_ok() { return fail(6); }
     let loaded = core_mod.load_prefs_file("/tmp/zui_r6_prefs.ini") match {
         Option.Some(p) => p,
         Option.None() => { return fail(7); },
@@ -843,13 +897,13 @@ pub fn test_r6_p0_2_collision_free_detail_identity_and_prefs_persistence() -> i3
 // 14. R7-P0: Recording & Prefs overwrite protection (disposable copies byte-for-byte unchanged!),
 //     ZUI_PREFS_V2 refusal, missing parent dir error, lexical path conflicts, and SoftwareSurface.env_rev binding.
 pub fn test_r7_p0_prefs_overwrite_protection_and_path_conflicts() -> i32 {
-    // 14a. Disposable ZUI_REPLAY_V1 copy MUST NEVER be overwritten by save_prefs_file_checked!
+    // 14a. Disposable ZUI_REPLAY_V1 copy MUST NEVER be overwritten by save_prefs_file_checked_with!
     let rec_bytes = "ZUI_REPLAY_V1\n# name=disposable_copy\n0\t1\t0\t0\t0\t1\t0\t标题\t详情\trow_0\n";
     let rec_copy = "/tmp/zui_r7_disposable_rec_copy.zrec";
     let _ = fs.write_bytes(rec_copy, rec_bytes);
     let lr_rec = core_mod.load_prefs_file_checked(rec_copy);
     if !lr_rec.status.eq(core_mod.PrefsLoadStatus.UnrecognizedFormat) { return fail(1); }
-    let sr_rec = core_mod.save_prefs_file_checked(rec_copy, core_mod.InspectorPrefs.defaults());
+    let sr_rec = core_mod.save_prefs_file_checked_with(rec_copy, core_mod.InspectorPrefs.defaults(), posix_exclusive_create_file);
     if sr_rec.is_ok() || !sr_rec.status.eq(core_mod.PrefsSaveStatus.RefusedOverwriteUnknown) { return fail(2); }
     // Verify original recording bytes are 100% intact byte-for-byte!
     let after_rec = fs.read_to_bytes(rec_copy) match {
@@ -866,7 +920,7 @@ pub fn test_r7_p0_prefs_overwrite_protection_and_path_conflicts() -> i32 {
     if !lr_v2.status.eq(core_mod.PrefsLoadStatus.IncompatibleVersion) || lr_v2.found_version != 2u32 {
         return fail(5);
     }
-    let sr_v2 = core_mod.save_prefs_file_checked(v2_path, core_mod.InspectorPrefs.defaults());
+    let sr_v2 = core_mod.save_prefs_file_checked_with(v2_path, core_mod.InspectorPrefs.defaults(), posix_exclusive_create_file);
     if sr_v2.is_ok() || !sr_v2.status.eq(core_mod.PrefsSaveStatus.RefusedIncompatibleVersion) {
         return fail(6);
     }
@@ -880,7 +934,7 @@ pub fn test_r7_p0_prefs_overwrite_protection_and_path_conflicts() -> i32 {
     let missing_parent = "/tmp/zui_r7_definitely_no_such_dir_999/prefs.ini";
     let lr_miss = core_mod.load_prefs_file_checked(missing_parent);
     if !lr_miss.status.eq(core_mod.PrefsLoadStatus.MissingFile) { return fail(9); }
-    let sr_miss = core_mod.save_prefs_file_checked(missing_parent, core_mod.InspectorPrefs.defaults());
+    let sr_miss = core_mod.save_prefs_file_checked_with(missing_parent, core_mod.InspectorPrefs.defaults(), posix_exclusive_create_file);
     if sr_miss.is_ok() || !sr_miss.status.eq(core_mod.PrefsSaveStatus.WriteTempFailed) { return fail(10); }
 
     // 14d. Valid brand-new prefs file initializes cleanly and updates atomically!
@@ -888,7 +942,7 @@ pub fn test_r7_p0_prefs_overwrite_protection_and_path_conflicts() -> i32 {
     let _ = fs.remove_file(fresh_path);
     var p1 = core_mod.InspectorPrefs.defaults();
     p1.dark_theme = false;
-    let sr_new = core_mod.save_prefs_file_checked(fresh_path, p1);
+    let sr_new = core_mod.save_prefs_file_checked_with(fresh_path, p1, posix_exclusive_create_file);
     if !sr_new.is_ok() { return fail(11); }
     let lr_new = core_mod.load_prefs_file_checked(fresh_path);
     if !lr_new.status.eq(core_mod.PrefsLoadStatus.Loaded) || lr_new.prefs.dark_theme { return fail(12); }
@@ -921,13 +975,38 @@ pub fn test_r7_p0_prefs_overwrite_protection_and_path_conflicts() -> i32 {
     return 0;
 }
 
-// Test 15 (Round 8 P0): Exclusive temp creation NEVER overwrites or moves pre-existing
-// `view.zui_prefs_tmp`, `shot.zui_ppm_tmp`, or colliding same-directory candidate files;
-// missing parent dir for PPM returns explicit error without touching anything!
+// Test 15 (Round 8/9 P0):
+// 1. Unconfigured defaults (`save_prefs_file_checked` & `render_frame_bundle` with non-empty PPM)
+//    FAIL CLOSED with ExclusiveCreateUnavailable without touching any file!
+// 2. Same target + same payload length with different nonces select DISTINCT attempt-0 temp candidates!
+// 3. Kernel O_CREAT|O_EXCL skips colliding attempt-0 files untouched AND preserves `view.zui_prefs_tmp` / `shot.zui_ppm_tmp` byte-for-byte!
+// 4. Missing parent dir for PPM returns explicit error without touching anything!
 pub fn test_r8_p0_exclusive_temp_preserves_preexisting_tmp_and_ppm_error() -> i32 {
     let sentinel_rec = "ZUI_REPLAY_V1\n1\t100\t0\t0\t0\t1\t0\t0\t0\t100\t保护录制\trec/a\t原始只读内容\n";
 
-    // 15a. Pre-existing `view.zui_prefs_tmp` MUST survive `save_prefs_file_checked(view)` byte-for-byte!
+    // 15a. Fail-closed defaults MUST refuse without an OS exclusive-create backend!
+    let uncfg_prefs = "/tmp/zui_r9_uncfg_prefs.ini";
+    let uncfg_ppm = "/tmp/zui_r9_uncfg_shot.ppm";
+    let _ = fs.remove_file(uncfg_prefs);
+    let _ = fs.remove_file(uncfg_ppm);
+    let sr_uncfg = core_mod.save_prefs_file_checked(uncfg_prefs, core_mod.InspectorPrefs.defaults());
+    if sr_uncfg.is_ok() || !sr_uncfg.status.eq(core_mod.PrefsSaveStatus.ExclusiveCreateUnavailable) { return fail(14); }
+    if fs.exists(uncfg_prefs) { return fail(15); }
+
+    var drv = make_driver(320.0, 200.0);
+    var app = core_mod.InspectorCore.new(drv~);
+    let bun_uncfg = app.render_frame_bundle(drv~, uncfg_ppm);
+    if bun_uncfg.metrics.ppm_written || fs.exists(uncfg_ppm) { return fail(16); }
+    if string.as_bytes(bun_uncfg.ppm_error^).len() == 0 { return fail(17); }
+
+    // 15b. Two writes with SAME target and SAME payload length under different nonces pick DISTINCT attempt-0 temp names!
+    let salt1 = core_mod.compute_exclusive_temp_salt("/tmp/same.ini", "ZUI_PREFS_V1\na=1\n", "prefs", 1u64);
+    let salt2 = core_mod.compute_exclusive_temp_salt("/tmp/same.ini", "ZUI_PREFS_V1\na=1\n", "prefs", 2u64);
+    let cand1 = core_mod.build_exclusive_temp_candidate("/tmp/same.ini", "prefs", salt1, 0);
+    let cand2 = core_mod.build_exclusive_temp_candidate("/tmp/same.ini", "prefs", salt2, 0);
+    if bytes_eq(cand1.as_slice(), cand2.as_slice()) { return fail(18); }
+
+    // 15c. Pre-existing `view.zui_prefs_tmp` MUST survive `save_prefs_file_checked_with(view)` byte-for-byte!
     let view_target = "/tmp/zui_r8_view_prefs_target";
     let view_legacy_tmp = "/tmp/zui_r8_view_prefs_target.zui_prefs_tmp";
     let _ = fs.remove_file(view_target);
@@ -936,7 +1015,7 @@ pub fn test_r8_p0_exclusive_temp_preserves_preexisting_tmp_and_ppm_error() -> i3
 
     var prefs = core_mod.InspectorPrefs.defaults();
     prefs.dark_theme = false;
-    let sr = core_mod.save_prefs_file_checked(view_target, prefs);
+    let sr = core_mod.save_prefs_file_checked_with_nonce(view_target, prefs, 7u64, posix_exclusive_create_file);
     if !sr.is_ok() { return fail(1); }
     if !fs.exists(view_legacy_tmp) { return fail(2); }
     let after_legacy = fs.read_to_bytes(view_legacy_tmp) match {
@@ -945,16 +1024,14 @@ pub fn test_r8_p0_exclusive_temp_preserves_preexisting_tmp_and_ppm_error() -> i3
     };
     if !bytes_eq(after_legacy.as_slice(), sentinel_rec) { return fail(4); }
 
-    // 15b. Pre-existing `shot.zui_ppm_tmp` MUST survive `render_frame_bundle(shot)` byte-for-byte!
+    // 15d. Pre-existing `shot.zui_ppm_tmp` MUST survive `render_frame_bundle_with_writer(shot)` byte-for-byte!
     let shot_target = "/tmp/zui_r8_shot_target";
     let shot_legacy_tmp = "/tmp/zui_r8_shot_target.zui_ppm_tmp";
     let _ = fs.remove_file(shot_target);
     let _ = fs.remove_file(shot_legacy_tmp);
     let _ = fs.write_bytes(shot_legacy_tmp, sentinel_rec);
 
-    var drv = make_driver(320.0, 200.0);
-    var app = core_mod.InspectorCore.new(drv~);
-    let bun = app.render_frame_bundle(drv~, shot_target);
+    let bun = app.render_frame_bundle_with_writer(drv~, shot_target, posix_exclusive_create_file);
     if !bun.metrics.ppm_written || bun.metrics.ppm_bytes < 100000 { return fail(5); }
     if !fs.exists(shot_legacy_tmp) { return fail(6); }
     let after_shot_tmp = fs.read_to_bytes(shot_legacy_tmp) match {
@@ -963,26 +1040,36 @@ pub fn test_r8_p0_exclusive_temp_preserves_preexisting_tmp_and_ppm_error() -> i3
     };
     if !bytes_eq(after_shot_tmp.as_slice(), sentinel_rec) { return fail(8); }
 
-    // 15c. Exclusive writer handles real pre-existing file collision cleanly!
+    // 15e. Pre-existing file at EXACT attempt-0 candidate path MUST survive untouched while attempt-1 succeeds!
     let coll_target = "/tmp/zui_r8_coll_target";
     let _ = fs.remove_file(coll_target);
     let payload = "ZUI_PREFS_V1\ndark_theme=0\n";
-    let wr_ok = core_mod.write_file_atomic_exclusive_with(
+    let salt_coll = core_mod.compute_exclusive_temp_salt(coll_target, payload, "prefs", 42u64);
+    let exact_attempt0 = core_mod.build_exclusive_temp_candidate(coll_target, "prefs", salt_coll, 0);
+    let _ = fs.remove_file(exact_attempt0.as_slice());
+    let _ = fs.write_bytes(exact_attempt0.as_slice(), sentinel_rec);
+
+    let wr_ok = core_mod.write_file_atomic_exclusive_with_nonce(
         coll_target,
         payload,
         "prefs",
-        core_mod.default_exclusive_create_file,
+        42u64,
+        posix_exclusive_create_file,
     );
     if !wr_ok.is_ok() { return fail(9); }
+    // Verify attempt-0 colliding file is STILL intact byte-for-byte!
+    if !fs.exists(exact_attempt0.as_slice()) { return fail(19); }
+    let after_a0 = fs.read_to_bytes(exact_attempt0.as_slice()) match { .ok(b) => b, .err(_) => { return fail(20); } };
+    if !bytes_eq(after_a0.as_slice(), sentinel_rec) { return fail(21); }
     let coll_read = fs.read_to_bytes(coll_target) match {
         .ok(b) => b,
         .err(_) => { return fail(10); },
     };
     if !bytes_eq(coll_read.as_slice(), payload) { return fail(11); }
 
-    // 15d. Missing parent dir for PPM MUST fail with non-empty diagnostic and ppm_written == false!
+    // 15f. Missing parent dir for PPM MUST fail with non-empty diagnostic and ppm_written == false!
     let bad_ppm = "/tmp/zui_r8_no_such_ppm_dir_xyz/shot.ppm";
-    let bun_bad = app.render_frame_bundle(drv~, bad_ppm);
+    let bun_bad = app.render_frame_bundle_with_writer(drv~, bad_ppm, posix_exclusive_create_file);
     if bun_bad.metrics.ppm_written { return fail(12); }
     if string.as_bytes(bun_bad.ppm_error^).len() == 0 { return fail(13); }
 
@@ -991,6 +1078,7 @@ pub fn test_r8_p0_exclusive_temp_preserves_preexisting_tmp_and_ppm_error() -> i3
     let _ = fs.remove_file(shot_target);
     let _ = fs.remove_file(shot_legacy_tmp);
     let _ = fs.remove_file(coll_target);
+    let _ = fs.remove_file(exact_attempt0.as_slice());
     return 0;
 }
 

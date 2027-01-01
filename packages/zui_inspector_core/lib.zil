@@ -284,6 +284,7 @@ pub enum PrefsSaveStatus {
     PathConflict,
     WriteTempFailed,
     RenameFailed,
+    ExclusiveCreateUnavailable,
 }
 
 impl PrefsSaveStatus {
@@ -296,6 +297,7 @@ impl PrefsSaveStatus {
             PrefsSaveStatus.PathConflict => 5u32,
             PrefsSaveStatus.WriteTempFailed => 6u32,
             PrefsSaveStatus.RenameFailed => 7u32,
+            PrefsSaveStatus.ExclusiveCreateUnavailable => 8u32,
         };
     }
 
@@ -526,6 +528,7 @@ pub enum AtomicWriteStatus {
     ParentUnwritable,
     ExclusiveCollision,
     RenameFailed,
+    ExclusiveCreateUnavailable,
 }
 
 impl AtomicWriteStatus {
@@ -537,6 +540,7 @@ impl AtomicWriteStatus {
             AtomicWriteStatus.ParentUnwritable => 3,
             AtomicWriteStatus.ExclusiveCollision => 4,
             AtomicWriteStatus.RenameFailed => 5,
+            AtomicWriteStatus.ExclusiveCreateUnavailable => 6,
         };
         let b = other match {
             AtomicWriteStatus.Written => 0,
@@ -545,6 +549,7 @@ impl AtomicWriteStatus {
             AtomicWriteStatus.ParentUnwritable => 3,
             AtomicWriteStatus.ExclusiveCollision => 4,
             AtomicWriteStatus.RenameFailed => 5,
+            AtomicWriteStatus.ExclusiveCreateUnavailable => 6,
         };
         return a == b;
     }
@@ -637,28 +642,34 @@ pub fn build_exclusive_temp_candidate(
 }
 
 // Exclusive-create contract for OS hooks:
-//   0 => brand-new file exclusively created and all bytes written
+//   0 => brand-new file exclusively created (kernel O_CREAT|O_EXCL or Win32 CREATE_NEW) and all bytes written
 //   1 => file/symlink already exists at path (untouched; caller MUST retry next candidate)
 //   2 => unrecoverable I/O error (e.g. parent dir missing/unwritable; nothing left behind)
-pub fn default_exclusive_create_file(tmp_path: [u8]^, data: [u8]^) -> i32 {
-    if fs.exists(tmp_path) {
-        return 1;
-    }
-    return fs.write_bytes(tmp_path, data) match {
-        .ok(_) => 0,
-        .err(_) => {
-            if fs.exists(tmp_path) {
-                let _ = fs.remove_file(tmp_path);
-            }
-            2
-        },
-    };
+//   3 => OS atomic exclusive-create capability unavailable (fail closed; NEVER fall back to racy check-then-truncate!)
+pub fn default_exclusive_create_file(_tmp_path: [u8]^, _data: [u8]^) -> i32 {
+    return 3;
 }
 
-pub fn write_file_atomic_exclusive_with(
+pub fn compute_exclusive_temp_salt(target_path: [u8]^, data: [u8]^, tag: [u8]^, nonce: u64) -> u64 {
+    let tag_h = (fnv1a_bytes(tag) % 4294967291u64) * 2654435761u64;
+    let len_h = u64(data.len() % 4294967291) * 40503u64;
+    // Sample up to 256 payload bytes (head + tail) so identical-length payloads with distinct content diverge fast.
+    let sample_n = if data.len() > 256 { 256 } else { data.len() };
+    let head_h = fnv1a_bytes(data[0..sample_n]);
+    let tail_h = if data.len() > 256 {
+        fnv1a_bytes(data[(data.len() - 128)..data.len()])
+    } else {
+        0u64
+    };
+    let nonce_h = ((nonce % 4294967291u64) * 16777619u64) + 1315423911u64;
+    return fnv1a_bytes(target_path) |^ tag_h |^ len_h |^ head_h |^ tail_h |^ nonce_h;
+}
+
+pub fn write_file_atomic_exclusive_with_nonce(
     target_path: [u8]^,
     data: [u8]^,
     tag: [u8]^,
+    nonce: u64,
     create_excl_fn: fn([u8]^, [u8]^) -> i32,
 ) -> AtomicWriteResult {
     if target_path.len() == 0 {
@@ -674,9 +685,7 @@ pub fn write_file_atomic_exclusive_with(
         };
     }
 
-    let tag_h = (fnv1a_bytes(tag) % 4294967291u64) * 2654435761u64;
-    let len_h = u64(data.len() % 4294967291) * 40503u64;
-    let base_salt = fnv1a_bytes(target_path) |^ tag_h |^ len_h;
+    let base_salt = compute_exclusive_temp_salt(target_path, data, tag, nonce);
     var owned_tmp: Vec<u8> = Vec.new();
     var created = false;
     var attempt: i64 = 0;
@@ -692,6 +701,16 @@ pub fn write_file_atomic_exclusive_with(
             // Candidate already exists: NEVER touch or unlink it; try another unique name!
             attempt += 1;
             continue;
+        }
+        if rc == 3 {
+            return AtomicWriteResult {
+                status: AtomicWriteStatus.ExclusiveCreateUnavailable,
+                message: make_prefs_diag(
+                    "原子写入拒绝: 当前未注入操作系统独占创建后端（POSIX O_CREAT|O_EXCL 或 Win32 CREATE_NEW），禁止退回非原子覆写，原文件未改动",
+                    target_path,
+                    "",
+                ),
+            };
         }
         return AtomicWriteResult {
             status: AtomicWriteStatus.ParentUnwritable,
@@ -725,9 +744,19 @@ pub fn write_file_atomic_exclusive_with(
     };
 }
 
-pub fn save_prefs_file_checked_with(
+pub fn write_file_atomic_exclusive_with(
+    target_path: [u8]^,
+    data: [u8]^,
+    tag: [u8]^,
+    create_excl_fn: fn([u8]^, [u8]^) -> i32,
+) -> AtomicWriteResult {
+    return write_file_atomic_exclusive_with_nonce(target_path, data, tag, 1u64, create_excl_fn);
+}
+
+pub fn save_prefs_file_checked_with_nonce(
     path: [u8]^,
     p: InspectorPrefs,
+    nonce: u64,
     create_excl_fn: fn([u8]^, [u8]^) -> i32,
 ) -> PrefsSaveResult {
     if path.len() == 0 {
@@ -759,11 +788,17 @@ pub fn save_prefs_file_checked_with(
     }
 
     let buf = encode_prefs_v1(p);
-    let wr = write_file_atomic_exclusive_with(path, buf.as_slice(), "prefs", create_excl_fn);
+    let wr = write_file_atomic_exclusive_with_nonce(path, buf.as_slice(), "prefs", nonce, create_excl_fn);
     if wr.is_ok() {
         return PrefsSaveResult {
             status: PrefsSaveStatus.Saved,
             message: string.empty(),
+        };
+    }
+    if wr.status.eq(AtomicWriteStatus.ExclusiveCreateUnavailable) {
+        return PrefsSaveResult {
+            status: PrefsSaveStatus.ExclusiveCreateUnavailable,
+            message: wr.message,
         };
     }
     if wr.status.eq(AtomicWriteStatus.RenameFailed) {
@@ -778,6 +813,15 @@ pub fn save_prefs_file_checked_with(
     };
 }
 
+pub fn save_prefs_file_checked_with(
+    path: [u8]^,
+    p: InspectorPrefs,
+    create_excl_fn: fn([u8]^, [u8]^) -> i32,
+) -> PrefsSaveResult {
+    return save_prefs_file_checked_with_nonce(path, p, 1u64, create_excl_fn);
+}
+
+// Fail-closed default: refuses to write without an OS atomic exclusive-create backend!
 pub fn save_prefs_file_checked(path: [u8]^, p: InspectorPrefs) -> PrefsSaveResult {
     return save_prefs_file_checked_with(path, p, default_exclusive_create_file);
 }
@@ -3923,10 +3967,11 @@ impl InspectorCore {
         if write_ppm_path.len() > 0 {
             let encoded = surf.encode_ppm();
             ppm_len = encoded.len();
-            let wr = write_file_atomic_exclusive_with(
+            let wr = write_file_atomic_exclusive_with_nonce(
                 write_ppm_path,
                 encoded.as_slice(),
                 "ppm",
+                self.last_output_seq,
                 create_excl_fn,
             );
             ppm_ok = wr.is_ok();
