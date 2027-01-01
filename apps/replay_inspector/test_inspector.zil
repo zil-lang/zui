@@ -1,5 +1,6 @@
 // End-to-End Integration Tests for apps/replay_inspector (v0.6.2 Stages 1–5 + UI-1/UI-2/UI-3).
 
+import std.fs;
 import std.string;
 import zui_abi;
 import zui_core;
@@ -511,6 +512,67 @@ pub fn test_stage6_present_receipt_scheduler_and_vulkan_stale_rejection() -> i32
     if app.host.driver.last_presented_env_rev == old_env_rev && app.host.driver.late_present_receipts == 0u64 {
         return fail(13);
     }
+    return 0;
+}
+
+// Stage 7 (Round 8 P0 + Cross-Platform Font Injection):
+// 1. Kernel-atomic O_CREAT|O_EXCL returns EEXIST (1) on pre-existing file without altering a single byte.
+// 2. Saving prefs & exporting PPM never clobbers pre-existing `view.zui_prefs_tmp` / `shot.zui_ppm_tmp`.
+// 3. Missing parent dir for PPM reports ppm_written == false cleanly.
+// 4. Linux InspectorApp uses real FreeType + HarfBuzz fonts injected from `zui_platform_linux`.
+pub fn test_r8_linux_exclusive_create_and_ppm_failure_parity() -> i32 {
+    let sentinel = "ZUI_REPLAY_V1\n1\t10\t0\t0\t0\t1\t0\t0\t0\t1\t保护只读录制\trec/a\t原始字节\n";
+
+    // 1. Direct kernel O_CREAT|O_EXCL collision test: existing file MUST return 1 (EEXIST) & stay intact!
+    let existing = "/tmp/zui_r8_oexcl_existing.tmp";
+    let _ = fs.remove_file(existing);
+    if inspector.linux_exclusive_create_file(existing, sentinel) != 0 { return fail(1); }
+    if inspector.linux_exclusive_create_file(existing, "OVERWRITE_ATTEMPT") != 1 { return fail(2); }
+    let read_back = fs.read_to_bytes(existing) match {
+        .ok(b) => b,
+        .err(_) => { return fail(3); },
+    };
+    if !bytes_eq(read_back.as_slice(), sentinel) { return fail(4); }
+
+    // 2. `view.zui_prefs_tmp` & `shot.zui_ppm_tmp` survive prefs save & PPM export via linux_exclusive_create_file!
+    let view_p = "/tmp/zui_r8_linux_view";
+    let view_legacy = "/tmp/zui_r8_linux_view.zui_prefs_tmp";
+    let shot_p = "/tmp/zui_r8_linux_shot";
+    let shot_legacy = "/tmp/zui_r8_linux_shot.zui_ppm_tmp";
+    let _ = fs.remove_file(view_p);
+    let _ = fs.remove_file(view_legacy);
+    let _ = fs.remove_file(shot_p);
+    let _ = fs.remove_file(shot_legacy);
+    let _ = fs.write_bytes(view_legacy, sentinel);
+    let _ = fs.write_bytes(shot_legacy, sentinel);
+
+    let sr = zui_inspector_core.save_prefs_file_checked_with(
+        view_p,
+        zui_inspector_core.InspectorPrefs.defaults(),
+        inspector.linux_exclusive_create_file,
+    );
+    if !sr.is_ok() { return fail(5); }
+    if !fs.exists(view_legacy) { return fail(6); }
+    let vl = fs.read_to_bytes(view_legacy) match { .ok(b) => b, .err(_) => { return fail(7); } };
+    if !bytes_eq(vl.as_slice(), sentinel) { return fail(8); }
+
+    var app = inspector.InspectorApp.new(320.0, 200.0, 1.0);
+    if !app.core.fonts.has_freetype() || !app.core.fonts.has_harfbuzz() { return fail(9); }
+
+    let out_ok = app.render_frame(shot_p);
+    if !out_ok.ppm_written || !fs.exists(shot_legacy) { return fail(10); }
+    let sl = fs.read_to_bytes(shot_legacy) match { .ok(b) => b, .err(_) => { return fail(11); } };
+    if !bytes_eq(sl.as_slice(), sentinel) { return fail(12); }
+
+    // 3. Missing parent dir for PPM reports ppm_written == false!
+    let out_bad = app.render_frame("/tmp/zui_r8_missing_parent_dir_987/shot.ppm");
+    if out_bad.ppm_written { return fail(13); }
+
+    let _ = fs.remove_file(existing);
+    let _ = fs.remove_file(view_p);
+    let _ = fs.remove_file(view_legacy);
+    let _ = fs.remove_file(shot_p);
+    let _ = fs.remove_file(shot_legacy);
     return 0;
 }
 

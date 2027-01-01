@@ -227,7 +227,8 @@ impl InspectorApp {
         var vk = zui_platform_linux.VulkanBackend.new(dev, host.probe^);
         vk.device_state.attach_surface(host.driver.surface);
 
-        let core = zui_inspector_core.InspectorCore.new(host.driver~);
+        let linux_fonts = zui_platform_linux.create_linux_font_registry();
+        let core = zui_inspector_core.InspectorCore.new_with_fonts(host.driver~, linux_fonts);
         host.text_input.enter(core.search_editor.session.session);
 
         let empty_anchor = zui_abi.PopupAnchor.below(zui_abi.RectF.zero());
