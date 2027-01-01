@@ -5,6 +5,7 @@
 
 import std.env;
 import std.string;
+import std.utf8;
 import zui_abi;
 import zui_text;
 import zui_2d;
@@ -49,6 +50,7 @@ pub struct Win32DibPacket {
     pub height: i64,
     pub scale: f64,
     pub candidate: zui_host.PresentCandidate,
+    pub pixel_credential: zui_abi.FrameCredential,
     pub header: Win32BitmapInfoHeader,
     pub bgra_bytes: Vec<u8>,
     pub checksum: u64,
@@ -78,6 +80,7 @@ pub fn present_software_to_dib_with_candidate(
         height: surface.height,
         scale: surface.scale,
         candidate: cand,
+        pixel_credential: surface.credential,
         header: hdr,
         bgra_bytes: bgra,
         checksum: csum,
@@ -542,6 +545,7 @@ impl Win32Host {
             } else if surf.credential.env_rev != cand.env_rev
                 || surf.credential.env_rev != self.driver.env.rev
                 || zui_abi.f64_abs(surf.credential.scale - self.driver.env.scale) > 0.0001
+                || (surf.credential.output_seq != 0u64 && cand.output_seq != surf.credential.output_seq)
                 || (surf.credential.width_px > 0 && (surf.credential.width_px != surf.width || surf.credential.width_px != cand.width_px))
                 || (surf.credential.height_px > 0 && (surf.credential.height_px != surf.height || surf.credential.height_px != cand.height_px))
                 || cand.covered_layout_rev > surf.credential.covered_layout_rev
@@ -611,15 +615,33 @@ impl Win32Host {
     }
 
     // Step 2 (Actual Presentation Commit):
-    // Re-validates candidate, packet's embedded prepare-time candidate, and packaged DIB packet
-    // against live HostDriver BEFORE mutating `frames_presented`, `last_dib_checksum`, or
-    // confirming via `on_present_receipt`.
+    // Re-validates candidate, packet's embedded prepare-time candidate, pixel_credential, and
+    // packaged DIB packet against live HostDriver BEFORE mutating `frames_presented`,
+    // `last_dib_checksum`, or confirming via `on_present_receipt`.
     fn present_dib_packet_ref(
         self~,
         cand: zui_host.PresentCandidate,
         pkt: Win32DibPacket^,
     ) -> zui_host.PresentOutcome {
         var outcome = self.driver.validate_present_candidate(cand);
+
+        if outcome.is_accepted() && pkt.pixel_credential.valid {
+            if !pkt.pixel_credential.device.eq(cand.device) || !pkt.pixel_credential.device.eq(self.driver.device) {
+                outcome = zui_host.PresentOutcome.RejectedDeviceLost;
+            } else if !pkt.pixel_credential.surface.eq(cand.surface) || !pkt.pixel_credential.surface.eq(self.driver.surface) {
+                outcome = zui_host.PresentOutcome.RejectedStaleSurface;
+            } else if pkt.pixel_credential.env_rev != cand.env_rev
+                || pkt.pixel_credential.env_rev != self.driver.env.rev
+                || zui_abi.f64_abs(pkt.pixel_credential.scale - self.driver.env.scale) > 0.0001
+                || (pkt.pixel_credential.output_seq != 0u64 && cand.output_seq != pkt.pixel_credential.output_seq)
+                || (pkt.pixel_credential.width_px > 0 && (pkt.pixel_credential.width_px != pkt.width || pkt.pixel_credential.width_px != cand.width_px))
+                || (pkt.pixel_credential.height_px > 0 && (pkt.pixel_credential.height_px != pkt.height || pkt.pixel_credential.height_px != cand.height_px))
+                || cand.covered_layout_rev > pkt.pixel_credential.covered_layout_rev
+                || cand.covered_paint_rev > pkt.pixel_credential.covered_paint_rev
+            {
+                outcome = zui_host.PresentOutcome.RejectedStaleEnv;
+            }
+        }
 
         if outcome.is_accepted() {
             if !pkt.candidate.device.eq(cand.device) || !pkt.candidate.device.eq(self.driver.device) {
@@ -1519,5 +1541,346 @@ pub fn create_win32_font_registry_with_libs(libs: zui_text.NativeFontLibTable) -
 pub fn create_win32_font_registry() -> zui_text.FontRegistry {
     return create_win32_font_registry_with_libs(zui_text.NativeFontLibTable.empty());
 }
+
+// ===== 8. Win32 UTF-16LE Encoder (Full Unicode: ASCII, CJK, Supplementary Surrogate Pairs) =====
+
+pub fn encode_utf16_le_nul(utf8_bytes: [u8]^) -> Vec<u8> {
+    var out: Vec<u8> = Vec.new();
+    let _ = out.reserve((utf8_bytes.len() + 1) * 2);
+    var at: i64 = 0;
+    while at < utf8_bytes.len() {
+        let sc = utf8.decode(utf8_bytes, at);
+        if sc.status == 1 {
+            let cp = sc.value;
+            if cp >= 0 && cp <= 65535 {
+                let u = u32(cp);
+                out.push(u8(u & 255u32));
+                out.push(u8((u >> 8u32) & 255u32));
+            } else if cp >= 65536 && cp <= 1114111 {
+                let v = u32(cp - 65536);
+                let hi = 55296u32 + (v >> 10u32); // 0xD800 + high 10 bits
+                let lo = 56320u32 + (v & 1023u32); // 0xDC00 + low 10 bits
+                out.push(u8(hi & 255u32));
+                out.push(u8((hi >> 8u32) & 255u32));
+                out.push(u8(lo & 255u32));
+                out.push(u8((lo >> 8u32) & 255u32));
+            } else {
+                // U+FFFD replacement character
+                out.push(253u8);
+                out.push(255u8);
+            }
+            at = if sc.next > at { sc.next } else { at + 1 };
+        } else {
+            // Invalid UTF-8 byte -> emit U+FFFD (0xFFFD little-endian = 0xFD, 0xFF)
+            out.push(253u8);
+            out.push(255u8);
+            at += 1;
+        }
+    }
+    // Trailing UTF-16LE NUL terminator (0x0000)
+    out.push(0u8);
+    out.push(0u8);
+    return out;
+}
+
+// ===== 9. OS-Agnostic Win32 Message Translator (100% Linkable on Linux Tests & Win64) =====
+
+pub fn wm_size() -> i32 { return 5; }
+pub fn wm_paint() -> i32 { return 15; }
+pub fn wm_close() -> i32 { return 16; }
+pub fn wm_keydown() -> i32 { return 256; }
+pub fn wm_keyup() -> i32 { return 257; }
+pub fn wm_char() -> i32 { return 258; }
+pub fn wm_mousemove() -> i32 { return 512; }
+pub fn wm_lbuttondown() -> i32 { return 513; }
+pub fn wm_lbuttonup() -> i32 { return 514; }
+pub fn wm_rbuttondown() -> i32 { return 516; }
+pub fn wm_rbuttonup() -> i32 { return 517; }
+pub fn wm_mousewheel() -> i32 { return 522; }
+
+pub fn win32_lparam_x(lparam: i64) -> i64 {
+    let v = lparam & 65535;
+    return if v >= 32768 { v - 65536 } else { v };
+}
+
+pub fn win32_lparam_y(lparam: i64) -> i64 {
+    let v = (lparam >> 16) & 65535;
+    return if v >= 32768 { v - 65536 } else { v };
+}
+
+pub fn win32_pack_lparam(x: i64, y: i64) -> i64 {
+    return ((y & 65535) << 16) | (x & 65535);
+}
+
+pub fn win32_wheel_delta(wparam: i64) -> i64 {
+    let v = (wparam >> 16) & 65535;
+    return if v >= 32768 { v - 65536 } else { v };
+}
+
+pub fn win32_size_from_lparam(lparam: i64) -> (i64, i64) {
+    return (lparam & 65535, (lparam >> 16) & 65535);
+}
+
+pub enum Win32WindowMsg {
+    None,
+    Resized(i64, i64),
+    CloseRequested,
+    PaintRequested,
+}
+
+pub fn translate_win32_window_msg(message: i32, wparam: i64, lparam: i64) -> Win32WindowMsg {
+    let _ = wparam;
+    if message == wm_size() {
+        let sz = win32_size_from_lparam(lparam);
+        return Win32WindowMsg.Resized(sz.0, sz.1);
+    }
+    if message == wm_close() {
+        return Win32WindowMsg.CloseRequested;
+    }
+    if message == wm_paint() {
+        return Win32WindowMsg.PaintRequested;
+    }
+    return Win32WindowMsg.None;
+}
+
+fn modifiers_from_win32_mouse_wparam(wparam: i64) -> zui_abi.Modifiers {
+    return zui_abi.Modifiers.new(
+        (wparam & 4) != 0, // MK_SHIFT
+        (wparam & 8) != 0, // MK_CONTROL
+        false,
+        false,
+    );
+}
+
+pub fn translate_win32_mouse_msg(
+    message: i32,
+    wparam: i64,
+    lparam: i64,
+    scale: f64,
+    env_rev: u64,
+    seq_gen: u64,
+    timestamp_ns: u64,
+) -> Option<zui_abi.PointerEvent> {
+    let is_mouse = message == wm_mousemove()
+        || message == wm_lbuttondown()
+        || message == wm_lbuttonup()
+        || message == wm_rbuttondown()
+        || message == wm_rbuttonup();
+    if !is_mouse {
+        return Option.<zui_abi.PointerEvent>.None();
+    }
+
+    let s = if scale > 0.0 { scale } else { 1.0 };
+    let px = win32_lparam_x(lparam);
+    let py = win32_lparam_y(lparam);
+    let pos = zui_abi.PointF.new(f64(px) / s, f64(py) / s);
+
+    var buttons: u32 = 0u32;
+    if (wparam & 1) != 0 { buttons = buttons | 1u32; }   // MK_LBUTTON
+    if (wparam & 2) != 0 { buttons = buttons | 2u32; }   // MK_RBUTTON
+    if (wparam & 16) != 0 { buttons = buttons | 4u32; }  // MK_MBUTTON
+
+    var phase = zui_abi.PointerPhase.Move;
+    if message == wm_lbuttondown() {
+        phase = zui_abi.PointerPhase.Down;
+        buttons = buttons | 1u32;
+    } else if message == wm_lbuttonup() {
+        phase = zui_abi.PointerPhase.Up;
+        if (buttons & 1u32) != 0u32 {
+            buttons = buttons - 1u32;
+        }
+    } else if message == wm_rbuttondown() {
+        phase = zui_abi.PointerPhase.Down;
+        buttons = buttons | 2u32;
+    } else if message == wm_rbuttonup() {
+        phase = zui_abi.PointerPhase.Up;
+        if (buttons & 2u32) != 0u32 {
+            buttons = buttons - 2u32;
+        }
+    }
+
+    var pe = zui_abi.PointerEvent.mouse(phase, pos, env_rev, seq_gen, timestamp_ns, buttons);
+    pe.modifiers = modifiers_from_win32_mouse_wparam(wparam);
+    return Option.<zui_abi.PointerEvent>.Some(pe);
+}
+
+pub fn translate_win32_wheel_msg(
+    message: i32,
+    wparam: i64,
+    lparam: i64,
+    scale: f64,
+    env_rev: u64,
+    timestamp_ns: u64,
+) -> Option<zui_abi.WheelEvent> {
+    if message != wm_mousewheel() {
+        return Option.<zui_abi.WheelEvent>.None();
+    }
+    let s = if scale > 0.0 { scale } else { 1.0 };
+    let px = win32_lparam_x(lparam);
+    let py = win32_lparam_y(lparam);
+    let raw_delta = win32_wheel_delta(wparam);
+    // Win32 positive wheel delta = scroll up (negative scroll_y in ZUI);
+    // negative wheel delta (-120 per notch) = scroll down (+60 logical px per notch).
+    let dy = (0.0 - (f64(raw_delta) / 120.0)) * 60.0;
+    return Option.<zui_abi.WheelEvent>.Some(zui_abi.WheelEvent {
+        delta_x: 0.0,
+        delta_y: dy,
+        unit: zui_abi.WheelUnit.Pixel,
+        phase: zui_abi.WheelPhase.Discrete,
+        pos: zui_abi.PointF.new(f64(px) / s, f64(py) / s),
+        env_rev: env_rev,
+        timestamp_ns: timestamp_ns,
+        modifiers: modifiers_from_win32_mouse_wparam(wparam),
+    });
+}
+
+pub struct Win32KeyInput {
+    pub key: zui_abi.KeyEvent,
+    pub keysym: u64,
+    pub text_utf8: Vec<u8>,
+}
+
+fn push_unicode_scalar_utf8(cp: u32, out: Vec<u8>~) -> bool {
+    if cp <= 127u32 {
+        out.push(u8(cp));
+        return true;
+    }
+    if cp <= 2047u32 {
+        out.push(u8(192u32 | (cp >> 6u32)));
+        out.push(u8(128u32 | (cp & 63u32)));
+        return true;
+    }
+    // Reject lone UTF-16 surrogates (0xD800..0xDFFF).
+    if cp >= 55296u32 && cp <= 57343u32 {
+        return false;
+    }
+    if cp <= 65535u32 {
+        out.push(u8(224u32 | (cp >> 12u32)));
+        out.push(u8(128u32 | ((cp >> 6u32) & 63u32)));
+        out.push(u8(128u32 | (cp & 63u32)));
+        return true;
+    }
+    if cp <= 1114111u32 {
+        out.push(u8(240u32 | (cp >> 18u32)));
+        out.push(u8(128u32 | ((cp >> 12u32) & 63u32)));
+        out.push(u8(128u32 | ((cp >> 6u32) & 63u32)));
+        out.push(u8(128u32 | (cp & 63u32)));
+        return true;
+    }
+    return false;
+}
+
+pub fn translate_win32_key_msg(
+    message: i32,
+    wparam: i64,
+    lparam: i64,
+    modifiers: zui_abi.Modifiers,
+    timestamp_ns: u64,
+) -> Option<Win32KeyInput> {
+    let repeat = (lparam & 1073741824) != 0; // bit 30 of lParam: previous key state
+
+    if message == wm_char() {
+        // Ignore control chars (< 0x20) and DEL (0x7F); command keys are handled by WM_KEYDOWN.
+        if wparam < 32 || wparam == 127 || wparam > 1114111 {
+            return Option.<Win32KeyInput>.None();
+        }
+        let cp = u32(wparam);
+        var text: Vec<u8> = Vec.new();
+        if !push_unicode_scalar_utf8(cp, text~) {
+            return Option.<Win32KeyInput>.None();
+        }
+        return Option.<Win32KeyInput>.Some(Win32KeyInput {
+            key: zui_abi.KeyEvent {
+                intent: zui_abi.KeyIntent.None,
+                physical_key: cp,
+                pressed: true,
+                repeat: repeat,
+                modifiers: zui_abi.Modifiers.none(),
+                timestamp_ns: timestamp_ns,
+            },
+            keysym: u64(cp),
+            text_utf8: text,
+        });
+    }
+
+    if message != wm_keydown() && message != wm_keyup() {
+        return Option.<Win32KeyInput>.None();
+    }
+
+    let pressed = message == wm_keydown();
+    let vk = wparam;
+    var intent = zui_abi.KeyIntent.None;
+    var keysym: u64 = if vk >= 0 { u64(vk) } else { 0u64 };
+
+    if modifiers.ctrl || modifiers.meta {
+        if vk == 70 { // Ctrl+F
+            intent = zui_abi.KeyIntent.Find;
+            keysym = 102u64;
+        } else if vk == 66 { // Ctrl+B (Swap-B bar)
+            intent = zui_abi.KeyIntent.None;
+            keysym = 98u64;
+        } else if vk == 67 { // Ctrl+C
+            intent = zui_abi.KeyIntent.Copy;
+            keysym = 99u64;
+        } else if vk == 88 { // Ctrl+X
+            intent = zui_abi.KeyIntent.Cut;
+            keysym = 120u64;
+        } else if vk == 86 { // Ctrl+V
+            intent = zui_abi.KeyIntent.Paste;
+            keysym = 118u64;
+        } else if vk == 65 { // Ctrl+A
+            intent = zui_abi.KeyIntent.SelectAll;
+            keysym = 97u64;
+        } else if vk == 90 { // Ctrl+Z
+            intent = zui_abi.KeyIntent.Undo;
+            keysym = 122u64;
+        } else if vk == 89 { // Ctrl+Y
+            intent = zui_abi.KeyIntent.Redo;
+            keysym = 121u64;
+        }
+    } else if vk == 27 { // VK_ESCAPE
+        intent = zui_abi.KeyIntent.Cancel;
+    } else if vk == 13 { // VK_RETURN
+        intent = zui_abi.KeyIntent.Confirm;
+    } else if vk == 32 { // VK_SPACE
+        intent = zui_abi.KeyIntent.Space;
+    } else if vk == 8 { // VK_BACK
+        intent = zui_abi.KeyIntent.Backspace;
+    } else if vk == 46 { // VK_DELETE
+        intent = zui_abi.KeyIntent.Delete;
+    } else if vk == 9 { // VK_TAB
+        intent = if modifiers.shift { zui_abi.KeyIntent.TabPrev } else { zui_abi.KeyIntent.TabNext };
+    } else if vk == 38 { // VK_UP
+        intent = zui_abi.KeyIntent.ArrowUp;
+    } else if vk == 40 { // VK_DOWN
+        intent = zui_abi.KeyIntent.ArrowDown;
+    } else if vk == 37 { // VK_LEFT
+        intent = zui_abi.KeyIntent.ArrowLeft;
+    } else if vk == 39 { // VK_RIGHT
+        intent = zui_abi.KeyIntent.ArrowRight;
+    } else if vk == 33 { // VK_PRIOR (PageUp)
+        intent = zui_abi.KeyIntent.PageUp;
+    } else if vk == 34 { // VK_NEXT (PageDown)
+        intent = zui_abi.KeyIntent.PageDown;
+    } else if vk == 36 { // VK_HOME
+        intent = zui_abi.KeyIntent.Home;
+    } else if vk == 35 { // VK_END
+        intent = zui_abi.KeyIntent.End;
+    }
+
+    return Option.<Win32KeyInput>.Some(Win32KeyInput {
+        key: zui_abi.KeyEvent {
+            intent: intent,
+            physical_key: if vk >= 0 { u32(vk) } else { 0u32 },
+            pressed: pressed,
+            repeat: repeat && pressed,
+            modifiers: modifiers,
+            timestamp_ns: timestamp_ns,
+        },
+        keysym: keysym,
+        text_utf8: Vec.new(),
+    });
+}
+
 
 

@@ -1,0 +1,13 @@
+[package]
+root = "main.zil"
+
+[dependencies]
+zui_abi = { path = "../../packages/zui_abi" }
+zui_2d = { path = "../../packages/zui_2d" }
+zui_gfx = { path = "../../packages/zui_gfx" }
+zui_host = { path = "../../packages/zui_host" }
+zui_data = { path = "../../packages/zui_data" }
+zui_controls = { path = "../../packages/zui_controls" }
+zui_timeline = { path = "../../packages/zui_timeline" }
+zui_inspector_core = { path = "../../packages/zui_inspector_core" }
+zui_platform_win32 = { path = "../../packages/zui_platform_win32" }
