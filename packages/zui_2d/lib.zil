@@ -466,6 +466,7 @@ pub struct SoftwareSurface {
     pub height: i64,
     pub scale: f64,
     pub surface_id: zui_abi.SurfaceId,
+    pub env_rev: u64,
     pub linear_pixels: Vec<f32>,
 }
 
@@ -930,8 +931,25 @@ impl SoftwareSurface {
             height: h,
             scale: eff_scale,
             surface_id: surface_id,
+            env_rev: 0u64,
             linear_pixels: pixels,
         };
+    }
+
+    pub fn new_for_env(
+        width: i64,
+        height: i64,
+        scale: f64,
+        surface_id: zui_abi.SurfaceId,
+        env_rev: u64,
+    ) -> SoftwareSurface {
+        var surf = SoftwareSurface.new(width, height, scale, surface_id);
+        surf.env_rev = env_rev;
+        return surf;
+    }
+
+    pub fn bind_env_rev(self~, env_rev: u64) {
+        self.env_rev = env_rev;
     }
 
     pub fn clear(self~, c: zui_abi.LinearRgba) {
