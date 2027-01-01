@@ -64,6 +64,28 @@ fn space_key_event(ts: u64) -> zui_abi.KeyEvent {
     };
 }
 
+fn tab_next_key_event(ts: u64) -> zui_abi.KeyEvent {
+    return zui_abi.KeyEvent {
+        intent: zui_abi.KeyIntent.TabNext,
+        physical_key: 23u32,
+        pressed: true,
+        repeat: false,
+        modifiers: zui_abi.Modifiers.none(),
+        timestamp_ns: ts,
+    };
+}
+
+fn tab_prev_key_event(ts: u64) -> zui_abi.KeyEvent {
+    return zui_abi.KeyEvent {
+        intent: zui_abi.KeyIntent.TabPrev,
+        physical_key: 23u32,
+        pressed: true,
+        repeat: false,
+        modifiers: zui_abi.Modifiers { shift: true, ctrl: false, alt: false, meta: false },
+        timestamp_ns: ts,
+    };
+}
+
 fn scale_dummy_label(v: i64, unused: i64) -> [u8]^ {
     let _ = unused;
     return if v != 0 { "开" } else { "关" };
@@ -440,7 +462,14 @@ pub fn test_w5_continuous_drag_save_undo_and_unmount_cleanup() -> i32 {
     return 0;
 }
 
-// Test 5 (Fix 4): 50-control scaling test proving O(dirty_readers) `bindings_visited <= 2` & `linear_node_scans == 0`!
+// Test 5 (Fix 4): 50-control scaling test with 50 DISTINCT noise signals!
+// Explicitly verifies honest scan counters:
+//   - Dirty-hint fast path (`mark_signal_dirty` + `sync_dirty_signals_only`):
+//     `buckets_scanned == 1`, `controlled_switches_scanned == 0`, `bindings_visited == 1`,
+//     `bindings_evaluated == 1`, `linear_node_scans == 0`!
+//   - Full-poll fallback (`sync_declarative_bindings`): honestly reports `buckets_scanned >= 51`
+//     (and `controlled_switches_scanned >= 1`) while STILL visiting & evaluating strictly 1 binding
+//     with `linear_node_scans == 0`!
 pub fn test_w5_50_control_o_dirty_readers_and_zero_linear_node_scans() -> i32 {
     let root_id = zui_abi.RootId.new(54u64, 1u64);
     let env = zui_abi.LayoutEnv.desktop(560.0, 420.0, 1.0, 1u64);
@@ -452,7 +481,6 @@ pub fn test_w5_50_control_o_dirty_readers_and_zero_linear_node_scans() -> i32 {
         .err(_) => { return 1; }
     };
     let sig_target = wb.graph.create_sig_bool(false) match { .ok(h) => h, .err(_) => { return 2; } };
-    let sig_bg_noise = wb.graph.create_sig_bool(false) match { .ok(h) => h, .err(_) => { return 3; } };
 
     let target_btn = zui_controls.declare_bound_button(
         wb.tree~,
@@ -468,14 +496,16 @@ pub fn test_w5_50_control_o_dirty_readers_and_zero_linear_node_scans() -> i32 {
     );
     if target_btn == 0u64 { return 4; }
 
+    // 50 extra controls subscribed to 50 DISTINCT noise signals (NOT 1 shared signal!)
     var k: i64 = 0;
     while k < 50 {
+        let sig_noise_k = wb.graph.create_sig_bool(false) match { .ok(h) => h, .err(_) => { return 3; } };
         let _ = zui_controls.declare_bound_button(
             wb.tree~,
             wb.graph^,
             extra_scope,
             wb.group_body_node_id,
-            zui_controls.TextSource.derived1(sig_bg_noise, scale_dummy_label),
+            zui_controls.TextSource.derived1(sig_noise_k, scale_dummy_label),
             zui_controls.TextSource.same_as_label(),
             zui_controls.BoolSource.constant(false),
             "Sec px-6 py-2 dis:bg-dis dis:tx-dis",
@@ -485,28 +515,62 @@ pub fn test_w5_50_control_o_dirty_readers_and_zero_linear_node_scans() -> i32 {
         k += 1;
     }
     if wb.tree.active_binding_count() < 55 { return 5; }
+    if wb.tree.binder.signal_buckets.len() < 51 { return 8; }
 
-    // Toggle ONLY `sig_target` (1 reader out of ~60 active bindings!) -> MUST visit strictly 1 binding, 0 linear scans!
+    // 1. Explicit dirty-signal hint path (`mark_signal_dirty` + `sync_dirty_signals_only`):
+    //    Toggle ONLY `sig_target` -> strictly `buckets_scanned == 1`, `controlled_switches_scanned == 0`,
+    //    `bindings_visited == 1`, `bindings_evaluated == 1`, `linear_node_scans == 0`!
     let _ = wb.graph.set_bool(sig_target, true);
-    let rep = zui_controls.sync_declarative_bindings(
+    wb.tree.binder.mark_signal_dirty(sig_target);
+    let rep_fast = zui_controls.sync_dirty_signals_only(
         wb.tree~,
         wb.graph^,
         wb.sig_dark_theme,
         wb.themes.active_theme()^,
     );
-    if rep.bindings_visited != 1 || rep.bindings_evaluated != 1 || rep.linear_node_scans != 0 {
+    if rep_fast.buckets_scanned != 1
+        || rep_fast.controlled_switches_scanned != 0
+        || rep_fast.bindings_visited != 1
+        || rep_fast.bindings_evaluated != 1
+        || rep_fast.linear_node_scans != 0
+    {
         return 6;
     }
-    // Mutating `wb.sig_slider_width` (1 reader) -> strictly 1 binding visited, 0 linear scans!
+
+    // 2. Dirty-hint path for `wb.sig_slider_width` (1 reader) -> `buckets_scanned == 1`, `bindings_evaluated == 1`!
     let _ = wb.graph.set_f64(wb.sig_slider_width, 250.0);
-    let rep2 = zui_controls.sync_declarative_bindings(
+    wb.tree.binder.mark_signal_dirty(wb.sig_slider_width);
+    let rep_fast2 = zui_controls.sync_dirty_signals_only(
         wb.tree~,
         wb.graph^,
         wb.sig_dark_theme,
         wb.themes.active_theme()^,
     );
-    if rep2.bindings_visited != 1 || rep2.bindings_evaluated != 1 || rep2.linear_node_scans != 0 {
+    if rep_fast2.buckets_scanned != 1
+        || rep_fast2.controlled_switches_scanned != 0
+        || rep_fast2.bindings_visited != 1
+        || rep_fast2.bindings_evaluated != 1
+        || rep_fast2.linear_node_scans != 0
+    {
         return 7;
+    }
+
+    // 3. Full-poll fallback (external mutation without hint): honestly reports full bucket & switch poll cost
+    //    (`buckets_scanned >= 51`, `controlled_switches_scanned >= 1`) while still evaluating strictly 1 binding!
+    let _ = wb.graph.set_bool(sig_target, false);
+    let rep_poll = zui_controls.sync_declarative_bindings(
+        wb.tree~,
+        wb.graph^,
+        wb.sig_dark_theme,
+        wb.themes.active_theme()^,
+    );
+    if rep_poll.buckets_scanned < 51
+        || rep_poll.controlled_switches_scanned < 1
+        || rep_poll.bindings_visited != 1
+        || rep_poll.bindings_evaluated != 1
+        || rep_poll.linear_node_scans != 0
+    {
+        return 9;
     }
     return 0;
 }
@@ -620,3 +684,240 @@ pub fn test_w3_cjk_ime_hidpi_caret_stale_session_and_screen_reader_actions() -> 
 
     return 0;
 }
+
+// Test 7 (R12 Fix 1 — GPT-6 Counterexample 1):
+// Focus "显示名称" -> send ONE `TabNext` -> focus moves to "配置备注" AND `text_session` IMMEDIATELY
+// activates for "配置备注" (clearing any old preedit on "显示名称", revoking old session, syncing caret)!
+// Then `TabNext` onto non-editable button revokes `text_session`, and `TabPrev` back reactivates it!
+pub fn test_r12_fix1_tab_next_activates_text_session_and_tab_out_revokes() -> i32 {
+    let root_id = zui_abi.RootId.new(56u64, 1u64);
+    let env = zui_abi.LayoutEnv.desktop(560.0, 420.0, 1.0, 1u64);
+    var wb = sp.SettingsWorkbench.new_with_fonts(root_id, zui_text.FontRegistry.with_default_linux_fonts());
+    let _ = wb.build_draw_list(env^);
+
+    let dn_idx = wb.tree.find_index_by_node_id(wb.display_name_input_node_id);
+    let nt_idx = wb.tree.find_index_by_node_id(wb.notes_input_node_id);
+    if dn_idx < 0 || nt_idx < 0 { return 1; }
+
+    // 1. Focus "显示名称", enter unconfirmed preedit "草稿"
+    let sid_dn = wb.focus_node_with_ime(wb.display_name_input_node_id, env^);
+    if !sid_dn.is_valid() || !wb.text_session.active || wb.ime_focused_node_id != wb.display_name_input_node_id {
+        return 2;
+    }
+    let st_pre = wb.on_preedit_update(sid_dn, 1u64, "草稿", 6, env^);
+    if !(st_pre match { zui_host.EditStatus.Accepted => true, _ => false }) { return 3; }
+    if !bytes_eq(wb.tree.nodes.as_slice()[dn_idx].text.as_slice(), "草稿") { return 4; }
+
+    // 2. Send ONE `TabNext` (WITHOUT calling `focus_node_with_ime(notes)`!):
+    //    MUST move focus to "配置备注", clear old preedit on "显示名称", revoke `sid_dn`,
+    //    AND immediately open a live `TextSession` targeting "配置备注" with synced caret geometry!
+    let _ = wb.handle_key_event(tab_next_key_event(100u64));
+    if wb.focus.focused_node_id != wb.notes_input_node_id { return 5; }
+    if !wb.text_session.active || wb.ime_focused_node_id != wb.notes_input_node_id { return 6; }
+    let sid_nt = wb.text_session.session;
+    if !sid_nt.is_valid() || sid_nt.eq(sid_dn) { return 7; }
+    // Old preedit "草稿" on "显示名称" MUST be cleared back to committed ""!
+    if wb.tree.nodes.as_slice()[dn_idx].text.len() != 0 { return 8; }
+    // Caret geometry for `sid_nt` MUST already be valid inside "配置备注" rect!
+    let cg_nt = wb.query_caret_geometry(sid_nt, env^);
+    let cg_ok = cg_nt.status match { zui_host.GeometryStatus.Valid => true, _ => false };
+    let nt_rect = wb.tree.nodes.as_slice()[nt_idx].rect;
+    if !cg_ok || cg_nt.rect.x < nt_rect.x || cg_nt.rect.x > nt_rect.right() { return 9; }
+
+    // 3. Old `sid_dn` MUST be revoked; live `sid_nt` commits directly into "配置备注"!
+    let stale_dn = wb.on_commit(sid_dn, 2u64, "旧会话脏写入", env^);
+    if !(stale_dn match { zui_host.EditStatus.SessionRevoked => true, _ => false }) { return 10; }
+    let ok_nt = wb.on_commit(sid_nt, 1u64, "手柄与键盘", env^);
+    if !(ok_nt match { zui_host.EditStatus.Accepted => true, _ => false }) { return 11; }
+    let nt_str = wb.notes_text();
+    if !bytes_eq(string.as_bytes(nt_str^), "手柄与键盘") { return 12; }
+
+    // 4. Send ONE MORE `TabNext` -> moves to non-editable "保存设置" button -> MUST revoke `TextSession`!
+    let _ = wb.handle_key_event(tab_next_key_event(200u64));
+    if wb.focus.focused_node_id != wb.save_btn_node_id { return 13; }
+    if wb.text_session.active || wb.ime_focused_node_id != 0u64 { return 14; }
+    let stale_nt = wb.on_commit(sid_nt, 2u64, "离焦后写入", env^);
+    if !(stale_nt match { zui_host.EditStatus.SessionRevoked => true, _ => false }) { return 15; }
+
+    // 5. Send `TabPrev` -> moves back to "配置备注" -> MUST open a brand-new active `TextSession`!
+    let _ = wb.handle_key_event(tab_prev_key_event(300u64));
+    if wb.focus.focused_node_id != wb.notes_input_node_id { return 16; }
+    if !wb.text_session.active || wb.ime_focused_node_id != wb.notes_input_node_id { return 17; }
+    let sid_nt2 = wb.text_session.session;
+    if !sid_nt2.is_valid() || sid_nt2.eq(sid_nt) { return 18; }
+    if !bytes_eq(wb.text_session.committed_bytes(), "手柄与键盘") { return 19; }
+
+    return 0;
+}
+
+// Test 8 (R12 Fix 2 — GPT-6 Counterexample 2):
+// Focus "配置备注" (committed "手柄与键盘") -> preedit "新" -> collapse settings group via semantics action ->
+// draw to confirm hidden -> commit "收起后" with old session -> MUST return `SessionRevoked`, clear preedit,
+// reject SetValue while hidden, and leave "配置备注" == "手柄与键盘" 100% untouched when re-expanded!
+// Also verifies disabled lock ON revokes active `TextSession` and rejects late commits!
+pub fn test_r12_fix2_collapse_group_and_disabled_lock_revoke_text_session() -> i32 {
+    let root_id = zui_abi.RootId.new(57u64, 1u64);
+    let env = zui_abi.LayoutEnv.desktop(560.0, 420.0, 1.0, 1u64);
+    var wb = sp.SettingsWorkbench.new_with_fonts(root_id, zui_text.FontRegistry.with_default_linux_fonts());
+    let _ = wb.build_draw_list(env^);
+
+    let nt_idx = wb.tree.find_index_by_node_id(wb.notes_input_node_id);
+    let dn_idx = wb.tree.find_index_by_node_id(wb.display_name_input_node_id);
+    if nt_idx < 0 || dn_idx < 0 { return 1; }
+
+    // 1. Focus "配置备注", commit "手柄与键盘", then preedit "新"
+    let sid_nt = wb.focus_node_with_ime(wb.notes_input_node_id, env^);
+    if !sid_nt.is_valid() || !wb.text_session.active { return 2; }
+    let st_c0 = wb.on_commit(sid_nt, 1u64, "手柄与键盘", env^);
+    if !(st_c0 match { zui_host.EditStatus.Accepted => true, _ => false }) { return 3; }
+    let st_pre = wb.on_preedit_update(sid_nt, 2u64, "新", 3, env^);
+    if !(st_pre match { zui_host.EditStatus.Accepted => true, _ => false }) { return 4; }
+    if !wb.text_session.preedit_active { return 5; }
+    if !bytes_eq(wb.tree.nodes.as_slice()[nt_idx].text.as_slice(), "手柄与键盘新") { return 6; }
+
+    // 2. Collapse settings group via semantics action (hiding "配置备注"!)
+    let r_col = wb.invoke_semantics_press(wb.group_toggle_node_id, env^, 200u64);
+    if !r_col.handled || wb.is_group_expanded() { return 7; }
+    // TextSession MUST be revoked IMMEDIATELY and preedit cleared!
+    if wb.text_session.active || wb.text_session.preedit_active || wb.ime_focused_node_id != 0u64 { return 8; }
+
+    // 3. Draw to confirm hidden
+    let _ = wb.build_draw_list(env^);
+    if !wb.tree.is_effectively_hidden(nt_idx) { return 9; }
+
+    // 4. Late commit "收起后", late preedit, and SetValue while collapsed MUST ALL be rejected!
+    let st_late_commit = wb.on_commit(sid_nt, 3u64, "收起后", env^);
+    if !(st_late_commit match { zui_host.EditStatus.SessionRevoked => true, _ => false }) { return 10; }
+    let st_late_pre = wb.on_preedit_update(sid_nt, 4u64, "收起预编", 12, env^);
+    if !(st_late_pre match { zui_host.EditStatus.SessionRevoked => true, _ => false }) { return 11; }
+    let sv_hidden = wb.invoke_semantics_set_value(wb.notes_input_node_id, "收起读屏写", env^, 250u64);
+    if sv_hidden.handled { return 12; }
+
+    // 5. Re-expand group & draw -> "配置备注" MUST be strictly "手柄与键盘" (100% untouched)!
+    let r_exp = wb.invoke_semantics_press(wb.group_toggle_node_id, env^, 300u64);
+    if !r_exp.handled || !wb.is_group_expanded() { return 13; }
+    let _ = wb.build_draw_list(env^);
+    if wb.tree.is_effectively_hidden(nt_idx) { return 14; }
+    let nt_after = wb.notes_text();
+    if !bytes_eq(string.as_bytes(nt_after^), "手柄与键盘") { return 15; }
+    if !bytes_eq(wb.tree.nodes.as_slice()[nt_idx].text.as_slice(), "手柄与键盘") { return 16; }
+    let sem_nt = find_a11y_idx(wb.a11y_tree^, wb.notes_input_node_id);
+    if sem_nt < 0 || !bytes_eq(string.as_bytes(wb.a11y_tree.nodes.as_slice()[sem_nt].value^), "手柄与键盘") {
+        return 17;
+    }
+    // Even AFTER re-expand, the old revoked `sid_nt` MUST STILL return `SessionRevoked`!
+    let st_after_exp = wb.on_commit(sid_nt, 5u64, "展开后旧会话", env^);
+    if !(st_after_exp match { zui_host.EditStatus.SessionRevoked => true, _ => false }) { return 18; }
+
+    // 6. Disabled lock toggled ON while "显示名称" is focused with active preedit -> revokes session & blocks late commit!
+    let sid_dn = wb.focus_node_with_ime(wb.display_name_input_node_id, env^);
+    if !sid_dn.is_valid() || !wb.text_session.active { return 19; }
+    let _ = wb.on_commit(sid_dn, 1u64, "锁定前名称", env^);
+    let _ = wb.on_preedit_update(sid_dn, 2u64, "草", 3, env^);
+    let r_dis = wb.invoke_semantics_press(wb.disabled_lock_btn_node_id, env^, 400u64);
+    if !r_dis.handled || !wb.is_disabled_locked() { return 20; }
+    if wb.text_session.active || wb.text_session.preedit_active || wb.ime_focused_node_id != 0u64 { return 21; }
+    let st_dis_commit = wb.on_commit(sid_dn, 3u64, "禁用后提交", env^);
+    if !(st_dis_commit match { zui_host.EditStatus.SessionRevoked => true, _ => false }) { return 22; }
+    let sv_dis = wb.invoke_semantics_set_value(wb.display_name_input_node_id, "禁用后读屏写", env^, 420u64);
+    if sv_dis.handled { return 23; }
+    let dn_after = wb.display_name_text();
+    if !bytes_eq(string.as_bytes(dn_after^), "锁定前名称") { return 24; }
+    if !bytes_eq(wb.tree.nodes.as_slice()[dn_idx].text.as_slice(), "锁定前名称") { return 25; }
+
+    return 0;
+}
+
+// Test 9 (R12 Fix 3 — GPT-6 Counterexample 3):
+// `SetValue("第一组")` -> Save -> `SetValue("第二组")` -> Save -> Undo once ->
+// `save_count == 2`, `undo_count == 1`, AND BOTH "显示名称" ("第一组") & "配置备注" ("备注一") are restored
+// across model, `ControlNode.text`, `SemanticsNode.value`, AND active `TextSession` editing baseline!
+// Subsequent IME commit `"-补"` produces `"第一组-补"` and `"备注一-补"`!
+pub fn test_r12_fix3_save_undo_restores_display_name_notes_and_editing_baseline() -> i32 {
+    let root_id = zui_abi.RootId.new(58u64, 1u64);
+    let env = zui_abi.LayoutEnv.desktop(560.0, 420.0, 1.0, 1u64);
+    var wb = sp.SettingsWorkbench.new_with_fonts(root_id, zui_text.FontRegistry.with_default_linux_fonts());
+    let _ = wb.build_draw_list(env^);
+
+    let dn_idx = wb.tree.find_index_by_node_id(wb.display_name_input_node_id);
+    let nt_idx = wb.tree.find_index_by_node_id(wb.notes_input_node_id);
+    if dn_idx < 0 || nt_idx < 0 { return 1; }
+
+    // 1. SetValue("第一组") & SetValue("备注一") -> Save #1
+    let sv1_dn = wb.invoke_semantics_set_value(wb.display_name_input_node_id, "第一组", env^, 100u64);
+    let sv1_nt = wb.invoke_semantics_set_value(wb.notes_input_node_id, "备注一", env^, 110u64);
+    if !sv1_dn.handled || !sv1_nt.handled { return 2; }
+    let r_save1 = wb.invoke_semantics_press(wb.save_btn_node_id, env^, 120u64);
+    if !r_save1.handled || wb.save_count != 1u64 { return 3; }
+
+    // 2. SetValue("第二组") & SetValue("备注二") -> Save #2
+    let sv2_dn = wb.invoke_semantics_set_value(wb.display_name_input_node_id, "第二组", env^, 200u64);
+    let sv2_nt = wb.invoke_semantics_set_value(wb.notes_input_node_id, "备注二", env^, 210u64);
+    if !sv2_dn.handled || !sv2_nt.handled { return 4; }
+    let r_save2 = wb.invoke_semantics_press(wb.save_btn_node_id, env^, 220u64);
+    if !r_save2.handled || wb.save_count != 2u64 { return 5; }
+
+    // 3. Focus "显示名称" and enter an unconfirmed preedit "脏" before Undo!
+    let sid_before_undo = wb.focus_node_with_ime(wb.display_name_input_node_id, env^);
+    if !sid_before_undo.is_valid() { return 6; }
+    let _ = wb.on_preedit_update(sid_before_undo, 1u64, "脏", 3, env^);
+
+    // 4. Undo once via semantics press (keeps focus on "显示名称" -> MUST sync active TextSession baseline!)
+    let r_undo1 = wb.invoke_semantics_press(wb.undo_btn_node_id, env^, 300u64);
+    if !r_undo1.handled || wb.save_count != 2u64 || wb.undo_count != 1u64 { return 7; }
+
+    // Verify "显示名称" == "第一组" across model, ControlNode.text, SemanticsNode.value, AND TextSession!
+    let dn_u1 = wb.display_name_text();
+    if !bytes_eq(string.as_bytes(dn_u1^), "第一组") { return 8; }
+    if !bytes_eq(wb.tree.nodes.as_slice()[dn_idx].text.as_slice(), "第一组") { return 9; }
+    let sem_dn1 = find_a11y_idx(wb.a11y_tree^, wb.display_name_input_node_id);
+    if sem_dn1 < 0 || !bytes_eq(string.as_bytes(wb.a11y_tree.nodes.as_slice()[sem_dn1].value^), "第一组") {
+        return 10;
+    }
+
+    // Verify "配置备注" == "备注一" across model, ControlNode.text, AND SemanticsNode.value!
+    let nt_u1 = wb.notes_text();
+    if !bytes_eq(string.as_bytes(nt_u1^), "备注一") { return 11; }
+    if !bytes_eq(wb.tree.nodes.as_slice()[nt_idx].text.as_slice(), "备注一") { return 12; }
+    let sem_nt1 = find_a11y_idx(wb.a11y_tree^, wb.notes_input_node_id);
+    if sem_nt1 < 0 || !bytes_eq(string.as_bytes(wb.a11y_tree.nodes.as_slice()[sem_nt1].value^), "备注一") {
+        return 13;
+    }
+
+    // 5. Prove active TextSession editing baseline was restored to "第一组" (with stale preedit cleared!):
+    //    Commit "-补" immediately -> MUST produce "第一组-补" (NOT "第二组-补")!
+    if !wb.text_session.active || wb.text_session.preedit_active { return 14; }
+    let sid_post_undo = wb.text_session.session;
+    let st_dn_append = wb.on_commit(sid_post_undo, 1u64, "-补", env^);
+    if !(st_dn_append match { zui_host.EditStatus.Accepted => true, _ => false }) { return 15; }
+    let dn_appended = wb.display_name_text();
+    if !bytes_eq(string.as_bytes(dn_appended^), "第一组-补") { return 16; }
+    if !bytes_eq(wb.tree.nodes.as_slice()[dn_idx].text.as_slice(), "第一组-补") { return 17; }
+    let sem_dn2 = find_a11y_idx(wb.a11y_tree^, wb.display_name_input_node_id);
+    if sem_dn2 < 0 || !bytes_eq(string.as_bytes(wb.a11y_tree.nodes.as_slice()[sem_dn2].value^), "第一组-补") {
+        return 18;
+    }
+
+    // 6. TabNext to "配置备注" and commit "-补" -> MUST produce "备注一-补"!
+    let _ = wb.handle_key_event(tab_next_key_event(350u64));
+    if wb.focus.focused_node_id != wb.notes_input_node_id || !wb.text_session.active { return 19; }
+    let st_nt_append = wb.on_commit(wb.text_session.session, 1u64, "-补", env^);
+    if !(st_nt_append match { zui_host.EditStatus.Accepted => true, _ => false }) { return 20; }
+    let nt_appended = wb.notes_text();
+    if !bytes_eq(string.as_bytes(nt_appended^), "备注一-补") { return 21; }
+    if !bytes_eq(wb.tree.nodes.as_slice()[nt_idx].text.as_slice(), "备注一-补") { return 22; }
+
+    // 7. Undo a second time (via mouse click) -> rolls back to initial empty strings "" for both fields!
+    let r_undo2 = click_node_center(wb~, env^, wb.undo_btn_node_id, 10u64, 400u64);
+    if !r_undo2.handled || wb.undo_count != 2u64 { return 23; }
+    let _ = wb.build_draw_list(env^);
+    let dn_u2 = wb.display_name_text();
+    let nt_u2 = wb.notes_text();
+    if string.byte_len(dn_u2^) != 0 || string.byte_len(nt_u2^) != 0 { return 24; }
+    if wb.tree.nodes.as_slice()[dn_idx].text.len() != 0 || wb.tree.nodes.as_slice()[nt_idx].text.len() != 0 {
+        return 25;
+    }
+
+    return 0;
+}
+

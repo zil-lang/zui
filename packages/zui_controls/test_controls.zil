@@ -2371,13 +2371,17 @@ pub fn test_w1_declarative_binding_fast_path_dis_precedence_controlled_switch_an
         return 38;
     }
 
-    // 9. 50-control scaling proof: O(dirty_readers) bindings_visited == 1 & linear_node_scans == 0!
+    // 9. 50-control scaling proof with 50 DISTINCT cold signals:
+    //    - Dirty-hint fast path (`mark_signal_dirty` + `sync_dirty_signals_only`):
+    //      `buckets_scanned == 1`, `controlled_switches_scanned == 0`, `bindings_visited == 1`,
+    //      `bindings_evaluated == 1`, `linear_node_scans == 0`!
+    //    - Full-poll fallback (`sync_declarative_bindings`): honestly reports `buckets_scanned >= 51`
+    //      while STILL visiting & evaluating strictly 1 dirty binding and 0 linear node scans!
     let scale_scope = core_root.create_scope(core_root.root_scope()) match {
         .ok(s) => s,
         .err(_) => { return 40; }
     };
     let sig_hot = graph.create_sig_bool(false) match { .ok(h) => h, .err(_) => { return 41; } };
-    let sig_cold = graph.create_sig_bool(false) match { .ok(h) => h, .err(_) => { return 42; } };
     let hot_btn = zui_controls.declare_bound_button(
         tree~,
         graph^,
@@ -2394,12 +2398,13 @@ pub fn test_w1_declarative_binding_fast_path_dis_precedence_controlled_switch_an
 
     var k: i64 = 0;
     while k < 50 {
+        let sig_cold_k = graph.create_sig_bool(false) match { .ok(h) => h, .err(_) => { return 42; } };
         let _ = zui_controls.declare_bound_button(
             tree~,
             graph^,
             scale_scope,
             root_el.node_id,
-            zui_controls.TextSource.derived1(sig_cold, w1_test_theme_label_resolver),
+            zui_controls.TextSource.derived1(sig_cold_k, w1_test_theme_label_resolver),
             zui_controls.TextSource.same_as_label(),
             zui_controls.BoolSource.constant(false),
             "Sec px-8 py-4 dis:bg-dis dis:tx-dis",
@@ -2410,16 +2415,38 @@ pub fn test_w1_declarative_binding_fast_path_dis_precedence_controlled_switch_an
     }
     if tree.active_binding_count() != 51 { return 44; }
 
-    // Mutate ONLY `sig_hot` -> MUST visit strictly 1 binding (NOT 51!), 0 linear node scans!
+    // 9a. Explicit dirty-signal hint path: mutate ONLY `sig_hot` + `mark_signal_dirty(sig_hot)`!
     let _ = graph.set_bool(sig_hot, true);
-    let rep_hot = zui_controls.sync_declarative_bindings(tree~, graph^, zui_core.SigHandle.invalid(), light^);
-    if rep_hot.bindings_visited != 1 || rep_hot.bindings_evaluated != 1 || rep_hot.linear_node_scans != 0 {
+    tree.binder.mark_signal_dirty(sig_hot);
+    let rep_fast = zui_controls.sync_dirty_signals_only(tree~, graph^, zui_core.SigHandle.invalid(), light^);
+    if rep_fast.buckets_scanned != 1
+        || rep_fast.controlled_switches_scanned != 0
+        || rep_fast.bindings_visited != 1
+        || rep_fast.bindings_evaluated != 1
+        || rep_fast.linear_node_scans != 0
+    {
         return 45;
     }
-    // Second sync with zero changes -> 0 visited, 0 evaluated, 0 linear scans!
-    let rep_zero = zui_controls.sync_declarative_bindings(tree~, graph^, zui_core.SigHandle.invalid(), light^);
-    if rep_zero.bindings_visited != 0 || rep_zero.bindings_evaluated != 0 || rep_zero.linear_node_scans != 0 {
+    // Second dirty-only sync with no new hints -> 0 buckets scanned, 0 visited, 0 evaluated!
+    let rep_fast_idle = zui_controls.sync_dirty_signals_only(tree~, graph^, zui_core.SigHandle.invalid(), light^);
+    if rep_fast_idle.buckets_scanned != 0 || rep_fast_idle.bindings_visited != 0 || rep_fast_idle.bindings_evaluated != 0 {
         return 46;
+    }
+
+    // 9b. Full-poll fallback (external mutation without hint): honestly reports `buckets_scanned >= 51`
+    //     while evaluating strictly 1 binding & 0 linear node scans!
+    let _ = graph.set_bool(sig_hot, false);
+    let rep_poll = zui_controls.sync_declarative_bindings(tree~, graph^, zui_core.SigHandle.invalid(), light^);
+    if rep_poll.buckets_scanned < 51
+        || rep_poll.bindings_visited != 1
+        || rep_poll.bindings_evaluated != 1
+        || rep_poll.linear_node_scans != 0
+    {
+        return 47;
+    }
+    let rep_zero = zui_controls.sync_declarative_bindings(tree~, graph^, zui_core.SigHandle.invalid(), light^);
+    if rep_zero.buckets_scanned < 51 || rep_zero.bindings_visited != 0 || rep_zero.bindings_evaluated != 0 || rep_zero.linear_node_scans != 0 {
+        return 48;
     }
 
     return 0;

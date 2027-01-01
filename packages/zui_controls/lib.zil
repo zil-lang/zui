@@ -4442,7 +4442,12 @@ pub struct SignalBindingBucket {
 pub struct DeclarativeBinder {
     pub bindings: Vec<NodeBinding>,
     pub signal_buckets: Vec<SignalBindingBucket>,
+    pub sig_slot_to_bucket: Vec<i64>,
+    pub dirty_bucket_queue: Vec<i64>,
+    pub dirty_bucket_marks: Vec<u64>,
+    pub dirty_bucket_epoch: u64,
     pub controlled_switch_bindings: Vec<i64>,
+    pub dirty_switch_queue: Vec<i64>,
     pub visit_marks: Vec<u64>,
     pub visit_epoch: u64,
     pub binding_subscriptions: i64,
@@ -4456,7 +4461,12 @@ impl DeclarativeBinder {
         return DeclarativeBinder {
             bindings: Vec.new(),
             signal_buckets: Vec.new(),
+            sig_slot_to_bucket: Vec.new(),
+            dirty_bucket_queue: Vec.new(),
+            dirty_bucket_marks: Vec.new(),
+            dirty_bucket_epoch: 1u64,
             controlled_switch_bindings: Vec.new(),
+            dirty_switch_queue: Vec.new(),
             visit_marks: Vec.new(),
             visit_epoch: 0u64,
             binding_subscriptions: 0,
@@ -4466,31 +4476,85 @@ impl DeclarativeBinder {
         };
     }
 
-    fn subscribe_signal_to_binding(self~, graph: zui_core.ReactiveGraph^, sig: zui_core.SigHandle, bi: i64) {
-        if !sig.is_valid() { return; }
+    fn find_bucket_for_sig(self^, sig: zui_core.SigHandle) -> i64 {
+        if !sig.is_valid() { return -1; }
+        let slot = i64(sig.handle.slot);
+        if slot >= 0 && slot < self.sig_slot_to_bucket.len() {
+            let bk = self.sig_slot_to_bucket.as_slice()[slot];
+            if bk >= 0 && bk < self.signal_buckets.len() && self.signal_buckets.as_slice()[bk].sig.eq(sig) {
+                return bk;
+            }
+        }
         let n = self.signal_buckets.len();
         var i: i64 = 0;
         while i < n {
             if self.signal_buckets.as_slice()[i].sig.eq(sig) {
-                // Avoid duplicate binding index in the same signal bucket
-                let bs = self.signal_buckets.as_slice()[i].binding_indices.as_slice();
-                var j: i64 = 0;
-                while j < bs.len() {
-                    if bs[j] == bi { return; }
-                    j += 1;
-                }
-                self.signal_buckets.as_mut_slice()[i].binding_indices.push(bi);
-                return;
+                return i;
             }
             i += 1;
         }
+        return -1;
+    }
+
+    // Deliver an explicit dirty-signal hint in O(1) so `sync_dirty_signals_only` checks ONLY
+    // the mutated signal bucket(s) instead of polling all buckets!
+    pub fn mark_signal_dirty(self~, sig: zui_core.SigHandle) {
+        let bk = self.find_bucket_for_sig(sig);
+        if bk < 0 { return; }
+        if self.signal_buckets.as_slice()[bk].binding_indices.len() == 0 {
+            return;
+        }
+        if self.dirty_bucket_marks.as_slice()[bk] != self.dirty_bucket_epoch {
+            self.dirty_bucket_marks.as_mut_slice()[bk] = self.dirty_bucket_epoch;
+            self.dirty_bucket_queue.push(bk);
+        }
+    }
+
+    // Deliver an explicit dirty controlled-switch hint for tentative local divergence checks.
+    pub fn mark_controlled_switch_dirty(self~, binding_idx: i64) {
+        if binding_idx < 0 || binding_idx >= self.bindings.len() { return; }
+        if !self.bindings.as_slice()[binding_idx].active { return; }
+        self.dirty_switch_queue.push(binding_idx);
+    }
+
+    pub fn clear_dirty_hints(self~) {
+        self.dirty_bucket_queue.clear();
+        self.dirty_switch_queue.clear();
+        self.dirty_bucket_epoch += 1u64;
+    }
+
+    fn subscribe_signal_to_binding(self~, graph: zui_core.ReactiveGraph^, sig: zui_core.SigHandle, bi: i64) {
+        if !sig.is_valid() { return; }
+        let existing = self.find_bucket_for_sig(sig);
+        if existing >= 0 {
+            // Avoid duplicate binding index in the same signal bucket
+            let bs = self.signal_buckets.as_slice()[existing].binding_indices.as_slice();
+            var j: i64 = 0;
+            while j < bs.len() {
+                if bs[j] == bi { return; }
+                j += 1;
+            }
+            self.signal_buckets.as_mut_slice()[existing].binding_indices.push(bi);
+            return;
+        }
         var idxs: Vec<i64> = Vec.new();
         idxs.push(bi);
+        let new_bk = self.signal_buckets.len();
         self.signal_buckets.push(SignalBindingBucket {
             sig: sig,
             last_rev: read_sig_rev(graph, sig),
             binding_indices: idxs,
         });
+        self.dirty_bucket_marks.push(0u64);
+        let slot = i64(sig.handle.slot);
+        if slot >= 0 {
+            while self.sig_slot_to_bucket.len() <= slot {
+                self.sig_slot_to_bucket.push(-1);
+            }
+            if self.sig_slot_to_bucket.as_slice()[slot] < 0 {
+                self.sig_slot_to_bucket.as_mut_slice()[slot] = new_bk;
+            }
+        }
     }
 
     pub fn register_binding(
@@ -4618,10 +4682,23 @@ impl DeclarativeBinder {
             k += 1;
         }
         self.controlled_switch_bindings = kept_sw;
+
+        var kept_dirty_sw: Vec<i64> = Vec.new();
+        var d: i64 = 0;
+        while d < self.dirty_switch_queue.len() {
+            let bi = self.dirty_switch_queue.as_slice()[d];
+            if bi >= 0 && bi < self.bindings.len() && self.bindings.as_slice()[bi].active {
+                kept_dirty_sw.push(bi);
+            }
+            d += 1;
+        }
+        self.dirty_switch_queue = kept_dirty_sw;
     }
 }
 
 pub struct BindingSyncReport {
+    pub buckets_scanned: i64,
+    pub controlled_switches_scanned: i64,
     pub bindings_visited: i64,
     pub bindings_evaluated: i64,
     pub linear_node_scans: i64,
@@ -4639,6 +4716,8 @@ pub struct BindingSyncReport {
 impl BindingSyncReport {
     pub fn empty() -> BindingSyncReport {
         return BindingSyncReport {
+            buckets_scanned: 0,
+            controlled_switches_scanned: 0,
             bindings_visited: 0,
             bindings_evaluated: 0,
             linear_node_scans: 0,
@@ -4888,19 +4967,13 @@ pub fn declare_bound_text_input(
     return nid;
 }
 
-// Fine-grained O(dirty_readers) sync for all declarative bindings on `ControlTree`:
-//   - Traverses ONLY bindings subscribed to signals whose revision actually changed (via `signal_buckets`)!
-//   - Uses O(1) verified direct `node_slot` lookup (`linear_node_scans == 0` in steady state)!
-//   - Guarantees controlled switches ALWAYS converge back to their confirmed `source_sig` value on rejection!
-//   - Never mutates ZSS rule strings -> ZERO ZSS re-parses during drag/theme/color changes!
-pub fn sync_declarative_bindings(
+fn update_theme_sync_state(
     tree: ControlTree~,
     graph: zui_core.ReactiveGraph^,
     theme_sig: zui_core.SigHandle,
     active_theme: zui_style.Theme^,
-) -> BindingSyncReport {
-    var report = BindingSyncReport.empty();
-
+    report: BindingSyncReport~,
+) {
     let cur_theme_rev = read_sig_rev(graph, theme_sig);
     if !tree.binder.theme_rev_initialized {
         tree.binder.last_theme_rev = cur_theme_rev;
@@ -4916,68 +4989,76 @@ pub fn sync_declarative_bindings(
             report.needs_paint = true;
         }
     }
+}
 
-    tree.binder.visit_epoch += 1u64;
-    let epoch = tree.binder.visit_epoch;
-    var dirty_bindings: Vec<i64> = Vec.new();
-
-    // 1. Check reverse signal -> binding adjacency buckets (visits ONLY readers of changed signals!)
-    let bucket_count = tree.binder.signal_buckets.len();
-    var bk: i64 = 0;
-    while bk < bucket_count {
-        if tree.binder.signal_buckets.as_slice()[bk].binding_indices.len() == 0 {
-            bk += 1;
-            continue;
-        }
-        let sig = tree.binder.signal_buckets.as_slice()[bk].sig;
-        let cur_rev = read_sig_rev(graph, sig);
-        if cur_rev != tree.binder.signal_buckets.as_slice()[bk].last_rev {
-            tree.binder.signal_buckets.as_mut_slice()[bk].last_rev = cur_rev;
-            let b_len = tree.binder.signal_buckets.as_slice()[bk].binding_indices.len();
-            var rj: i64 = 0;
-            while rj < b_len {
-                let bi = tree.binder.signal_buckets.as_slice()[bk].binding_indices.as_slice()[rj];
-                if bi >= 0
-                    && bi < tree.binder.bindings.len()
-                    && tree.binder.bindings.as_slice()[bi].active
-                    && tree.binder.visit_marks.as_slice()[bi] != epoch
-                {
-                    tree.binder.visit_marks.as_mut_slice()[bi] = epoch;
-                    dirty_bindings.push(bi);
-                }
-                rj += 1;
-            }
-        }
-        bk += 1;
+fn collect_bucket_dirty_bindings(
+    tree: ControlTree~,
+    graph: zui_core.ReactiveGraph^,
+    bk: i64,
+    epoch: u64,
+    dirty_bindings: Vec<i64>~,
+    report: BindingSyncReport~,
+) {
+    if bk < 0 || bk >= tree.binder.signal_buckets.len() { return; }
+    if tree.binder.signal_buckets.as_slice()[bk].binding_indices.len() == 0 {
+        return;
     }
-
-    // 2. Check controlled switches ONLY for local tentative divergence (guaranteed rejection rollback!)
-    let sw_count = tree.binder.controlled_switch_bindings.len();
-    var sk: i64 = 0;
-    while sk < sw_count {
-        let bi = tree.binder.controlled_switch_bindings.as_slice()[sk];
-        if bi >= 0
-            && bi < tree.binder.bindings.len()
-            && tree.binder.bindings.as_slice()[bi].active
-            && tree.binder.visit_marks.as_slice()[bi] != epoch
-        {
-            let nidx = resolve_binding_node_slot(tree, bi, report.linear_node_scans~);
-            if nidx >= 0
-                && tree.nodes.as_slice()[nidx].checked != tree.binder.bindings.as_slice()[bi].last_confirmed_checked
+    report.buckets_scanned += 1;
+    let sig = tree.binder.signal_buckets.as_slice()[bk].sig;
+    let cur_rev = read_sig_rev(graph, sig);
+    if cur_rev != tree.binder.signal_buckets.as_slice()[bk].last_rev {
+        tree.binder.signal_buckets.as_mut_slice()[bk].last_rev = cur_rev;
+        let b_len = tree.binder.signal_buckets.as_slice()[bk].binding_indices.len();
+        var rj: i64 = 0;
+        while rj < b_len {
+            let bi = tree.binder.signal_buckets.as_slice()[bk].binding_indices.as_slice()[rj];
+            if bi >= 0
+                && bi < tree.binder.bindings.len()
+                && tree.binder.bindings.as_slice()[bi].active
+                && tree.binder.visit_marks.as_slice()[bi] != epoch
             {
                 tree.binder.visit_marks.as_mut_slice()[bi] = epoch;
                 dirty_bindings.push(bi);
             }
+            rj += 1;
         }
-        sk += 1;
     }
+}
 
-    // 3. Evaluate ONLY dirty bindings using O(1) verified node_slot lookup!
+fn collect_switch_dirty_binding(
+    tree: ControlTree~,
+    bi: i64,
+    epoch: u64,
+    dirty_bindings: Vec<i64>~,
+    report: BindingSyncReport~,
+) {
+    report.controlled_switches_scanned += 1;
+    if bi >= 0
+        && bi < tree.binder.bindings.len()
+        && tree.binder.bindings.as_slice()[bi].active
+        && tree.binder.visit_marks.as_slice()[bi] != epoch
+    {
+        let nidx = resolve_binding_node_slot(tree, bi, report.linear_node_scans~);
+        if nidx >= 0
+            && tree.nodes.as_slice()[nidx].checked != tree.binder.bindings.as_slice()[bi].last_confirmed_checked
+        {
+            tree.binder.visit_marks.as_mut_slice()[bi] = epoch;
+            dirty_bindings.push(bi);
+        }
+    }
+}
+
+fn evaluate_dirty_bindings(
+    tree: ControlTree~,
+    graph: zui_core.ReactiveGraph^,
+    dirty_bindings: [i64]^,
+    report: BindingSyncReport~,
+) {
     let dcount = dirty_bindings.len();
     report.bindings_visited = dcount;
     var di: i64 = 0;
     while di < dcount {
-        let i = dirty_bindings.as_slice()[di];
+        let i = dirty_bindings[di];
         if !tree.binder.bindings.as_slice()[i].active {
             di += 1;
             continue;
@@ -5142,7 +5223,94 @@ pub fn sync_declarative_bindings(
 
         di += 1;
     }
+}
 
+// Fine-grained declarative binding sync (full-poll fallback):
+//   - Scans active `signal_buckets` and `controlled_switch_bindings` (honestly counted in
+//     `buckets_scanned` and `controlled_switches_scanned`!), and evaluates ONLY bindings
+//     whose subscribed signals actually changed (or controlled switches with local divergence).
+//   - Uses O(1) verified direct `node_slot` lookup (`linear_node_scans == 0` in steady state)!
+//   - Never mutates ZSS rule strings -> ZERO ZSS re-parses during drag/theme/color changes!
+pub fn sync_declarative_bindings(
+    tree: ControlTree~,
+    graph: zui_core.ReactiveGraph^,
+    theme_sig: zui_core.SigHandle,
+    active_theme: zui_style.Theme^,
+) -> BindingSyncReport {
+    var report = BindingSyncReport.empty();
+    update_theme_sync_state(tree, graph, theme_sig, active_theme, report~);
+
+    tree.binder.clear_dirty_hints();
+    tree.binder.visit_epoch += 1u64;
+    let epoch = tree.binder.visit_epoch;
+    var dirty_bindings: Vec<i64> = Vec.new();
+
+    // 1. Poll active reverse signal -> binding buckets (honestly increments `buckets_scanned`)
+    let bucket_count = tree.binder.signal_buckets.len();
+    var bk: i64 = 0;
+    while bk < bucket_count {
+        collect_bucket_dirty_bindings(tree, graph, bk, epoch, dirty_bindings~, report~);
+        bk += 1;
+    }
+
+    // 2. Poll controlled switches for local tentative divergence (honestly increments `controlled_switches_scanned`)
+    let sw_count = tree.binder.controlled_switch_bindings.len();
+    var sk: i64 = 0;
+    while sk < sw_count {
+        let bi = tree.binder.controlled_switch_bindings.as_slice()[sk];
+        collect_switch_dirty_binding(tree, bi, epoch, dirty_bindings~, report~);
+        sk += 1;
+    }
+
+    // 3. Evaluate ONLY dirty bindings using O(1) verified node_slot lookup!
+    evaluate_dirty_bindings(tree, graph, dirty_bindings.as_slice(), report~);
+    return report;
+}
+
+// Explicit dirty-hint fast path (`O(dirty_signals + dirty_readers)`):
+// When mutation sources call `tree.binder.mark_signal_dirty(sig)` / `mark_controlled_switch_dirty(bi)`,
+// checks ONLY the marked signal buckets (`buckets_scanned == dirty_signals`) and marked switches
+// (`controlled_switches_scanned == dirty_switches`) without scanning untouched buckets!
+pub fn sync_dirty_signals_only(
+    tree: ControlTree~,
+    graph: zui_core.ReactiveGraph^,
+    theme_sig: zui_core.SigHandle,
+    active_theme: zui_style.Theme^,
+) -> BindingSyncReport {
+    var report = BindingSyncReport.empty();
+    update_theme_sync_state(tree, graph, theme_sig, active_theme, report~);
+
+    var queued_buckets: Vec<i64> = Vec.new();
+    var qi: i64 = 0;
+    while qi < tree.binder.dirty_bucket_queue.len() {
+        queued_buckets.push(tree.binder.dirty_bucket_queue.as_slice()[qi]);
+        qi += 1;
+    }
+    var queued_switches: Vec<i64> = Vec.new();
+    var qj: i64 = 0;
+    while qj < tree.binder.dirty_switch_queue.len() {
+        queued_switches.push(tree.binder.dirty_switch_queue.as_slice()[qj]);
+        qj += 1;
+    }
+    tree.binder.clear_dirty_hints();
+
+    tree.binder.visit_epoch += 1u64;
+    let epoch = tree.binder.visit_epoch;
+    var dirty_bindings: Vec<i64> = Vec.new();
+
+    var bi_idx: i64 = 0;
+    while bi_idx < queued_buckets.len() {
+        collect_bucket_dirty_bindings(tree, graph, queued_buckets.as_slice()[bi_idx], epoch, dirty_bindings~, report~);
+        bi_idx += 1;
+    }
+
+    var sw_idx: i64 = 0;
+    while sw_idx < queued_switches.len() {
+        collect_switch_dirty_binding(tree, queued_switches.as_slice()[sw_idx], epoch, dirty_bindings~, report~);
+        sw_idx += 1;
+    }
+
+    evaluate_dirty_bindings(tree, graph, dirty_bindings.as_slice(), report~);
     return report;
 }
 
