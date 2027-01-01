@@ -18,6 +18,7 @@ import std.env as env;
 import std.fs as fs;
 import std.int as std_int;
 import std.string as string;
+import std.utf8 as utf8;
 
 extern "C" fn dlopen(filename: u8^&, flags: i32) -> c_handle;
 extern "C" fn dlsym(handle: c_handle, symbol: u8^&) -> c_handle;
@@ -1250,71 +1251,23 @@ impl WaylandTextInputBridge {
             self.clear_pending();
             return zui_host.EditStatus.SessionRevoked;
         }
-        let batch_st = session.begin_batch(self.active_session_id);
-        let batch_ok = batch_st match {
-            zui_host.EditStatus.Accepted => { true }
-            _ => { false }
-        };
-        if !batch_ok {
-            self.clear_pending();
-            return batch_st;
-        }
-
-        var status = zui_host.EditStatus.Accepted;
-
-        // 1. Optional delete_surrounding_text around current caret (UTF-8 byte lengths per Wayland spec).
-        if self.pending_has_delete && (self.pending_delete_before > 0 || self.pending_delete_after > 0) {
-            let caret = session.sel_active_byte;
-            let doc_len = session.committed_bytes().len();
-            let del_start = zui_abi.i64_max(0, caret - self.pending_delete_before);
-            let del_end = zui_abi.i64_min(doc_len, caret + self.pending_delete_after);
-            let seq = self.next_req_seq;
-            self.next_req_seq += 1u64;
-            status = session.replace_range(
-                self.active_session_id,
-                session.doc_rev,
-                seq,
-                zui_host.TextIndexUnit.Utf8Byte,
-                del_start,
-                del_end,
-                ""
-            );
-        }
-
-        // 2. Commit string (single commit mutation).
-        let ok_so_far = status match { zui_host.EditStatus.Accepted => { true } _ => { false } };
-        if ok_so_far && self.pending_has_commit {
-            let seq = self.next_req_seq;
-            self.next_req_seq += 1u64;
-            status = session.commit_preedit(
-                self.active_session_id,
-                session.doc_rev,
-                seq,
-                string.as_bytes(self.pending_commit^)
-            );
-        }
-
-        // 3. Preedit update (or clear preedit if empty string delivered without commit).
-        let ok_after_commit = status match { zui_host.EditStatus.Accepted => { true } _ => { false } };
-        if ok_after_commit && self.pending_has_preedit {
-            let pbytes = string.as_bytes(self.pending_preedit^);
-            let seq = self.next_req_seq;
-            self.next_req_seq += 1u64;
-            if pbytes.len() == 0 && session.preedit_active {
-                status = session.cancel_preedit(self.active_session_id, seq);
-            } else if pbytes.len() > 0 {
-                let cursor = zui_abi.i64_clamp(self.pending_preedit_cursor, 0, pbytes.len());
-                status = session.set_preedit(
-                    self.active_session_id,
-                    session.doc_rev,
-                    seq,
-                    pbytes,
-                    cursor
-                );
-            }
-        }
-
-        let _ = session.end_batch(self.active_session_id);
+        var seq = self.next_req_seq;
+        let status = wl_apply_ti_ops_atomic(
+            session,
+            self.active_session_id,
+            seq~,
+            self.pending_has_delete,
+            self.pending_delete_before,
+            self.pending_delete_after,
+            self.pending_has_commit,
+            string.as_bytes(self.pending_commit^),
+            self.pending_has_preedit,
+            false,
+            string.as_bytes(self.pending_preedit^),
+            self.pending_preedit_cursor,
+            self.pending_preedit_cursor
+        );
+        self.next_req_seq = seq;
         self.clear_pending();
         return status;
     }
@@ -5405,7 +5358,18 @@ pub fn wl_decode_wire_str(
             tmp.push(buf[data_start + i]);
             i += 1;
         }
-        string.append(out_text, tmp.as_slice(), 65536) match { .ok(_) => {} .err(_) => {} };
+        let sl = tmp.as_slice();
+        if utf8.locate(sl, 0, 0).error >= 0 {
+            return -1;
+        }
+        let ok_app = string.append(out_text, sl, 65536) match {
+            .ok(_) => true,
+            .err(_) => false,
+        };
+        if !ok_app {
+            string.clear(out_text);
+            return -1;
+        }
     }
     return data_start + padded;
 }
@@ -5619,6 +5583,267 @@ fn wl_utf8_ceil_boundary(text: [u8]^, idx: i64) -> i64 {
         p += 1;
     }
     return p;
+}
+
+fn wl_is_valid_utf8_bytes(bytes: [u8]^) -> bool {
+    return utf8.locate(bytes, 0, 0).error < 0;
+}
+
+fn wl_is_valid_utf8_boundary(bytes: [u8]^, off: i64) -> bool {
+    if off < 0 || off > bytes.len() {
+        return false;
+    }
+    if off == 0 || off == bytes.len() {
+        return true;
+    }
+    return !wl_utf8_is_cont(bytes[off]);
+}
+
+// Atomically validate and apply a zwp_text_input_v3 transaction to `session` in strict
+// wayland-protocols 1.36 text-input-unstable-v3.xml (L342-L430) order:
+//   0. Upfront atomic validation (session liveness, UTF-8 validity, selection & surrounding
+//      delete byte boundaries, preedit cursor boundaries, byte limits) BEFORE mutating `session`.
+//   1. Replace existing preedit string with cursor (`cancel_preedit`).
+//   2. Delete requested surrounding text around selection `[sel_lo..sel_hi)`:
+//      `[sel_lo - before_length .. sel_lo)` and `[sel_hi .. sel_hi + after_length)`.
+//   3. Insert `commit_string` replacing selection `[sel_lo..sel_hi)` with caret at its end.
+//      (When `has_commit` is true, steps 2+3 execute as a single atomic `replace_range`
+//       over `[sel_lo - before_length .. sel_hi + after_length)`.)
+//   4. Insert new `preedit_string` (if non-null & non-empty) at cursor position.
+fn wl_apply_ti_ops_atomic(
+    session: zui_host.TextSession~,
+    sid: zui_abi.SessionId,
+    next_req_seq: u64~,
+    has_delete: bool,
+    delete_before: i64,
+    delete_after: i64,
+    has_commit: bool,
+    commit_bytes: [u8]^,
+    has_preedit: bool,
+    preedit_is_null: bool,
+    preedit_bytes: [u8]^,
+    preedit_cursor_begin: i64,
+    preedit_cursor_end: i64
+) -> zui_host.EditStatus {
+    if !session.active || !session.session.eq(sid) {
+        return zui_host.EditStatus.SessionRevoked;
+    }
+
+    let del_before: i64 = if has_delete { delete_before } else { 0 };
+    let del_after: i64 = if has_delete { delete_after } else { 0 };
+    if del_before < 0 || del_after < 0 {
+        return zui_host.EditStatus.InvalidRange;
+    }
+    let has_del = del_before > 0 || del_after > 0;
+
+    let orig_anchor = session.sel_anchor_byte;
+    let orig_active = session.sel_active_byte;
+    let sel_reversed = orig_anchor > orig_active;
+    let sel_lo = zui_abi.i64_min(orig_anchor, orig_active);
+    let sel_hi = zui_abi.i64_max(orig_anchor, orig_active);
+
+    // 0. Upfront atomic validation BEFORE mutating `session` (never half-delete or cancel preedit on error).
+    var doc_len: i64 = 0;
+    var del_before_start: i64 = sel_lo;
+    var del_after_end: i64 = sel_hi;
+    {
+        let doc = session.committed_bytes();
+        doc_len = doc.len();
+        if !wl_is_valid_utf8_boundary(doc, sel_lo) || !wl_is_valid_utf8_boundary(doc, sel_hi) {
+            return zui_host.EditStatus.InvalidRange;
+        }
+        if has_del {
+            if del_before > sel_lo || del_after > (doc_len - sel_hi) {
+                return zui_host.EditStatus.InvalidRange;
+            }
+            del_before_start = sel_lo - del_before;
+            del_after_end = sel_hi + del_after;
+            if !wl_is_valid_utf8_boundary(doc, del_before_start)
+                || !wl_is_valid_utf8_boundary(doc, del_after_end)
+            {
+                return zui_host.EditStatus.InvalidRange;
+            }
+        }
+    }
+
+    if has_commit && !wl_is_valid_utf8_bytes(commit_bytes) {
+        return zui_host.EditStatus.InvalidUtf8;
+    }
+
+    var apply_preedit = false;
+    var preedit_cursor: i64 = 0;
+    if has_preedit && !preedit_is_null {
+        if !wl_is_valid_utf8_bytes(preedit_bytes) {
+            return zui_host.EditStatus.InvalidUtf8;
+        }
+        let cursor_hidden = preedit_cursor_begin == -1 && preedit_cursor_end == -1;
+        if !cursor_hidden {
+            if preedit_cursor_begin < 0 || preedit_cursor_end < 0 {
+                return zui_host.EditStatus.InvalidRange;
+            }
+            if !wl_is_valid_utf8_boundary(preedit_bytes, preedit_cursor_begin)
+                || !wl_is_valid_utf8_boundary(preedit_bytes, preedit_cursor_end)
+            {
+                return zui_host.EditStatus.InvalidRange;
+            }
+            preedit_cursor = preedit_cursor_begin;
+        }
+        if preedit_bytes.len() > 0 {
+            apply_preedit = true;
+        }
+    }
+
+    let max_doc_bytes: i64 = 1048576;
+    let removed_len = del_before + del_after + (if has_commit { sel_hi - sel_lo } else { 0 });
+    let inserted_len = if has_commit { commit_bytes.len() } else { 0 };
+    if (doc_len - removed_len + inserted_len) > max_doc_bytes {
+        return zui_host.EditStatus.LimitExceeded;
+    }
+    if apply_preedit && preedit_bytes.len() > max_doc_bytes {
+        return zui_host.EditStatus.LimitExceeded;
+    }
+
+    // Keep adapter req_seq strictly above session.last_applied_seq so prior editor operations
+    // (such as set_selection / set_preedit) never cause spurious DuplicateIgnored rejections.
+    if next_req_seq.* <= session.last_applied_seq {
+        next_req_seq.* = session.last_applied_seq +% 1u64;
+        if next_req_seq.* == 0u64 {
+            next_req_seq.* = 1u64;
+        }
+    }
+
+    let bst = session.begin_batch(sid);
+    let bok = bst match { zui_host.EditStatus.Accepted => true, _ => false };
+    if !bok {
+        return bst;
+    }
+    var status = zui_host.EditStatus.Accepted;
+
+    // 1. Replace existing preedit string with cursor (per text-input-unstable-v3.xml L414).
+    if session.preedit_active {
+        let seq = next_req_seq.*;
+        next_req_seq.* += 1u64;
+        status = session.cancel_preedit(sid, seq);
+    }
+
+    // 2 & 3. Delete surrounding text around selection [sel_lo..sel_hi) and/or insert commit_string.
+    let ok0 = status match { zui_host.EditStatus.Accepted => true, _ => false };
+    if ok0 {
+        if has_commit {
+            let seq = next_req_seq.*;
+            next_req_seq.* += 1u64;
+            if has_del {
+                status = session.replace_range(
+                    sid,
+                    session.doc_rev,
+                    seq,
+                    zui_host.TextIndexUnit.Utf8Byte,
+                    del_before_start,
+                    del_after_end,
+                    commit_bytes
+                );
+            } else {
+                status = session.commit_preedit(
+                    sid,
+                    session.doc_rev,
+                    seq,
+                    commit_bytes
+                );
+            }
+        } else if has_del {
+            if sel_lo == sel_hi {
+                let seq = next_req_seq.*;
+                next_req_seq.* += 1u64;
+                status = session.replace_range(
+                    sid,
+                    session.doc_rev,
+                    seq,
+                    zui_host.TextIndexUnit.Utf8Byte,
+                    del_before_start,
+                    del_after_end,
+                    ""
+                );
+            } else {
+                let seq = next_req_seq.*;
+                next_req_seq.* += 1u64;
+                if del_after == 0 {
+                    status = session.replace_range(
+                        sid,
+                        session.doc_rev,
+                        seq,
+                        zui_host.TextIndexUnit.Utf8Byte,
+                        del_before_start,
+                        sel_lo,
+                        ""
+                    );
+                } else if del_before == 0 {
+                    status = session.replace_range(
+                        sid,
+                        session.doc_rev,
+                        seq,
+                        zui_host.TextIndexUnit.Utf8Byte,
+                        sel_hi,
+                        del_after_end,
+                        ""
+                    );
+                } else {
+                    var sel_copy: Vec<u8> = Vec.new();
+                    {
+                        let dbytes = session.committed_bytes();
+                        let _ = sel_copy.reserve(sel_hi - sel_lo);
+                        var k = sel_lo;
+                        while k < sel_hi {
+                            sel_copy.push(dbytes[k]);
+                            k += 1;
+                        }
+                    }
+                    status = session.replace_range(
+                        sid,
+                        session.doc_rev,
+                        seq,
+                        zui_host.TextIndexUnit.Utf8Byte,
+                        del_before_start,
+                        del_after_end,
+                        sel_copy.as_slice()
+                    );
+                }
+                let ok_del = status match { zui_host.EditStatus.Accepted => true, _ => false };
+                if ok_del {
+                    let new_sel_lo = sel_lo - del_before;
+                    let new_sel_hi = sel_hi - del_before;
+                    let new_anchor = if sel_reversed { new_sel_hi } else { new_sel_lo };
+                    let new_active = if sel_reversed { new_sel_lo } else { new_sel_hi };
+                    let sel_seq = next_req_seq.*;
+                    next_req_seq.* += 1u64;
+                    status = session.set_selection(
+                        sid,
+                        session.doc_rev,
+                        sel_seq,
+                        zui_host.TextIndexUnit.Utf8Byte,
+                        new_anchor,
+                        new_active
+                    );
+                }
+            }
+        }
+    }
+
+    // 4. Insert new preedit_string (if non-null and non-empty; empty/NULL already cleared in step 1).
+    let ok1 = status match { zui_host.EditStatus.Accepted => true, _ => false };
+    if ok1 && apply_preedit {
+        let seq = next_req_seq.*;
+        next_req_seq.* += 1u64;
+        status = session.set_preedit(
+            sid,
+            session.doc_rev,
+            seq,
+            preedit_bytes,
+            preedit_cursor
+        );
+    }
+
+    let _ = session.end_batch(sid);
+    return status;
 }
 
 // Per wayland-protocols 1.36 zwp_text_input_v3.set_surrounding_text (L141-L154):
@@ -6127,6 +6352,7 @@ pub struct WaylandLiveWindow {
     ti_pending_has_delete: bool,
     ti_pending_delete_before: u32,
     ti_pending_delete_after: u32,
+    ti_pending_invalid: bool,
     ti_pending_leave_count: u64,
     ti_pending_leave_session_id: zui_abi.SessionId,
     ti_pending_leave_binding_id: zui_abi.BindingId,
@@ -6174,6 +6400,7 @@ impl WaylandLiveWindow {
         self.ti_pending_has_delete = false;
         self.ti_pending_delete_before = 0u32;
         self.ti_pending_delete_after = 0u32;
+        self.ti_pending_invalid = false;
     }
 
     fn ti_stamp_pending_owner(self~) {
@@ -6793,6 +7020,7 @@ impl WaylandLiveWindow {
                                 self.ti_pending_preedit_cursor_end = c_end;
                             } else {
                                 self.protocol_errors_count += 1u64;
+                                self.ti_pending_invalid = true;
                             }
                         } else if opcode == 3u32 && payload_len >= 4 {
                             // commit_string(text: string?)
@@ -6816,6 +7044,7 @@ impl WaylandLiveWindow {
                                 }
                             } else {
                                 self.protocol_errors_count += 1u64;
+                                self.ti_pending_invalid = true;
                             }
                         } else if opcode == 4u32 && payload_len >= 8 {
                             // delete_surrounding_text(before_length: uint, after_length: uint)
@@ -6855,7 +7084,8 @@ impl WaylandLiveWindow {
                                 && self.active_ime_session_id.is_valid()
                                 && self.active_ime_binding_id.is_valid()
                                 && pending_stamp_ok
-                                && !pre_activation_serial;
+                                && !pre_activation_serial
+                                && !self.ti_pending_invalid;
                             if session_live {
                                 let serial_ok = serial == self.text_input_commit_serial;
                                 if !serial_ok {
@@ -7267,6 +7497,7 @@ impl WaylandLiveWindow {
             ti_pending_has_delete: false,
             ti_pending_delete_before: 0u32,
             ti_pending_delete_after: 0u32,
+            ti_pending_invalid: false,
             ti_pending_leave_count: 0u64,
             ti_pending_leave_session_id: zui_abi.SessionId.invalid(),
             ti_pending_leave_binding_id: zui_abi.BindingId.invalid(),
@@ -7506,6 +7737,7 @@ impl WaylandLiveWindow {
             ti_pending_has_delete: false,
             ti_pending_delete_before: 0u32,
             ti_pending_delete_after: 0u32,
+            ti_pending_invalid: false,
             ti_pending_leave_count: 0u64,
             ti_pending_leave_session_id: zui_abi.SessionId.invalid(),
             ti_pending_leave_binding_id: zui_abi.BindingId.invalid(),
@@ -7775,9 +8007,10 @@ impl WaylandLiveWindow {
 
     // Apply a decoded WaylandTextInputTransaction atomically to zui_host.TextSession
     // in strict Wayland zwp_text_input_v3 spec order:
+    //   0. Upfront atomic validation (UTF-8 boundaries, selection/delete bounds, preedit cursors)
     //   1. Replace existing preedit string with cursor
-    //   2. Delete requested surrounding text
-    //   3. Insert commit_string with cursor at its end
+    //   2. Delete requested surrounding text around selection `[sel_lo..sel_hi)`
+    //   3. Insert commit_string replacing selection with cursor at its end
     //   4. Insert new preedit_string (if non-null & non-empty) at cursor position.
     pub fn apply_text_input_transaction(
         self~,
@@ -7788,74 +8021,23 @@ impl WaylandLiveWindow {
             self.dropped_stale_session_events += 1u64;
             return zui_host.EditStatus.SessionRevoked;
         }
-        let sid = session.session;
-        let bst = session.begin_batch(sid);
-        let bok = bst match { zui_host.EditStatus.Accepted => true, _ => false };
-        if !bok {
-            return bst;
-        }
-        var status = zui_host.EditStatus.Accepted;
-
-        // 1. Replace existing preedit string with cursor (per text-input-unstable-v3 spec).
-        if session.preedit_active {
-            let seq = self.ti_next_req_seq;
-            self.ti_next_req_seq += 1u64;
-            status = session.cancel_preedit(sid, seq);
-        }
-
-        // 2. Delete surrounding text (UTF-8 byte counts around caret).
-        let ok0 = status match { zui_host.EditStatus.Accepted => true, _ => false };
-        if ok0 && tx.has_delete && (tx.delete_before > 0u32 || tx.delete_after > 0u32) {
-            let caret = session.sel_active_byte;
-            let doc_len = session.committed_bytes().len();
-            let del_start = zui_abi.i64_max(0, caret - i64(tx.delete_before));
-            let del_end = zui_abi.i64_min(doc_len, caret + i64(tx.delete_after));
-            let seq = self.ti_next_req_seq;
-            self.ti_next_req_seq += 1u64;
-            status = session.replace_range(
-                sid,
-                session.doc_rev,
-                seq,
-                zui_host.TextIndexUnit.Utf8Byte,
-                del_start,
-                del_end,
-                ""
-            );
-        }
-
-        // 3. Insert commit_string (single committed document mutation).
-        let ok1 = status match { zui_host.EditStatus.Accepted => true, _ => false };
-        if ok1 && tx.has_commit {
-            let seq = self.ti_next_req_seq;
-            self.ti_next_req_seq += 1u64;
-            status = session.commit_preedit(
-                sid,
-                session.doc_rev,
-                seq,
-                string.as_bytes(tx.commit_text^)
-            );
-        }
-
-        // 4. Insert new preedit_string (if non-null and non-empty; empty/NULL already cleared in step 1).
-        let ok2 = status match { zui_host.EditStatus.Accepted => true, _ => false };
-        if ok2 && tx.has_preedit && !tx.preedit_is_null {
-            let pbytes = string.as_bytes(tx.preedit_text^);
-            if pbytes.len() > 0 {
-                let seq = self.ti_next_req_seq;
-                self.ti_next_req_seq += 1u64;
-                let raw_c = if tx.preedit_cursor_begin < 0 { 0 } else { i64(tx.preedit_cursor_begin) };
-                let cursor = zui_abi.i64_clamp(raw_c, 0, pbytes.len());
-                status = session.set_preedit(
-                    sid,
-                    session.doc_rev,
-                    seq,
-                    pbytes,
-                    cursor
-                );
-            }
-        }
-
-        let _ = session.end_batch(sid);
+        var seq = self.ti_next_req_seq;
+        let status = wl_apply_ti_ops_atomic(
+            session,
+            session.session,
+            seq~,
+            tx.has_delete,
+            i64(tx.delete_before),
+            i64(tx.delete_after),
+            tx.has_commit,
+            string.as_bytes(tx.commit_text^),
+            tx.has_preedit,
+            tx.preedit_is_null,
+            string.as_bytes(tx.preedit_text^),
+            i64(tx.preedit_cursor_begin),
+            i64(tx.preedit_cursor_end)
+        );
+        self.ti_next_req_seq = seq;
         return status;
     }
 
@@ -7897,6 +8079,12 @@ impl WaylandLiveWindow {
                 self.ti_pending_leave_binding_id = zui_abi.BindingId.invalid();
                 // On leave, cancel any unconfirmed preedit WITHOUT auto-committing it into document!
                 if session.preedit_active {
+                    if self.ti_next_req_seq <= session.last_applied_seq {
+                        self.ti_next_req_seq = session.last_applied_seq +% 1u64;
+                        if self.ti_next_req_seq == 0u64 {
+                            self.ti_next_req_seq = 1u64;
+                        }
+                    }
                     let seq = self.ti_next_req_seq;
                     self.ti_next_req_seq += 1u64;
                     let _ = session.cancel_preedit(session.session, seq);
