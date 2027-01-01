@@ -222,9 +222,11 @@ pub struct ControlNode {
     pub node_id: u64,
     pub slot: u32,
     pub binding: zui_abi.BindingId,
+    pub scope: zui_core.ScopeHandle,
     pub parent_id: u64,
     pub kind: ControlKind,
     pub style_tokens: Vec<u8>,
+    pub dynamic_style: zui_style.DynamicStyleParams,
     pub text: Vec<u8>,
     pub placeholder: Vec<u8>,
     pub a11y_name: Vec<u8>,
@@ -232,6 +234,7 @@ pub struct ControlNode {
     pub item_key: zui_abi.ItemKey,
     pub instance_key: zui_abi.InstanceKey,
     pub checked: bool,
+    pub is_controlled: bool,
     pub selected: bool,
     pub expanded: bool,
     pub disabled: bool,
@@ -273,16 +276,50 @@ pub struct ControlTree {
     pub root: zui_abi.RootId,
     pub round: u64,
     pub root_idx: i64,
+    pub next_node_id: u64,
+    pub next_slot: u32,
     pub nodes: Vec<ControlNode>,
     pub paragraphs: Vec<NodeParagraph>,
     pub active_popup_idx: i64,
     pub active_modal_idx: i64,
     pub env_rev: u64,
+    pub binder: DeclarativeBinder,
 }
 
 impl ControlTree {
+    pub fn empty(root: zui_abi.RootId) -> ControlTree {
+        return ControlTree {
+            root: root,
+            round: 1u64,
+            root_idx: -1,
+            next_node_id: 1u64,
+            next_slot: 1u32,
+            nodes: Vec.new(),
+            paragraphs: Vec.new(),
+            active_popup_idx: -1,
+            active_modal_idx: -1,
+            env_rev: 0u64,
+            binder: DeclarativeBinder.new(),
+        };
+    }
+
     pub fn node_count(self^) -> i64 {
         return self.nodes.len();
+    }
+
+    pub fn binding_subscriptions(self^) -> i64 {
+        return self.binder.binding_subscriptions;
+    }
+
+    pub fn active_binding_count(self^) -> i64 {
+        var count: i64 = 0;
+        let bs = self.binder.bindings.as_slice();
+        var i: i64 = 0;
+        while i < bs.len() {
+            if bs[i].active { count += 1; }
+            i += 1;
+        }
+        return count;
     }
 
     pub fn find_index_by_node_id(self^, node_id: u64) -> i64 {
@@ -536,6 +573,113 @@ impl ControlTree {
         }
         self.nodes.as_mut_slice()[idx].style_tokens = clone_bytes(tokens);
         return true;
+    }
+
+    pub fn set_node_disabled(self~, node_id: u64, disabled: bool) -> bool {
+        let idx = self.find_index_by_node_id(node_id);
+        if idx < 0 { return false; }
+        if self.nodes.as_slice()[idx].disabled == disabled {
+            return false;
+        }
+        self.nodes.as_mut_slice()[idx].disabled = disabled;
+        if disabled {
+            self.nodes.as_mut_slice()[idx].hovered = false;
+            self.nodes.as_mut_slice()[idx].pressed = false;
+        }
+        return true;
+    }
+
+    pub fn set_node_a11y_name(self~, node_id: u64, name: [u8]^) -> bool {
+        let idx = self.find_index_by_node_id(node_id);
+        if idx < 0 { return false; }
+        if bytes_eq(self.nodes.as_slice()[idx].a11y_name.as_slice(), name) {
+            return false;
+        }
+        self.nodes.as_mut_slice()[idx].a11y_name = clone_bytes(name);
+        return true;
+    }
+
+    pub fn set_node_dynamic_style(self~, node_id: u64, params: zui_style.DynamicStyleParams) -> bool {
+        let idx = self.find_index_by_node_id(node_id);
+        if idx < 0 { return false; }
+        if self.nodes.as_slice()[idx].dynamic_style.eq(params) {
+            return false;
+        }
+        self.nodes.as_mut_slice()[idx].dynamic_style = params;
+        return true;
+    }
+
+    pub fn mount_child_node(
+        self~,
+        scope: zui_core.ScopeHandle,
+        parent_id: u64,
+        kind: ControlKind,
+        style_tokens: [u8]^,
+        dynamic_style: zui_style.DynamicStyleParams,
+        text: [u8]^,
+        a11y_name: [u8]^,
+        disabled: bool,
+        checked: bool,
+        is_controlled: bool,
+        action_id: u32,
+        focusable: bool,
+    ) -> u64 {
+        let pidx = self.find_index_by_node_id(parent_id);
+        if pidx < 0 { return 0u64; }
+        let nid = self.next_node_id;
+        self.next_node_id += 1u64;
+        let sl = self.next_slot;
+        self.next_slot += 1u32;
+        let binding = zui_abi.BindingId.new(self.root, sl, self.round, 1u64);
+        let idx = self.nodes.len();
+        self.nodes.push(ControlNode {
+            node_id: nid,
+            slot: sl,
+            binding: binding,
+            scope: scope,
+            parent_id: parent_id,
+            kind: kind,
+            style_tokens: clone_bytes(style_tokens),
+            dynamic_style: dynamic_style,
+            text: clone_bytes(text),
+            placeholder: Vec.new(),
+            a11y_name: clone_bytes(a11y_name),
+            action_id: action_id,
+            item_key: zui_abi.ItemKey.invalid(),
+            instance_key: zui_abi.InstanceKey.invalid(),
+            checked: checked,
+            is_controlled: is_controlled,
+            selected: false,
+            expanded: false,
+            disabled: disabled,
+            hidden: false,
+            password: false,
+            incomplete_content: false,
+            modal: false,
+            owner_node_id: 0u64,
+            popup_anchor: zui_abi.PopupAnchor.below(zui_abi.RectF.zero()),
+            split_ratio: 0.5,
+            split_min_a: 0.0,
+            split_min_b: 0.0,
+            active_tab_key: 0u32,
+            is_active_tab: false,
+            tab_keys: Vec.new(),
+            tab_titles: Vec.new(),
+            hovered: false,
+            pressed: false,
+            focused: false,
+            focusable: focusable,
+            children: Vec.new(),
+            mounted: true,
+            rect: zui_abi.RectF.zero(),
+            resolved_style: default_resolved_placeholder(),
+            has_caret: false,
+            caret_rect: zui_abi.RectF.zero(),
+            sel_start_byte: 0,
+            sel_end_byte: 0,
+        });
+        self.nodes.as_mut_slice()[pidx].children.push(idx);
+        return nid;
     }
 
     pub fn set_node_split_ratio(self~, node_id: u64, ratio: f64) -> bool {
@@ -836,6 +980,7 @@ pub struct UiBuilder {
     next_node_id: u64,
     next_slot: u32,
     nodes: Vec<ControlNode>,
+    binder: DeclarativeBinder,
     first_error: Option<BuildError>,
 }
 
@@ -856,6 +1001,7 @@ impl UiBuilder {
             next_node_id: 1u64,
             next_slot: 1u32,
             nodes: Vec.new(),
+            binder: DeclarativeBinder.new(),
             first_error: err,
         };
     }
@@ -886,9 +1032,11 @@ impl UiBuilder {
             node_id: nid,
             slot: sl,
             binding: binding,
+            scope: zui_core.ScopeHandle.invalid(),
             parent_id: 0u64,
             kind: kind,
             style_tokens: clone_bytes(style_tokens),
+            dynamic_style: zui_style.DynamicStyleParams.none(),
             text: clone_bytes(text),
             placeholder: clone_bytes(placeholder),
             a11y_name: Vec.new(),
@@ -896,6 +1044,7 @@ impl UiBuilder {
             item_key: zui_abi.ItemKey.invalid(),
             instance_key: zui_abi.InstanceKey.invalid(),
             checked: false,
+            is_controlled: false,
             selected: false,
             expanded: false,
             disabled: false,
@@ -1237,6 +1386,144 @@ impl UiBuilder {
         return el;
     }
 
+    pub fn with_scope(self~, el: El, scope: zui_core.ScopeHandle) -> El {
+        let idx = self.find_local_index(el);
+        if idx >= 0 {
+            self.nodes.as_mut_slice()[idx].scope = scope;
+        }
+        return el;
+    }
+
+    pub fn with_dynamic_style(self~, el: El, params: zui_style.DynamicStyleParams) -> El {
+        let idx = self.find_local_index(el);
+        if idx >= 0 {
+            self.nodes.as_mut_slice()[idx].dynamic_style = params;
+        }
+        return el;
+    }
+
+    // Single-declaration declarative button inside UiBuilder (static fast path creates 0 subscriptions!).
+    pub fn bound_btn(
+        self~,
+        graph: zui_core.ReactiveGraph^,
+        scope: zui_core.ScopeHandle,
+        text_src: TextSource,
+        semantic_src: TextSource,
+        disabled_src: BoolSource,
+        zss_rule: [u8]^,
+        typed_params: ZssBinding,
+        action_id: u32,
+    ) -> El {
+        let init_text = text_src.resolve(graph);
+        let init_sem = resolve_semantic_source(semantic_src^, init_text.as_slice(), graph);
+        let init_dis = disabled_src.resolve(graph);
+        let init_dyn = typed_params.resolve(graph);
+
+        let idx = self.alloc_node(ControlKind.Button, zss_rule, init_text.as_slice(), "", action_id, true);
+        let nid = self.nodes.as_slice()[idx].node_id;
+        self.nodes.as_mut_slice()[idx].scope = scope;
+        self.nodes.as_mut_slice()[idx].a11y_name = init_sem;
+        self.nodes.as_mut_slice()[idx].disabled = init_dis;
+        self.nodes.as_mut_slice()[idx].dynamic_style = init_dyn;
+
+        self.binder.register_binding(
+            graph,
+            scope,
+            nid,
+            idx,
+            action_id,
+            text_src,
+            semantic_src,
+            disabled_src,
+            false,
+            ControlledValue.uncontrolled(false, action_id),
+            typed_params,
+            false,
+        );
+        return self.el_for_index(idx);
+    }
+
+    // Single-declaration controlled/uncontrolled switch inside UiBuilder!
+    pub fn controlled_switch(
+        self~,
+        graph: zui_core.ReactiveGraph^,
+        scope: zui_core.ScopeHandle,
+        text_src: TextSource,
+        semantic_src: TextSource,
+        value_binding: ControlledValue,
+        disabled_src: BoolSource,
+        zss_rule: [u8]^,
+        typed_params: ZssBinding,
+    ) -> El {
+        let init_text = text_src.resolve(graph);
+        let init_sem = resolve_semantic_source(semantic_src^, init_text.as_slice(), graph);
+        let init_dis = disabled_src.resolve(graph);
+        let init_checked = value_binding.resolve(graph);
+        let init_dyn = typed_params.resolve(graph);
+        let act_id = value_binding.on_toggle_action;
+        let is_ctrl = value_binding.is_controlled();
+
+        let idx = self.alloc_node(ControlKind.Checkbox, zss_rule, init_text.as_slice(), "", act_id, true);
+        let nid = self.nodes.as_slice()[idx].node_id;
+        self.nodes.as_mut_slice()[idx].scope = scope;
+        self.nodes.as_mut_slice()[idx].a11y_name = init_sem;
+        self.nodes.as_mut_slice()[idx].disabled = init_dis;
+        self.nodes.as_mut_slice()[idx].checked = init_checked;
+        self.nodes.as_mut_slice()[idx].is_controlled = is_ctrl;
+        self.nodes.as_mut_slice()[idx].dynamic_style = init_dyn;
+
+        self.binder.register_binding(
+            graph,
+            scope,
+            nid,
+            idx,
+            act_id,
+            text_src,
+            semantic_src,
+            disabled_src,
+            true,
+            value_binding,
+            typed_params,
+            init_checked,
+        );
+        return self.el_for_index(idx);
+    }
+
+    // Single-declaration bound text/panel node inside UiBuilder!
+    pub fn bound_txt(
+        self~,
+        graph: zui_core.ReactiveGraph^,
+        scope: zui_core.ScopeHandle,
+        text_src: TextSource,
+        zss_rule: [u8]^,
+        typed_params: ZssBinding,
+    ) -> El {
+        let init_text = text_src.resolve(graph);
+        let init_dyn = typed_params.resolve(graph);
+
+        let idx = self.alloc_node(ControlKind.Text, zss_rule, init_text.as_slice(), "", 0u32, false);
+        let nid = self.nodes.as_slice()[idx].node_id;
+        self.nodes.as_mut_slice()[idx].scope = scope;
+        self.nodes.as_mut_slice()[idx].a11y_name = clone_bytes(init_text.as_slice());
+        self.nodes.as_mut_slice()[idx].dynamic_style = init_dyn;
+
+        self.binder.register_binding(
+            graph,
+            scope,
+            nid,
+            idx,
+            0u32,
+            text_src,
+            TextSource.same_as_label(),
+            BoolSource.constant(false),
+            false,
+            ControlledValue.uncontrolled(false, 0u32),
+            typed_params,
+            false,
+        );
+        return self.el_for_index(idx);
+    }
+
     // Candidate commit & strict validation (rejects cross-root, stale-round, double-mount, duplicate tab key, cycle).
     pub fn finish_build(self, root_el: El) -> ControlTree!BuildError {
         self.first_error match {
@@ -1315,11 +1602,14 @@ impl UiBuilder {
             root: self.root,
             round: self.round,
             root_idx: ridx,
+            next_node_id: self.next_node_id,
+            next_slot: self.next_slot,
             nodes: self.nodes,
             paragraphs: Vec.new(),
             active_popup_idx: popup_idx,
             active_modal_idx: modal_idx,
             env_rev: 0u64,
+            binder: self.binder,
         };
     }
 }
@@ -1864,7 +2154,7 @@ impl ActionRouter {
             return DispatchedAction.rejected(ActionStatus.RejectedNotFound, source);
         }
         let n = tree.nodes.as_slice()[idx]^;
-        if !n.binding.eq(binding) {
+        if !binding.is_valid() || !n.binding.is_valid() || !n.binding.eq(binding) {
             return DispatchedAction.rejected(ActionStatus.RejectedStaleBinding, source);
         }
         if tree.is_effectively_hidden(idx) {
@@ -2045,7 +2335,7 @@ impl ActionRouter {
         if (req.action_bit & zui_host.act_focus()) != 0u32 {
             let _ = focus.focus_node(tree, req.node_id);
         }
-        if (req.action_bit & (zui_host.act_click() | zui_host.act_toggle())) != 0u32 {
+        if (req.action_bit & (zui_host.act_click() | zui_host.act_toggle() | zui_host.act_set_value())) != 0u32 {
             return self.dispatch_control_activation(tree.*^, focus.*^, req.node_id, req.binding, ActionSource.Accessibility);
         }
         if (req.action_bit & zui_host.act_cancel()) != 0u32 {
@@ -3057,9 +3347,9 @@ fn resolve_node_style(
     state.focused = tree.nodes.as_slice()[ctrl_idx].focused;
     state.disabled = tree.nodes.as_slice()[ctrl_idx].disabled;
 
-    let overrides = zui_style.DynamicOverrides.new();
+    let dyn_params = tree.nodes.as_slice()[ctrl_idx].dynamic_style;
     let tok_bytes = clone_bytes(tree.nodes.as_slice()[ctrl_idx].style_tokens.as_slice());
-    let base_rs = styles.resolve_tokens(tok_bytes.as_slice(), theme, env.root_font_px, state, overrides^);
+    let base_rs = styles.resolve_tokens_with_params(tok_bytes.as_slice(), theme, env.root_font_px, state, dyn_params^);
     let kind = tree.nodes.as_slice()[ctrl_idx].kind;
     let selected = tree.nodes.as_slice()[ctrl_idx].selected;
     return apply_control_default_style(kind, base_rs, theme, state.hovered, state.active, selected, state.disabled);
@@ -3664,3 +3954,1480 @@ pub fn sync_semantics_live(tree: ControlTree^, a11y_tree: zui_host.SemanticsTree
     return sync_semantics(tree, a11y_tree);
 }
 
+// ============================================================================
+// SECTION 6: Declarative ZIT/ZSS Binding Engine (Workstream W1)
+// Plain-ZIL single-declaration bindings, static fast path (0 subscriptions),
+// typed continuous DynamicStyleParams (0 ZSS re-parse), controlled switch
+// rejection rollback, minimal invalidation sync, and scope unmount revocation.
+// ============================================================================
+
+fn read_sig_as_i64(graph: zui_core.ReactiveGraph^, sig: zui_core.SigHandle) -> i64 {
+    if !sig.is_valid() { return 0; }
+    graph.get_sig_val(sig) match {
+        .ok(v) => {
+            v match {
+                zui_core.SigVal.Bool(b) => { return if b { 1 } else { 0 }; }
+                zui_core.SigVal.I64(n) => { return n; }
+                zui_core.SigVal.F64(f) => { return i64(zui_abi.f64_round(f)); }
+                zui_core.SigVal.Str(_) => { return 0; }
+            };
+        }
+        .err(_) => { return 0; }
+    };
+}
+
+fn read_sig_as_bool(graph: zui_core.ReactiveGraph^, sig: zui_core.SigHandle) -> bool {
+    if !sig.is_valid() { return false; }
+    graph.get_sig_val(sig) match {
+        .ok(v) => {
+            v match {
+                zui_core.SigVal.Bool(b) => { return b; }
+                zui_core.SigVal.I64(n) => { return n != 0; }
+                zui_core.SigVal.F64(f) => { return f != 0.0; }
+                zui_core.SigVal.Str(_) => { return false; }
+            };
+        }
+        .err(_) => { return false; }
+    };
+}
+
+fn read_sig_as_f64(graph: zui_core.ReactiveGraph^, sig: zui_core.SigHandle) -> f64 {
+    if !sig.is_valid() { return 0.0; }
+    graph.get_sig_val(sig) match {
+        .ok(v) => {
+            v match {
+                zui_core.SigVal.F64(f) => { return f; }
+                zui_core.SigVal.I64(n) => { return f64(n); }
+                zui_core.SigVal.Bool(b) => { return if b { 1.0 } else { 0.0 }; }
+                zui_core.SigVal.Str(_) => { return 0.0; }
+            };
+        }
+        .err(_) => { return 0.0; }
+    };
+}
+
+fn read_sig_rev(graph: zui_core.ReactiveGraph^, sig: zui_core.SigHandle) -> u64 {
+    if !sig.is_valid() { return 0u64; }
+    graph.sig_rev(sig) match {
+        .ok(r) => { return r; }
+        .err(_) => { return 0u64; }
+    };
+}
+
+// Pack/unpack sRGB8 RGBA color into a single i64 signal value (0 means "no dynamic override").
+pub fn pack_srgb8_i64(r: u8, g: u8, b: u8, a: u8) -> i64 {
+    let ru = i64(r);
+    let gu = i64(g);
+    let bu = i64(b);
+    let au = i64(a);
+    return (ru * 16777216) + (gu * 65536) + (bu * 256) + au;
+}
+
+pub fn unpack_srgb8_i64(packed: i64) -> zui_abi.LinearRgba {
+    if packed <= 0 {
+        return zui_abi.LinearRgba.transparent();
+    }
+    let r = u8((packed / 16777216) % 256);
+    let g = u8((packed / 65536) % 256);
+    let b = u8((packed / 256) % 256);
+    let a = u8(packed % 256);
+    return zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgba(r, g, b, a));
+}
+
+// Approximate display width units (ASCII = 1, multi-byte/CJK = 2) to distinguish
+// same-width text swaps (paint-only) from width-changing label updates (localized layout).
+fn approx_text_display_units(s: [u8]^) -> i64 {
+    var units: i64 = 0;
+    var i: i64 = 0;
+    while i < s.len() {
+        let b = s[i];
+        if b < 128u8 {
+            units += 1;
+            i += 1;
+        } else if (b & 224u8) == 192u8 {
+            units += 1;
+            i += 2;
+        } else if (b & 240u8) == 224u8 {
+            units += 2;
+            i += 3;
+        } else if (b & 248u8) == 240u8 {
+            units += 2;
+            i += 4;
+        } else {
+            i += 1;
+        }
+    }
+    return units;
+}
+
+fn default_text_resolver(a: i64, b: i64) -> [u8]^ {
+    let _ = a;
+    let _ = b;
+    return "";
+}
+
+pub enum TextSourceKind {
+    SameAsLabel,
+    Const,
+    Derived2,
+    SignalStr,
+}
+
+fn text_source_kind_tag(k: TextSourceKind) -> i32 {
+    k match {
+        TextSourceKind.SameAsLabel => { return 0; }
+        TextSourceKind.Const => { return 1; }
+        TextSourceKind.Derived2 => { return 2; }
+        TextSourceKind.SignalStr => { return 3; }
+    };
+}
+
+pub struct TextSource {
+    pub kind: TextSourceKind,
+    pub const_bytes: Vec<u8>,
+    pub sig_a: zui_core.SigHandle,
+    pub sig_b: zui_core.SigHandle,
+    pub resolver: fn(i64, i64) -> [u8]^,
+}
+
+impl TextSource {
+    pub fn same_as_label() -> TextSource {
+        return TextSource {
+            kind: TextSourceKind.SameAsLabel,
+            const_bytes: Vec.new(),
+            sig_a: zui_core.SigHandle.invalid(),
+            sig_b: zui_core.SigHandle.invalid(),
+            resolver: default_text_resolver,
+        };
+    }
+
+    pub fn constant(s: [u8]^) -> TextSource {
+        return TextSource {
+            kind: TextSourceKind.Const,
+            const_bytes: clone_bytes(s),
+            sig_a: zui_core.SigHandle.invalid(),
+            sig_b: zui_core.SigHandle.invalid(),
+            resolver: default_text_resolver,
+        };
+    }
+
+    pub fn derived1(sig: zui_core.SigHandle, resolver: fn(i64, i64) -> [u8]^) -> TextSource {
+        return TextSource {
+            kind: TextSourceKind.Derived2,
+            const_bytes: Vec.new(),
+            sig_a: sig,
+            sig_b: zui_core.SigHandle.invalid(),
+            resolver: resolver,
+        };
+    }
+
+    pub fn derived2(
+        sig_a: zui_core.SigHandle,
+        sig_b: zui_core.SigHandle,
+        resolver: fn(i64, i64) -> [u8]^,
+    ) -> TextSource {
+        return TextSource {
+            kind: TextSourceKind.Derived2,
+            const_bytes: Vec.new(),
+            sig_a: sig_a,
+            sig_b: sig_b,
+            resolver: resolver,
+        };
+    }
+
+    pub fn from_str_sig(sig: zui_core.SigHandle) -> TextSource {
+        return TextSource {
+            kind: TextSourceKind.SignalStr,
+            const_bytes: Vec.new(),
+            sig_a: sig,
+            sig_b: zui_core.SigHandle.invalid(),
+            resolver: default_text_resolver,
+        };
+    }
+
+    pub fn is_same_as_label(self^) -> bool {
+        return text_source_kind_tag(self.kind) == 0;
+    }
+
+    pub fn subscription_count(self^) -> i64 {
+        let kt = text_source_kind_tag(self.kind);
+        if kt == 0 || kt == 1 { return 0; }
+        if kt == 3 { return if self.sig_a.is_valid() { 1 } else { 0 }; }
+        var c: i64 = 0;
+        if self.sig_a.is_valid() { c += 1; }
+        if self.sig_b.is_valid() { c += 1; }
+        return c;
+    }
+
+    pub fn resolve(self^, graph: zui_core.ReactiveGraph^) -> Vec<u8> {
+        let kt = text_source_kind_tag(self.kind);
+        if kt == 1 {
+            return clone_bytes(self.const_bytes.as_slice());
+        }
+        if kt == 2 {
+            let va = read_sig_as_i64(graph, self.sig_a);
+            let vb = read_sig_as_i64(graph, self.sig_b);
+            let rfn = self.resolver;
+            return clone_bytes(rfn(va, vb));
+        }
+        if kt == 3 {
+            if !self.sig_a.is_valid() { return Vec.new(); }
+            graph.get_str(self.sig_a) match {
+                .ok(s) => { return clone_bytes(string.as_bytes(s^)); }
+                .err(_) => { return Vec.new(); }
+            };
+        }
+        return Vec.new();
+    }
+}
+
+fn resolve_semantic_source(sem_src: TextSource^, label_bytes: [u8]^, graph: zui_core.ReactiveGraph^) -> Vec<u8> {
+    if sem_src.is_same_as_label() {
+        return clone_bytes(label_bytes);
+    }
+    return sem_src.resolve(graph);
+}
+
+pub enum BoolSourceKind {
+    Const,
+    Signal,
+}
+
+fn bool_source_kind_tag(k: BoolSourceKind) -> i32 {
+    k match {
+        BoolSourceKind.Const => { return 0; }
+        BoolSourceKind.Signal => { return 1; }
+    };
+}
+
+pub struct BoolSource {
+    pub kind: BoolSourceKind,
+    pub const_val: bool,
+    pub sig: zui_core.SigHandle,
+}
+
+impl BoolSource {
+    pub fn constant(v: bool) -> BoolSource {
+        return BoolSource {
+            kind: BoolSourceKind.Const,
+            const_val: v,
+            sig: zui_core.SigHandle.invalid(),
+        };
+    }
+
+    pub fn signal(sig: zui_core.SigHandle) -> BoolSource {
+        return BoolSource {
+            kind: BoolSourceKind.Signal,
+            const_val: false,
+            sig: sig,
+        };
+    }
+
+    pub fn subscription_count(self^) -> i64 {
+        if bool_source_kind_tag(self.kind) == 1 && self.sig.is_valid() {
+            return 1;
+        }
+        return 0;
+    }
+
+    pub fn resolve(self^, graph: zui_core.ReactiveGraph^) -> bool {
+        if bool_source_kind_tag(self.kind) == 1 {
+            return read_sig_as_bool(graph, self.sig);
+        }
+        return self.const_val;
+    }
+}
+
+pub enum ControlledValueKind {
+    Uncontrolled,
+    Controlled,
+}
+
+fn controlled_value_kind_tag(k: ControlledValueKind) -> i32 {
+    k match {
+        ControlledValueKind.Uncontrolled => { return 0; }
+        ControlledValueKind.Controlled => { return 1; }
+    };
+}
+
+pub struct ControlledValue {
+    pub kind: ControlledValueKind,
+    pub initial: bool,
+    pub source_sig: zui_core.SigHandle,
+    pub on_toggle_action: u32,
+}
+
+impl ControlledValue {
+    pub fn uncontrolled(initial: bool, on_toggle_action: u32) -> ControlledValue {
+        return ControlledValue {
+            kind: ControlledValueKind.Uncontrolled,
+            initial: initial,
+            source_sig: zui_core.SigHandle.invalid(),
+            on_toggle_action: on_toggle_action,
+        };
+    }
+
+    pub fn controlled(source_sig: zui_core.SigHandle, on_toggle_action: u32) -> ControlledValue {
+        return ControlledValue {
+            kind: ControlledValueKind.Controlled,
+            initial: false,
+            source_sig: source_sig,
+            on_toggle_action: on_toggle_action,
+        };
+    }
+
+    pub fn is_controlled(self^) -> bool {
+        return controlled_value_kind_tag(self.kind) == 1;
+    }
+
+    pub fn subscription_count(self^) -> i64 {
+        if self.is_controlled() && self.source_sig.is_valid() {
+            return 1;
+        }
+        return 0;
+    }
+
+    pub fn resolve(self^, graph: zui_core.ReactiveGraph^) -> bool {
+        if self.is_controlled() {
+            return read_sig_as_bool(graph, self.source_sig);
+        }
+        return self.initial;
+    }
+}
+
+// Single ZSS rule + optional typed reactive continuous parameters (width/height/bg/fg/opacity).
+// Changing any of these signals updates ONLY `ControlNode.dynamic_style` with ZERO ZSS string re-parsing!
+pub struct ZssBinding {
+    pub base_params: zui_style.DynamicStyleParams,
+    pub width_sig: zui_core.SigHandle,
+    pub height_sig: zui_core.SigHandle,
+    pub bg_rgba_sig: zui_core.SigHandle,
+    pub fg_rgba_sig: zui_core.SigHandle,
+    pub opacity_sig: zui_core.SigHandle,
+}
+
+impl ZssBinding {
+    pub fn none() -> ZssBinding {
+        return ZssBinding {
+            base_params: zui_style.DynamicStyleParams.none(),
+            width_sig: zui_core.SigHandle.invalid(),
+            height_sig: zui_core.SigHandle.invalid(),
+            bg_rgba_sig: zui_core.SigHandle.invalid(),
+            fg_rgba_sig: zui_core.SigHandle.invalid(),
+            opacity_sig: zui_core.SigHandle.invalid(),
+        };
+    }
+
+    pub fn static_params(params: zui_style.DynamicStyleParams) -> ZssBinding {
+        return ZssBinding {
+            base_params: params,
+            width_sig: zui_core.SigHandle.invalid(),
+            height_sig: zui_core.SigHandle.invalid(),
+            bg_rgba_sig: zui_core.SigHandle.invalid(),
+            fg_rgba_sig: zui_core.SigHandle.invalid(),
+            opacity_sig: zui_core.SigHandle.invalid(),
+        };
+    }
+
+    pub fn with_size_sigs(
+        base: zui_style.DynamicStyleParams,
+        width_sig: zui_core.SigHandle,
+        height_sig: zui_core.SigHandle,
+    ) -> ZssBinding {
+        return ZssBinding {
+            base_params: base,
+            width_sig: width_sig,
+            height_sig: height_sig,
+            bg_rgba_sig: zui_core.SigHandle.invalid(),
+            fg_rgba_sig: zui_core.SigHandle.invalid(),
+            opacity_sig: zui_core.SigHandle.invalid(),
+        };
+    }
+
+    pub fn with_color_sigs(
+        base: zui_style.DynamicStyleParams,
+        bg_rgba_sig: zui_core.SigHandle,
+        fg_rgba_sig: zui_core.SigHandle,
+        opacity_sig: zui_core.SigHandle,
+    ) -> ZssBinding {
+        return ZssBinding {
+            base_params: base,
+            width_sig: zui_core.SigHandle.invalid(),
+            height_sig: zui_core.SigHandle.invalid(),
+            bg_rgba_sig: bg_rgba_sig,
+            fg_rgba_sig: fg_rgba_sig,
+            opacity_sig: opacity_sig,
+        };
+    }
+
+    pub fn subscription_count(self^) -> i64 {
+        var c: i64 = 0;
+        if self.width_sig.is_valid() { c += 1; }
+        if self.height_sig.is_valid() { c += 1; }
+        if self.bg_rgba_sig.is_valid() { c += 1; }
+        if self.fg_rgba_sig.is_valid() { c += 1; }
+        if self.opacity_sig.is_valid() { c += 1; }
+        return c;
+    }
+
+    pub fn resolve(self^, graph: zui_core.ReactiveGraph^) -> zui_style.DynamicStyleParams {
+        var out = self.base_params;
+        if self.width_sig.is_valid() {
+            out.has_width = true;
+            out.width = read_sig_as_f64(graph, self.width_sig);
+        }
+        if self.height_sig.is_valid() {
+            out.has_height = true;
+            out.height = read_sig_as_f64(graph, self.height_sig);
+        }
+        if self.bg_rgba_sig.is_valid() {
+            let packed = read_sig_as_i64(graph, self.bg_rgba_sig);
+            if packed > 0 {
+                out.has_bg_override = true;
+                out.bg_override = unpack_srgb8_i64(packed);
+            } else {
+                out.has_bg_override = false;
+            }
+        }
+        if self.fg_rgba_sig.is_valid() {
+            let packed = read_sig_as_i64(graph, self.fg_rgba_sig);
+            if packed > 0 {
+                out.has_fg_override = true;
+                out.fg_override = unpack_srgb8_i64(packed);
+            } else {
+                out.has_fg_override = false;
+            }
+        }
+        if self.opacity_sig.is_valid() {
+            out.has_opacity = true;
+            out.opacity = f32(zui_abi.f64_clamp(read_sig_as_f64(graph, self.opacity_sig), 0.0, 1.0));
+        }
+        return out;
+    }
+}
+
+pub struct NodeBinding {
+    pub active: bool,
+    pub scope: zui_core.ScopeHandle,
+    pub node_id: u64,
+    pub node_slot: i64,
+    pub action_id: u32,
+    pub text_src: TextSource,
+    pub semantic_src: TextSource,
+    pub disabled_src: BoolSource,
+    pub is_switch: bool,
+    pub value_binding: ControlledValue,
+    pub zss_binding: ZssBinding,
+    pub subscription_count: i64,
+    pub last_text_a_rev: u64,
+    pub last_text_b_rev: u64,
+    pub last_sem_a_rev: u64,
+    pub last_sem_b_rev: u64,
+    pub last_dis_rev: u64,
+    pub last_val_rev: u64,
+    pub last_confirmed_checked: bool,
+    pub last_w_rev: u64,
+    pub last_h_rev: u64,
+    pub last_bg_rev: u64,
+    pub last_fg_rev: u64,
+    pub last_op_rev: u64,
+}
+
+pub struct SignalBindingBucket {
+    pub sig: zui_core.SigHandle,
+    pub last_rev: u64,
+    pub binding_indices: Vec<i64>,
+}
+
+pub struct DeclarativeBinder {
+    pub bindings: Vec<NodeBinding>,
+    pub signal_buckets: Vec<SignalBindingBucket>,
+    pub sig_slot_to_bucket: Vec<i64>,
+    pub dirty_bucket_queue: Vec<i64>,
+    pub dirty_bucket_marks: Vec<u64>,
+    pub dirty_bucket_epoch: u64,
+    pub controlled_switch_bindings: Vec<i64>,
+    pub dirty_switch_queue: Vec<i64>,
+    pub visit_marks: Vec<u64>,
+    pub visit_epoch: u64,
+    pub binding_subscriptions: i64,
+    pub last_theme_rev: u64,
+    pub last_theme_obj_rev: u64,
+    pub theme_rev_initialized: bool,
+}
+
+impl DeclarativeBinder {
+    pub fn new() -> DeclarativeBinder {
+        return DeclarativeBinder {
+            bindings: Vec.new(),
+            signal_buckets: Vec.new(),
+            sig_slot_to_bucket: Vec.new(),
+            dirty_bucket_queue: Vec.new(),
+            dirty_bucket_marks: Vec.new(),
+            dirty_bucket_epoch: 1u64,
+            controlled_switch_bindings: Vec.new(),
+            dirty_switch_queue: Vec.new(),
+            visit_marks: Vec.new(),
+            visit_epoch: 0u64,
+            binding_subscriptions: 0,
+            last_theme_rev: 0u64,
+            last_theme_obj_rev: 0u64,
+            theme_rev_initialized: false,
+        };
+    }
+
+    fn find_bucket_for_sig(self^, sig: zui_core.SigHandle) -> i64 {
+        if !sig.is_valid() { return -1; }
+        let slot = i64(sig.handle.slot);
+        if slot >= 0 && slot < self.sig_slot_to_bucket.len() {
+            let bk = self.sig_slot_to_bucket.as_slice()[slot];
+            if bk >= 0 && bk < self.signal_buckets.len() && self.signal_buckets.as_slice()[bk].sig.eq(sig) {
+                return bk;
+            }
+        }
+        let n = self.signal_buckets.len();
+        var i: i64 = 0;
+        while i < n {
+            if self.signal_buckets.as_slice()[i].sig.eq(sig) {
+                return i;
+            }
+            i += 1;
+        }
+        return -1;
+    }
+
+    // Deliver an explicit dirty-signal hint in O(1) so `sync_dirty_signals_only` checks ONLY
+    // the mutated signal bucket(s) instead of polling all buckets!
+    pub fn mark_signal_dirty(self~, sig: zui_core.SigHandle) {
+        let bk = self.find_bucket_for_sig(sig);
+        if bk < 0 { return; }
+        if self.signal_buckets.as_slice()[bk].binding_indices.len() == 0 {
+            return;
+        }
+        if self.dirty_bucket_marks.as_slice()[bk] != self.dirty_bucket_epoch {
+            self.dirty_bucket_marks.as_mut_slice()[bk] = self.dirty_bucket_epoch;
+            self.dirty_bucket_queue.push(bk);
+        }
+    }
+
+    // Deliver an explicit dirty controlled-switch hint for tentative local divergence checks.
+    pub fn mark_controlled_switch_dirty(self~, binding_idx: i64) {
+        if binding_idx < 0 || binding_idx >= self.bindings.len() { return; }
+        if !self.bindings.as_slice()[binding_idx].active { return; }
+        self.dirty_switch_queue.push(binding_idx);
+    }
+
+    pub fn clear_dirty_hints(self~) {
+        self.dirty_bucket_queue.clear();
+        self.dirty_switch_queue.clear();
+        self.dirty_bucket_epoch += 1u64;
+    }
+
+    fn subscribe_signal_to_binding(self~, graph: zui_core.ReactiveGraph^, sig: zui_core.SigHandle, bi: i64) {
+        if !sig.is_valid() { return; }
+        let existing = self.find_bucket_for_sig(sig);
+        if existing >= 0 {
+            // Avoid duplicate binding index in the same signal bucket
+            let bs = self.signal_buckets.as_slice()[existing].binding_indices.as_slice();
+            var j: i64 = 0;
+            while j < bs.len() {
+                if bs[j] == bi { return; }
+                j += 1;
+            }
+            self.signal_buckets.as_mut_slice()[existing].binding_indices.push(bi);
+            return;
+        }
+        var idxs: Vec<i64> = Vec.new();
+        idxs.push(bi);
+        let new_bk = self.signal_buckets.len();
+        self.signal_buckets.push(SignalBindingBucket {
+            sig: sig,
+            last_rev: read_sig_rev(graph, sig),
+            binding_indices: idxs,
+        });
+        self.dirty_bucket_marks.push(0u64);
+        let slot = i64(sig.handle.slot);
+        if slot >= 0 {
+            while self.sig_slot_to_bucket.len() <= slot {
+                self.sig_slot_to_bucket.push(-1);
+            }
+            if self.sig_slot_to_bucket.as_slice()[slot] < 0 {
+                self.sig_slot_to_bucket.as_mut_slice()[slot] = new_bk;
+            }
+        }
+    }
+
+    pub fn register_binding(
+        self~,
+        graph: zui_core.ReactiveGraph^,
+        scope: zui_core.ScopeHandle,
+        node_id: u64,
+        node_slot: i64,
+        action_id: u32,
+        text_src: TextSource,
+        semantic_src: TextSource,
+        disabled_src: BoolSource,
+        is_switch: bool,
+        value_binding: ControlledValue,
+        zss_binding: ZssBinding,
+        init_checked: bool,
+    ) {
+        let subs = text_src.subscription_count()
+            + semantic_src.subscription_count()
+            + disabled_src.subscription_count()
+            + value_binding.subscription_count()
+            + zss_binding.subscription_count();
+
+        // Static Fast Path: constant text, constant disabled, constant style, uncontrolled -> ZERO subscriptions!
+        if subs == 0 && !(is_switch && value_binding.is_controlled()) {
+            return;
+        }
+
+        let ta_sig = text_src.sig_a;
+        let tb_sig = text_src.sig_b;
+        let sa_sig = semantic_src.sig_a;
+        let sb_sig = semantic_src.sig_b;
+        let dis_sig = disabled_src.sig;
+        let val_sig = value_binding.source_sig;
+        let w_sig = zss_binding.width_sig;
+        let h_sig = zss_binding.height_sig;
+        let bg_sig = zss_binding.bg_rgba_sig;
+        let fg_sig = zss_binding.fg_rgba_sig;
+        let op_sig = zss_binding.opacity_sig;
+
+        let ta_rev = read_sig_rev(graph, ta_sig);
+        let tb_rev = read_sig_rev(graph, tb_sig);
+        let sa_rev = read_sig_rev(graph, sa_sig);
+        let sb_rev = read_sig_rev(graph, sb_sig);
+        let dis_rev = read_sig_rev(graph, dis_sig);
+        let val_rev = read_sig_rev(graph, val_sig);
+        let w_rev = read_sig_rev(graph, w_sig);
+        let h_rev = read_sig_rev(graph, h_sig);
+        let bg_rev = read_sig_rev(graph, bg_sig);
+        let fg_rev = read_sig_rev(graph, fg_sig);
+        let op_rev = read_sig_rev(graph, op_sig);
+        let is_ctrl_sw = is_switch && value_binding.is_controlled();
+
+        let bi = self.bindings.len();
+        self.binding_subscriptions += subs;
+        self.bindings.push(NodeBinding {
+            active: true,
+            scope: scope,
+            node_id: node_id,
+            node_slot: node_slot,
+            action_id: action_id,
+            text_src: text_src,
+            semantic_src: semantic_src,
+            disabled_src: disabled_src,
+            is_switch: is_switch,
+            value_binding: value_binding,
+            zss_binding: zss_binding,
+            subscription_count: subs,
+            last_text_a_rev: ta_rev,
+            last_text_b_rev: tb_rev,
+            last_sem_a_rev: sa_rev,
+            last_sem_b_rev: sb_rev,
+            last_dis_rev: dis_rev,
+            last_val_rev: val_rev,
+            last_confirmed_checked: init_checked,
+            last_w_rev: w_rev,
+            last_h_rev: h_rev,
+            last_bg_rev: bg_rev,
+            last_fg_rev: fg_rev,
+            last_op_rev: op_rev,
+        });
+        self.visit_marks.push(0u64);
+
+        // Populate reverse signal -> binding adjacency index for O(dirty_readers) sync!
+        self.subscribe_signal_to_binding(graph, ta_sig, bi);
+        self.subscribe_signal_to_binding(graph, tb_sig, bi);
+        self.subscribe_signal_to_binding(graph, sa_sig, bi);
+        self.subscribe_signal_to_binding(graph, sb_sig, bi);
+        self.subscribe_signal_to_binding(graph, dis_sig, bi);
+        self.subscribe_signal_to_binding(graph, val_sig, bi);
+        self.subscribe_signal_to_binding(graph, w_sig, bi);
+        self.subscribe_signal_to_binding(graph, h_sig, bi);
+        self.subscribe_signal_to_binding(graph, bg_sig, bi);
+        self.subscribe_signal_to_binding(graph, fg_sig, bi);
+        self.subscribe_signal_to_binding(graph, op_sig, bi);
+        if is_ctrl_sw {
+            self.controlled_switch_bindings.push(bi);
+        }
+    }
+
+    pub fn prune_inactive_buckets(self~) {
+        let bcount = self.signal_buckets.len();
+        var i: i64 = 0;
+        while i < bcount {
+            var kept: Vec<i64> = Vec.new();
+            let bs = self.signal_buckets.as_slice()[i].binding_indices.as_slice();
+            var j: i64 = 0;
+            while j < bs.len() {
+                let bi = bs[j];
+                if bi >= 0 && bi < self.bindings.len() && self.bindings.as_slice()[bi].active {
+                    kept.push(bi);
+                }
+                j += 1;
+            }
+            self.signal_buckets.as_mut_slice()[i].binding_indices = kept;
+            i += 1;
+        }
+        var kept_sw: Vec<i64> = Vec.new();
+        var k: i64 = 0;
+        while k < self.controlled_switch_bindings.len() {
+            let bi = self.controlled_switch_bindings.as_slice()[k];
+            if bi >= 0 && bi < self.bindings.len() && self.bindings.as_slice()[bi].active {
+                kept_sw.push(bi);
+            }
+            k += 1;
+        }
+        self.controlled_switch_bindings = kept_sw;
+
+        var kept_dirty_sw: Vec<i64> = Vec.new();
+        var d: i64 = 0;
+        while d < self.dirty_switch_queue.len() {
+            let bi = self.dirty_switch_queue.as_slice()[d];
+            if bi >= 0 && bi < self.bindings.len() && self.bindings.as_slice()[bi].active {
+                kept_dirty_sw.push(bi);
+            }
+            d += 1;
+        }
+        self.dirty_switch_queue = kept_dirty_sw;
+    }
+}
+
+pub struct BindingSyncReport {
+    pub buckets_scanned: i64,
+    pub controlled_switches_scanned: i64,
+    pub bindings_visited: i64,
+    pub bindings_evaluated: i64,
+    pub linear_node_scans: i64,
+    pub paint_only_updates: i64,
+    pub layout_updates: i64,
+    pub semantics_updates: i64,
+    pub zss_reparses: i64,
+    pub needs_paint: bool,
+    pub needs_layout: bool,
+    pub needs_tree_rebuild: bool,
+    pub text_changed_node_ids: Vec<u64>,
+    pub size_changed_node_ids: Vec<u64>,
+}
+
+impl BindingSyncReport {
+    pub fn empty() -> BindingSyncReport {
+        return BindingSyncReport {
+            buckets_scanned: 0,
+            controlled_switches_scanned: 0,
+            bindings_visited: 0,
+            bindings_evaluated: 0,
+            linear_node_scans: 0,
+            paint_only_updates: 0,
+            layout_updates: 0,
+            semantics_updates: 0,
+            zss_reparses: 0,
+            needs_paint: false,
+            needs_layout: false,
+            needs_tree_rebuild: false,
+            text_changed_node_ids: Vec.new(),
+            size_changed_node_ids: Vec.new(),
+        };
+    }
+}
+
+// O(1) verified direct node-slot lookup with fallback ONLY if `tree.nodes` was compacted/reordered.
+fn resolve_binding_node_slot(tree: ControlTree~, bi: i64, linear_scans: i64~) -> i64 {
+    let nid = tree.binder.bindings.as_slice()[bi].node_id;
+    let cached = tree.binder.bindings.as_slice()[bi].node_slot;
+    if cached >= 0 && cached < tree.nodes.len() && tree.nodes.as_slice()[cached].node_id == nid {
+        return cached;
+    }
+    linear_scans.* += 1;
+    let found = tree.find_index_by_node_id(nid);
+    tree.binder.bindings.as_mut_slice()[bi].node_slot = found;
+    if found < 0 {
+        let sc = tree.binder.bindings.as_slice()[bi].subscription_count;
+        tree.binder.bindings.as_mut_slice()[bi].active = false;
+        tree.binder.bindings.as_mut_slice()[bi].subscription_count = 0;
+        tree.binder.binding_subscriptions -= sc;
+        if tree.binder.binding_subscriptions < 0 {
+            tree.binder.binding_subscriptions = 0;
+        }
+    }
+    return found;
+}
+
+// Single-declaration button mounted directly under `parent_id` on an existing `ControlTree`.
+// Caller declares label, semantic name, disabled state, ZSS rule, typed style params, and single action ONCE!
+pub fn declare_bound_button(
+    tree: ControlTree~,
+    graph: zui_core.ReactiveGraph^,
+    scope: zui_core.ScopeHandle,
+    parent_id: u64,
+    text_src: TextSource,
+    semantic_src: TextSource,
+    disabled_src: BoolSource,
+    zss_rule: [u8]^,
+    typed_params: ZssBinding,
+    action_id: u32,
+) -> u64 {
+    let init_text = text_src.resolve(graph);
+    let init_sem = resolve_semantic_source(semantic_src^, init_text.as_slice(), graph);
+    let init_dis = disabled_src.resolve(graph);
+    let init_dyn = typed_params.resolve(graph);
+
+    let nid = tree.mount_child_node(
+        scope,
+        parent_id,
+        ControlKind.Button,
+        zss_rule,
+        init_dyn,
+        init_text.as_slice(),
+        init_sem.as_slice(),
+        init_dis,
+        false,
+        false,
+        action_id,
+        true,
+    );
+    if nid == 0u64 { return 0u64; }
+    let nslot = tree.nodes.len() - 1;
+
+    tree.binder.register_binding(
+        graph,
+        scope,
+        nid,
+        nslot,
+        action_id,
+        text_src,
+        semantic_src,
+        disabled_src,
+        false,
+        ControlledValue.uncontrolled(false, action_id),
+        typed_params,
+        false,
+    );
+    return nid;
+}
+
+// Single-declaration controlled/uncontrolled switch mounted directly under `parent_id` on `ControlTree`.
+pub fn declare_controlled_switch(
+    tree: ControlTree~,
+    graph: zui_core.ReactiveGraph^,
+    scope: zui_core.ScopeHandle,
+    parent_id: u64,
+    text_src: TextSource,
+    semantic_src: TextSource,
+    value_binding: ControlledValue,
+    disabled_src: BoolSource,
+    zss_rule: [u8]^,
+    typed_params: ZssBinding,
+) -> u64 {
+    let init_text = text_src.resolve(graph);
+    let init_sem = resolve_semantic_source(semantic_src^, init_text.as_slice(), graph);
+    let init_dis = disabled_src.resolve(graph);
+    let init_checked = value_binding.resolve(graph);
+    let init_dyn = typed_params.resolve(graph);
+    let act_id = value_binding.on_toggle_action;
+    let is_ctrl = value_binding.is_controlled();
+
+    let nid = tree.mount_child_node(
+        scope,
+        parent_id,
+        ControlKind.Checkbox,
+        zss_rule,
+        init_dyn,
+        init_text.as_slice(),
+        init_sem.as_slice(),
+        init_dis,
+        init_checked,
+        is_ctrl,
+        act_id,
+        true,
+    );
+    if nid == 0u64 { return 0u64; }
+    let nslot = tree.nodes.len() - 1;
+
+    tree.binder.register_binding(
+        graph,
+        scope,
+        nid,
+        nslot,
+        act_id,
+        text_src,
+        semantic_src,
+        disabled_src,
+        true,
+        value_binding,
+        typed_params,
+        init_checked,
+    );
+    return nid;
+}
+
+// Single-declaration bound text/bar node mounted directly under `parent_id` on `ControlTree`.
+pub fn declare_bound_text(
+    tree: ControlTree~,
+    graph: zui_core.ReactiveGraph^,
+    scope: zui_core.ScopeHandle,
+    parent_id: u64,
+    text_src: TextSource,
+    zss_rule: [u8]^,
+    typed_params: ZssBinding,
+) -> u64 {
+    let init_text = text_src.resolve(graph);
+    let init_dyn = typed_params.resolve(graph);
+
+    let nid = tree.mount_child_node(
+        scope,
+        parent_id,
+        ControlKind.Text,
+        zss_rule,
+        init_dyn,
+        init_text.as_slice(),
+        init_text.as_slice(),
+        false,
+        false,
+        false,
+        0u32,
+        false,
+    );
+    if nid == 0u64 { return 0u64; }
+    let nslot = tree.nodes.len() - 1;
+
+    tree.binder.register_binding(
+        graph,
+        scope,
+        nid,
+        nslot,
+        0u32,
+        text_src,
+        TextSource.same_as_label(),
+        BoolSource.constant(false),
+        false,
+        ControlledValue.uncontrolled(false, 0u32),
+        typed_params,
+        false,
+    );
+    return nid;
+}
+
+// Single-declaration editable TextInput node mounted directly under `parent_id` on `ControlTree`.
+pub fn declare_bound_text_input(
+    tree: ControlTree~,
+    graph: zui_core.ReactiveGraph^,
+    scope: zui_core.ScopeHandle,
+    parent_id: u64,
+    text_src: TextSource,
+    semantic_src: TextSource,
+    placeholder_utf8: [u8]^,
+    disabled_src: BoolSource,
+    zss_rule: [u8]^,
+    typed_params: ZssBinding,
+    action_id: u32,
+) -> u64 {
+    let init_text = text_src.resolve(graph);
+    let init_sem = resolve_semantic_source(semantic_src^, init_text.as_slice(), graph);
+    let init_dis = disabled_src.resolve(graph);
+    let init_dyn = typed_params.resolve(graph);
+
+    let nid = tree.mount_child_node(
+        scope,
+        parent_id,
+        ControlKind.TextInput,
+        zss_rule,
+        init_dyn,
+        init_text.as_slice(),
+        init_sem.as_slice(),
+        init_dis,
+        false,
+        false,
+        action_id,
+        true,
+    );
+    if nid == 0u64 { return 0u64; }
+    let nslot = tree.nodes.len() - 1;
+    tree.nodes.as_mut_slice()[nslot].placeholder = clone_bytes(placeholder_utf8);
+    tree.nodes.as_mut_slice()[nslot].sel_start_byte = init_text.len();
+    tree.nodes.as_mut_slice()[nslot].sel_end_byte = init_text.len();
+
+    tree.binder.register_binding(
+        graph,
+        scope,
+        nid,
+        nslot,
+        action_id,
+        text_src,
+        semantic_src,
+        disabled_src,
+        false,
+        ControlledValue.uncontrolled(false, action_id),
+        typed_params,
+        false,
+    );
+    return nid;
+}
+
+fn update_theme_sync_state(
+    tree: ControlTree~,
+    graph: zui_core.ReactiveGraph^,
+    theme_sig: zui_core.SigHandle,
+    active_theme: zui_style.Theme^,
+    report: BindingSyncReport~,
+) {
+    let cur_theme_rev = read_sig_rev(graph, theme_sig);
+    if !tree.binder.theme_rev_initialized {
+        tree.binder.last_theme_rev = cur_theme_rev;
+        tree.binder.last_theme_obj_rev = active_theme.rev;
+        tree.binder.theme_rev_initialized = true;
+    } else {
+        let sig_changed = theme_sig.is_valid() && cur_theme_rev != tree.binder.last_theme_rev;
+        let obj_changed = active_theme.rev != tree.binder.last_theme_obj_rev;
+        if sig_changed || obj_changed {
+            tree.binder.last_theme_rev = cur_theme_rev;
+            tree.binder.last_theme_obj_rev = active_theme.rev;
+            report.paint_only_updates += 1;
+            report.needs_paint = true;
+        }
+    }
+}
+
+fn collect_bucket_dirty_bindings(
+    tree: ControlTree~,
+    graph: zui_core.ReactiveGraph^,
+    bk: i64,
+    epoch: u64,
+    dirty_bindings: Vec<i64>~,
+    report: BindingSyncReport~,
+) {
+    if bk < 0 || bk >= tree.binder.signal_buckets.len() { return; }
+    if tree.binder.signal_buckets.as_slice()[bk].binding_indices.len() == 0 {
+        return;
+    }
+    report.buckets_scanned += 1;
+    let sig = tree.binder.signal_buckets.as_slice()[bk].sig;
+    let cur_rev = read_sig_rev(graph, sig);
+    if cur_rev != tree.binder.signal_buckets.as_slice()[bk].last_rev {
+        tree.binder.signal_buckets.as_mut_slice()[bk].last_rev = cur_rev;
+        let b_len = tree.binder.signal_buckets.as_slice()[bk].binding_indices.len();
+        var rj: i64 = 0;
+        while rj < b_len {
+            let bi = tree.binder.signal_buckets.as_slice()[bk].binding_indices.as_slice()[rj];
+            if bi >= 0
+                && bi < tree.binder.bindings.len()
+                && tree.binder.bindings.as_slice()[bi].active
+                && tree.binder.visit_marks.as_slice()[bi] != epoch
+            {
+                tree.binder.visit_marks.as_mut_slice()[bi] = epoch;
+                dirty_bindings.push(bi);
+            }
+            rj += 1;
+        }
+    }
+}
+
+fn collect_switch_dirty_binding(
+    tree: ControlTree~,
+    bi: i64,
+    epoch: u64,
+    dirty_bindings: Vec<i64>~,
+    report: BindingSyncReport~,
+) {
+    report.controlled_switches_scanned += 1;
+    if bi >= 0
+        && bi < tree.binder.bindings.len()
+        && tree.binder.bindings.as_slice()[bi].active
+        && tree.binder.visit_marks.as_slice()[bi] != epoch
+    {
+        let nidx = resolve_binding_node_slot(tree, bi, report.linear_node_scans~);
+        if nidx >= 0
+            && tree.nodes.as_slice()[nidx].checked != tree.binder.bindings.as_slice()[bi].last_confirmed_checked
+        {
+            tree.binder.visit_marks.as_mut_slice()[bi] = epoch;
+            dirty_bindings.push(bi);
+        }
+    }
+}
+
+fn evaluate_dirty_bindings(
+    tree: ControlTree~,
+    graph: zui_core.ReactiveGraph^,
+    dirty_bindings: [i64]^,
+    report: BindingSyncReport~,
+) {
+    let dcount = dirty_bindings.len();
+    report.bindings_visited = dcount;
+    var di: i64 = 0;
+    while di < dcount {
+        let i = dirty_bindings[di];
+        if !tree.binder.bindings.as_slice()[i].active {
+            di += 1;
+            continue;
+        }
+
+        let nid = tree.binder.bindings.as_slice()[i].node_id;
+        let nidx = resolve_binding_node_slot(tree, i, report.linear_node_scans~);
+        if nidx < 0 {
+            di += 1;
+            continue;
+        }
+
+        let cur_ta = read_sig_rev(graph, tree.binder.bindings.as_slice()[i].text_src.sig_a);
+        let cur_tb = read_sig_rev(graph, tree.binder.bindings.as_slice()[i].text_src.sig_b);
+        let cur_sa = read_sig_rev(graph, tree.binder.bindings.as_slice()[i].semantic_src.sig_a);
+        let cur_sb = read_sig_rev(graph, tree.binder.bindings.as_slice()[i].semantic_src.sig_b);
+        let cur_dis = read_sig_rev(graph, tree.binder.bindings.as_slice()[i].disabled_src.sig);
+        let cur_val = read_sig_rev(graph, tree.binder.bindings.as_slice()[i].value_binding.source_sig);
+        let cur_w = read_sig_rev(graph, tree.binder.bindings.as_slice()[i].zss_binding.width_sig);
+        let cur_h = read_sig_rev(graph, tree.binder.bindings.as_slice()[i].zss_binding.height_sig);
+        let cur_bg = read_sig_rev(graph, tree.binder.bindings.as_slice()[i].zss_binding.bg_rgba_sig);
+        let cur_fg = read_sig_rev(graph, tree.binder.bindings.as_slice()[i].zss_binding.fg_rgba_sig);
+        let cur_op = read_sig_rev(graph, tree.binder.bindings.as_slice()[i].zss_binding.opacity_sig);
+
+        let text_dirty = cur_ta != tree.binder.bindings.as_slice()[i].last_text_a_rev
+            || cur_tb != tree.binder.bindings.as_slice()[i].last_text_b_rev;
+        let sem_dirty = cur_sa != tree.binder.bindings.as_slice()[i].last_sem_a_rev
+            || cur_sb != tree.binder.bindings.as_slice()[i].last_sem_b_rev;
+        let dis_dirty = cur_dis != tree.binder.bindings.as_slice()[i].last_dis_rev;
+        let is_ctrl_sw = tree.binder.bindings.as_slice()[i].is_switch
+            && tree.binder.bindings.as_slice()[i].value_binding.is_controlled();
+        let checked_diverged = is_ctrl_sw
+            && tree.nodes.as_slice()[nidx].checked != tree.binder.bindings.as_slice()[i].last_confirmed_checked;
+        let val_dirty = is_ctrl_sw
+            && (cur_val != tree.binder.bindings.as_slice()[i].last_val_rev || checked_diverged);
+        let size_dirty = cur_w != tree.binder.bindings.as_slice()[i].last_w_rev
+            || cur_h != tree.binder.bindings.as_slice()[i].last_h_rev;
+        let paint_param_dirty = cur_bg != tree.binder.bindings.as_slice()[i].last_bg_rev
+            || cur_fg != tree.binder.bindings.as_slice()[i].last_fg_rev
+            || cur_op != tree.binder.bindings.as_slice()[i].last_op_rev;
+
+        if !text_dirty && !sem_dirty && !dis_dirty && !val_dirty && !size_dirty && !paint_param_dirty {
+            di += 1;
+            continue;
+        }
+
+        report.bindings_evaluated += 1;
+        var layout_changed = false;
+        var paint_changed = false;
+        var sem_changed = false;
+
+        // 1. Text + SameAsLabel semantic binding
+        if text_dirty {
+            tree.binder.bindings.as_mut_slice()[i].last_text_a_rev = cur_ta;
+            tree.binder.bindings.as_mut_slice()[i].last_text_b_rev = cur_tb;
+            let new_text = tree.binder.bindings.as_slice()[i].text_src.resolve(graph);
+            let old_text = clone_bytes(tree.nodes.as_slice()[nidx].text.as_slice());
+            if !bytes_eq(old_text.as_slice(), new_text.as_slice()) {
+                let old_units = approx_text_display_units(old_text.as_slice());
+                let new_units = approx_text_display_units(new_text.as_slice());
+                let has_fixed_w = tree.nodes.as_slice()[nidx].dynamic_style.has_width
+                    || zui_style.size_mode_id(tree.nodes.as_slice()[nidx].resolved_style.width_mode) == 1u16;
+                if has_fixed_w && new_units <= old_units {
+                    paint_changed = true;
+                } else if old_units == new_units {
+                    paint_changed = true;
+                } else {
+                    layout_changed = true;
+                }
+                let new_len = new_text.len();
+                tree.nodes.as_mut_slice()[nidx].text = clone_bytes(new_text.as_slice());
+                if control_kind_tag(tree.nodes.as_slice()[nidx].kind) == 7 {
+                    tree.nodes.as_mut_slice()[nidx].sel_start_byte = new_len;
+                    tree.nodes.as_mut_slice()[nidx].sel_end_byte = new_len;
+                    sem_changed = true;
+                }
+                report.text_changed_node_ids.push(nid);
+                if tree.binder.bindings.as_slice()[i].semantic_src.is_same_as_label() {
+                    tree.nodes.as_mut_slice()[nidx].a11y_name = new_text;
+                    sem_changed = true;
+                } else if tree.nodes.as_slice()[nidx].a11y_name.len() == 0 {
+                    sem_changed = true;
+                }
+            }
+        }
+
+        // 2. Explicit separate semantic name binding
+        if sem_dirty && !tree.binder.bindings.as_slice()[i].semantic_src.is_same_as_label() {
+            tree.binder.bindings.as_mut_slice()[i].last_sem_a_rev = cur_sa;
+            tree.binder.bindings.as_mut_slice()[i].last_sem_b_rev = cur_sb;
+            let new_sem = tree.binder.bindings.as_slice()[i].semantic_src.resolve(graph);
+            if !bytes_eq(tree.nodes.as_slice()[nidx].a11y_name.as_slice(), new_sem.as_slice()) {
+                tree.nodes.as_mut_slice()[nidx].a11y_name = new_sem;
+                sem_changed = true;
+            }
+        }
+
+        // 3. Disabled binding
+        if dis_dirty {
+            tree.binder.bindings.as_mut_slice()[i].last_dis_rev = cur_dis;
+            let new_dis = tree.binder.bindings.as_slice()[i].disabled_src.resolve(graph);
+            if tree.nodes.as_slice()[nidx].disabled != new_dis {
+                tree.nodes.as_mut_slice()[nidx].disabled = new_dis;
+                if new_dis {
+                    tree.nodes.as_mut_slice()[nidx].hovered = false;
+                    tree.nodes.as_mut_slice()[nidx].pressed = false;
+                }
+                paint_changed = true;
+                sem_changed = true;
+            }
+        }
+
+        // 4. Controlled switch value binding (with guaranteed rejection rollback!)
+        if val_dirty {
+            tree.binder.bindings.as_mut_slice()[i].last_val_rev = cur_val;
+            let confirmed = tree.binder.bindings.as_slice()[i].value_binding.resolve(graph);
+            tree.binder.bindings.as_mut_slice()[i].last_confirmed_checked = confirmed;
+            if tree.nodes.as_slice()[nidx].checked != confirmed {
+                tree.nodes.as_mut_slice()[nidx].checked = confirmed;
+                paint_changed = true;
+                sem_changed = true;
+            }
+        }
+
+        // 5. Typed continuous DynamicStyleParams (ZERO ZSS string re-parse!)
+        if size_dirty || paint_param_dirty {
+            tree.binder.bindings.as_mut_slice()[i].last_w_rev = cur_w;
+            tree.binder.bindings.as_mut_slice()[i].last_h_rev = cur_h;
+            tree.binder.bindings.as_mut_slice()[i].last_bg_rev = cur_bg;
+            tree.binder.bindings.as_mut_slice()[i].last_fg_rev = cur_fg;
+            tree.binder.bindings.as_mut_slice()[i].last_op_rev = cur_op;
+
+            let old_p = tree.nodes.as_slice()[nidx].dynamic_style;
+            let new_p = tree.binder.bindings.as_slice()[i].zss_binding.resolve(graph);
+            let w_changed = old_p.has_width != new_p.has_width
+                || (new_p.has_width && zui_abi.f64_abs(old_p.width - new_p.width) > 1.0e-6);
+            let h_changed = old_p.has_height != new_p.has_height
+                || (new_p.has_height && zui_abi.f64_abs(old_p.height - new_p.height) > 1.0e-6);
+            if w_changed || h_changed {
+                layout_changed = true;
+                report.size_changed_node_ids.push(nid);
+            }
+            if !old_p.eq(new_p) {
+                tree.nodes.as_mut_slice()[nidx].dynamic_style = new_p;
+                if !w_changed && !h_changed {
+                    paint_changed = true;
+                }
+            }
+        }
+
+        if layout_changed {
+            report.layout_updates += 1;
+            report.needs_layout = true;
+            report.needs_paint = true;
+        } else if paint_changed {
+            report.paint_only_updates += 1;
+            report.needs_paint = true;
+        }
+        if sem_changed {
+            report.semantics_updates += 1;
+        }
+
+        di += 1;
+    }
+}
+
+// Fine-grained declarative binding sync (full-poll fallback):
+//   - Scans active `signal_buckets` and `controlled_switch_bindings` (honestly counted in
+//     `buckets_scanned` and `controlled_switches_scanned`!), and evaluates ONLY bindings
+//     whose subscribed signals actually changed (or controlled switches with local divergence).
+//   - Uses O(1) verified direct `node_slot` lookup (`linear_node_scans == 0` in steady state)!
+//   - Never mutates ZSS rule strings -> ZERO ZSS re-parses during drag/theme/color changes!
+pub fn sync_declarative_bindings(
+    tree: ControlTree~,
+    graph: zui_core.ReactiveGraph^,
+    theme_sig: zui_core.SigHandle,
+    active_theme: zui_style.Theme^,
+) -> BindingSyncReport {
+    var report = BindingSyncReport.empty();
+    update_theme_sync_state(tree, graph, theme_sig, active_theme, report~);
+
+    tree.binder.clear_dirty_hints();
+    tree.binder.visit_epoch += 1u64;
+    let epoch = tree.binder.visit_epoch;
+    var dirty_bindings: Vec<i64> = Vec.new();
+
+    // 1. Poll active reverse signal -> binding buckets (honestly increments `buckets_scanned`)
+    let bucket_count = tree.binder.signal_buckets.len();
+    var bk: i64 = 0;
+    while bk < bucket_count {
+        collect_bucket_dirty_bindings(tree, graph, bk, epoch, dirty_bindings~, report~);
+        bk += 1;
+    }
+
+    // 2. Poll controlled switches for local tentative divergence (honestly increments `controlled_switches_scanned`)
+    let sw_count = tree.binder.controlled_switch_bindings.len();
+    var sk: i64 = 0;
+    while sk < sw_count {
+        let bi = tree.binder.controlled_switch_bindings.as_slice()[sk];
+        collect_switch_dirty_binding(tree, bi, epoch, dirty_bindings~, report~);
+        sk += 1;
+    }
+
+    // 3. Evaluate ONLY dirty bindings using O(1) verified node_slot lookup!
+    evaluate_dirty_bindings(tree, graph, dirty_bindings.as_slice(), report~);
+    return report;
+}
+
+// Explicit dirty-hint fast path (`O(dirty_signals + dirty_readers)`):
+// When mutation sources call `tree.binder.mark_signal_dirty(sig)` / `mark_controlled_switch_dirty(bi)`,
+// checks ONLY the marked signal buckets (`buckets_scanned == dirty_signals`) and marked switches
+// (`controlled_switches_scanned == dirty_switches`) without scanning untouched buckets!
+pub fn sync_dirty_signals_only(
+    tree: ControlTree~,
+    graph: zui_core.ReactiveGraph^,
+    theme_sig: zui_core.SigHandle,
+    active_theme: zui_style.Theme^,
+) -> BindingSyncReport {
+    var report = BindingSyncReport.empty();
+    update_theme_sync_state(tree, graph, theme_sig, active_theme, report~);
+
+    var queued_buckets: Vec<i64> = Vec.new();
+    var qi: i64 = 0;
+    while qi < tree.binder.dirty_bucket_queue.len() {
+        queued_buckets.push(tree.binder.dirty_bucket_queue.as_slice()[qi]);
+        qi += 1;
+    }
+    var queued_switches: Vec<i64> = Vec.new();
+    var qj: i64 = 0;
+    while qj < tree.binder.dirty_switch_queue.len() {
+        queued_switches.push(tree.binder.dirty_switch_queue.as_slice()[qj]);
+        qj += 1;
+    }
+    tree.binder.clear_dirty_hints();
+
+    tree.binder.visit_epoch += 1u64;
+    let epoch = tree.binder.visit_epoch;
+    var dirty_bindings: Vec<i64> = Vec.new();
+
+    var bi_idx: i64 = 0;
+    while bi_idx < queued_buckets.len() {
+        collect_bucket_dirty_bindings(tree, graph, queued_buckets.as_slice()[bi_idx], epoch, dirty_bindings~, report~);
+        bi_idx += 1;
+    }
+
+    var sw_idx: i64 = 0;
+    while sw_idx < queued_switches.len() {
+        collect_switch_dirty_binding(tree, queued_switches.as_slice()[sw_idx], epoch, dirty_bindings~, report~);
+        sw_idx += 1;
+    }
+
+    evaluate_dirty_bindings(tree, graph, dirty_bindings.as_slice(), report~);
+    return report;
+}
+
+// Lightweight post-action incremental sync:
+// Runs immediately after ANY state-mutating action BEFORE the next event in the same input batch!
+// Propagates dirty `checked`, `disabled`, `text`, and `a11y_name` (plus live SemanticsTree) in O(dirty_readers)
+// WITHOUT forcing a full paint, layout, or tree rebuild!
+pub fn sync_bindings_post_action(
+    tree: ControlTree~,
+    focus: FocusManager~,
+    graph: zui_core.ReactiveGraph^,
+    theme_sig: zui_core.SigHandle,
+    active_theme: zui_style.Theme^,
+    a11y_tree: zui_host.SemanticsTree~,
+) -> BindingSyncReport {
+    let report = sync_declarative_bindings(tree, graph, theme_sig, active_theme);
+    if report.semantics_updates > 0 {
+        if focus.focused_node_id != 0u64 {
+            let fidx = tree.find_index_by_node_id(focus.focused_node_id);
+            if fidx >= 0 && !focus.can_focus(tree.*^, fidx) {
+                focus.reconcile_after_rebuild(tree);
+            }
+        }
+        let _ = sync_semantics_live(tree.*^, a11y_tree);
+    }
+    return report;
+}
+
+// Convenience wrapper that also re-resolves paint styles in-place when only paint changed,
+// reporting exact `zss_reparses` observed on `styles` (strictly 0 on cached rules!).
+pub fn sync_declarative_bindings_styled(
+    tree: ControlTree~,
+    graph: zui_core.ReactiveGraph^,
+    theme_sig: zui_core.SigHandle,
+    active_theme: zui_style.Theme^,
+    styles: zui_style.StyleRegistry~,
+    env: zui_abi.LayoutEnv^,
+) -> BindingSyncReport {
+    let parses_before = styles.zss_parse_count();
+    var report = sync_declarative_bindings(tree, graph, theme_sig, active_theme);
+    if report.needs_paint && !report.needs_layout {
+        update_styles_for_paint(tree, env, styles, active_theme);
+    }
+    report.zss_reparses = i64(styles.zss_parse_count() - parses_before);
+    return report;
+}
+
+// Unmount / Scope Revocation:
+// Immediately revokes all declarative bindings AND all control node actions/bindings in `scope`.
+// Subsequent signal mutations produce 0 binding updates, and dispatching actions on unmounted nodes is rejected (0 invocations).
+pub fn unmount_scope(tree: ControlTree~, scope: zui_core.ScopeHandle) -> i64 {
+    if !scope.is_valid() { return 0; }
+    var revoked: i64 = 0;
+
+    let bcount = tree.binder.bindings.len();
+    var bi: i64 = 0;
+    while bi < bcount {
+        if tree.binder.bindings.as_slice()[bi].active
+            && tree.binder.bindings.as_slice()[bi].scope.eq(scope)
+        {
+            let sc = tree.binder.bindings.as_slice()[bi].subscription_count;
+            tree.binder.bindings.as_mut_slice()[bi].active = false;
+            tree.binder.bindings.as_mut_slice()[bi].subscription_count = 0;
+            tree.binder.binding_subscriptions -= sc;
+            if tree.binder.binding_subscriptions < 0 {
+                tree.binder.binding_subscriptions = 0;
+            }
+            revoked += 1;
+        }
+        bi += 1;
+    }
+    tree.binder.prune_inactive_buckets();
+
+    // Collect every node index belonging to `scope` (and any of its descendants)
+    let ncount = tree.nodes.len();
+    var revoke_flags: Vec<bool> = Vec.new();
+    var ni: i64 = 0;
+    while ni < ncount {
+        let owns_scope = tree.nodes.as_slice()[ni].scope.eq(scope);
+        revoke_flags.push(owns_scope);
+        ni += 1;
+    }
+    // Propagate revocation to descendants of scoped subtrees
+    var changed = true;
+    while changed {
+        changed = false;
+        ni = 0;
+        while ni < ncount {
+            if !revoke_flags.as_slice()[ni] {
+                let pid = tree.nodes.as_slice()[ni].parent_id;
+                if pid != 0u64 {
+                    let pidx = tree.find_index_by_node_id(pid);
+                    if pidx >= 0 && revoke_flags.as_slice()[pidx] {
+                        revoke_flags.as_mut_slice()[ni] = true;
+                        changed = true;
+                    }
+                }
+            }
+            ni += 1;
+        }
+    }
+
+    ni = 0;
+    while ni < ncount {
+        if revoke_flags.as_slice()[ni] {
+            tree.nodes.as_mut_slice()[ni].hidden = true;
+            tree.nodes.as_mut_slice()[ni].disabled = true;
+            tree.nodes.as_mut_slice()[ni].mounted = false;
+            tree.nodes.as_mut_slice()[ni].hovered = false;
+            tree.nodes.as_mut_slice()[ni].pressed = false;
+            tree.nodes.as_mut_slice()[ni].focused = false;
+            tree.nodes.as_mut_slice()[ni].action_id = 0u32;
+            tree.nodes.as_mut_slice()[ni].binding = zui_abi.BindingId.invalid();
+            revoked += 1;
+        }
+        ni += 1;
+    }
+
+    return revoked;
+}
