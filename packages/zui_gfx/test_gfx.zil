@@ -519,3 +519,127 @@ pub fn test_prepass_incomplete_and_validation_edge_cases() -> i32 {
     return 0;
 }
 
+pub fn test_render_plan_generation_and_ticket_enforcement() -> i32 {
+    let root = zui_abi.RootId.new(1u64, 1u64);
+    let dev1 = zui_abi.DeviceId.new(1u64, 1u64);
+    let dev_other = zui_abi.DeviceId.new(1u64, 2u64);
+    let s1 = zui_abi.SurfaceId.new(10u64, 1u64);
+    let s2 = zui_abi.SurfaceId.new(10u64, 2u64);
+    let vp = zui_abi.RectF.new(0.0, 0.0, 800.0, 600.0);
+
+    var dl = zui_2d.DrawList.new();
+    let white = zui_abi.LinearRgba.from_straight(1.0f32, 1.0f32, 1.0f32, 1.0f32);
+    dl.fill_rect(zui_abi.RectF.new(10.0, 10.0, 100.0, 40.0), zui_abi.CornerRadiiF.zero(), white);
+    let no_uploads: Vec<zui_gfx.PendingAtlasUpload> = Vec.new();
+
+    // 1. PrepareOptions.*_with_env propagates env_rev and target IDs into RenderPlan and lowered plans.
+    let opts1 = zui_gfx.PrepareOptions.standalone_window_with_env(root, s1, dev1, 2u64, vp, 1.0);
+    let f1 = zui_gfx.prepare_frame(dl^, no_uploads.as_slice(), opts1);
+    if f1.passes.env_rev != 2u64 || !f1.passes.surface.eq(s1) || !f1.passes.device.eq(dev1) { return 1; }
+    let lowered1 = f1.passes.lower_for_backend(zui_gfx.TargetBackend.D3D12);
+    if lowered1.env_rev != 2u64 || !lowered1.surface.eq(s1) || !lowered1.device.eq(dev1) { return 2; }
+
+    var state = zui_gfx.DeviceState.new(dev1);
+    state.attach_surface(s1);
+
+    // 2. Live plan on attached S1 validates and mints + submits FrameTicket.
+    let t1 = state.begin_plan_ticket(f1.passes^, 2u64) match {
+        .ok(t) => { t.ticket_id }
+        .err(_) => { return 3; }
+    };
+    if !state.submit_ticket(t1) { return 4; }
+
+    // Create a second pending (unsubmitted) ticket on S1 to prove detach discards pending work.
+    let t1_pending = state.begin_plan_ticket(f1.passes^, 2u64) match {
+        .ok(t) => { t.ticket_id }
+        .err(_) => { return 5; }
+    };
+
+    // 3. Detach S1 and attach S2 (gen + 1).
+    let discarded = state.detach_surface(s1);
+    if discarded != 1 { return 6; }
+    state.attach_surface(s2);
+
+    // Pending ticket on S1 must be Discarded and cannot submit.
+    if state.submit_ticket(t1_pending) { return 7; }
+    state.get_ticket(t1_pending) match {
+        Option.Some(t) => {
+            if !zui_gfx.ticket_state_eq(t.state, zui_gfx.TicketState.Discarded) { return 8; }
+        }
+        Option.None() => { return 9; }
+    };
+
+    // 4. Stale F1 (prepared for detached S1) MUST be rejected by validate_render_plan & begin_plan_ticket!
+    state.validate_render_plan(f1.passes^, 2u64) match {
+        .ok(_) => { return 10; }
+        .err(e) => {
+            e match {
+                zui_gfx.PlanValidationError.SurfaceDetached => {}
+                _ => { return 11; }
+            };
+        }
+    };
+    state.begin_plan_ticket(f1.passes^, 2u64) match {
+        .ok(_) => { return 12; }
+        .err(e) => {
+            e match {
+                zui_gfx.PlanValidationError.SurfaceDetached => {}
+                _ => { return 13; }
+            };
+        }
+    };
+
+    // 5. Already-submitted t1 retires cleanly via complete_ticket -> false (late receipt, never publishes hits!).
+    if state.complete_ticket(t1) { return 14; }
+    state.get_ticket(t1) match {
+        Option.Some(t) => {
+            if !zui_gfx.ticket_state_eq(t.state, zui_gfx.TicketState.Completed) || !t.is_late_receipt {
+                return 15;
+            }
+        }
+        Option.None() => { return 16; }
+    };
+
+    // 6. Stale env_rev (< min_env_rev) on live S2 MUST be rejected with StaleEnvRev.
+    let opts_stale_env = zui_gfx.PrepareOptions.borrowed_hud_with_env(root, s2, dev1, 2u64, vp, 1.0);
+    let f_stale_env = zui_gfx.prepare_frame(dl^, no_uploads.as_slice(), opts_stale_env);
+    state.begin_plan_ticket(f_stale_env.passes^, 3u64) match {
+        .ok(_) => { return 17; }
+        .err(e) => {
+            e match {
+                zui_gfx.PlanValidationError.StaleEnvRev => {}
+                _ => { return 18; }
+            };
+        }
+    };
+
+    // 7. Mismatched DeviceId MUST be rejected with DeviceMismatch.
+    let opts_wrong_dev = zui_gfx.PrepareOptions.standalone_window_with_env(root, s2, dev_other, 3u64, vp, 1.0);
+    let f_wrong_dev = zui_gfx.prepare_frame(dl^, no_uploads.as_slice(), opts_wrong_dev);
+    state.validate_render_plan(f_wrong_dev.passes^, 3u64) match {
+        .ok(_) => { return 19; }
+        .err(e) => {
+            e match {
+                zui_gfx.PlanValidationError.DeviceMismatch => {}
+                _ => { return 20; }
+            };
+        }
+    };
+
+    // 8. After on_device_lost, even a plan matching dev1 + s2 MUST be rejected with DeviceLost.
+    let opts2 = zui_gfx.PrepareOptions.standalone_window_with_env(root, s2, dev1, 3u64, vp, 1.0);
+    let f2 = zui_gfx.prepare_frame(dl^, no_uploads.as_slice(), opts2);
+    let _ = state.on_device_lost(dev1);
+    state.begin_plan_ticket(f2.passes^, 3u64) match {
+        .ok(_) => { return 21; }
+        .err(e) => {
+            e match {
+                zui_gfx.PlanValidationError.DeviceLost => {}
+                _ => { return 22; }
+            };
+        }
+    };
+    return 0;
+}
+
+

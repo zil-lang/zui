@@ -489,42 +489,77 @@ pub enum D3D12RecordMode {
     BorrowedCommandList,
 }
 
+pub struct D3D12RecordedPass {
+    pub pass_id: u64,
+    pub kind: zui_gfx.PassKind,
+    pub is_borrowed_host_pass: bool,
+    pub attachments: Vec<D3D12PassAttachmentDesc>,
+    pub depth_stencil: Option<D3D12PassAttachmentDesc>,
+}
+
+pub struct D3D12EncodedPlan {
+    pub ticket_id: u64,
+    pub device: zui_abi.DeviceId,
+    pub surface: zui_abi.SurfaceId,
+    pub env_rev: u64,
+    pub passes: Vec<D3D12RecordedPass>,
+}
+
 pub struct D3D12Backend {
     pub device_state: zui_gfx.DeviceState,
+    pub active_surface: zui_abi.SurfaceId,
     pub mode: D3D12RecordMode,
     pub swapchain_buffer_count: u32,
     pub root_signature_bound: bool,
     pub recorded_passes: i64,
     pub recorded_draws: i64,
     pub device_removed_count: i64,
+    pub min_env_rev: u64,
+    pub last_ticket_id: u64,
+    pub rejected_stale_frames: u64,
+    pub retired_late_frames: u64,
 }
 
 impl D3D12Backend {
     pub fn new_standalone(device_id: u64, surface: zui_abi.SurfaceId) -> D3D12Backend {
         var ds = zui_gfx.DeviceState.new(zui_abi.DeviceId.new(device_id, 1u64));
-        ds.attach_surface(surface);
+        if surface.is_valid() {
+            ds.attach_surface(surface);
+        }
         return D3D12Backend {
             device_state: ds,
+            active_surface: if surface.is_valid() { surface } else { zui_abi.SurfaceId.invalid() },
             mode: D3D12RecordMode.IndependentSwapChain,
             swapchain_buffer_count: 2u32,
             root_signature_bound: false,
             recorded_passes: 0,
             recorded_draws: 0,
             device_removed_count: 0,
+            min_env_rev: 0u64,
+            last_ticket_id: 0u64,
+            rejected_stale_frames: 0u64,
+            retired_late_frames: 0u64,
         };
     }
 
     pub fn new_borrowed_hud(device_id: u64, surface: zui_abi.SurfaceId) -> D3D12Backend {
         var ds = zui_gfx.DeviceState.new(zui_abi.DeviceId.new(device_id, 1u64));
-        ds.attach_surface(surface);
+        if surface.is_valid() {
+            ds.attach_surface(surface);
+        }
         return D3D12Backend {
             device_state: ds,
+            active_surface: if surface.is_valid() { surface } else { zui_abi.SurfaceId.invalid() },
             mode: D3D12RecordMode.BorrowedCommandList,
             swapchain_buffer_count: 0u32,
             root_signature_bound: false,
             recorded_passes: 0,
             recorded_draws: 0,
             device_removed_count: 0,
+            min_env_rev: 0u64,
+            last_ticket_id: 0u64,
+            rejected_stale_frames: 0u64,
+            retired_late_frames: 0u64,
         };
     }
 
@@ -562,7 +597,120 @@ impl D3D12Backend {
         };
     }
 
-    // Record a PreparedFrame honoring PassAuthority (BorrowedCommandList MUST NOT clear/end host pass!).
+    pub fn on_env_changed(self~, env_rev: u64) {
+        if env_rev > self.min_env_rev {
+            self.min_env_rev = env_rev;
+        }
+    }
+
+    // v0.6.2 §6.5: Detach old surface, discarding pending unsubmitted tickets while allowing
+    // already-submitted in-flight tickets to retire cleanly as late receipts.
+    pub fn detach_surface(self~, surface: zui_abi.SurfaceId) -> i64 {
+        let discarded = self.device_state.detach_surface(surface);
+        if self.active_surface.eq(surface) {
+            self.active_surface = zui_abi.SurfaceId.invalid();
+            self.root_signature_bound = false;
+        }
+        return discarded;
+    }
+
+    pub fn attach_surface(self~, surface: zui_abi.SurfaceId) {
+        if !surface.is_valid() || !self.device_state.alive {
+            return;
+        }
+        if self.active_surface.is_valid() && !self.active_surface.eq(surface) {
+            let _ = self.device_state.detach_surface(self.active_surface);
+        }
+        self.device_state.attach_surface(surface);
+        self.active_surface = surface;
+    }
+
+    pub fn attach_surface_with_env(self~, surface: zui_abi.SurfaceId, env_rev: u64) {
+        self.attach_surface(surface);
+        self.on_env_changed(env_rev);
+    }
+
+    // v0.6.2 §6.5: Strictly validate device/surface generation, env_rev, and PassAuthority via
+    // DeviceState.begin_plan_ticket BEFORE recording ANY D3D12 command list passes.
+    pub fn encode_render_plan(
+        self~,
+        plan: zui_gfx.RenderPlan^
+    ) -> D3D12EncodedPlan!zui_gfx.PlanValidationError {
+        self.device_state.validate_render_plan(plan, self.min_env_rev) match {
+            .ok(_) => {}
+            .err(e) => {
+                self.rejected_stale_frames += 1u64;
+                return .err(e);
+            }
+        };
+        if !self.active_surface.is_valid() || !plan.surface.eq(self.active_surface) {
+            self.rejected_stale_frames += 1u64;
+            return .err(zui_gfx.PlanValidationError.SurfaceMismatch);
+        }
+        let is_borrowed = self.mode match {
+            D3D12RecordMode.BorrowedCommandList => true,
+            D3D12RecordMode.IndependentSwapChain => false,
+        };
+        let ps = plan.passes.as_slice();
+        if is_borrowed {
+            var p_idx: i64 = 0;
+            while p_idx < ps.len() {
+                if !ps[p_idx].is_borrowed_host_pass {
+                    self.rejected_stale_frames += 1u64;
+                    return .err(zui_gfx.PlanValidationError.BorrowedPassMutatesAttachmentOps(ps[p_idx].desc.pass_id));
+                }
+                p_idx += 1;
+            }
+        }
+        let ticket = self.device_state.begin_plan_ticket(plan, self.min_env_rev) match {
+            .ok(t) => { t }
+            .err(e) => {
+                self.rejected_stale_frames += 1u64;
+                return .err(e);
+            }
+        };
+        if !self.device_state.submit_ticket(ticket.ticket_id) {
+            self.rejected_stale_frames += 1u64;
+            return .err(zui_gfx.PlanValidationError.InvalidTicket);
+        }
+
+        var recorded: Vec<D3D12RecordedPass> = Vec.new();
+        var i: i64 = 0;
+        while i < ps.len() {
+            let p = ps[i]^;
+            var atts: Vec<D3D12PassAttachmentDesc> = Vec.new();
+            let ca = p.desc.color_attachments.as_slice();
+            var c: i64 = 0;
+            while c < ca.len() {
+                atts.push(D3D12Backend.lower_attachment(ca[c]));
+                c += 1;
+            }
+            let ds_desc = p.desc.depth_stencil match {
+                Option.None() => { Option.<D3D12PassAttachmentDesc>.None() }
+                Option.Some(ds) => { Option.<D3D12PassAttachmentDesc>.Some(D3D12Backend.lower_attachment(ds)) }
+            };
+            recorded.push(D3D12RecordedPass {
+                pass_id: p.desc.pass_id,
+                kind: p.desc.kind,
+                is_borrowed_host_pass: p.is_borrowed_host_pass,
+                attachments: atts,
+                depth_stencil: ds_desc,
+            });
+            i += 1;
+        }
+        self.root_signature_bound = true;
+        self.recorded_passes += recorded.len();
+        self.last_ticket_id = ticket.ticket_id;
+        return D3D12EncodedPlan {
+            ticket_id: ticket.ticket_id,
+            device: plan.device,
+            surface: plan.surface,
+            env_rev: plan.env_rev,
+            passes: recorded,
+        };
+    }
+
+    // Record a PreparedFrame honoring PassAuthority and strict Device/Surface/FrameTicket validation.
     pub fn encode_prepared(self~, frame: zui_gfx.PreparedFrame^) -> bool {
         let ready = frame.status match {
             zui_gfx.PreparedStatus.Ready => true,
@@ -577,16 +725,66 @@ impl D3D12Backend {
             // In borrowed command list mode, pending uploads cannot run inside an already-open pass.
             if frame.pending_uploads.len() > 0 { return false; }
         }
-        self.root_signature_bound = true;
-        self.recorded_passes += frame.passes.pass_count();
-        self.recorded_draws += frame.batches.len();
-        return true;
+        if !frame.device.eq(frame.passes.device)
+            || !frame.surface.eq(frame.passes.surface)
+            || frame.env_rev != frame.passes.env_rev
+        {
+            self.rejected_stale_frames += 1u64;
+            return false;
+        }
+        self.encode_render_plan(frame.passes^) match {
+            .ok(_) => {
+                self.recorded_draws += frame.batches.len();
+                return true;
+            }
+            .err(_) => {
+                return false;
+            }
+        };
+    }
+
+    // Complete an in-flight submitted ticket: returns true ONLY for live current-surface
+    // completion; returns false and increments retired_late_frames for late pre-detach or
+    // pre-device-lost receipts (§6.5).
+    pub fn complete_submitted_ticket(self~, ticket_id: u64) -> bool {
+        if self.device_state.complete_ticket(ticket_id) {
+            return true;
+        }
+        self.retired_late_frames += 1u64;
+        return false;
     }
 
     // DXGI_ERROR_DEVICE_REMOVED / DXGI_ERROR_DEVICE_RESET -> immediate DeviceState retirement (§6.5).
     pub fn on_dxgi_device_removed(self~) {
         let _ = self.device_state.on_device_lost(self.device_state.device);
+        self.active_surface = zui_abi.SurfaceId.invalid();
         self.root_signature_bound = false;
         self.device_removed_count += 1;
+    }
+
+    pub fn on_device_removed(self~) {
+        self.on_dxgi_device_removed();
+    }
+
+    // Recover from device loss by minting a fresh DeviceId generation and binding a new SurfaceId.
+    // Preserves monotonic ticket IDs so late completions from the lost device never collide.
+    pub fn recover_device(self~, new_surface: zui_abi.SurfaceId) -> zui_abi.DeviceId {
+        if self.device_state.alive {
+            let _ = self.device_state.on_device_lost(self.device_state.device);
+        }
+        let prev_next_ticket = self.device_state.next_ticket_id;
+        let next_dev = zui_abi.DeviceId.new(
+            self.device_state.device.id,
+            self.device_state.device.gen + 1u64,
+        );
+        var next_ds = zui_gfx.DeviceState.new(next_dev);
+        next_ds.next_ticket_id = prev_next_ticket;
+        if new_surface.is_valid() {
+            next_ds.attach_surface(new_surface);
+        }
+        self.device_state = next_ds;
+        self.active_surface = if new_surface.is_valid() { new_surface } else { zui_abi.SurfaceId.invalid() };
+        self.root_signature_bound = false;
+        return next_dev;
     }
 }
