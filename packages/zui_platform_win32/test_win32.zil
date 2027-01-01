@@ -301,3 +301,70 @@ pub fn test_d3d12_surface_rebind_and_device_recovery_rejects_stale_plans() -> i3
     return 0;
 }
 
+pub fn test_d3d12_bounded_512_frame_reclamation_and_stale_completion_safety() -> i32 {
+    let root = zui_abi.RootId.new(1u64, 1u64);
+    let surf = zui_abi.SurfaceId.new(77u64, 1u64);
+    let vp = zui_abi.RectF.new(0.0, 0.0, 800.0, 600.0);
+
+    var d3d = win32.D3D12Backend.new_standalone(9u64, surf);
+    d3d.on_env_changed(1u64);
+    let dev = d3d.device_state.device;
+
+    var dl = zui_2d.DrawList.new();
+    dl.fill_rect(
+        zui_abi.RectF.new(10.0, 10.0, 120.0, 48.0),
+        zui_abi.CornerRadiiF.zero(),
+        zui_abi.LinearRgba.from_straight(0.3f32, 0.6f32, 0.9f32, 1.0f32),
+    );
+    let no_uploads: Vec<zui_gfx.PendingAtlasUpload> = Vec.new();
+
+    var ticket_1: u64 = 0u64;
+    var ticket_512: u64 = 0u64;
+    var seq: u64 = 1u64;
+    while seq <= 512u64 {
+        var opts = zui_gfx.PrepareOptions.standalone_window_with_env(root, surf, dev, 1u64, vp, 1.0);
+        opts.output_seq = zui_abi.OutputSeq { seq: seq };
+        let prep = zui_gfx.prepare_frame(dl^, no_uploads.as_slice(), opts);
+        if !d3d.encode_prepared(prep^) { return 1; }
+        let tid = d3d.last_ticket_id;
+        if seq == 1u64 { ticket_1 = tid; }
+        if seq == 512u64 { ticket_512 = tid; }
+        if !d3d.complete_submitted_ticket(tid) { return 2; }
+        seq += 1u64;
+    }
+
+    // Strictly bounded after 512 sequential frames!
+    if d3d.active_slot_count() != 0 || d3d.in_flight_count() != 0 { return 3; }
+    if d3d.ticket_table_len() > 4 || d3d.ticket_table_len() < 1 { return 4; }
+    if d3d.device_state.recent_completed_tickets.len() > 16 { return 5; }
+    if d3d.device_state.total_completed_tickets != 512u64 { return 6; }
+    if d3d.retired_late_frames != 0u64 { return 7; }
+
+    // Frame #513 reuses slot 0 with a new generation.
+    var opts513 = zui_gfx.PrepareOptions.standalone_window_with_env(root, surf, dev, 1u64, vp, 1.0);
+    opts513.output_seq = zui_abi.OutputSeq { seq: 513u64 };
+    let prep513 = zui_gfx.prepare_frame(dl^, no_uploads.as_slice(), opts513);
+    if !d3d.encode_prepared(prep513^) { return 8; }
+    let ticket_513 = d3d.last_ticket_id;
+    if ticket_513 <= ticket_512 { return 9; }
+    if d3d.active_slot_count() != 1 || d3d.in_flight_count() != 1 { return 10; }
+
+    // Late/duplicate completion of frame #1 MUST return false (retired_late_frames == 1)
+    // and MUST NOT disturb in-flight frame #513!
+    if d3d.complete_submitted_ticket(ticket_1) { return 11; }
+    if d3d.retired_late_frames != 1u64 { return 12; }
+    if d3d.active_slot_count() != 1 || d3d.in_flight_count() != 1 { return 13; }
+
+    // Duplicate completion of frame #512 also returns false without touching frame #513.
+    if d3d.complete_submitted_ticket(ticket_512) { return 14; }
+    if d3d.retired_late_frames != 2u64 { return 15; }
+    if d3d.active_slot_count() != 1 || d3d.in_flight_count() != 1 { return 16; }
+
+    // Frame #513 completes live cleanly!
+    if !d3d.complete_submitted_ticket(ticket_513) { return 17; }
+    if d3d.active_slot_count() != 0 || d3d.in_flight_count() != 0 { return 18; }
+    if d3d.ticket_table_len() > 4 { return 19; }
+    if d3d.device_state.total_completed_tickets != 513u64 { return 20; }
+    return 0;
+}
+

@@ -642,4 +642,96 @@ pub fn test_render_plan_generation_and_ticket_enforcement() -> i32 {
     return 0;
 }
 
+pub fn test_bounded_ticket_reclamation_512_frames_and_generation_safety() -> i32 {
+    let dev = zui_abi.DeviceId.new(7u64, 1u64);
+    let root = zui_abi.RootId.new(1u64, 1u64);
+    let surf = zui_abi.SurfaceId.new(42u64, 1u64);
 
+    var state = zui_gfx.DeviceState.new(dev);
+    state.attach_surface(surf);
+
+    var ticket_1: u64 = 0u64;
+    var ticket_512: u64 = 0u64;
+    var seq: u64 = 1u64;
+    while seq <= 512u64 {
+        let t = state.begin_frame_ticket(root, surf, 1u64, zui_abi.OutputSeq { seq: seq }) match {
+            Option.Some(tk) => { tk }
+            Option.None() => { return 1; }
+        };
+        if seq == 1u64 { ticket_1 = t.ticket_id; }
+        if seq == 512u64 { ticket_512 = t.ticket_id; }
+        if !state.submit_ticket(t.ticket_id) { return 2; }
+        if state.in_flight_count() != 1 || state.active_slot_count() != 1 { return 3; }
+        if !state.complete_ticket(t.ticket_id) { return 4; }
+        seq += 1u64;
+    }
+
+    // All 512 sequential frames reclaimed immediately: zero active slots, bounded table & ring!
+    if state.in_flight_count() != 0 { return 5; }
+    if state.active_slot_count() != 0 { return 6; }
+    if state.ticket_table_len() > 4 || state.ticket_table_len() < 1 { return 7; }
+    if state.recent_completed_tickets.len() > 16 { return 8; }
+    if state.recent_retired.len() > 16 { return 9; }
+    if state.total_completed_tickets != 512u64 { return 10; }
+
+    // Duplicate completion of ticket #1 (evicted) and ticket #512 (recent) MUST return false!
+    if state.complete_ticket(ticket_1) { return 11; }
+    if state.complete_ticket(ticket_512) { return 12; }
+    if state.total_completed_tickets != 512u64 { return 13; }
+
+    // Start frame #513 (reusing slot 0 with a fresh slot_gen) and fire stale late completion
+    // with ticket #1 -> MUST return false and leave frame #513 completely intact!
+    let t513 = state.begin_frame_ticket(root, surf, 1u64, zui_abi.OutputSeq { seq: 513u64 }) match {
+        Option.Some(tk) => { tk }
+        Option.None() => { return 14; }
+    };
+    if t513.ticket_id == ticket_1 || t513.slot_gen <= 512u64 { return 15; }
+    if !state.submit_ticket(t513.ticket_id) { return 16; }
+    if state.complete_ticket(ticket_1) { return 17; }
+    if state.in_flight_count() != 1 || state.active_slot_count() != 1 { return 18; }
+    if !state.complete_ticket(t513.ticket_id) { return 19; }
+    if state.in_flight_count() != 0 || state.active_slot_count() != 0 { return 20; }
+    if state.total_completed_tickets != 513u64 { return 21; }
+
+    // Repeated detach without late completion callbacks leaks zero slots!
+    var d_iter: u64 = 1u64;
+    while d_iter <= 32u64 {
+        let s_tmp = zui_abi.SurfaceId.new(100u64, d_iter);
+        state.attach_surface(s_tmp);
+        let td = state.begin_frame_ticket(root, s_tmp, 1u64, zui_abi.OutputSeq { seq: 600u64 + d_iter }) match {
+            Option.Some(tk) => { tk.ticket_id }
+            Option.None() => { return 22; }
+        };
+        if !state.submit_ticket(td) { return 23; }
+        let _ = state.detach_surface(s_tmp);
+        if state.active_slot_count() != 0 || state.in_flight_count() != 0 { return 24; }
+        d_iter += 1u64;
+    }
+    if state.ticket_table_len() > 4 { return 25; }
+
+    // Bounded capacity cap: fill all max_ticket_slots() (64); 65th fails gracefully, completing 1 frees slot!
+    let cap = zui_gfx.max_ticket_slots();
+    var first_cap_tid: u64 = 0u64;
+    var k: i64 = 0;
+    while k < cap {
+        let tk = state.begin_frame_ticket(root, surf, 1u64, zui_abi.OutputSeq { seq: u64(700 + k) }) match {
+            Option.Some(t) => { t.ticket_id }
+            Option.None() => { return 26; }
+        };
+        if !state.submit_ticket(tk) { return 27; }
+        if k == 0 { first_cap_tid = tk; }
+        k += 1;
+    }
+    if state.active_slot_count() != cap || state.ticket_table_len() != cap { return 28; }
+    state.begin_frame_ticket(root, surf, 1u64, zui_abi.OutputSeq { seq: 999u64 }) match {
+        Option.None() => {}
+        Option.Some(_) => { return 29; }
+    };
+    if !state.complete_ticket(first_cap_tid) { return 30; }
+    state.begin_frame_ticket(root, surf, 1u64, zui_abi.OutputSeq { seq: 1000u64 }) match {
+        Option.Some(_) => {}
+        Option.None() => { return 31; }
+    };
+    if state.ticket_table_len() != cap { return 32; }
+    return 0;
+}

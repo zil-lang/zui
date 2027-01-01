@@ -1241,8 +1241,31 @@ pub fn ticket_state_eq(a: TicketState, b: TicketState) -> bool {
     return ticket_state_tag(a) == ticket_state_tag(b);
 }
 
+pub fn max_ticket_slots() -> i64 {
+    return 64;
+}
+
+pub fn recent_completed_capacity() -> i64 {
+    return 16;
+}
+
+fn encode_ticket_id(slot_gen: u64, slot_idx: i64) -> u64 {
+    return (slot_gen << 16u64) | (u64(slot_idx + 1) & 0xFFFFu64);
+}
+
+fn decode_ticket_slot(ticket_id: u64) -> i64 {
+    let low = ticket_id & 0xFFFFu64;
+    if low == 0u64 { return -1; }
+    return i64(low - 1u64);
+}
+
+fn decode_ticket_gen(ticket_id: u64) -> u64 {
+    return ticket_id >> 16u64;
+}
+
 pub struct FrameTicket {
     pub ticket_id: u64,
+    pub slot_gen: u64,
     pub root: zui_abi.RootId,
     pub surface: zui_abi.SurfaceId,
     pub device: zui_abi.DeviceId,
@@ -1250,6 +1273,12 @@ pub struct FrameTicket {
     pub output_seq: zui_abi.OutputSeq,
     pub state: TicketState,
     pub is_late_receipt: bool,
+}
+
+pub struct TicketSlot {
+    pub occupied: bool,
+    pub slot_gen: u64,
+    pub ticket: FrameTicket,
 }
 
 pub struct SurfaceAttachment {
@@ -1262,7 +1291,15 @@ pub struct DeviceState {
     pub alive: bool,
     pub surfaces: Vec<SurfaceAttachment>,
     pub leases: Vec<ResourceLease>,
-    pub tickets: Vec<FrameTicket>,
+    pub ticket_slots: Vec<TicketSlot>,
+    pub free_slots: Vec<i64>,
+    pub recent_completed_tickets: Vec<u64>,
+    pub recent_completed_head: i64,
+    pub recent_retired: Vec<FrameTicket>,
+    pub recent_retired_head: i64,
+    pub total_completed_tickets: u64,
+    pub total_discarded_tickets: u64,
+    pub total_device_lost_tickets: u64,
     pub next_resource_id: u64,
     pub next_ticket_id: u64,
 }
@@ -1274,7 +1311,15 @@ impl DeviceState {
             alive: device.is_valid(),
             surfaces: Vec.new(),
             leases: Vec.new(),
-            tickets: Vec.new(),
+            ticket_slots: Vec.new(),
+            free_slots: Vec.new(),
+            recent_completed_tickets: Vec.new(),
+            recent_completed_head: 0,
+            recent_retired: Vec.new(),
+            recent_retired_head: 0,
+            total_completed_tickets: 0u64,
+            total_discarded_tickets: 0u64,
+            total_device_lost_tickets: 0u64,
             next_resource_id: 1u64,
             next_ticket_id: 1u64,
         };
@@ -1283,13 +1328,21 @@ impl DeviceState {
     pub fn attach_surface(self~, surface: zui_abi.SurfaceId) {
         if !surface.is_valid() { return; }
         let ss = self.surfaces.as_mut_slice();
+        var inactive_idx: i64 = -1;
         var i: i64 = 0;
         while i < ss.len() {
             if ss[i].surface.eq(surface) {
                 ss[i].active = true;
                 return;
             }
+            if !ss[i].active && inactive_idx < 0 {
+                inactive_idx = i;
+            }
             i += 1;
+        }
+        if inactive_idx >= 0 {
+            ss[inactive_idx] = SurfaceAttachment { surface: surface, active: true };
+            return;
         }
         self.surfaces.push(SurfaceAttachment { surface: surface, active: true });
     }
@@ -1321,6 +1374,39 @@ impl DeviceState {
         };
         self.leases.push(lease);
         return Option.<ResourceLease>.Some(lease);
+    }
+
+    fn reclaim_slot(self~, slot_idx: i64) {
+        if slot_idx < 0 || slot_idx >= self.ticket_slots.len() { return; }
+        let slots = self.ticket_slots.as_mut_slice();
+        if !slots[slot_idx].occupied { return; }
+        slots[slot_idx].occupied = false;
+        slots[slot_idx].slot_gen += 1u64;
+        self.free_slots.push(slot_idx);
+    }
+
+    fn record_recent_completed(self~, ticket_id: u64) {
+        let cap = recent_completed_capacity();
+        if self.recent_completed_tickets.len() < cap {
+            self.recent_completed_tickets.push(ticket_id);
+        } else {
+            let idx = self.recent_completed_head;
+            let rs = self.recent_completed_tickets.as_mut_slice();
+            rs[idx] = ticket_id;
+            self.recent_completed_head = (idx + 1) % cap;
+        }
+    }
+
+    fn record_recent_retired(self~, ticket: FrameTicket) {
+        let cap = recent_completed_capacity();
+        if self.recent_retired.len() < cap {
+            self.recent_retired.push(ticket);
+        } else {
+            let idx = self.recent_retired_head;
+            let rs = self.recent_retired.as_mut_slice();
+            rs[idx] = ticket;
+            self.recent_retired_head = (idx + 1) % cap;
+        }
     }
 
     // v0.6.2 §6.5: Strict device/surface/env_rev validation before encoding or minting a FrameTicket.
@@ -1357,6 +1443,7 @@ impl DeviceState {
         };
     }
 
+    // O(1) generation-tagged bounded slot allocation (capped at max_ticket_slots()).
     pub fn begin_frame_ticket(
         self~,
         root: zui_abi.RootId,
@@ -1367,10 +1454,27 @@ impl DeviceState {
         if !self.alive || !self.is_surface_attached(surface) {
             return Option.<FrameTicket>.None();
         }
-        let tid = self.next_ticket_id;
+        var slot_idx: i64 = -1;
+        self.free_slots.pop() match {
+            Option.Some(idx) => {
+                slot_idx = idx;
+            }
+            Option.None() => {
+                if self.ticket_slots.len() >= max_ticket_slots() {
+                    return Option.<FrameTicket>.None();
+                }
+                slot_idx = self.ticket_slots.len();
+            }
+        };
+        if self.next_ticket_id == 0u64 {
+            self.next_ticket_id = 1u64;
+        }
+        let gen = self.next_ticket_id;
         self.next_ticket_id += 1u64;
+        let tid = encode_ticket_id(gen, slot_idx);
         let ticket = FrameTicket {
             ticket_id: tid,
+            slot_gen: gen,
             root: root,
             surface: surface,
             device: self.device,
@@ -1379,70 +1483,114 @@ impl DeviceState {
             state: TicketState.Pending,
             is_late_receipt: false,
         };
-        self.tickets.push(ticket);
+        if slot_idx == self.ticket_slots.len() {
+            self.ticket_slots.push(TicketSlot {
+                occupied: true,
+                slot_gen: gen,
+                ticket: ticket,
+            });
+        } else {
+            let slots = self.ticket_slots.as_mut_slice();
+            slots[slot_idx].occupied = true;
+            slots[slot_idx].slot_gen = gen;
+            slots[slot_idx].ticket = ticket;
+        }
         return Option.<FrameTicket>.Some(ticket);
     }
 
+    // O(1) indexed ticket submission with strict generation & surface/device liveness check.
     pub fn submit_ticket(self~, ticket_id: u64) -> bool {
         if !self.alive { return false; }
-        let ts = self.tickets.as_mut_slice();
-        var i: i64 = 0;
-        while i < ts.len() {
-            if ts[i].ticket_id == ticket_id {
-                if !ticket_state_eq(ts[i].state, TicketState.Pending) {
-                    return false;
-                }
-                let surf = ts[i].surface;
-                let dev = ts[i].device;
-                if !dev.eq(self.device) || !self.is_surface_attached(surf) {
-                    let ts2 = self.tickets.as_mut_slice();
-                    ts2[i].state = TicketState.Discarded;
-                    return false;
-                }
-                let ts3 = self.tickets.as_mut_slice();
-                ts3[i].state = TicketState.Submitted;
-                return true;
+        let slot_idx = decode_ticket_slot(ticket_id);
+        if slot_idx < 0 || slot_idx >= self.ticket_slots.len() {
+            return false;
+        }
+        let req_gen = decode_ticket_gen(ticket_id);
+        let slot_copy = self.ticket_slots.as_slice()[slot_idx];
+        if !slot_copy.occupied
+            || slot_copy.slot_gen != req_gen
+            || slot_copy.ticket.ticket_id != ticket_id
+        {
+            return false;
+        }
+        if !ticket_state_eq(slot_copy.ticket.state, TicketState.Pending) {
+            return false;
+        }
+        if !slot_copy.ticket.device.eq(self.device) || !self.is_surface_attached(slot_copy.ticket.surface) {
+            var discarded_t = slot_copy.ticket;
+            discarded_t.state = TicketState.Discarded;
+            self.reclaim_slot(slot_idx);
+            self.record_recent_retired(discarded_t);
+            self.total_discarded_tickets += 1u64;
+            return false;
+        }
+        let slots = self.ticket_slots.as_mut_slice();
+        slots[slot_idx].ticket.state = TicketState.Submitted;
+        return true;
+    }
+
+    // O(1) indexed ticket completion with immediate slot reclamation.
+    // Returns true ONLY if the ticket belongs to an alive device and still-attached surface
+    // (safe to publish spatial hit-testing); returns false on late/stale/duplicate/retired
+    // receipts without ever disturbing any newer frame that reused the same slot (§6.5).
+    pub fn complete_ticket(self~, ticket_id: u64) -> bool {
+        let slot_idx = decode_ticket_slot(ticket_id);
+        if slot_idx < 0 || slot_idx >= self.ticket_slots.len() {
+            return false;
+        }
+        let req_gen = decode_ticket_gen(ticket_id);
+        let slot_copy = self.ticket_slots.as_slice()[slot_idx];
+        if slot_copy.occupied
+            && slot_copy.slot_gen == req_gen
+            && slot_copy.ticket.ticket_id == ticket_id
+        {
+            if !ticket_state_eq(slot_copy.ticket.state, TicketState.Submitted) {
+                let mut_slots = self.ticket_slots.as_mut_slice();
+                mut_slots[slot_idx].ticket.is_late_receipt = true;
+                return false;
             }
-            i += 1;
+            let still_live = self.alive
+                && slot_copy.ticket.device.eq(self.device)
+                && self.is_surface_attached(slot_copy.ticket.surface);
+            var finished = slot_copy.ticket;
+            finished.state = TicketState.Completed;
+            if !still_live {
+                finished.is_late_receipt = true;
+            }
+            self.reclaim_slot(slot_idx);
+            self.record_recent_completed(ticket_id);
+            self.record_recent_retired(finished);
+            self.total_completed_tickets += 1u64;
+            return still_live;
+        }
+
+        // Slow/miss path (bounded <= 16 entries): retire a previously detached Submitted ticket
+        // cleanly as a late completion without touching any active slot.
+        let rlen = self.recent_retired.len();
+        var k: i64 = 0;
+        var matched_submitted = false;
+        while k < rlen {
+            let rs = self.recent_retired.as_mut_slice();
+            if rs[k].ticket_id == ticket_id {
+                if ticket_state_eq(rs[k].state, TicketState.Submitted) {
+                    rs[k].state = TicketState.Completed;
+                    rs[k].is_late_receipt = true;
+                    matched_submitted = true;
+                }
+                break;
+            }
+            k += 1;
+        }
+        if matched_submitted {
+            self.record_recent_completed(ticket_id);
+            self.total_completed_tickets += 1u64;
         }
         return false;
     }
 
-    // Complete an in-flight ticket. Returns true ONLY if the ticket belongs to an alive device
-    // and still-attached surface (safe to publish spatial hit-testing); returns false on late
-    // receipts after detach_surface / on_device_lost while still retiring the old work (§6.5).
-    pub fn complete_ticket(self~, ticket_id: u64) -> bool {
-        let ts = self.tickets.as_slice();
-        var found: i64 = -1;
-        var i: i64 = 0;
-        while i < ts.len() {
-            if ts[i].ticket_id == ticket_id {
-                found = i;
-                break;
-            }
-            i += 1;
-        }
-        if found < 0 { return false; }
-        let surf = ts[found].surface;
-        let dev = ts[found].device;
-        let was_submitted = ticket_state_eq(ts[found].state, TicketState.Submitted);
-        let still_live = self.alive && dev.eq(self.device) && self.is_surface_attached(surf);
-
-        let tsm = self.tickets.as_mut_slice();
-        if !was_submitted {
-            tsm[found].is_late_receipt = true;
-            return false;
-        }
-        tsm[found].state = TicketState.Completed;
-        if !still_live {
-            tsm[found].is_late_receipt = true;
-            return false;
-        }
-        return true;
-    }
-
-    // v0.6.2 §6.5: Revoke acquisition for `surface` and discard unsubmitted candidates
-    // while keeping all OTHER surfaces and their resources alive.
+    // v0.6.2 §6.5: Revoke acquisition for `surface`, discard unsubmitted candidates,
+    // and reclaim slots for detached-surface tickets while keeping all OTHER surfaces
+    // and their resources alive. Scans only the bounded active slot table (<= 64).
     pub fn detach_surface(self~, surface: zui_abi.SurfaceId) -> i64 {
         let ss = self.surfaces.as_mut_slice();
         var i: i64 = 0;
@@ -1453,12 +1601,26 @@ impl DeviceState {
             i += 1;
         }
         var discarded: i64 = 0;
-        let ts = self.tickets.as_mut_slice();
         var j: i64 = 0;
-        while j < ts.len() {
-            if ts[j].surface.eq(surface) && ticket_state_eq(ts[j].state, TicketState.Pending) {
-                ts[j].state = TicketState.Discarded;
-                discarded += 1;
+        while j < self.ticket_slots.len() {
+            let slot_copy = self.ticket_slots.as_slice()[j];
+            if slot_copy.occupied && slot_copy.ticket.surface.eq(surface) {
+                if ticket_state_eq(slot_copy.ticket.state, TicketState.Pending) {
+                    var retired_t = slot_copy.ticket;
+                    retired_t.state = TicketState.Discarded;
+                    self.reclaim_slot(j);
+                    self.record_recent_retired(retired_t);
+                    self.total_discarded_tickets += 1u64;
+                    discarded += 1;
+                } else if ticket_state_eq(slot_copy.ticket.state, TicketState.Submitted) {
+                    // Reclaim active slot immediately so detached surfaces leak zero slots even
+                    // if the GPU never delivers a late completion callback; keep a bounded
+                    // diagnostic record so late complete_ticket() still retires cleanly as false.
+                    var retired_t = slot_copy.ticket;
+                    retired_t.is_late_receipt = true;
+                    self.reclaim_slot(j);
+                    self.record_recent_retired(retired_t);
+                }
             }
             j += 1;
         }
@@ -1466,30 +1628,36 @@ impl DeviceState {
     }
 
     // v0.6.2 §6.5: Immediately invalidate all resources/pipelines/atlas pages and in-flight
-    // tickets for `lost_device` WITHOUT waiting for GPU completion fences.
+    // tickets for `lost_device` WITHOUT waiting for GPU completion fences, reclaiming all slots.
     pub fn on_device_lost(self~, lost_device: zui_abi.DeviceId) -> i64 {
         if !self.device.eq(lost_device) {
             return 0;
         }
         self.alive = false;
         var retired: i64 = 0;
-        let ls = self.leases.as_mut_slice();
         var i: i64 = 0;
-        while i < ls.len() {
+        while i < self.leases.len() {
+            let ls = self.leases.as_mut_slice();
             if ls[i].active {
                 ls[i].active = false;
                 retired += 1;
             }
             i += 1;
         }
-        let ts = self.tickets.as_mut_slice();
         var j: i64 = 0;
-        while j < ts.len() {
-            if ticket_state_eq(ts[j].state, TicketState.Pending)
-                || ticket_state_eq(ts[j].state, TicketState.Submitted)
-            {
-                ts[j].state = TicketState.DeviceLost;
-                retired += 1;
+        while j < self.ticket_slots.len() {
+            let slot_copy = self.ticket_slots.as_slice()[j];
+            if slot_copy.occupied {
+                if ticket_state_eq(slot_copy.ticket.state, TicketState.Pending)
+                    || ticket_state_eq(slot_copy.ticket.state, TicketState.Submitted)
+                {
+                    var retired_t = slot_copy.ticket;
+                    retired_t.state = TicketState.DeviceLost;
+                    self.reclaim_slot(j);
+                    self.record_recent_retired(retired_t);
+                    self.total_device_lost_tickets += 1u64;
+                    retired += 1;
+                }
             }
             j += 1;
         }
@@ -1507,23 +1675,88 @@ impl DeviceState {
         return n;
     }
 
-    pub fn count_tickets_in_state(self^, state: TicketState) -> i64 {
-        let ts = self.tickets.as_slice();
+    // Number of currently occupied slots in the bounded ticket table (0 when in_flight_count() == 0).
+    pub fn active_slot_count(self^) -> i64 {
+        let slots = self.ticket_slots.as_slice();
         var n: i64 = 0;
         var i: i64 = 0;
-        while i < ts.len() {
-            if ticket_state_eq(ts[i].state, state) { n += 1; }
+        while i < slots.len() {
+            if slots[i].occupied { n += 1; }
             i += 1;
         }
         return n;
     }
 
-    pub fn get_ticket(self^, ticket_id: u64) -> Option<FrameTicket> {
-        let ts = self.tickets.as_slice();
+    // Physical length of the reusable slot table (strictly bounded <= max_ticket_slots()).
+    pub fn ticket_table_len(self^) -> i64 {
+        return self.ticket_slots.len();
+    }
+
+    // Number of currently live in-flight (Pending or Submitted) tickets.
+    pub fn in_flight_count(self^) -> i64 {
+        let slots = self.ticket_slots.as_slice();
+        var n: i64 = 0;
         var i: i64 = 0;
-        while i < ts.len() {
-            if ts[i].ticket_id == ticket_id {
-                return Option.<FrameTicket>.Some(ts[i]);
+        while i < slots.len() {
+            if slots[i].occupied {
+                if ticket_state_eq(slots[i].ticket.state, TicketState.Pending)
+                    || ticket_state_eq(slots[i].ticket.state, TicketState.Submitted)
+                {
+                    n += 1;
+                }
+            }
+            i += 1;
+        }
+        return n;
+    }
+
+    pub fn count_tickets_in_state(self^, state: TicketState) -> i64 {
+        return state match {
+            TicketState.Pending => {
+                let slots = self.ticket_slots.as_slice();
+                var n: i64 = 0;
+                var i: i64 = 0;
+                while i < slots.len() {
+                    if slots[i].occupied && ticket_state_eq(slots[i].ticket.state, TicketState.Pending) {
+                        n += 1;
+                    }
+                    i += 1;
+                }
+                n
+            }
+            TicketState.Submitted => {
+                let slots = self.ticket_slots.as_slice();
+                var n: i64 = 0;
+                var i: i64 = 0;
+                while i < slots.len() {
+                    if slots[i].occupied && ticket_state_eq(slots[i].ticket.state, TicketState.Submitted) {
+                        n += 1;
+                    }
+                    i += 1;
+                }
+                n
+            }
+            TicketState.Completed => { i64(self.total_completed_tickets) }
+            TicketState.Discarded => { i64(self.total_discarded_tickets) }
+            TicketState.DeviceLost => { i64(self.total_device_lost_tickets) }
+        };
+    }
+
+    // O(1) lookup for live tickets via direct slot index, falling back to bounded recent_retired (<= 16).
+    pub fn get_ticket(self^, ticket_id: u64) -> Option<FrameTicket> {
+        let slot_idx = decode_ticket_slot(ticket_id);
+        if slot_idx >= 0 && slot_idx < self.ticket_slots.len() {
+            let req_gen = decode_ticket_gen(ticket_id);
+            let slot = self.ticket_slots.as_slice()[slot_idx];
+            if slot.occupied && slot.slot_gen == req_gen && slot.ticket.ticket_id == ticket_id {
+                return Option.<FrameTicket>.Some(slot.ticket);
+            }
+        }
+        let rs = self.recent_retired.as_slice();
+        var i: i64 = 0;
+        while i < rs.len() {
+            if rs[i].ticket_id == ticket_id {
+                return Option.<FrameTicket>.Some(rs[i]);
             }
             i += 1;
         }
