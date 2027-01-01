@@ -13,6 +13,7 @@ import zui_abi;
 import zui_2d;
 import zui_gfx;
 import zui_host;
+import zui_text;
 import std.env as env;
 import std.fs as fs;
 import std.int as std_int;
@@ -337,6 +338,415 @@ pub fn probe_linux_runtime() -> LinuxRuntimeProbe {
         font_count: font_count,
         font_paths: font_paths,
     };
+}
+
+// ============================================================================
+// Part 1b: Real `libwayland-client.so.0` Live Client Seam (`WaylandLiveClient`)
+// ============================================================================
+
+fn linux_make_cstr(s: [u8]^) -> Vec<u8> {
+    var out: Vec<u8> = Vec.new();
+    let _ = out.reserve(s.len() + 1);
+    var i: i64 = 0;
+    while i < s.len() {
+        out.push(s[i]);
+        i += 1;
+    }
+    out.push(0u8);
+    return out;
+}
+
+fn linux_dlopen(name: [u8]^) -> c_handle {
+    let cs = linux_make_cstr(name);
+    let sl = cs.as_slice();
+    // RTLD_LAZY = 1
+    trust { return dlopen(sl[0].^&, 1); }
+}
+
+fn linux_dlsym(lib: c_handle, name: [u8]^) -> c_handle {
+    if lib == c_null() { return c_null(); }
+    let cs = linux_make_cstr(name);
+    let sl = cs.as_slice();
+    trust { return dlsym(lib, sl[0].^&); }
+}
+
+fn call_wl_display_connect_cstr(sym: c_handle, name_cstr: [u8]^) -> c_handle {
+    var h = sym;
+    trust {
+        let f = (h.^&.cast.<fn(u8^&) -> c_handle>()).*;
+        return f(name_cstr[0].^&);
+    }
+}
+
+fn call_wl_display_i32(sym: c_handle, display: c_handle) -> i32 {
+    var h = sym;
+    trust {
+        let f = (h.^&.cast.<fn(c_handle) -> i32>()).*;
+        return f(display);
+    }
+}
+
+pub struct WaylandClientSymbolsProbe {
+    pub lib_loaded: bool,
+    pub has_connect: bool,
+    pub has_get_fd: bool,
+    pub has_dispatch_pending: bool,
+    pub has_flush: bool,
+    pub has_roundtrip: bool,
+    pub has_disconnect: bool,
+    pub has_proxy_marshal_flags: bool,
+}
+
+impl WaylandClientSymbolsProbe {
+    pub fn all_present(self^) -> bool {
+        return self.lib_loaded
+            && self.has_connect
+            && self.has_get_fd
+            && self.has_dispatch_pending
+            && self.has_flush
+            && self.has_roundtrip
+            && self.has_disconnect
+            && self.has_proxy_marshal_flags;
+    }
+}
+
+pub struct WaylandLiveClient {
+    wl_dl: c_handle,
+    display: c_handle,
+    pub connected: bool,
+    pub display_fd: i32,
+    sym_wl_display_connect: c_handle,
+    sym_wl_display_get_fd: c_handle,
+    sym_wl_display_dispatch_pending: c_handle,
+    sym_wl_display_flush: c_handle,
+    sym_wl_display_roundtrip: c_handle,
+    sym_wl_display_disconnect: c_handle,
+    sym_wl_proxy_marshal_flags: c_handle,
+}
+
+impl WaylandLiveClient {
+    // Probes whether all required live Wayland client C ABI symbols resolve in `libwayland-client.so.0`.
+    pub fn probe_symbols() -> WaylandClientSymbolsProbe {
+        let wl_dl = linux_dlopen("libwayland-client.so.0");
+        if wl_dl == c_null() {
+            return WaylandClientSymbolsProbe {
+                lib_loaded: false,
+                has_connect: false,
+                has_get_fd: false,
+                has_dispatch_pending: false,
+                has_flush: false,
+                has_roundtrip: false,
+                has_disconnect: false,
+                has_proxy_marshal_flags: false,
+            };
+        }
+        let has_connect = linux_dlsym(wl_dl, "wl_display_connect") != c_null();
+        let has_get_fd = linux_dlsym(wl_dl, "wl_display_get_fd") != c_null();
+        let has_dispatch_pending = linux_dlsym(wl_dl, "wl_display_dispatch_pending") != c_null();
+        let has_flush = linux_dlsym(wl_dl, "wl_display_flush") != c_null();
+        let has_roundtrip = linux_dlsym(wl_dl, "wl_display_roundtrip") != c_null();
+        let has_disconnect = linux_dlsym(wl_dl, "wl_display_disconnect") != c_null();
+        let has_proxy_marshal_flags = linux_dlsym(wl_dl, "wl_proxy_marshal_flags") != c_null();
+        trust { let _ = dlclose(wl_dl); }
+        return WaylandClientSymbolsProbe {
+            lib_loaded: true,
+            has_connect: has_connect,
+            has_get_fd: has_get_fd,
+            has_dispatch_pending: has_dispatch_pending,
+            has_flush: has_flush,
+            has_roundtrip: has_roundtrip,
+            has_disconnect: has_disconnect,
+            has_proxy_marshal_flags: has_proxy_marshal_flags,
+        };
+    }
+
+    // Connects to the default Wayland compositor (`WAYLAND_DISPLAY`).
+    // Returns Option.None() cleanly when `WAYLAND_DISPLAY` is absent or the compositor is unreachable.
+    pub fn connect_default() -> Option<WaylandLiveClient> {
+        let wl_env_set = env.get("WAYLAND_DISPLAY") match {
+            Option.Some(v) => { v.len() > 0 }
+            Option.None() => { false }
+        };
+        if !wl_env_set {
+            return Option.<WaylandLiveClient>.None();
+        }
+        return WaylandLiveClient.connect_internal("", true);
+    }
+
+    // Connects to an explicit Wayland socket name (or `WAYLAND_DISPLAY` if empty).
+    pub fn connect(name_utf8: [u8]^) -> Option<WaylandLiveClient> {
+        if name_utf8.len() == 0 {
+            return WaylandLiveClient.connect_default();
+        }
+        return WaylandLiveClient.connect_internal(name_utf8, false);
+    }
+
+    fn connect_internal(name_utf8: [u8]^, use_default: bool) -> Option<WaylandLiveClient> {
+        let wl_dl = linux_dlopen("libwayland-client.so.0");
+        if wl_dl == c_null() {
+            return Option.<WaylandLiveClient>.None();
+        }
+        let sym_connect = linux_dlsym(wl_dl, "wl_display_connect");
+        let sym_get_fd = linux_dlsym(wl_dl, "wl_display_get_fd");
+        let sym_dispatch_pending = linux_dlsym(wl_dl, "wl_display_dispatch_pending");
+        let sym_flush = linux_dlsym(wl_dl, "wl_display_flush");
+        let sym_roundtrip = linux_dlsym(wl_dl, "wl_display_roundtrip");
+        let sym_disconnect = linux_dlsym(wl_dl, "wl_display_disconnect");
+        let sym_proxy_marshal_flags = linux_dlsym(wl_dl, "wl_proxy_marshal_flags");
+
+        if sym_connect == c_null()
+            || sym_get_fd == c_null()
+            || sym_dispatch_pending == c_null()
+            || sym_flush == c_null()
+            || sym_roundtrip == c_null()
+            || sym_disconnect == c_null()
+            || sym_proxy_marshal_flags == c_null()
+        {
+            trust { let _ = dlclose(wl_dl); }
+            return Option.<WaylandLiveClient>.None();
+        }
+
+        let display = if use_default {
+            call_wl_display_connect(sym_connect, c_null())
+        } else {
+            let name_cs = linux_make_cstr(name_utf8);
+            call_wl_display_connect_cstr(sym_connect, name_cs.as_slice())
+        };
+        if display == c_null() {
+            trust { let _ = dlclose(wl_dl); }
+            return Option.<WaylandLiveClient>.None();
+        }
+
+        let fd = call_wl_display_i32(sym_get_fd, display);
+        return Option.<WaylandLiveClient>.Some(WaylandLiveClient {
+            wl_dl: wl_dl,
+            display: display,
+            connected: true,
+            display_fd: fd,
+            sym_wl_display_connect: sym_connect,
+            sym_wl_display_get_fd: sym_get_fd,
+            sym_wl_display_dispatch_pending: sym_dispatch_pending,
+            sym_wl_display_flush: sym_flush,
+            sym_wl_display_roundtrip: sym_roundtrip,
+            sym_wl_display_disconnect: sym_disconnect,
+            sym_wl_proxy_marshal_flags: sym_proxy_marshal_flags,
+        });
+    }
+
+    pub fn is_connected(self^) -> bool {
+        return self.connected && self.display != c_null();
+    }
+
+    pub fn has_proxy_marshal_flags(self^) -> bool {
+        return self.sym_wl_proxy_marshal_flags != c_null();
+    }
+
+    pub fn fd(self^) -> i32 {
+        if !self.connected || self.display == c_null() || self.sym_wl_display_get_fd == c_null() {
+            return -1;
+        }
+        return call_wl_display_i32(self.sym_wl_display_get_fd, self.display);
+    }
+
+    pub fn roundtrip(self~) -> i32 {
+        if !self.connected || self.display == c_null() || self.sym_wl_display_roundtrip == c_null() {
+            return -1;
+        }
+        return call_wl_display_i32(self.sym_wl_display_roundtrip, self.display);
+    }
+
+    pub fn flush(self~) -> i32 {
+        if !self.connected || self.display == c_null() || self.sym_wl_display_flush == c_null() {
+            return -1;
+        }
+        return call_wl_display_i32(self.sym_wl_display_flush, self.display);
+    }
+
+    pub fn dispatch_pending(self~) -> i32 {
+        if !self.connected || self.display == c_null() || self.sym_wl_display_dispatch_pending == c_null() {
+            return -1;
+        }
+        return call_wl_display_i32(self.sym_wl_display_dispatch_pending, self.display);
+    }
+
+    // Idempotent teardown (safe to call explicitly and again from Drop).
+    pub fn disconnect(self~) {
+        if self.display != c_null() {
+            if self.sym_wl_display_disconnect != c_null() {
+                call_wl_display_disconnect(self.sym_wl_display_disconnect, self.display);
+            }
+            self.display = c_null();
+        }
+        if self.wl_dl != c_null() {
+            trust { let _ = dlclose(self.wl_dl); }
+            self.wl_dl = c_null();
+        }
+        self.connected = false;
+        self.display_fd = -1;
+    }
+}
+
+impl Drop for WaylandLiveClient {
+    fn drop(self: Self~) {
+        self.disconnect();
+    }
+}
+
+// ============================================================================
+// Part 1c: Linux Host Font Adapter (FreeType + HarfBuzz dlopen & Multi-Distro Fonts)
+// ============================================================================
+
+pub fn load_linux_font_libs() -> zui_text.NativeFontLibTable {
+    let ft_dl = linux_dlopen("libfreetype.so.6");
+    let hb_dl = linux_dlopen("libharfbuzz.so.0");
+    let close_cs = linux_make_cstr("dlclose");
+    let close_sl = close_cs.as_slice();
+    var sym_close = c_null();
+    // RTLD_DEFAULT == NULL on Linux glibc: resolves libc/libdl dlclose cleanly.
+    trust { sym_close = dlsym(c_null(), close_sl[0].^&); }
+    return zui_text.NativeFontLibTable {
+        ft_dl: ft_dl,
+        hb_dl: hb_dl,
+        sym_close_lib: sym_close,
+        sym_ft_init: linux_dlsym(ft_dl, "FT_Init_FreeType"),
+        sym_ft_done: linux_dlsym(ft_dl, "FT_Done_FreeType"),
+        sym_ft_new_face: linux_dlsym(ft_dl, "FT_New_Face"),
+        sym_ft_done_face: linux_dlsym(ft_dl, "FT_Done_Face"),
+        sym_ft_set_pixel_sizes: linux_dlsym(ft_dl, "FT_Set_Pixel_Sizes"),
+        sym_ft_get_char_index: linux_dlsym(ft_dl, "FT_Get_Char_Index"),
+        sym_ft_load_glyph: linux_dlsym(ft_dl, "FT_Load_Glyph"),
+        sym_ft_get_kerning: linux_dlsym(ft_dl, "FT_Get_Kerning"),
+        sym_hb_ft_font_create: linux_dlsym(hb_dl, "hb_ft_font_create_referenced"),
+        sym_hb_font_destroy: linux_dlsym(hb_dl, "hb_font_destroy"),
+        sym_hb_buf_create: linux_dlsym(hb_dl, "hb_buffer_create"),
+        sym_hb_buf_destroy: linux_dlsym(hb_dl, "hb_buffer_destroy"),
+        sym_hb_buf_add_utf8: linux_dlsym(hb_dl, "hb_buffer_add_utf8"),
+        sym_hb_buf_guess: linux_dlsym(hb_dl, "hb_buffer_guess_segment_properties"),
+        sym_hb_buf_set_dir: linux_dlsym(hb_dl, "hb_buffer_set_direction"),
+        sym_hb_shape: linux_dlsym(hb_dl, "hb_shape"),
+        sym_hb_get_infos: linux_dlsym(hb_dl, "hb_buffer_get_glyph_infos"),
+        sym_hb_get_pos: linux_dlsym(hb_dl, "hb_buffer_get_glyph_positions"),
+    };
+}
+
+fn push_existing_font_spec(
+    out: Vec<zui_text.FontCandidateSpec>~,
+    family: [u8]^,
+    path: [u8]^,
+    weight: u16,
+    italic: bool
+) -> bool {
+    if path.len() == 0 {
+        return false;
+    }
+    if !fs.exists(path) || fs.is_dir(path) {
+        return false;
+    }
+    out.push(zui_text.FontCandidateSpec.new(family, path, weight, italic));
+    return true;
+}
+
+fn discover_first_linux_latin_sans(out: Vec<zui_text.FontCandidateSpec>~) {
+    if push_existing_font_spec(out, "DejaVu Sans", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 400u16, false) { return; }
+    if push_existing_font_spec(out, "DejaVu Sans", "/usr/share/fonts/TTF/DejaVuSans.ttf", 400u16, false) { return; }
+    if push_existing_font_spec(out, "DejaVu Sans", "/usr/share/fonts/dejavu/DejaVuSans.ttf", 400u16, false) { return; }
+    if push_existing_font_spec(out, "DejaVu Sans", "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf", 400u16, false) { return; }
+    if push_existing_font_spec(out, "Liberation Sans", "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf", 400u16, false) { return; }
+    if push_existing_font_spec(out, "Liberation Sans", "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf", 400u16, false) { return; }
+    if push_existing_font_spec(out, "Liberation Sans", "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf", 400u16, false) { return; }
+    if push_existing_font_spec(out, "Noto Sans", "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf", 400u16, false) { return; }
+    if push_existing_font_spec(out, "Noto Sans", "/usr/share/fonts/noto/NotoSans-Regular.ttf", 400u16, false) { return; }
+    if push_existing_font_spec(out, "FreeSans", "/usr/share/fonts/truetype/freefont/FreeSans.ttf", 400u16, false) { return; }
+    let _ = push_existing_font_spec(out, "FreeSans", "/usr/share/fonts/gnu-free/FreeSans.ttf", 400u16, false);
+}
+
+fn discover_first_linux_cjk_regular(out: Vec<zui_text.FontCandidateSpec>~) {
+    if push_existing_font_spec(out, "WenQuanYi Zen Hei", "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 400u16, false) { return; }
+    if push_existing_font_spec(out, "WenQuanYi Zen Hei", "/usr/share/fonts/wqy-zenhei/wqy-zenhei.ttc", 400u16, false) { return; }
+    if push_existing_font_spec(out, "WenQuanYi Zen Hei", "/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttc", 400u16, false) { return; }
+    if push_existing_font_spec(out, "WenQuanYi Micro Hei", "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", 400u16, false) { return; }
+    if push_existing_font_spec(out, "WenQuanYi Micro Hei", "/usr/share/fonts/wqy-microhei/wqy-microhei.ttc", 400u16, false) { return; }
+    if push_existing_font_spec(out, "WenQuanYi Micro Hei", "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc", 400u16, false) { return; }
+    if push_existing_font_spec(out, "Noto Sans CJK", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 400u16, false) { return; }
+    if push_existing_font_spec(out, "Noto Sans CJK", "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 400u16, false) { return; }
+    if push_existing_font_spec(out, "Noto Sans CJK", "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc", 400u16, false) { return; }
+    if push_existing_font_spec(out, "Noto Sans CJK", "/usr/share/fonts/google-noto-sans-cjk-fonts/NotoSansCJK-Regular.ttc", 400u16, false) { return; }
+    if push_existing_font_spec(out, "Noto Sans CJK", "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc", 400u16, false) { return; }
+    if push_existing_font_spec(out, "Noto Sans CJK SC", "/usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf", 400u16, false) { return; }
+    if push_existing_font_spec(out, "Noto Sans CJK SC", "/usr/share/fonts/noto-cjk/NotoSansCJKsc-Regular.otf", 400u16, false) { return; }
+    if push_existing_font_spec(out, "Source Han Sans SC", "/usr/share/fonts/opentype/adobe-source-han-sans/SourceHanSansSC-Regular.otf", 400u16, false) { return; }
+    if push_existing_font_spec(out, "Source Han Sans SC", "/usr/share/fonts/adobe-source-han-sans/SourceHanSansSC-Regular.otf", 400u16, false) { return; }
+    if push_existing_font_spec(out, "Source Han Sans CN", "/usr/share/fonts/adobe-source-han-sans/SourceHanSansCN-Regular.otf", 400u16, false) { return; }
+    if push_existing_font_spec(out, "Source Han Sans SC", "/usr/share/fonts/OTF/SourceHanSansSC-Regular.otf", 400u16, false) { return; }
+    if push_existing_font_spec(out, "Droid Sans Fallback", "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf", 400u16, false) { return; }
+    if push_existing_font_spec(out, "Droid Sans Fallback", "/usr/share/fonts/truetype/droid/DroidSansFallback.ttf", 400u16, false) { return; }
+    if push_existing_font_spec(out, "Droid Sans Fallback", "/usr/share/fonts/droid/DroidSansFallbackFull.ttf", 400u16, false) { return; }
+    if push_existing_font_spec(out, "AR PL UMing", "/usr/share/fonts/truetype/arphic/uming.ttc", 400u16, false) { return; }
+    if push_existing_font_spec(out, "AR PL UKai", "/usr/share/fonts/truetype/arphic/ukai.ttc", 400u16, false) { return; }
+    if push_existing_font_spec(out, "GNU Unifont", "/usr/share/fonts/opentype/unifont/unifont.otf", 400u16, false) { return; }
+    let _ = push_existing_font_spec(out, "GNU Unifont", "/usr/share/fonts/truetype/unifont/unifont.ttf", 400u16, false);
+}
+
+fn discover_first_linux_cjk_bold(out: Vec<zui_text.FontCandidateSpec>~) {
+    if push_existing_font_spec(out, "Noto Sans CJK", "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc", 700u16, false) { return; }
+    if push_existing_font_spec(out, "Noto Sans CJK", "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc", 700u16, false) { return; }
+    let _ = push_existing_font_spec(out, "Noto Sans CJK", "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Bold.ttc", 700u16, false);
+}
+
+fn discover_first_linux_mono(out: Vec<zui_text.FontCandidateSpec>~) {
+    if push_existing_font_spec(out, "DejaVu Sans Mono", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", 400u16, false) { return; }
+    if push_existing_font_spec(out, "DejaVu Sans Mono", "/usr/share/fonts/TTF/DejaVuSansMono.ttf", 400u16, false) { return; }
+    if push_existing_font_spec(out, "DejaVu Sans Mono", "/usr/share/fonts/dejavu/DejaVuSansMono.ttf", 400u16, false) { return; }
+    if push_existing_font_spec(out, "DejaVu Sans Mono", "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf", 400u16, false) { return; }
+    if push_existing_font_spec(out, "Liberation Mono", "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf", 400u16, false) { return; }
+    if push_existing_font_spec(out, "Liberation Mono", "/usr/share/fonts/truetype/liberation2/LiberationMono-Regular.ttf", 400u16, false) { return; }
+    if push_existing_font_spec(out, "Liberation Mono", "/usr/share/fonts/liberation-mono/LiberationMono-Regular.ttf", 400u16, false) { return; }
+    if push_existing_font_spec(out, "Noto Sans Mono", "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf", 400u16, false) { return; }
+    let _ = push_existing_font_spec(out, "FreeMono", "/usr/share/fonts/truetype/freefont/FreeMono.ttf", 400u16, false);
+}
+
+// Discovers Linux system fonts honoring `ZUI_LATIN_FONT` and `ZUI_CJK_FONT` env vars
+// plus portable multi-distro Latin sans, CJK Regular/Bold, and Monospace fallback paths.
+pub fn discover_linux_system_fonts() -> Vec<zui_text.FontCandidateSpec> {
+    var specs: Vec<zui_text.FontCandidateSpec> = Vec.new();
+
+    env.get("ZUI_LATIN_FONT") match {
+        Option.Some(p) => {
+            if p.len() > 0 {
+                let _ = push_existing_font_spec(specs~, "ZUI Latin (env)", p.as_slice(), 400u16, false);
+            }
+        }
+        Option.None() => {}
+    };
+    discover_first_linux_latin_sans(specs~);
+
+    env.get("ZUI_CJK_FONT") match {
+        Option.Some(p) => {
+            if p.len() > 0 {
+                let _ = push_existing_font_spec(specs~, "ZUI CJK (env)", p.as_slice(), 400u16, false);
+            }
+        }
+        Option.None() => {}
+    };
+    discover_first_linux_cjk_regular(specs~);
+    discover_first_linux_cjk_bold(specs~);
+    discover_first_linux_mono(specs~);
+
+    return specs;
+}
+
+// Creates a Linux FontRegistry backed by dynamic FreeType + HarfBuzz (`load_linux_font_libs`)
+// and registered system fonts (`discover_linux_system_fonts`), falling back to procedural glyphs
+// ONLY if zero system faces loaded.
+pub fn create_linux_font_registry() -> zui_text.FontRegistry {
+    var reg = zui_text.FontRegistry.with_native_libs(true, load_linux_font_libs());
+    let specs = discover_linux_system_fonts();
+    let loaded = reg.register_candidate_specs(specs.as_slice());
+    if loaded == 0 || reg.face_count() == 0 {
+        let pf = reg.register_procedural_font("ZUI Procedural", 400u16, false);
+        reg.add_fallback(pf);
+    }
+    return reg;
 }
 
 // ============================================================================
@@ -930,6 +1340,7 @@ pub struct WlShmFramePacket {
     pub damage_rect: zui_abi.RectI,
     pub frame_seq: u64,
     pub checksum_u64: u64,
+    pub candidate: zui_host.PresentCandidate,
     pub bgra_bytes: Vec<u8>,
 }
 
@@ -948,10 +1359,45 @@ impl WlShmPresenter {
         };
     }
 
+    fn next_monotonic_seq(self^, driver: zui_host.HostDriver^, env_rev: u64) -> u64 {
+        let same_presented_target = driver.last_presented_surface.eq(driver.surface)
+            && driver.last_presented_device.eq(driver.device)
+            && driver.last_presented_env_rev == env_rev;
+        if same_presented_target && self.next_frame_seq <= driver.last_presented_output_seq {
+            return driver.last_presented_output_seq + 1u64;
+        }
+        return self.next_frame_seq;
+    }
+
+    // Prepare a SoftwareSurface bound to a prepare-time FrameCredential capturing
+    // target identity, snapped physical size, scale, output_seq, and covered dirty revs.
+    pub fn prepare_software_surface_with_seq(
+        self^,
+        driver: zui_host.HostDriver^,
+        output_seq: u64
+    ) -> zui_2d.SoftwareSurface {
+        let cred = driver.capture_frame_credential(output_seq);
+        return zui_2d.SoftwareSurface.new_with_credential(
+            cred.width_px,
+            cred.height_px,
+            cred.scale,
+            cred
+        );
+    }
+
+    pub fn prepare_software_surface(
+        self^,
+        driver: zui_host.HostDriver^
+    ) -> zui_2d.SoftwareSurface {
+        let seq = self.next_monotonic_seq(driver, driver.env.rev);
+        return self.prepare_software_surface_with_seq(driver, seq);
+    }
+
     // Stage 1 (Pre-validate & Package ONLY — NEVER flips buffer slot or clears HostDriver dirty flags!):
-    // Validates `surf.surface_id`, unified `PresentCandidate` via `driver.validate_present_candidate(...)`,
-    // `surf.scale`, and `surf.env_rev` (DPI-invariant same-physical-size guard)
-    // BEFORE touching pixel buffers (`surf.to_bgra8()` / `checksum_u64()`) or HostDriver state.
+    // Validates `surf.surface_id`, prepare-time `surf.credential` (when valid), unified
+    // `PresentCandidate` via `driver.validate_present_candidate(...)`, `surf.scale`, and
+    // `surf.env_rev` (DPI-invariant same-physical-size guard) BEFORE touching pixel buffers
+    // (`surf.to_bgra8()` / `checksum_u64()`) or HostDriver state.
     pub fn package_software_surface(
         self^,
         driver: zui_host.HostDriver^,
@@ -967,6 +1413,23 @@ impl WlShmPresenter {
         }
         if surf.surface_id.is_valid() && !surf.surface_id.eq(candidate.surface) {
             return (zui_host.PresentOutcome.RejectedStaleSurface, Option.<WlShmFramePacket>.None());
+        }
+        if surf.credential.valid {
+            if !surf.credential.surface.eq(candidate.surface)
+                || surf.credential.width_px != surf.width
+                || surf.credential.height_px != surf.height
+            {
+                return (zui_host.PresentOutcome.RejectedStaleSurface, Option.<WlShmFramePacket>.None());
+            }
+            if !surf.credential.device.eq(candidate.device) {
+                return (zui_host.PresentOutcome.RejectedDeviceLost, Option.<WlShmFramePacket>.None());
+            }
+            if surf.credential.env_rev != candidate.env_rev
+                || surf.credential.env_rev != driver.env.rev
+                || zui_abi.f64_abs(surf.credential.scale - driver.env.scale) > 0.0001
+            {
+                return (zui_host.PresentOutcome.RejectedStaleEnv, Option.<WlShmFramePacket>.None());
+            }
         }
         let pre_out = driver.validate_present_candidate(candidate);
         if !pre_out.is_accepted() {
@@ -1009,6 +1472,7 @@ impl WlShmPresenter {
                 damage_rect: eff_damage,
                 frame_seq: candidate.output_seq,
                 checksum_u64: checksum,
+                candidate: candidate,
                 bgra_bytes: bgra,
             })
         );
@@ -1049,6 +1513,7 @@ impl WlShmPresenter {
         let slot = self.active_slot;
         committed_pkt.buffer_slot = slot;
         committed_pkt.frame_seq = candidate.output_seq;
+        committed_pkt.candidate = candidate;
         self.active_slot = if slot == 0 { 1 } else { 0 };
         if candidate.output_seq >= self.next_frame_seq {
             self.next_frame_seq = candidate.output_seq + 1u64;
@@ -1075,15 +1540,32 @@ impl WlShmPresenter {
         covered_paint_rev: u64
     ) -> Option<WlShmFramePacket> {
         let seq = if output_seq != 0u64 { output_seq } else { self.next_frame_seq };
-        let cand = zui_host.PresentCandidate {
-            surface: surf.surface_id,
-            device: driver.device,
-            env_rev: frame_env_rev,
-            output_seq: seq,
-            covered_layout_rev: covered_layout_rev,
-            covered_paint_rev: covered_paint_rev,
-            width_px: surf.width,
-            height_px: surf.height,
+        let cand = if surf.credential.valid {
+            var c = zui_host.PresentCandidate.from_credential(surf.credential);
+            c.env_rev = frame_env_rev;
+            c.output_seq = seq;
+            c.covered_layout_rev = if covered_layout_rev < surf.credential.covered_layout_rev {
+                covered_layout_rev
+            } else {
+                surf.credential.covered_layout_rev
+            };
+            c.covered_paint_rev = if covered_paint_rev < surf.credential.covered_paint_rev {
+                covered_paint_rev
+            } else {
+                surf.credential.covered_paint_rev
+            };
+            c
+        } else {
+            zui_host.PresentCandidate {
+                surface: surf.surface_id,
+                device: driver.device,
+                env_rev: frame_env_rev,
+                output_seq: seq,
+                covered_layout_rev: covered_layout_rev,
+                covered_paint_rev: covered_paint_rev,
+                width_px: surf.width,
+                height_px: surf.height,
+            }
         };
         let (pkg_out, maybe_pkt) = self.package_software_surface(driver, surf, damage, cand);
         if !pkg_out.is_accepted() {
@@ -1110,25 +1592,34 @@ impl WlShmPresenter {
         surf: zui_2d.SoftwareSurface^,
         damage: zui_abi.RectI
     ) -> Option<WlShmFramePacket> {
+        if surf.credential.valid {
+            let seq = if surf.credential.output_seq != 0u64 {
+                surf.credential.output_seq
+            } else {
+                self.next_monotonic_seq(driver, surf.credential.env_rev)
+            };
+            return self.present_software_surface_checked(
+                driver,
+                surf,
+                damage,
+                surf.credential.env_rev,
+                seq,
+                surf.credential.covered_layout_rev,
+                surf.credential.covered_paint_rev
+            );
+        }
+        // Uncredentialed SoftwareSurface MUST NEVER substitute commit-time dirty_rev!
+        // Passing 0u64 coverage guarantees newer dirty work in HostDriver is never wiped.
         let env_rev = if surf.env_rev != 0u64 { surf.env_rev } else { driver.env.rev };
-        let layout_rev = driver.layout_dirty_rev;
-        let paint_rev = driver.paint_dirty_rev;
-        let same_presented_target = driver.last_presented_surface.eq(driver.surface)
-            && driver.last_presented_device.eq(driver.device)
-            && driver.last_presented_env_rev == env_rev;
-        let seq = if same_presented_target && self.next_frame_seq <= driver.last_presented_output_seq {
-            driver.last_presented_output_seq + 1u64
-        } else {
-            self.next_frame_seq
-        };
+        let seq = self.next_monotonic_seq(driver, env_rev);
         return self.present_software_surface_checked(
             driver,
             surf,
             damage,
             env_rev,
             seq,
-            layout_rev,
-            paint_rev
+            0u64,
+            0u64
         );
     }
 }
@@ -1292,6 +1783,16 @@ impl WaylandHost {
         self.clipboard.revoke_all();
         self.text_input.leave(session);
         return next_view;
+    }
+
+    // Prepare a credentialed SoftwareSurface sized to the current snapped viewport
+    // capturing prepare-time target identity and covered layout/paint dirty revisions.
+    pub fn prepare_software_surface(self^) -> zui_2d.SoftwareSurface {
+        return self.shm.prepare_software_surface(self.driver^);
+    }
+
+    pub fn prepare_software_surface_with_seq(self^, output_seq: u64) -> zui_2d.SoftwareSurface {
+        return self.shm.prepare_software_surface_with_seq(self.driver^, output_seq);
     }
 
     pub fn present_software(
