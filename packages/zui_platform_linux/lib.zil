@@ -948,6 +948,108 @@ impl WlShmPresenter {
         };
     }
 
+    // Stage 1 (Pre-validate & Package ONLY — NEVER flips buffer slot or clears HostDriver dirty flags!):
+    // Validates the unified `PresentCandidate` via `driver.validate_present_candidate(...)`
+    // BEFORE touching pixel buffers (`surf.to_bgra8()` / `checksum_u64()`).
+    pub fn package_software_surface(
+        self^,
+        driver: zui_host.HostDriver^,
+        surf: zui_2d.SoftwareSurface^,
+        damage: zui_abi.RectI,
+        candidate: zui_host.PresentCandidate
+    ) -> (zui_host.PresentOutcome, Option<WlShmFramePacket>) {
+        if surf.width <= 0 || surf.height <= 0
+            || candidate.width_px != surf.width
+            || candidate.height_px != surf.height
+        {
+            return (zui_host.PresentOutcome.RejectedStaleSurface, Option.<WlShmFramePacket>.None());
+        }
+        let pre_out = driver.validate_present_candidate(candidate);
+        if !pre_out.is_accepted() {
+            return (pre_out, Option.<WlShmFramePacket>.None());
+        }
+        let same_presented_target = driver.last_presented_surface.eq(driver.surface)
+            && driver.last_presented_device.eq(driver.device)
+            && driver.last_presented_env_rev == driver.env.rev;
+        if same_presented_target && candidate.output_seq <= driver.last_presented_output_seq {
+            return (zui_host.PresentOutcome.RejectedStaleEnv, Option.<WlShmFramePacket>.None());
+        }
+
+        let full = zui_abi.RectI.new(0, 0, surf.width, surf.height);
+        let eff_damage = if damage.is_empty() { full } else { damage.intersect(full) };
+        let bgra = surf.to_bgra8();
+        let expected_len = surf.width * surf.height * 4;
+        if expected_len <= 0 || bgra.len() < expected_len {
+            return (zui_host.PresentOutcome.DeferredBackpressure, Option.<WlShmFramePacket>.None());
+        }
+        let checksum = surf.checksum_u64();
+
+        return (
+            zui_host.PresentOutcome.Accepted,
+            Option.<WlShmFramePacket>.Some(WlShmFramePacket {
+                surface: surf.surface_id,
+                buffer_slot: self.active_slot,
+                format: wl_shm_format_argb8888(),
+                width: surf.width,
+                height: surf.height,
+                stride: surf.width * 4,
+                scale: surf.scale,
+                damage_rect: eff_damage,
+                frame_seq: candidate.output_seq,
+                checksum_u64: checksum,
+                bgra_bytes: bgra,
+            })
+        );
+    }
+
+    // Stage 2 (wl_shm Commit & Receipt Confirmation):
+    // Re-validates candidate against live `driver`, commits double-buffer slot ONLY on actual
+    // shm acceptance, and confirms via `driver.on_present_receipt(...)` ONLY after shm commit!
+    pub fn commit_packaged_surface(
+        self~,
+        driver: zui_host.HostDriver~,
+        candidate: zui_host.PresentCandidate,
+        packet: WlShmFramePacket,
+        shm_outcome: zui_host.PresentOutcome
+    ) -> (zui_host.PresentOutcome, Option<WlShmFramePacket>) {
+        var eff_out = shm_outcome;
+        if eff_out.is_accepted() {
+            let live_out = driver.validate_present_candidate(candidate);
+            if !live_out.is_accepted() {
+                eff_out = live_out;
+            }
+        }
+        if !eff_out.is_accepted() {
+            let _ = driver.on_present_receipt(candidate.into_receipt(eff_out));
+            return (eff_out, Option.<WlShmFramePacket>.None());
+        }
+        let same_presented_target = driver.last_presented_surface.eq(driver.surface)
+            && driver.last_presented_device.eq(driver.device)
+            && driver.last_presented_env_rev == driver.env.rev;
+        if same_presented_target && candidate.output_seq <= driver.last_presented_output_seq {
+            let _ = driver.on_present_receipt(candidate.into_receipt(zui_host.PresentOutcome.RejectedStaleEnv));
+            return (zui_host.PresentOutcome.RejectedStaleEnv, Option.<WlShmFramePacket>.None());
+        }
+
+        var committed_pkt = packet;
+        let slot = self.active_slot;
+        committed_pkt.buffer_slot = slot;
+        committed_pkt.frame_seq = candidate.output_seq;
+        self.active_slot = if slot == 0 { 1 } else { 0 };
+        if candidate.output_seq >= self.next_frame_seq {
+            self.next_frame_seq = candidate.output_seq + 1u64;
+        } else {
+            self.next_frame_seq += 1u64;
+        }
+        self.presented_frames += 1;
+
+        let accepted = driver.on_present_receipt(candidate.into_receipt(zui_host.PresentOutcome.Accepted));
+        if !accepted {
+            return (zui_host.PresentOutcome.RejectedStaleEnv, Option.<WlShmFramePacket>.None());
+        }
+        return (zui_host.PresentOutcome.Accepted, Option.<WlShmFramePacket>.Some(committed_pkt));
+    }
+
     pub fn present_software_surface_checked(
         self~,
         driver: zui_host.HostDriver~,
@@ -958,60 +1060,34 @@ impl WlShmPresenter {
         covered_layout_rev: u64,
         covered_paint_rev: u64
     ) -> Option<WlShmFramePacket> {
-        if !driver.surface_attached || !driver.surface.eq(surf.surface_id) {
-            let rcpt = zui_host.PresentReceipt.rejected(
-                surf.surface_id,
-                driver.device,
-                frame_env_rev,
-                output_seq,
-                zui_host.PresentOutcome.RejectedStaleSurface
-            );
-            let _ = driver.on_present_receipt(rcpt);
-            return Option.<WlShmFramePacket>.None();
-        }
-        if frame_env_rev < driver.env.rev || frame_env_rev != driver.env.rev {
-            let rcpt = zui_host.PresentReceipt.rejected(
-                surf.surface_id,
-                driver.device,
-                frame_env_rev,
-                output_seq,
-                zui_host.PresentOutcome.RejectedStaleEnv
-            );
-            let _ = driver.on_present_receipt(rcpt);
-            return Option.<WlShmFramePacket>.None();
-        }
-        let full = zui_abi.RectI.new(0, 0, surf.width, surf.height);
-        let eff_damage = if damage.is_empty() { full } else { damage.intersect(full) };
-        let bgra = surf.to_bgra8();
-        let checksum = surf.checksum_u64();
-        let slot = self.active_slot;
-        self.active_slot = if slot == 0 { 1 } else { 0 };
         let seq = if output_seq != 0u64 { output_seq } else { self.next_frame_seq };
-        self.next_frame_seq += 1u64;
-        self.presented_frames += 1;
-        let rcpt = zui_host.PresentReceipt.accepted(
-            surf.surface_id,
-            driver.device,
-            frame_env_rev,
-            seq,
-            covered_layout_rev,
-            covered_paint_rev
-        );
-        let _ = driver.on_present_receipt(rcpt);
-
-        return Option.<WlShmFramePacket>.Some(WlShmFramePacket {
+        let cand = zui_host.PresentCandidate {
             surface: surf.surface_id,
-            buffer_slot: slot,
-            format: wl_shm_format_argb8888(),
-            width: surf.width,
-            height: surf.height,
-            stride: surf.width * 4,
-            scale: surf.scale,
-            damage_rect: eff_damage,
-            frame_seq: seq,
-            checksum_u64: checksum,
-            bgra_bytes: bgra,
-        });
+            device: driver.device,
+            env_rev: frame_env_rev,
+            output_seq: seq,
+            covered_layout_rev: covered_layout_rev,
+            covered_paint_rev: covered_paint_rev,
+            width_px: surf.width,
+            height_px: surf.height,
+        };
+        let (pkg_out, maybe_pkt) = self.package_software_surface(driver, surf, damage, cand);
+        if !pkg_out.is_accepted() {
+            let _ = driver.on_present_receipt(cand.into_receipt(pkg_out));
+            return Option.<WlShmFramePacket>.None();
+        }
+        return maybe_pkt match {
+            Option.None() => Option.<WlShmFramePacket>.None(),
+            Option.Some(pkt) => {
+                let (_, committed) = self.commit_packaged_surface(
+                    driver,
+                    cand,
+                    pkt,
+                    zui_host.PresentOutcome.Accepted
+                );
+                committed
+            }
+        };
     }
 
     pub fn present_software_surface(
@@ -1023,7 +1099,14 @@ impl WlShmPresenter {
         let env_rev = driver.env.rev;
         let layout_rev = driver.layout_dirty_rev;
         let paint_rev = driver.paint_dirty_rev;
-        let seq = self.next_frame_seq;
+        let same_presented_target = driver.last_presented_surface.eq(driver.surface)
+            && driver.last_presented_device.eq(driver.device)
+            && driver.last_presented_env_rev == env_rev;
+        let seq = if same_presented_target && self.next_frame_seq <= driver.last_presented_output_seq {
+            driver.last_presented_output_seq + 1u64
+        } else {
+            self.next_frame_seq
+        };
         return self.present_software_surface_checked(
             driver,
             surf,
@@ -1434,6 +1517,62 @@ pub enum VkFrameCompileError {
     InvalidPlan(zui_gfx.PlanValidationError),
 }
 
+// Queued Vulkan swapchain presentation handle separating compile & GPU queue readiness
+// from real swapchain completion (`complete_present`).
+pub struct PendingVulkanPresent {
+    pub candidate: zui_host.PresentCandidate,
+    pub ticket_id: u64,
+    pub compiled_passes: i64,
+    pub valid: bool,
+}
+
+impl PendingVulkanPresent {
+    pub fn invalid(candidate: zui_host.PresentCandidate) -> PendingVulkanPresent {
+        return PendingVulkanPresent {
+            candidate: candidate,
+            ticket_id: 0u64,
+            compiled_passes: 0,
+            valid: false,
+        };
+    }
+}
+
+fn prepared_frame_candidate(
+    frame: zui_gfx.PreparedFrame^,
+    covered_layout_rev: u64,
+    covered_paint_rev: u64
+) -> zui_host.PresentCandidate {
+    var w_px: i64 = 0;
+    var h_px: i64 = 0;
+    let ps = frame.passes.passes.as_slice();
+    if ps.len() > 0 {
+        let last = ps[ps.len() - 1]^;
+        w_px = last.desc.scissor.w;
+        h_px = last.desc.scissor.h;
+    }
+    return zui_host.PresentCandidate {
+        surface: frame.surface,
+        device: frame.device,
+        env_rev: frame.env_rev,
+        output_seq: frame.output_seq.seq,
+        covered_layout_rev: covered_layout_rev,
+        covered_paint_rev: covered_paint_rev,
+        width_px: w_px,
+        height_px: h_px,
+    };
+}
+
+fn vk_compile_error_to_outcome(e: VkFrameCompileError) -> zui_host.PresentOutcome {
+    return e match {
+        VkFrameCompileError.DeviceLost => zui_host.PresentOutcome.RejectedDeviceLost,
+        VkFrameCompileError.DeviceMismatch => zui_host.PresentOutcome.RejectedDeviceLost,
+        VkFrameCompileError.StaleSurface => zui_host.PresentOutcome.RejectedStaleSurface,
+        VkFrameCompileError.StaleEnvRev => zui_host.PresentOutcome.RejectedStaleEnv,
+        VkFrameCompileError.FrameNotReady => zui_host.PresentOutcome.DeferredBackpressure,
+        VkFrameCompileError.InvalidPlan(_) => zui_host.PresentOutcome.DeferredBackpressure,
+    };
+}
+
 fn lower_vk_attachment(att: zui_gfx.AttachmentAccess, is_depth_stencil: bool) -> VkAttachmentDescription {
     let load_vk = map_load_op_to_vk(att.load_op);
     let store_vk = map_store_op_to_vk(att.store_op);
@@ -1584,13 +1723,21 @@ impl VulkanBackend {
         if !self.device_state.alive {
             return .err(VkFrameCompileError.DeviceLost);
         }
-        if !frame.device.eq(self.device_state.device) {
+        if !frame.device.eq(self.device_state.device)
+            || !frame.passes.device.eq(self.device_state.device)
+        {
             return .err(VkFrameCompileError.DeviceMismatch);
         }
-        if !self.device_state.is_surface_attached(frame.surface) {
+        if !self.device_state.is_surface_attached(frame.surface)
+            || !frame.passes.surface.eq(frame.surface)
+        {
             return .err(VkFrameCompileError.StaleSurface);
         }
-        if frame.env_rev < self.min_env_rev || frame.env_rev != frame.passes.env_rev {
+        if frame.env_rev == 0u64
+            || frame.env_rev < self.min_env_rev
+            || frame.passes.env_rev < self.min_env_rev
+            || frame.env_rev != frame.passes.env_rev
+        {
             return .err(VkFrameCompileError.StaleEnvRev);
         }
         let ready = frame.status match {
@@ -1606,28 +1753,175 @@ impl VulkanBackend {
         };
     }
 
-    // Contract 3 helper: submit PreparedFrame through lifecycle-checked Vulkan compilation
-    // and return an explicit PresentOutcome receipt.
+    // Unified standalone submission entry: enforces identical device, surface,
+    // `env_rev >= min_env_rev` & `passes.env_rev >= min_env_rev`, readiness, and plan validity
+    // checks BEFORE compiling or touching GPU tickets, then queues & completes the GPU ticket.
     pub fn submit_prepared_frame_outcome(
         self~,
         frame: zui_gfx.PreparedFrame^
     ) -> zui_host.PresentOutcome {
         return self.compile_prepared_frame(frame) match {
-            .ok(_) => zui_host.PresentOutcome.Accepted,
-            .err(e) => e match {
-                VkFrameCompileError.DeviceLost => zui_host.PresentOutcome.RejectedDeviceLost,
-                VkFrameCompileError.DeviceMismatch => zui_host.PresentOutcome.RejectedDeviceLost,
-                VkFrameCompileError.StaleSurface => zui_host.PresentOutcome.RejectedStaleSurface,
-                VkFrameCompileError.StaleEnvRev => zui_host.PresentOutcome.RejectedStaleEnv,
-                VkFrameCompileError.FrameNotReady => zui_host.PresentOutcome.DeferredBackpressure,
-                VkFrameCompileError.InvalidPlan(_) => zui_host.PresentOutcome.DeferredBackpressure,
-            },
+            .ok(_) => {
+                let ticket = self.device_state.begin_frame_ticket(
+                    frame.root,
+                    frame.surface,
+                    frame.env_rev,
+                    frame.output_seq
+                ) match {
+                    Option.Some(t) => t,
+                    Option.None() => {
+                        if !self.device_state.alive {
+                            return zui_host.PresentOutcome.RejectedDeviceLost;
+                        }
+                        if !self.device_state.is_surface_attached(frame.surface) {
+                            return zui_host.PresentOutcome.RejectedStaleSurface;
+                        }
+                        return zui_host.PresentOutcome.DeferredBackpressure;
+                    }
+                };
+                if !self.device_state.submit_ticket(ticket.ticket_id) {
+                    if !self.device_state.alive {
+                        return zui_host.PresentOutcome.RejectedDeviceLost;
+                    }
+                    if !self.device_state.is_surface_attached(frame.surface) {
+                        return zui_host.PresentOutcome.RejectedStaleSurface;
+                    }
+                    return zui_host.PresentOutcome.DeferredBackpressure;
+                }
+                let live = self.device_state.complete_ticket(ticket.ticket_id);
+                if !live {
+                    if !self.device_state.alive {
+                        return zui_host.PresentOutcome.RejectedDeviceLost;
+                    }
+                    return zui_host.PresentOutcome.RejectedStaleSurface;
+                }
+                self.on_env_changed(frame.env_rev);
+                zui_host.PresentOutcome.Accepted
+            }
+            .err(e) => vk_compile_error_to_outcome(e),
         };
     }
 
-    // Round 5 driver-coupled submit: synchronizes env_rev, verifies surface/device/env_rev
-    // against live HostDriver, compiles the PreparedFrame, and delivers a coverage-checked
-    // PresentReceipt so an older-env or partial frame can NEVER wipe newer dirty flags.
+    // Stage 1+2 (Compile & Queue ONLY — NEVER clears HostDriver dirty flags!):
+    // Validates the unified `PresentCandidate` against `driver` AND compiles `frame`
+    // BEFORE touching swapchain/device queue state. On success, submits a GPU FrameTicket
+    // and returns `(PresentOutcome.Accepted, PendingVulkanPresent)` without calling
+    // `driver.on_present_receipt(...)`.
+    pub fn prepare_and_queue_present(
+        self~,
+        driver: zui_host.HostDriver^,
+        frame: zui_gfx.PreparedFrame^,
+        covered_layout_rev: u64,
+        covered_paint_rev: u64
+    ) -> (zui_host.PresentOutcome, PendingVulkanPresent) {
+        self.on_env_changed(driver.env.rev);
+        let cand = prepared_frame_candidate(frame, covered_layout_rev, covered_paint_rev);
+        let pre_out = driver.validate_present_candidate(cand);
+        if !pre_out.is_accepted() {
+            return (pre_out, PendingVulkanPresent.invalid(cand));
+        }
+        let same_presented_target = driver.last_presented_surface.eq(driver.surface)
+            && driver.last_presented_device.eq(driver.device)
+            && driver.last_presented_env_rev == driver.env.rev;
+        if same_presented_target && cand.output_seq <= driver.last_presented_output_seq {
+            return (zui_host.PresentOutcome.RejectedStaleEnv, PendingVulkanPresent.invalid(cand));
+        }
+
+        let compiled_passes: i64 = self.compile_prepared_frame(frame) match {
+            .ok(compiled) => compiled.passes.len(),
+            .err(e) => {
+                return (vk_compile_error_to_outcome(e), PendingVulkanPresent.invalid(cand));
+            }
+        };
+
+        let ticket = self.device_state.begin_frame_ticket(
+            frame.root,
+            frame.surface,
+            frame.env_rev,
+            frame.output_seq
+        ) match {
+            Option.Some(t) => t,
+            Option.None() => {
+                let err_out = if !self.device_state.alive {
+                    zui_host.PresentOutcome.RejectedDeviceLost
+                } else if !self.device_state.is_surface_attached(frame.surface) {
+                    zui_host.PresentOutcome.RejectedStaleSurface
+                } else {
+                    zui_host.PresentOutcome.DeferredBackpressure
+                };
+                return (err_out, PendingVulkanPresent.invalid(cand));
+            }
+        };
+
+        if !self.device_state.submit_ticket(ticket.ticket_id) {
+            let err_out = if !self.device_state.alive {
+                zui_host.PresentOutcome.RejectedDeviceLost
+            } else if !self.device_state.is_surface_attached(frame.surface) {
+                zui_host.PresentOutcome.RejectedStaleSurface
+            } else {
+                zui_host.PresentOutcome.DeferredBackpressure
+            };
+            return (err_out, PendingVulkanPresent.invalid(cand));
+        }
+
+        return (
+            zui_host.PresentOutcome.Accepted,
+            PendingVulkanPresent {
+                candidate: cand,
+                ticket_id: ticket.ticket_id,
+                compiled_passes: compiled_passes,
+                valid: true,
+            }
+        );
+    }
+
+    // Stage 3 (Actual Swapchain Completion & Receipt Confirmation):
+    // Completes the GPU FrameTicket and delivers `pending.candidate.into_receipt(...)`
+    // to `driver.on_present_receipt(...)` ONLY when swapchain presentation actually completes.
+    pub fn complete_present(
+        self~,
+        driver: zui_host.HostDriver~,
+        pending: PendingVulkanPresent,
+        swapchain_outcome: zui_host.PresentOutcome
+    ) -> zui_host.PresentOutcome {
+        self.on_env_changed(driver.env.rev);
+        var ticket_live = false;
+        if pending.valid && pending.ticket_id != 0u64 {
+            ticket_live = self.device_state.complete_ticket(pending.ticket_id);
+        }
+
+        var eff_out = swapchain_outcome;
+        if eff_out.is_accepted() {
+            if !pending.valid {
+                let recheck = driver.validate_present_candidate(pending.candidate);
+                eff_out = if !recheck.is_accepted() {
+                    recheck
+                } else {
+                    zui_host.PresentOutcome.DeferredBackpressure
+                };
+            } else if !ticket_live {
+                if !self.device_state.alive || !pending.candidate.device.eq(self.device_state.device) {
+                    eff_out = zui_host.PresentOutcome.RejectedDeviceLost;
+                } else {
+                    eff_out = zui_host.PresentOutcome.RejectedStaleSurface;
+                }
+            } else {
+                let live_check = driver.validate_present_candidate(pending.candidate);
+                if !live_check.is_accepted() {
+                    eff_out = live_check;
+                }
+            }
+        }
+
+        let applied = driver.on_present_receipt(pending.candidate.into_receipt(eff_out));
+        if eff_out.is_accepted() && !applied {
+            return zui_host.PresentOutcome.RejectedStaleEnv;
+        }
+        return eff_out;
+    }
+
+    // Convenience synchronous wrapper separating unified candidate validation + compile/queue
+    // (`prepare_and_queue_present`) from swapchain completion (`complete_present`).
     pub fn submit_prepared_frame_for_driver(
         self~,
         driver: zui_host.HostDriver~,
@@ -1635,77 +1929,17 @@ impl VulkanBackend {
         covered_layout_rev: u64,
         covered_paint_rev: u64
     ) -> zui_host.PresentOutcome {
-        self.on_env_changed(driver.env.rev);
-        if !driver.surface_attached || !frame.surface.eq(driver.surface) {
-            let rcpt = zui_host.PresentReceipt.rejected(
-                frame.surface,
-                frame.device,
-                frame.env_rev,
-                frame.output_seq.seq,
-                zui_host.PresentOutcome.RejectedStaleSurface
-            );
-            let _ = driver.on_present_receipt(rcpt);
-            return zui_host.PresentOutcome.RejectedStaleSurface;
+        let (queue_out, pending) = self.prepare_and_queue_present(
+            driver,
+            frame,
+            covered_layout_rev,
+            covered_paint_rev
+        );
+        if !queue_out.is_accepted() {
+            let _ = driver.on_present_receipt(pending.candidate.into_receipt(queue_out));
+            return queue_out;
         }
-        if !driver.device_ready || !driver.device.eq(frame.device) {
-            let rcpt = zui_host.PresentReceipt.rejected(
-                frame.surface,
-                frame.device,
-                frame.env_rev,
-                frame.output_seq.seq,
-                zui_host.PresentOutcome.RejectedDeviceLost
-            );
-            let _ = driver.on_present_receipt(rcpt);
-            return zui_host.PresentOutcome.RejectedDeviceLost;
-        }
-        if frame.env_rev != driver.env.rev {
-            let rcpt = zui_host.PresentReceipt.rejected(
-                frame.surface,
-                frame.device,
-                frame.env_rev,
-                frame.output_seq.seq,
-                zui_host.PresentOutcome.RejectedStaleEnv
-            );
-            let _ = driver.on_present_receipt(rcpt);
-            return zui_host.PresentOutcome.RejectedStaleEnv;
-        }
-        return self.compile_prepared_frame(frame) match {
-            .ok(_) => {
-                let rcpt = zui_host.PresentReceipt.accepted(
-                    frame.surface,
-                    frame.device,
-                    frame.env_rev,
-                    frame.output_seq.seq,
-                    covered_layout_rev,
-                    covered_paint_rev
-                );
-                let ok = driver.on_present_receipt(rcpt);
-                if ok {
-                    zui_host.PresentOutcome.Accepted
-                } else {
-                    zui_host.PresentOutcome.RejectedStaleEnv
-                }
-            }
-            .err(e) => {
-                let out = e match {
-                    VkFrameCompileError.DeviceLost => zui_host.PresentOutcome.RejectedDeviceLost,
-                    VkFrameCompileError.DeviceMismatch => zui_host.PresentOutcome.RejectedDeviceLost,
-                    VkFrameCompileError.StaleSurface => zui_host.PresentOutcome.RejectedStaleSurface,
-                    VkFrameCompileError.StaleEnvRev => zui_host.PresentOutcome.RejectedStaleEnv,
-                    VkFrameCompileError.FrameNotReady => zui_host.PresentOutcome.DeferredBackpressure,
-                    VkFrameCompileError.InvalidPlan(_) => zui_host.PresentOutcome.DeferredBackpressure,
-                };
-                let rcpt = zui_host.PresentReceipt.rejected(
-                    frame.surface,
-                    frame.device,
-                    frame.env_rev,
-                    frame.output_seq.seq,
-                    out
-                );
-                let _ = driver.on_present_receipt(rcpt);
-                out
-            }
-        };
+        return self.complete_present(driver, pending, zui_host.PresentOutcome.Accepted);
     }
 
     // Map Vulkan runtime status codes to ZUI §6.5 lifecycle transitions:
