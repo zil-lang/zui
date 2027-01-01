@@ -17,6 +17,7 @@ import zui_inspector_core;
 import zui_platform_linux;
 
 extern "C" fn realpath(path: u8^&, resolved: u8~&) -> usize;
+extern "C" fn stat(path: u8^&, buf: u8~&) -> i32;
 extern "C" fn openat(dirfd: i32, path: u8^&, flags: i32, mode: u32) -> i32;
 extern "C" fn write(fd: i32, buf: u8^&, count: usize) -> i64;
 extern "C" fn close(fd: i32) -> i32;
@@ -90,6 +91,58 @@ pub fn linux_exclusive_create_file(tmp_path: [u8]^, data: [u8]^) -> i32 {
     return 0;
 }
 
+fn read_u64_le(buf: [u8]^, off: i64) -> u64 {
+    return u64(buf[off])
+        | (u64(buf[off + 1]) << 8u64)
+        | (u64(buf[off + 2]) << 16u64)
+        | (u64(buf[off + 3]) << 24u64)
+        | (u64(buf[off + 4]) << 32u64)
+        | (u64(buf[off + 5]) << 40u64)
+        | (u64(buf[off + 6]) << 48u64)
+        | (u64(buf[off + 7]) << 56u64);
+}
+
+// Linux x86_64 stat(2): sizeof(struct stat)=144, offsetof(st_dev)=0 (u64), offsetof(st_ino)=8 (u64).
+// Returns `(status, st_dev, st_ino)`:
+//   0 => exists and stat succeeded
+//   1 => ENOENT (2) or ENOTDIR (20)
+//   2 => other stat error (e.g. EACCES, ELOOP, EIO -> indeterminate / fail-closed)
+fn linux_stat_dev_ino(path: [u8]^) -> (i32, u64, u64) {
+    if path.len() == 0 {
+        return (1, 0u64, 0u64);
+    }
+    var c_path: Vec<u8> = Vec.new();
+    var i: i64 = 0;
+    while i < path.len() {
+        if path[i] == 0u8 {
+            return (2, 0u64, 0u64);
+        }
+        c_path.push(path[i]);
+        i += 1;
+    }
+    c_path.push(0u8);
+    let ps = c_path.as_slice();
+    var st_buf: [u8; 144] = [0u8; 144];
+    var rc: i32 = -1;
+    var err: i32 = 0;
+    trust {
+        let _ = zil_glibc_errno_exchange(0);
+        rc = stat(ps[0].^&, st_buf[0].~&);
+        if rc != 0 {
+            err = zil_glibc_errno_exchange(0);
+        }
+    }
+    if rc == 0 {
+        let dev = read_u64_le(st_buf[0..144], 0);
+        let ino = read_u64_le(st_buf[0..144], 8);
+        return (0, dev, ino);
+    }
+    if err == 2 || err == 20 {
+        return (1, 0u64, 0u64);
+    }
+    return (2, 0u64, 0u64);
+}
+
 fn try_realpath_bytes(raw: [u8]^) -> Option<Vec<u8>> {
     if raw.len() == 0 {
         return Option.None();
@@ -120,7 +173,11 @@ fn canonicalize_linux_path(cwd: [u8]^, raw: [u8]^) -> Vec<u8> {
         Option.Some(p) => { return p; },
         Option.None() => {},
     };
-    let norm = zui_inspector_core.normalize_path_lexical(cwd, raw);
+    let norm = zui_inspector_core.normalize_path_lexical_with_policy(
+        cwd,
+        raw,
+        zui_inspector_core.PathMatchPolicy.PosixCaseSensitive,
+    );
     let ns = norm.as_slice();
     var last_slash: i64 = -1;
     var i: i64 = 0;
@@ -147,6 +204,51 @@ fn canonicalize_linux_path(cwd: [u8]^, raw: [u8]^) -> Vec<u8> {
         };
     }
     return norm;
+}
+
+pub fn resolve_linux_path_identity(cwd: [u8]^, raw: [u8]^) -> zui_inspector_core.ResolvedPathIdentity {
+    if raw.len() == 0 {
+        return zui_inspector_core.ResolvedPathIdentity.empty();
+    }
+    let canonical = canonicalize_linux_path(cwd, raw);
+    let (parent_dir, leaf_name) = zui_inspector_core.split_parent_and_leaf(
+        canonical.as_slice(),
+        zui_inspector_core.PathMatchPolicy.PosixCaseSensitive,
+    );
+    let (p_rc, p_dev, p_ino) = if parent_dir.len() > 0 {
+        linux_stat_dev_ino(parent_dir.as_slice())
+    } else {
+        (1, 0u64, 0u64)
+    };
+    let (f_rc, f_dev, f_ino) = linux_stat_dev_ino(raw);
+    if f_rc == 0 {
+        return zui_inspector_core.ResolvedPathIdentity.existing(
+            f_dev,
+            0u64,
+            f_ino,
+            p_dev,
+            0u64,
+            p_ino,
+            leaf_name,
+            canonical,
+        );
+    }
+    if f_rc == 2 {
+        return zui_inspector_core.ResolvedPathIdentity.unresolvable_indeterminate(canonical);
+    }
+    if p_rc == 0 {
+        return zui_inspector_core.ResolvedPathIdentity.missing_with_parent(
+            p_dev,
+            0u64,
+            p_ino,
+            leaf_name,
+            canonical,
+        );
+    }
+    if p_rc == 2 {
+        return zui_inspector_core.ResolvedPathIdentity.unresolvable_indeterminate(canonical);
+    }
+    return zui_inspector_core.ResolvedPathIdentity.missing_parent(leaf_name, canonical);
 }
 
 // ============================================================================
@@ -1065,20 +1167,27 @@ pub fn main() -> i32 {
         return 4;
     }
 
-    // P0 · UI-1: Centralized read-only recording & output path conflict guard (covers lexical + realpath symlinks!).
+    // P0 · UI-1 / UI-4: Centralized read-only recording & output path conflict guard
+    // (covers POSIX lexical + realpath symlinks + stat(2) st_dev/st_ino hard links while preserving POSIX case sensitivity!).
     let cwd = zui_inspector_core.current_working_dir_bytes();
-    let can_a = canonicalize_linux_path(cwd.as_slice(), path_a.as_slice());
-    let can_b = canonicalize_linux_path(cwd.as_slice(), path_b.as_slice());
-    let can_swap = canonicalize_linux_path(cwd.as_slice(), swap_b.as_slice());
-    let can_prefs = canonicalize_linux_path(cwd.as_slice(), prefs_arg.as_slice());
-    let can_ppm = canonicalize_linux_path(cwd.as_slice(), ppm_arg.as_slice());
-    let conflict = zui_inspector_core.check_output_path_conflicts(
+    let id_a = resolve_linux_path_identity(cwd.as_slice(), path_a.as_slice());
+    let id_b = resolve_linux_path_identity(cwd.as_slice(), path_b.as_slice());
+    let id_swap = resolve_linux_path_identity(cwd.as_slice(), swap_b.as_slice());
+    let id_prefs = resolve_linux_path_identity(cwd.as_slice(), prefs_arg.as_slice());
+    let id_ppm = resolve_linux_path_identity(cwd.as_slice(), ppm_arg.as_slice());
+    let conflict = zui_inspector_core.check_output_path_conflicts_resolved(
         cwd.as_slice(),
-        can_a.as_slice(),
-        can_b.as_slice(),
-        can_swap.as_slice(),
-        can_prefs.as_slice(),
-        can_ppm.as_slice(),
+        zui_inspector_core.PathMatchPolicy.PosixCaseSensitive,
+        path_a.as_slice(),
+        id_a^,
+        path_b.as_slice(),
+        id_b^,
+        swap_b.as_slice(),
+        id_swap^,
+        prefs_arg.as_slice(),
+        id_prefs^,
+        ppm_arg.as_slice(),
+        id_ppm^,
     );
     if !conflict.ok {
         let _ = io.println(string.as_bytes(conflict.message^));
@@ -1100,7 +1209,11 @@ pub fn main() -> i32 {
     }
 
     var app = InspectorApp.new(win_w, win_h, 1.0);
-    app.core.set_protected_output_paths(can_prefs.as_slice(), can_ppm.as_slice());
+    app.core.set_path_match_policy(zui_inspector_core.PathMatchPolicy.PosixCaseSensitive);
+    app.core.set_protected_output_paths(
+        id_prefs.canonical_path.as_slice(),
+        id_ppm.canonical_path.as_slice(),
+    );
 
     // Load external recording(s) cleanly with honest error reporting.
     if path_a.len() > 0 && path_b.len() > 0 {
@@ -1154,15 +1267,26 @@ pub fn main() -> i32 {
         let rc_live = app.run_live_window(max_events, ppm_arg.as_slice(), wayland_smoke);
         print_kv_i64("X11 实窗深色主题(dark_theme): ", if app.core.dark_theme { 1 } else { 0 });
         if prefs_arg.len() > 0 {
-            let cur_a = canonicalize_linux_path(cwd.as_slice(), string.as_bytes(app.core.path_a^));
-            let cur_b = canonicalize_linux_path(cwd.as_slice(), string.as_bytes(app.core.path_b^));
-            let post_conf = zui_inspector_core.check_output_path_conflicts(
+            let cur_a = string.as_bytes(app.core.path_a^);
+            let cur_b = string.as_bytes(app.core.path_b^);
+            let empty_id = zui_inspector_core.ResolvedPathIdentity.empty();
+            let post_id_a = resolve_linux_path_identity(cwd.as_slice(), cur_a);
+            let post_id_b = resolve_linux_path_identity(cwd.as_slice(), cur_b);
+            let post_id_prefs = resolve_linux_path_identity(cwd.as_slice(), prefs_arg.as_slice());
+            let post_id_ppm = resolve_linux_path_identity(cwd.as_slice(), ppm_arg.as_slice());
+            let post_conf = zui_inspector_core.check_output_path_conflicts_resolved(
                 cwd.as_slice(),
-                cur_a.as_slice(),
-                cur_b.as_slice(),
+                zui_inspector_core.PathMatchPolicy.PosixCaseSensitive,
+                cur_a,
+                post_id_a^,
+                cur_b,
+                post_id_b^,
                 "",
-                can_prefs.as_slice(),
-                can_ppm.as_slice(),
+                empty_id^,
+                prefs_arg.as_slice(),
+                post_id_prefs^,
+                ppm_arg.as_slice(),
+                post_id_ppm^,
             );
             if !post_conf.ok {
                 let _ = io.println(string.as_bytes(post_conf.message^));

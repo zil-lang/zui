@@ -18,6 +18,8 @@ import zui_platform_linux;
 import main as inspector;
 
 extern "C" fn exit(code: i32);
+extern "C" fn link(oldpath: u8^&, newpath: u8^&) -> i32;
+extern "C" fn symlink(target: u8^&, linkpath: u8^&) -> i32;
 
 fn fail(code: i32) -> i32 {
     trust { exit(code); }
@@ -573,6 +575,115 @@ pub fn test_r8_linux_exclusive_create_and_ppm_failure_parity() -> i32 {
     let _ = fs.remove_file(view_legacy);
     let _ = fs.remove_file(shot_p);
     let _ = fs.remove_file(shot_legacy);
+    return 0;
+}
+
+// Stage 8 (Round 10 P0 · UI-4): Real Linux stat(2) OS identity conflict detection.
+// Verifies:
+// 1. Hard link (`link(2)`) -> SAME `(st_dev, st_ino)` -> REJECTED!
+// 2. Symlink (`symlink(2)`) -> SAME `(st_dev, st_ino)` -> REJECTED!
+// 3. Distinct-case sibling (`Clip.zrec` vs `clip.zrec`) on Linux -> ALLOWED!
+// 4. Nonexistent parent dir for `--ppm` -> ALLOWED at conflict guard (passes through to exit code 6)!
+pub fn test_ui4_linux_stat_hardlink_symlink_case_sensitivity_and_missing_parent() -> i32 {
+    let orig = "/tmp/zui_ui4_Clip.zrec";
+    let hlink = "/tmp/zui_ui4_hardlink_out.ppm";
+    let slink = "/tmp/zui_ui4_symlink_out.ppm";
+    let lower_sib = "/tmp/zui_ui4_clip.zrec";
+    let no_parent = "/tmp/zui_ui4_definitely_no_parent_dir_xyz/shot.ppm";
+
+    let _ = fs.remove_file(orig);
+    let _ = fs.remove_file(hlink);
+    let _ = fs.remove_file(slink);
+    let _ = fs.remove_file(lower_sib);
+    let _ = fs.write_bytes(orig, "ZUI_REPLAY_V1\n");
+
+    let c_orig = "/tmp/zui_ui4_Clip.zrec\0";
+    let c_hlink = "/tmp/zui_ui4_hardlink_out.ppm\0";
+    let c_slink = "/tmp/zui_ui4_symlink_out.ppm\0";
+    let lrc = trust { link(c_orig[0].^&, c_hlink[0].^&) };
+    if lrc != 0 { return fail(1); }
+    let src = trust { symlink(c_orig[0].^&, c_slink[0].^&) };
+    if src != 0 { return fail(2); }
+
+    let cwd = "/tmp";
+    let empty_id = zui_inspector_core.ResolvedPathIdentity.empty();
+    let id_orig = inspector.resolve_linux_path_identity(cwd, orig);
+    let id_hl = inspector.resolve_linux_path_identity(cwd, hlink);
+    let id_sl = inspector.resolve_linux_path_identity(cwd, slink);
+    let id_low = inspector.resolve_linux_path_identity(cwd, lower_sib);
+    let id_nop = inspector.resolve_linux_path_identity(cwd, no_parent);
+
+    // 1. Hard link MUST be rejected!
+    let r_hl = zui_inspector_core.check_output_path_conflicts_resolved(
+        cwd,
+        zui_inspector_core.PathMatchPolicy.PosixCaseSensitive,
+        orig,
+        id_orig^,
+        "",
+        empty_id^,
+        "",
+        empty_id^,
+        "",
+        empty_id^,
+        hlink,
+        id_hl^,
+    );
+    if r_hl.ok { return fail(3); }
+
+    // 2. Symlink MUST be rejected!
+    let r_sl = zui_inspector_core.check_output_path_conflicts_resolved(
+        cwd,
+        zui_inspector_core.PathMatchPolicy.PosixCaseSensitive,
+        orig,
+        id_orig^,
+        "",
+        empty_id^,
+        "",
+        empty_id^,
+        "",
+        empty_id^,
+        slink,
+        id_sl^,
+    );
+    if r_sl.ok { return fail(4); }
+
+    // 3. Distinct-case sibling on Linux (`zui_ui4_Clip.zrec` vs `zui_ui4_clip.zrec`) MUST be allowed!
+    let r_low = zui_inspector_core.check_output_path_conflicts_resolved(
+        cwd,
+        zui_inspector_core.PathMatchPolicy.PosixCaseSensitive,
+        orig,
+        id_orig^,
+        "",
+        empty_id^,
+        "",
+        empty_id^,
+        "",
+        empty_id^,
+        lower_sib,
+        id_low^,
+    );
+    if !r_low.ok { return fail(5); }
+
+    // 4. Nonexistent parent dir MUST be allowed at conflict check (so write-time error 6 fires)!
+    let r_nop = zui_inspector_core.check_output_path_conflicts_resolved(
+        cwd,
+        zui_inspector_core.PathMatchPolicy.PosixCaseSensitive,
+        orig,
+        id_orig^,
+        "",
+        empty_id^,
+        "",
+        empty_id^,
+        "",
+        empty_id^,
+        no_parent,
+        id_nop^,
+    );
+    if !r_nop.ok { return fail(6); }
+
+    let _ = fs.remove_file(orig);
+    let _ = fs.remove_file(hlink);
+    let _ = fs.remove_file(slink);
     return 0;
 }
 
