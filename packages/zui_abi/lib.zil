@@ -511,6 +511,14 @@ pub struct InstanceKey {
 }
 
 impl InstanceKey {
+    pub fn invalid() -> InstanceKey {
+        return InstanceKey {
+            list_slot: 0u32,
+            projection_id: 0u64,
+            item: ItemKey.invalid(),
+            occurrence: 0u32,
+        };
+    }
     pub fn new(list_slot: u32, projection_id: u64, item: ItemKey, occurrence: u32) -> InstanceKey {
         return InstanceKey {
             list_slot: list_slot,
@@ -519,11 +527,21 @@ impl InstanceKey {
             occurrence: occurrence,
         };
     }
+    pub fn is_valid(self^) -> bool {
+        return self.item.is_valid();
+    }
     pub fn eq(self^, other: InstanceKey) -> bool {
         return self.list_slot == other.list_slot
             && self.projection_id == other.projection_id
             && self.item.eq(other.item)
             && self.occurrence == other.occurrence;
+    }
+    pub fn hash_u64(self^) -> u64 {
+        var h: u64 = self.item.hash_u64();
+        h = (h |^ u64(self.list_slot)) *% 1099511628211u64;
+        h = (h |^ self.projection_id) *% 1099511628211u64;
+        h = (h |^ u64(self.occurrence)) *% 1099511628211u64;
+        return h;
     }
 }
 
