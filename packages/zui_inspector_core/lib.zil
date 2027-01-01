@@ -1,13 +1,21 @@
 // ZUI Shared Cross-Platform Replay Inspector Core (`zui_inspector_core`, v0.6.2).
 //
-// Platform-agnostic application state, canonical Action IDs, unified input/command
-// pipeline, persistent in-place ControlTree with KeySel business-key identity,
-// responsive layout (640x400 to 4K+), and single-path DrawList + SoftwareSurface +
-// PreparedFrame rendering consumed identically by BOTH:
+// Single-writer platform-agnostic application core shared identically by:
 //   - `apps/replay_inspector` (Linux X11 live window + headless CLI + Vulkan + AT-SPI)
 //   - `apps/inspector_win32` (Win32 DPI/DIB + TSF + UIA + D3D12)
 //
-// Strictly ZERO dependency on `zui_platform_linux` or `zui_platform_win32`!
+// Architectural guarantees enforced directly in the runtime path:
+//   - UI-1: Strict `.zrec` v1 decoding (line/field errors on malformed rows), symmetric
+//           bilateral diff/filter entries with real present-side ItemKeys, dual-source
+//           stale query rejection, and selection strictly obeying visible filtered results.
+//   - UI-2: Key-stable virtual list instance reconciliation (`reconcile_virtual_list_slots`),
+//           `ItemKey`-tracked `FocusManager` (scroll never steals focus to a neighbor),
+//           non-overscan screen bounds (`screen_start..screen_end`), and full last-row visibility.
+//   - UI-3: Real `zui_core.ReactiveGraph` `Sig` -> `Calc` property subscriptions (zero
+//           write-only signals), partial single-node paragraph relayout (theme button label
+//           updates with zero full layout), independent live semantics sync on focus change,
+//           coalesced layout (layout runs at render/hit-test boundary, never per keystroke),
+//           and real `env_rev` propagation into `RenderPlan` / `FrameTicket`.
 
 import std.string;
 import zui_abi;
@@ -48,7 +56,25 @@ pub fn tab_key_overview() -> u32 { return 1u32; }
 pub fn tab_key_diff() -> u32 { return 2u32; }
 
 // ============================================================================
-// 2. Compare Mode, Trusted Load Outcome, Preferences, and Render Bundle
+// 2. Real Reactive `Calc` Subscribers (`zui_core.ReactiveGraph` v0.6.2 §2.2)
+// ============================================================================
+
+fn calc_theme_id_fn(g: zui_core.ReactiveGraph~, me: zui_core.CalcHandle) -> zui_core.SigVal!zui_core.ReactiveError {
+    let s_dark = g.calc_input_sig(me, 0)!;
+    let is_dark = g.track_sig_bool(me, s_dark)!;
+    return zui_core.SigVal.I64(if is_dark { 1 } else { 2 });
+}
+
+fn calc_detail_key_fn(g: zui_core.ReactiveGraph~, me: zui_core.CalcHandle) -> zui_core.SigVal!zui_core.ReactiveError {
+    let s_step = g.calc_input_sig(me, 0)!;
+    let s_tab = g.calc_input_sig(me, 1)!;
+    let step = g.track_sig_i64(me, s_step)!;
+    let tab = g.track_sig_i64(me, s_tab)!;
+    return zui_core.SigVal.I64((step + 2) * 8 + tab);
+}
+
+// ============================================================================
+// 3. Compare Mode, Trusted Load Outcome, Preferences, and Render Bundle
 // ============================================================================
 
 pub enum CompareMode {
@@ -79,6 +105,8 @@ pub struct LoadOutcome {
     pub error_code: i32,
     pub status_a: zui_data.LoadRecordingStatus,
     pub status_b: zui_data.LoadRecordingStatus,
+    pub error_line: i64,
+    pub error_field: i64,
     pub preserved_previous: bool,
     pub message: string.String,
 }
@@ -124,6 +152,8 @@ pub struct FrameMetrics {
     pub tree_rebuilds: u64,
     pub layout_runs: u64,
     pub paint_runs: u64,
+    pub partial_text_updates: u64,
+    pub semantics_updates: u64,
 }
 
 pub struct RenderedFrameBundle {
@@ -153,7 +183,7 @@ impl InputResult {
 }
 
 // ============================================================================
-// 3. UTF-8 Formatting & Layout Geometry Helpers
+// 4. UTF-8 Formatting & Responsive Layout Geometry Helpers
 // ============================================================================
 
 pub fn push_bytes(buf: Vec<u8>~, src: [u8]^) {
@@ -239,10 +269,19 @@ pub fn load_status_cn(st: zui_data.LoadRecordingStatus) -> [u8]^ {
         zui_data.LoadRecordingStatus.MissingFile => "文件不存在或无法读取 (MissingRecording)",
         zui_data.LoadRecordingStatus.IncompatibleVersion => "录制版本不兼容 (IncompatibleFormat)",
         zui_data.LoadRecordingStatus.UnrecognizedFormat => "录制文件头无法识别 (IncompatibleFormat)",
+        zui_data.LoadRecordingStatus.MalformedRow => "录制记录行残缺或字段非法 (MalformedRow)",
     };
 }
 
-fn format_load_error(label: [u8]^, path: [u8]^, st: zui_data.LoadRecordingStatus, found_ver: u32, preserved: bool) -> string.String {
+fn format_load_error(
+    label: [u8]^,
+    path: [u8]^,
+    st: zui_data.LoadRecordingStatus,
+    found_ver: u32,
+    err_line: i64,
+    err_field: i64,
+    preserved: bool,
+) -> string.String {
     var buf: Vec<u8> = Vec.new();
     push_bytes(buf~, label);
     push_bytes(buf~, ": ");
@@ -250,6 +289,16 @@ fn format_load_error(label: [u8]^, path: [u8]^, st: zui_data.LoadRecordingStatus
     if st.eq(zui_data.LoadRecordingStatus.IncompatibleVersion) {
         push_bytes(buf~, " v");
         push_u64(buf~, u64(found_ver));
+    }
+    if err_line > 0 {
+        push_bytes(buf~, " 第 ");
+        push_i64(buf~, err_line);
+        push_bytes(buf~, " 行");
+        if err_field > 0 {
+            push_bytes(buf~, "第 ");
+            push_i64(buf~, err_field);
+            push_bytes(buf~, " 字段");
+        }
     }
     if path.len() > 0 {
         push_bytes(buf~, " [");
@@ -292,6 +341,127 @@ fn empty_control_tree(root: zui_abi.RootId) -> zui_controls.ControlTree {
     };
 }
 
+fn timeline_category_color(trk: i32, is_diff: bool, is_err: bool) -> zui_abi.LinearRgba {
+    if is_err {
+        return zui_abi.LinearRgba.from_straight(0.90f32, 0.22f32, 0.24f32, 0.96f32);
+    }
+    if is_diff {
+        return zui_abi.LinearRgba.from_straight(0.95f32, 0.65f32, 0.12f32, 0.96f32);
+    }
+    if trk == 0 { return zui_abi.LinearRgba.from_straight(0.24f32, 0.64f32, 0.95f32, 0.92f32); }
+    if trk == 1 { return zui_abi.LinearRgba.from_straight(0.32f32, 0.78f32, 0.56f32, 0.92f32); }
+    if trk == 2 { return zui_abi.LinearRgba.from_straight(0.62f32, 0.44f32, 0.94f32, 0.92f32); }
+    if trk == 3 { return zui_abi.LinearRgba.from_straight(0.20f32, 0.76f32, 0.80f32, 0.92f32); }
+    if trk == 4 { return zui_abi.LinearRgba.from_straight(0.86f32, 0.46f32, 0.72f32, 0.92f32); }
+    return zui_abi.LinearRgba.from_straight(0.54f32, 0.64f32, 0.76f32, 0.92f32);
+}
+
+fn event_is_failed(doc: zui_data.ReplayDocument^, idx: i64) -> bool {
+    if idx < 0 || idx >= doc.len() {
+        return false;
+    }
+    let ev = doc.events.at(idx);
+    return ev.severity.is_failed();
+}
+
+fn event_has_diff(doc: zui_data.ReplayDocument^, idx: i64) -> bool {
+    if idx < 0 || idx >= doc.len() {
+        return false;
+    }
+    let ev = doc.events.at(idx);
+    return ev.has_diff;
+}
+
+fn make_timeline_item_from_doc(
+    doc: zui_data.ReplayDocument^,
+    idx: i64,
+    is_d: bool,
+    extra_err: bool,
+    b_only: bool,
+) -> zui_timeline.TimelineItem {
+    let ev = doc.events.at(idx);
+    let ev_key = ev.item_key;
+    let ev_ts = ev.timestamp_us;
+    let trk = i32(ev.category.code());
+    let is_err = ev.severity.is_failed() || extra_err;
+    var dur: i64 = 11000;
+    if b_only || is_d {
+        dur = 14000;
+    } else if is_err {
+        dur = 15500;
+    }
+    let col = timeline_category_color(trk, is_d, is_err);
+    return zui_timeline.TimelineItem.new(
+        ev_key,
+        idx,
+        trk,
+        ev_ts,
+        ev_ts + dur,
+        col,
+        is_d,
+        is_err,
+    );
+}
+
+fn finalize_bilateral_timeline_viewport(view: zui_timeline.TimelineView~) {
+    if view.items.len() <= 0 {
+        return;
+    }
+    let first_ts = view.items.as_slice()[0].start_us;
+    view.focused_index = 0;
+    view.selected_index = 0;
+    view.playhead_us = f64(first_ts);
+    let span_us = 400000.0;
+    let w = zui_abi.f64_max(100.0, view.content_width());
+    view.px_per_us = zui_abi.f64_clamp(w / span_us, view.min_px_per_us, view.max_px_per_us);
+    view.view_start_us = f64(first_ts);
+}
+
+fn build_bilateral_timeline(
+    doc_a: zui_data.ReplayDocument^,
+    doc_b: zui_data.ReplayDocument^,
+    report: zui_data.DiffReport^,
+    is_dual: bool,
+    viewport: zui_abi.RectF,
+) -> zui_timeline.TimelineView {
+    var view = zui_timeline.TimelineView.new(viewport, 6);
+    let a_len = doc_a.len();
+    let has_doc_b = is_dual && doc_b.is_present();
+    var b_len: i64 = 0;
+    var total = a_len;
+    if has_doc_b {
+        b_len = doc_b.len();
+        total = zui_abi.i64_max(a_len, b_len);
+    }
+    let _ = view.items.reserve(total);
+    var i: i64 = 0;
+    while i < a_len {
+        let is_d = if is_dual {
+            zui_data.diff_report_has_step(report, i)
+        } else {
+            event_has_diff(doc_a, i)
+        };
+        var b_err = false;
+        if has_doc_b && i < b_len {
+            b_err = event_is_failed(doc_b, i);
+        }
+        let item = make_timeline_item_from_doc(doc_a, i, is_d, b_err, false);
+        view.push_item(item);
+        i += 1;
+    }
+    if has_doc_b {
+        var j = a_len;
+        while j < b_len {
+            let is_d = zui_data.diff_report_has_step(report, j);
+            let item = make_timeline_item_from_doc(doc_b, j, is_d, false, true);
+            view.push_item(item);
+            j += 1;
+        }
+    }
+    finalize_bilateral_timeline_viewport(view~);
+    return view;
+}
+
 pub struct LayoutMetrics {
     pub compact: bool,
     pub toolbar_h: f64,
@@ -320,18 +490,16 @@ pub fn compute_responsive_layout(
     let pad = 8.0;
     let gap = 6.0;
     let toolbar_h = if compact { 32.0 } else { 36.0 };
-    // Actual rendered box heights including row/panel vertical padding (p-4 = +8, py-2 = +4, checkbox min_h = 28).
     let toolbar_box_h = toolbar_h + 8.0;
     let banner_h = if has_error { 34.0 } else { 0.0 };
     let swap_h = if swap_open { 38.0 } else { 0.0 };
     let filter_h = if filter_open { 34.0 } else { 0.0 };
 
-    // Timeline strictly occupies bottom dock with guaranteed breathing room above it.
     let tl_h = zui_abi.f64_clamp(h * 0.24, 88.0, 140.0);
     let tl_y = zui_abi.f64_max(pad + toolbar_box_h + 100.0, h - tl_h - pad);
     let tl_rect = zui_abi.RectF.new(pad, tl_y, zui_abi.f64_max(160.0, w - pad * 2.0), zui_abi.f64_max(64.0, h - tl_y - pad));
 
-    var visible_blocks: f64 = 2.0; // toolbar + split_el
+    var visible_blocks: f64 = 2.0;
     if has_error { visible_blocks += 1.0; }
     if swap_open { visible_blocks += 1.0; }
     if filter_open { visible_blocks += 1.0; }
@@ -347,9 +515,9 @@ pub fn compute_responsive_layout(
     let left_inner_w = zui_abi.i64_max(120, i64(zui_abi.f64_floor(left_w)) - 20);
     let right_inner_w = zui_abi.i64_max(140, i64(zui_abi.f64_floor(right_w)) - 20);
 
-    let list_body_h = zui_abi.f64_max(28.0, avail_split_h - 16.0);
-    // Row height 24px + 4px gap = 28px -> dynamically adapts to available height (NEVER hardcoded 8!)
-    let cap = zui_abi.i64_clamp(i64(zui_abi.f64_floor(list_body_h / 28.0)), 1, 24);
+    let list_inner_h = zui_abi.f64_max(30.0, avail_split_h - 12.0);
+    let cap = zui_abi.i64_clamp(i64(zui_abi.f64_floor((list_inner_h + 2.0) / 30.0)), 1, 24);
+    let list_body_h = f64(cap) * 30.0;
 
     return LayoutMetrics {
         compact: compact,
@@ -368,11 +536,11 @@ pub fn compute_responsive_layout(
 }
 
 // ============================================================================
-// 4. Shared Cross-Platform InspectorCore
+// 5. Shared Cross-Platform InspectorCore
 // ============================================================================
 
 pub struct InspectorCore {
-    // Recordings, Mode, Error State & Offline First-Diff Engine
+    // Recordings, Mode, Error State & Bilateral Offline First-Diff Engine
     pub mode: CompareMode,
     pub doc_a: zui_data.ReplayDocument,
     pub doc_b: zui_data.ReplayDocument,
@@ -383,18 +551,23 @@ pub struct InspectorCore {
     pub error_banner: string.String,
     pub query_coord: zui_data.AsyncQueryCoordinator,
     pub vlist: zui_data.VirtualList,
+    pub visible_entries: Vec<zui_data.VisibleRowEntry>,
     pub filtered_indices: Vec<i64>,
     pub filtered_keys: Vec<zui_abi.InstanceKey>,
     pub list_order_rev: u64,
     pub list_scroll_y: f64,
 
-    // Core Reactive State (`zui_core`) & Stable Business-Key Selection (`KeySel`)
+    // Real Reactive Graph (`Sig` -> `Calc` downstream subscribers, zero write-only signals!)
     pub graph: zui_core.ReactiveGraph,
-    pub sig_only_diff: zui_core.SigHandle,
-    pub sig_only_failed: zui_core.SigHandle,
-    pub sig_active_tab: zui_core.SigHandle,
-    pub sig_selected_step: zui_core.SigHandle,
     pub sig_dark_theme: zui_core.SigHandle,
+    pub calc_theme_id: zui_core.CalcHandle,
+    pub sig_selected_step: zui_core.SigHandle,
+    pub sig_active_tab: zui_core.SigHandle,
+    pub calc_detail_key: zui_core.CalcHandle,
+    pub applied_theme_id: i64,
+    pub applied_detail_key: i64,
+
+    // Stable Business-Key Selection (`KeySel`)
     pub selection: zui_core.KeySel,
     pub selected_key: zui_abi.ItemKey,
     pub selected_step: i64,
@@ -404,6 +577,7 @@ pub struct InspectorCore {
     pub swap_editor: zui_controls.SharedTextEditor,
     pub focus: zui_controls.FocusManager,
     pub return_focus_node_id: u64,
+    pub return_focus_item_key: zui_abi.ItemKey,
     pub router: zui_controls.ActionRouter,
     pub arena: zui_controls.GestureArena,
     pub tree: zui_controls.ControlTree,
@@ -411,13 +585,17 @@ pub struct InspectorCore {
     pub allocated_row_slots: i64,
     pub build_round: u64,
 
-    // Dirty Flags & Incremental Instrumentation Counters (UI-3)
+    // Fine-Grained Dirty Flags & Real Cost Counters
     pub dirty_tree: bool,
     pub dirty_layout: bool,
     pub dirty_paint: bool,
+    pub dirty_theme_label: bool,
+    pub dirty_semantics: bool,
     pub tree_rebuilds: u64,
     pub layout_runs: u64,
     pub paint_runs: u64,
+    pub partial_text_updates: u64,
+    pub semantics_updates: u64,
 
     // Style, Theme, Fonts, Text, Timeline, Semantics & DevTools
     pub styles: zui_style.StyleRegistry,
@@ -430,7 +608,7 @@ pub struct InspectorCore {
     pub diag: zui_devtools.DiagRecorder,
     pub inspect_index: zui_devtools.InspectIndex,
 
-    // User Preferences & Transient UI State
+    // Plain Local UI State (only properties with downstream reactive Calc use Sig!)
     pub split_ratio: f64,
     pub dark_theme: bool,
     pub filter_panel_open: bool,
@@ -444,7 +622,7 @@ pub struct InspectorCore {
     pub last_copied_location: string.String,
     pub last_output_seq: u64,
 
-    // Stable Persistent Control Handles (preserved across frames!)
+    // Stable Persistent Control Handles
     pub search_el: zui_controls.El,
     pub filter_toggle_el: zui_controls.El,
     pub locate_diff_el: zui_controls.El,
@@ -463,6 +641,7 @@ pub struct InspectorCore {
     pub only_failed_el: zui_controls.El,
     pub filter_hint_el: zui_controls.El,
     pub split_el: zui_controls.El,
+    pub left_pane_el: zui_controls.El,
     pub empty_list_el: zui_controls.El,
     pub tab_overview_btn_el: zui_controls.El,
     pub tab_diff_btn_el: zui_controls.El,
@@ -478,6 +657,7 @@ pub struct InspectorCore {
     pub popup_el: zui_controls.El,
     pub popup_close_el: zui_controls.El,
     pub row_slot_els: Vec<zui_controls.El>,
+    pub row_slot_node_ids: Vec<u64>,
     pub visible_row_els: Vec<zui_controls.El>,
     pub visible_row_steps: Vec<i64>,
 }
@@ -487,12 +667,10 @@ impl InspectorCore {
         let root = driver.root;
         let vp = driver.env.viewport;
 
-        // Default built-in demo pair (ONLY used when caller does not specify --a / --b).
         let doc_a = zui_data.ReplayDocument.build_chinese_demo(1u64, 1u64, 520);
         let doc_b = build_demo_candidate_b();
         let diff_report = zui_data.compare_recordings(doc_a^, doc_b^);
 
-        // Persistent Chinese Search Editor & Swap-B Path Editor
         let search_sid = driver.mint_text_session_id(1u32);
         let search_binding = zui_abi.BindingId.new(root, 1u32, 1u64, 1u64);
         let search_editor = zui_controls.SharedTextEditor.open(search_sid, search_binding, "", false);
@@ -502,7 +680,7 @@ impl InspectorCore {
         let swap_editor = zui_controls.SharedTextEditor.open(swap_sid, swap_binding, "", false);
 
         let lm = compute_responsive_layout(vp, 0.46, true, false, false);
-        let timeline = zui_timeline.TimelineView.from_replay_document(doc_a^, lm.timeline_rect);
+        let timeline = build_bilateral_timeline(doc_a^, doc_b^, diff_report^, true, lm.timeline_rect);
 
         var first_key = zui_abi.ItemKey.invalid();
         var first_step: i64 = -1;
@@ -513,16 +691,31 @@ impl InspectorCore {
             let _ = sel.select_single(first_key);
         }
 
-        // Reactive signals in zui_core.ReactiveGraph
+        // Real ReactiveGraph: ONLY signals with live downstream Calc subscribers!
         var graph = zui_core.ReactiveGraph.new(1u64);
-        let sig_only_diff = graph.create_sig_bool(false) match { .ok(h) => h, .err(_) => zui_core.SigHandle.invalid() };
-        let sig_only_failed = graph.create_sig_bool(false) match { .ok(h) => h, .err(_) => zui_core.SigHandle.invalid() };
-        let sig_active_tab = graph.create_sig_i64(i64(tab_key_overview())) match { .ok(h) => h, .err(_) => zui_core.SigHandle.invalid() };
-        let sig_selected_step = graph.create_sig_i64(first_step) match { .ok(h) => h, .err(_) => zui_core.SigHandle.invalid() };
         let sig_dark_theme = graph.create_sig_bool(true) match { .ok(h) => h, .err(_) => zui_core.SigHandle.invalid() };
+        var theme_in: Vec<zui_core.DepTarget> = Vec.new();
+        theme_in.push(zui_core.DepTarget.Sig(sig_dark_theme));
+        let calc_theme_id = graph.create_calc(calc_theme_id_fn, theme_in, 1) match {
+            .ok(h) => h,
+            .err(_) => zui_core.CalcHandle.invalid(),
+        };
+
+        let sig_selected_step = graph.create_sig_i64(first_step) match { .ok(h) => h, .err(_) => zui_core.SigHandle.invalid() };
+        let sig_active_tab = graph.create_sig_i64(i64(tab_key_overview())) match { .ok(h) => h, .err(_) => zui_core.SigHandle.invalid() };
+        var det_in: Vec<zui_core.DepTarget> = Vec.new();
+        det_in.push(zui_core.DepTarget.Sig(sig_selected_step));
+        det_in.push(zui_core.DepTarget.Sig(sig_active_tab));
+        let calc_detail_key = graph.create_calc(calc_detail_key_fn, det_in, 2) match {
+            .ok(h) => h,
+            .err(_) => zui_core.CalcHandle.invalid(),
+        };
 
         var router = zui_controls.ActionRouter.new();
         router.find_action_id = act_focus_search();
+
+        var qcoord = zui_data.AsyncQueryCoordinator.new(root, 1u64);
+        qcoord.sync_source_gens(doc_a.source_gen, doc_b.source_gen);
 
         let inv_el = zui_controls.El.invalid();
 
@@ -535,18 +728,21 @@ impl InspectorCore {
             diff_report: diff_report,
             has_error: false,
             error_banner: string.empty(),
-            query_coord: zui_data.AsyncQueryCoordinator.new(root, 1u64),
-            vlist: zui_data.VirtualList.new_fixed(28.0, 2, 4),
+            query_coord: qcoord,
+            vlist: zui_data.VirtualList.new_fixed(30.0, 2, 4),
+            visible_entries: Vec.new(),
             filtered_indices: Vec.new(),
             filtered_keys: Vec.new(),
             list_order_rev: 0u64,
             list_scroll_y: 0.0,
             graph: graph,
-            sig_only_diff: sig_only_diff,
-            sig_only_failed: sig_only_failed,
-            sig_active_tab: sig_active_tab,
-            sig_selected_step: sig_selected_step,
             sig_dark_theme: sig_dark_theme,
+            calc_theme_id: calc_theme_id,
+            sig_selected_step: sig_selected_step,
+            sig_active_tab: sig_active_tab,
+            calc_detail_key: calc_detail_key,
+            applied_theme_id: 0,
+            applied_detail_key: -999999,
             selection: sel,
             selected_key: first_key,
             selected_step: first_step,
@@ -554,6 +750,7 @@ impl InspectorCore {
             swap_editor: swap_editor,
             focus: zui_controls.FocusManager.new(),
             return_focus_node_id: 0u64,
+            return_focus_item_key: zui_abi.ItemKey.invalid(),
             router: router,
             arena: zui_controls.GestureArena.new(),
             tree: empty_control_tree(root),
@@ -563,9 +760,13 @@ impl InspectorCore {
             dirty_tree: true,
             dirty_layout: true,
             dirty_paint: true,
+            dirty_theme_label: false,
+            dirty_semantics: true,
             tree_rebuilds: 0u64,
             layout_runs: 0u64,
             paint_runs: 0u64,
+            partial_text_updates: 0u64,
+            semantics_updates: 0u64,
             styles: zui_style.StyleRegistry.new(),
             themes: zui_style.ThemeRegistry.new(),
             fonts: zui_text.FontRegistry.with_default_linux_fonts(),
@@ -605,6 +806,7 @@ impl InspectorCore {
             only_failed_el: inv_el,
             filter_hint_el: inv_el,
             split_el: inv_el,
+            left_pane_el: inv_el,
             empty_list_el: inv_el,
             tab_overview_btn_el: inv_el,
             tab_diff_btn_el: inv_el,
@@ -620,53 +822,61 @@ impl InspectorCore {
             popup_el: inv_el,
             popup_close_el: inv_el,
             row_slot_els: Vec.new(),
+            row_slot_node_ids: Vec.new(),
             visible_row_els: Vec.new(),
             visible_row_steps: Vec.new(),
         };
 
-        core.sync_timeline_diff_markers();
         core.run_filter_sync(driver);
         core.sync_ui_if_needed(driver);
         return core;
     }
 
     // ========================================================================
-    // UI-1: Trusted External Recording Loading, Single-File Mode & Safe Swap-B
+    // Bilateral Step Lookup & Present-Key Helpers (UI-1)
     // ========================================================================
 
-    fn sync_timeline_diff_markers(self~) {
-        let items = self.timeline.items.as_mut_slice();
-        let is_dual = self.mode.is_dual();
-        var i: i64 = 0;
-        while i < items.len() {
-            let is_d = if is_dual {
-                zui_data.diff_report_has_step(self.diff_report^, items[i].step_index)
-            } else {
-                items[i].is_diff
-            };
-            items[i].is_diff = is_d;
-            if items[i].is_error {
-                items[i].color = zui_abi.LinearRgba.from_straight(0.90f32, 0.22f32, 0.24f32, 0.96f32);
-            } else if is_d {
-                items[i].color = zui_abi.LinearRgba.from_straight(0.95f32, 0.65f32, 0.12f32, 0.96f32);
-            } else {
-                let trk = items[i].track;
-                items[i].color = if trk == 0 {
-                    zui_abi.LinearRgba.from_straight(0.24f32, 0.64f32, 0.95f32, 0.92f32)
-                } else if trk == 1 {
-                    zui_abi.LinearRgba.from_straight(0.32f32, 0.78f32, 0.56f32, 0.92f32)
-                } else if trk == 2 {
-                    zui_abi.LinearRgba.from_straight(0.62f32, 0.44f32, 0.94f32, 0.92f32)
-                } else if trk == 3 {
-                    zui_abi.LinearRgba.from_straight(0.20f32, 0.76f32, 0.80f32, 0.92f32)
-                } else if trk == 4 {
-                    zui_abi.LinearRgba.from_straight(0.86f32, 0.46f32, 0.72f32, 0.92f32)
-                } else {
-                    zui_abi.LinearRgba.from_straight(0.54f32, 0.64f32, 0.76f32, 0.92f32)
-                };
-            }
-            i += 1;
+    pub fn bilateral_total_steps(self^) -> i64 {
+        if self.mode.is_dual() && self.doc_b.is_present() {
+            return zui_abi.i64_max(self.doc_a.len(), self.doc_b.len());
         }
+        return self.doc_a.len();
+    }
+
+    pub fn present_key_for_step(self^, step: i64) -> zui_abi.ItemKey {
+        if step < 0 { return zui_abi.ItemKey.invalid(); }
+        if step < self.doc_a.len() {
+            return self.doc_a.events.at(step).item_key;
+        }
+        if self.mode.is_dual() && self.doc_b.is_present() && step < self.doc_b.len() {
+            return self.doc_b.events.at(step).item_key;
+        }
+        return zui_abi.ItemKey.invalid();
+    }
+
+    pub fn find_step_by_item_key(self^, key: zui_abi.ItemKey) -> i64 {
+        if !key.is_valid() { return -1; }
+        let s_a = self.doc_a.find_step_by_key(key);
+        if s_a >= 0 { return s_a; }
+        if self.mode.is_dual() && self.doc_b.is_present() {
+            let s_b = self.doc_b.find_step_by_key(key);
+            if s_b >= 0 { return s_b; }
+        }
+        return -1;
+    }
+
+    fn format_row_title(self^, entry: zui_data.VisibleRowEntry) -> Vec<u8> {
+        var out: Vec<u8> = Vec.new();
+        if entry.has_a && entry.step_index < self.doc_a.len() {
+            if self.mode.is_dual() && !entry.has_b {
+                push_bytes(out~, "[仅A] ");
+            }
+            push_bytes(out~, string.as_bytes(self.doc_a.events.at(entry.step_index).title^));
+        } else if entry.has_b && entry.step_index < self.doc_b.len() {
+            push_bytes(out~, "[仅B] ");
+            push_bytes(out~, string.as_bytes(self.doc_b.events.at(entry.step_index).title^));
+        }
+        return out;
     }
 
     fn clear_selection_state(self~) {
@@ -675,6 +885,10 @@ impl InspectorCore {
         self.selection = zui_core.KeySel.new();
         let _ = self.graph.set_i64(self.sig_selected_step, -1);
     }
+
+    // ========================================================================
+    // UI-1: Strict External Recording Loading, Single-File Mode & Safe Swap-B
+    // ========================================================================
 
     pub fn load_external_pair(self~, driver: zui_host.HostDriver~, path_a: [u8]^, path_b: [u8]^) -> LoadOutcome {
         let res_a = zui_data.load_recording_file_checked(path_a, 1u64, self.doc_a.source_gen + 1u64);
@@ -688,44 +902,55 @@ impl InspectorCore {
         self.doc_a = res_a.doc;
         self.doc_b = res_b.doc;
         self.diff_report = zui_data.compare_recordings(self.doc_a^, self.doc_b^);
+        self.query_coord.sync_source_gens(self.doc_a.source_gen, self.doc_b.source_gen);
 
-        let lm = compute_responsive_layout(driver.env.viewport, self.split_ratio, self.filter_panel_open, !st_a.is_ok() || !st_b.is_ok(), self.swap_bar_open);
-        self.timeline = zui_timeline.TimelineView.from_replay_document(self.doc_a^, lm.timeline_rect);
-        self.sync_timeline_diff_markers();
+        let had_err = !st_a.is_ok() || !st_b.is_ok();
+        let lm = compute_responsive_layout(driver.env.viewport, self.split_ratio, self.filter_panel_open, had_err, self.swap_bar_open);
+        self.timeline = build_bilateral_timeline(self.doc_a^, self.doc_b^, self.diff_report^, true, lm.timeline_rect);
 
         if !st_a.is_ok() {
-            let msg = format_load_error("读取录制 A 失败", path_a, st_a, res_a.found_version, false);
+            let msg = format_load_error("读取录制 A 失败", path_a, st_a, res_a.found_version, res_a.error_line, res_a.error_field, false);
             self.has_error = true;
             self.error_banner = zui_data.clone_string_safe(msg^);
             self.clear_selection_state();
             self.run_filter_sync(driver);
             self.mark_layout_dirty(driver);
             let code = if st_a.eq(zui_data.LoadRecordingStatus.MissingFile) { 2 } else { 3 };
-            return LoadOutcome { ok: false, error_code: code, status_a: st_a, status_b: st_b, preserved_previous: false, message: msg };
+            return LoadOutcome {
+                ok: false,
+                error_code: code,
+                status_a: st_a,
+                status_b: st_b,
+                error_line: res_a.error_line,
+                error_field: res_a.error_field,
+                preserved_previous: false,
+                message: msg,
+            };
         }
 
         if !st_b.is_ok() {
-            let msg = format_load_error("读取录制 B 失败", path_b, st_b, res_b.found_version, false);
+            let msg = format_load_error("读取录制 B 失败", path_b, st_b, res_b.found_version, res_b.error_line, res_b.error_field, false);
             self.has_error = true;
             self.error_banner = zui_data.clone_string_safe(msg^);
-            if self.doc_a.len() > 0 {
-                let _ = self.select_step(driver, 0);
-            } else {
-                self.clear_selection_state();
-            }
+            self.clear_selection_state();
             self.run_filter_sync(driver);
             self.mark_layout_dirty(driver);
             let code = if st_b.eq(zui_data.LoadRecordingStatus.MissingFile) { 2 } else { 3 };
-            return LoadOutcome { ok: false, error_code: code, status_a: st_a, status_b: st_b, preserved_previous: false, message: msg };
+            return LoadOutcome {
+                ok: false,
+                error_code: code,
+                status_a: st_a,
+                status_b: st_b,
+                error_line: res_b.error_line,
+                error_field: res_b.error_field,
+                preserved_previous: false,
+                message: msg,
+            };
         }
 
         self.has_error = false;
         self.error_banner = string.empty();
-        if self.doc_a.len() > 0 {
-            let _ = self.select_step(driver, 0);
-        } else {
-            self.clear_selection_state();
-        }
+        self.clear_selection_state();
         self.run_filter_sync(driver);
         self.mark_layout_dirty(driver);
         return LoadOutcome {
@@ -733,6 +958,8 @@ impl InspectorCore {
             error_code: 0,
             status_a: st_a,
             status_b: st_b,
+            error_line: 0,
+            error_field: 0,
             preserved_previous: false,
             message: string.empty(),
         };
@@ -753,12 +980,13 @@ impl InspectorCore {
             total_diff_steps: 0,
             diffs: Vec.new(),
         };
+        self.query_coord.sync_source_gens(self.doc_a.source_gen, 0u64);
 
         let lm = compute_responsive_layout(driver.env.viewport, self.split_ratio, self.filter_panel_open, !st_a.is_ok(), self.swap_bar_open);
-        self.timeline = zui_timeline.TimelineView.from_replay_document(self.doc_a^, lm.timeline_rect);
+        self.timeline = build_bilateral_timeline(self.doc_a^, self.doc_b^, self.diff_report^, false, lm.timeline_rect);
 
         if !st_a.is_ok() {
-            let msg = format_load_error("读取单录制 A 失败", path_a, st_a, res_a.found_version, false);
+            let msg = format_load_error("读取单录制 A 失败", path_a, st_a, res_a.found_version, res_a.error_line, res_a.error_field, false);
             self.has_error = true;
             self.error_banner = zui_data.clone_string_safe(msg^);
             self.clear_selection_state();
@@ -770,6 +998,8 @@ impl InspectorCore {
                 error_code: code,
                 status_a: st_a,
                 status_b: zui_data.LoadRecordingStatus.Ok,
+                error_line: res_a.error_line,
+                error_field: res_a.error_field,
                 preserved_previous: false,
                 message: msg,
             };
@@ -777,11 +1007,7 @@ impl InspectorCore {
 
         self.has_error = false;
         self.error_banner = string.empty();
-        if self.doc_a.len() > 0 {
-            let _ = self.select_step(driver, 0);
-        } else {
-            self.clear_selection_state();
-        }
+        self.clear_selection_state();
         self.run_filter_sync(driver);
         self.mark_layout_dirty(driver);
         return LoadOutcome {
@@ -789,19 +1015,20 @@ impl InspectorCore {
             error_code: 0,
             status_a: st_a,
             status_b: zui_data.LoadRecordingStatus.Ok,
+            error_line: 0,
+            error_field: 0,
             preserved_previous: false,
             message: string.empty(),
         };
     }
 
-    // Replace Candidate Recording B from disk.
-    // CRITICAL (UI-1): If loading new B fails, PRESERVE the previous valid recording pair,
-    // diff_report, filtered list, selection, and timeline intact while showing a clear error banner!
+    // Strict swap-B: rejects MissingFile, IncompatibleVersion, UnrecognizedFormat, AND MalformedRow
+    // BEFORE mutating current snapshot so previous valid pair stays 100% intact and usable!
     pub fn swap_recording_b(self~, driver: zui_host.HostDriver~, path_b: [u8]^) -> LoadOutcome {
         let res_b = zui_data.load_recording_file_checked(path_b, 2u64, self.doc_b.source_gen + 1u64);
         let st_b = res_b.status;
         if !st_b.is_ok() {
-            let msg = format_load_error("替换录制 B 失败", path_b, st_b, res_b.found_version, true);
+            let msg = format_load_error("替换录制 B 失败", path_b, st_b, res_b.found_version, res_b.error_line, res_b.error_field, true);
             self.has_error = true;
             self.error_banner = zui_data.clone_string_safe(msg^);
             self.mark_layout_dirty(driver);
@@ -811,30 +1038,29 @@ impl InspectorCore {
                 error_code: code,
                 status_a: zui_data.LoadRecordingStatus.Ok,
                 status_b: st_b,
+                error_line: res_b.error_line,
+                error_field: res_b.error_field,
                 preserved_previous: true,
                 message: msg,
             };
         }
 
-        // Valid new B -> commit swap, recompute diff, refresh timeline & diff-aware filter!
         self.mode = CompareMode.DualCompare;
         self.path_b = zui_data.string_from_bytes_lossless(path_b);
         self.doc_b = res_b.doc;
         self.has_error = false;
         self.error_banner = string.empty();
         self.diff_report = zui_data.compare_recordings(self.doc_a^, self.doc_b^);
+        self.query_coord.sync_source_gens(self.doc_a.source_gen, self.doc_b.source_gen);
 
-        // Rebuild timeline colors from doc_a + new diff_report
         let tl_rect = self.timeline.viewport;
-        self.timeline = zui_timeline.TimelineView.from_replay_document(self.doc_a^, tl_rect);
-        self.sync_timeline_diff_markers();
+        self.timeline = build_bilateral_timeline(self.doc_a^, self.doc_b^, self.diff_report^, true, tl_rect);
 
-        // Re-filter against new diff_report (e.g. only_diff=true switches from [#108] to [#42]!)
         self.run_filter_sync(driver);
 
-        // Synchronize list, detail, and timeline to the new first diff automatically if present!
+        // Select new first diff ONLY if it exists in current visible filtered results (UI-1 invariant!).
         let new_first = self.diff_report.first_diff_step();
-        if new_first >= 0 && new_first < self.doc_a.len() {
+        if new_first >= 0 && self.find_filtered_pos(new_first) >= 0 {
             let _ = self.select_step(driver, new_first);
         }
         self.mark_layout_dirty(driver);
@@ -843,6 +1069,8 @@ impl InspectorCore {
             error_code: 0,
             status_a: zui_data.LoadRecordingStatus.Ok,
             status_b: st_b,
+            error_line: 0,
+            error_field: 0,
             preserved_previous: false,
             message: string.empty(),
         };
@@ -855,11 +1083,18 @@ impl InspectorCore {
     pub fn mark_layout_dirty(self~, driver: zui_host.HostDriver~) {
         self.dirty_layout = true;
         self.dirty_paint = true;
+        self.dirty_semantics = true;
         driver.dirty_layout = true;
         driver.dirty_paint = true;
     }
 
     pub fn mark_paint_dirty(self~, driver: zui_host.HostDriver~) {
+        self.dirty_paint = true;
+        driver.dirty_paint = true;
+    }
+
+    pub fn mark_semantics_dirty(self~, driver: zui_host.HostDriver~) {
+        self.dirty_semantics = true;
         self.dirty_paint = true;
         driver.dirty_paint = true;
     }
@@ -890,14 +1125,11 @@ impl InspectorCore {
     pub fn restore_prefs(self~, driver: zui_host.HostDriver~, prefs: InspectorPrefs) {
         self.split_ratio = zui_abi.f64_clamp(prefs.split_ratio, 0.30, 0.70);
         self.dark_theme = prefs.dark_theme;
-        let tid = if self.dark_theme { 1u64 } else { 2u64 };
-        let _ = self.themes.set_active_by_id(tid);
         let _ = self.graph.set_bool(self.sig_dark_theme, self.dark_theme);
+        self.dirty_theme_label = true;
         self.only_diff = prefs.only_diff;
-        let _ = self.graph.set_bool(self.sig_only_diff, self.only_diff);
         self.only_recorded_flag = prefs.only_recorded_flag;
         self.only_failed = prefs.only_failed;
-        let _ = self.graph.set_bool(self.sig_only_failed, self.only_failed);
         self.filter_panel_open = prefs.filter_panel_open;
         self.active_tab = prefs.active_tab;
         let _ = self.graph.set_i64(self.sig_active_tab, i64(self.active_tab));
@@ -906,7 +1138,7 @@ impl InspectorCore {
     }
 
     // ========================================================================
-    // Filtering, VirtualList & Stable Business-Key Selection
+    // Bilateral Filtering, Non-Overscan Screen Viewport & Visible-List Selection
     // ========================================================================
 
     pub fn current_pair_filter(self^) -> zui_data.PairFilterOptions {
@@ -936,7 +1168,7 @@ impl InspectorCore {
     }
 
     pub fn submit_async_query(self~, filter: zui_data.QueryFilter) -> zui_data.QueryReceipt {
-        return self.query_coord.submit(filter);
+        return self.query_coord.submit_pair(filter, self.doc_a.source_gen, self.doc_b.source_gen);
     }
 
     pub fn complete_async_query(
@@ -952,9 +1184,21 @@ impl InspectorCore {
             filter.only_failed,
             filter.category_mask,
         );
-        let fres = zui_data.filter_replay_against_diff(self.doc_a^, self.diff_report^, opts^, self.list_order_rev + 1u64);
-        let outcome = self.query_coord.complete(receipt, fres.matched_indices, self.doc_a.source_gen);
+        let fres = zui_data.filter_replay_pair_bilateral(
+            self.doc_a^,
+            self.doc_b^,
+            self.diff_report^,
+            opts^,
+            self.list_order_rev + 1u64,
+        );
+        let outcome = self.query_coord.complete_pair(
+            receipt,
+            fres.matched_indices,
+            self.doc_a.source_gen,
+            self.doc_b.source_gen,
+        );
         if outcome.eq(zui_data.CompleteOutcome.Accepted) {
+            self.visible_entries = fres.rows;
             self.apply_committed_query_to_vlist(driver);
         }
         return outcome;
@@ -962,11 +1206,34 @@ impl InspectorCore {
 
     pub fn run_filter_sync(self~, driver: zui_host.HostDriver~) {
         let qf = self.current_query_filter();
-        let receipt = self.query_coord.submit(qf);
+        let receipt = self.query_coord.submit_pair(qf, self.doc_a.source_gen, self.doc_b.source_gen);
         let opts = self.current_pair_filter();
-        let fres = zui_data.filter_replay_against_diff(self.doc_a^, self.diff_report^, opts^, self.list_order_rev + 1u64);
-        let _ = self.query_coord.complete(receipt, fres.matched_indices, self.doc_a.source_gen);
-        self.apply_committed_query_to_vlist(driver);
+        let fres = zui_data.filter_replay_pair_bilateral(
+            self.doc_a^,
+            self.doc_b^,
+            self.diff_report^,
+            opts^,
+            self.list_order_rev + 1u64,
+        );
+        let outcome = self.query_coord.complete_pair(
+            receipt,
+            fres.matched_indices,
+            self.doc_a.source_gen,
+            self.doc_b.source_gen,
+        );
+        if outcome.eq(zui_data.CompleteOutcome.Accepted) {
+            self.visible_entries = fres.rows;
+            self.apply_committed_query_to_vlist(driver);
+        }
+    }
+
+    fn effective_list_screen_h(self^, driver: zui_host.HostDriver^) -> f64 {
+        let lm = compute_responsive_layout(driver.env.viewport, self.split_ratio, self.filter_panel_open, self.has_error, self.swap_bar_open);
+        if self.allocated_row_slots > 0 {
+            let max_rows = zui_abi.i64_min(lm.visible_row_capacity, self.allocated_row_slots);
+            return f64(max_rows) * 30.0;
+        }
+        return f64(lm.visible_row_capacity) * 30.0;
     }
 
     fn apply_committed_query_to_vlist(self~, driver: zui_host.HostDriver~) {
@@ -978,33 +1245,28 @@ impl InspectorCore {
 
         self.filtered_indices.truncate(0);
         self.filtered_keys.truncate(0);
-        let matched = self.query_coord.committed_result.matched_indices.as_slice();
-        let _ = self.filtered_indices.reserve(matched.len());
-        let _ = self.filtered_keys.reserve(matched.len());
+        let entries = self.visible_entries.as_slice();
+        let _ = self.filtered_indices.reserve(entries.len());
+        let _ = self.filtered_keys.reserve(entries.len());
         var i: i64 = 0;
-        while i < matched.len() {
-            let step = matched[i];
-            if step >= 0 && step < self.doc_a.len() {
-                self.filtered_indices.push(step);
-                let k = self.doc_a.events.at(step).item_key;
-                self.filtered_keys.push(zui_abi.InstanceKey.new(1u32, 1u64, k, 0u32));
-            }
+        while i < entries.len() {
+            let ent = entries[i];
+            self.filtered_indices.push(ent.step_index);
+            self.filtered_keys.push(zui_abi.InstanceKey.new(1u32, 1u64, ent.item_key, 0u32));
             i += 1;
         }
         self.list_order_rev += 1u64;
 
-        let lm = compute_responsive_layout(driver.env.viewport, self.split_ratio, self.filter_panel_open, self.has_error, self.swap_bar_open);
+        let screen_h = self.effective_list_screen_h(driver.*^);
         if anchor.valid && self.filtered_keys.len() > 0 {
-            let res = self.vlist.resolve_anchor(anchor, self.filtered_keys.as_slice(), lm.list_body_h);
+            let res = self.vlist.resolve_anchor(anchor, self.filtered_keys.as_slice(), screen_h);
             self.list_scroll_y = res.new_scroll_y;
         } else {
             self.list_scroll_y = 0.0;
         }
-        let _ = self.vlist.sync_viewport(self.list_scroll_y, lm.list_body_h, self.list_order_rev, self.filtered_keys.as_slice());
+        let _ = self.vlist.sync_viewport(self.list_scroll_y, screen_h, self.list_order_rev, self.filtered_keys.as_slice());
 
-        // Selection obeys current visible results (UI-1):
-        // - If zero matches, clear list selection cleanly (global first diff stays shown in diff panel).
-        // - If current selected_step is not in filtered_indices, select first visible match.
+        // Selection strictly obeys visible filtered results (UI-1):
         if self.filtered_indices.len() == 0 {
             self.clear_selection_state();
         } else if self.find_filtered_pos(self.selected_step) < 0 {
@@ -1030,6 +1292,7 @@ impl InspectorCore {
         if n <= 1 { return; }
         let idx_s = self.filtered_indices.as_mut_slice();
         let key_s = self.filtered_keys.as_mut_slice();
+        let ent_s = self.visible_entries.as_mut_slice();
         var l: i64 = 0;
         var r = n - 1;
         while l < r {
@@ -1039,63 +1302,71 @@ impl InspectorCore {
             let tk = key_s[l];
             key_s[l] = key_s[r];
             key_s[r] = tk;
+            let te = ent_s[l];
+            ent_s[l] = ent_s[r];
+            ent_s[r] = te;
             l += 1;
             r -= 1;
         }
         self.list_order_rev += 1u64;
-        let lm = compute_responsive_layout(driver.env.viewport, self.split_ratio, self.filter_panel_open, self.has_error, self.swap_bar_open);
-        let _ = self.vlist.sync_viewport(self.list_scroll_y, lm.list_body_h, self.list_order_rev, self.filtered_keys.as_slice());
+        let screen_h = self.effective_list_screen_h(driver.*^);
+        let _ = self.vlist.sync_viewport(self.list_scroll_y, screen_h, self.list_order_rev, self.filtered_keys.as_slice());
         self.mark_layout_dirty(driver);
     }
 
     pub fn scroll_list_by(self~, driver: zui_host.HostDriver~, dy: f64) -> bool {
-        let lm = compute_responsive_layout(driver.env.viewport, self.split_ratio, self.filter_panel_open, self.has_error, self.swap_bar_open);
-        let total_h = f64(self.filtered_keys.len()) * 28.0;
-        let max_scroll = zui_abi.f64_max(0.0, total_h - lm.list_body_h);
+        let screen_h = self.effective_list_screen_h(driver.*^);
+        let total_h = f64(self.filtered_keys.len()) * 30.0;
+        let max_scroll = zui_abi.f64_max(0.0, total_h - screen_h);
         let next_y = zui_abi.f64_clamp(self.list_scroll_y + dy, 0.0, max_scroll);
         if zui_abi.f64_abs(next_y - self.list_scroll_y) < 0.1 {
             return false;
         }
         self.list_scroll_y = next_y;
-        let _ = self.vlist.sync_viewport(self.list_scroll_y, lm.list_body_h, self.list_order_rev, self.filtered_keys.as_slice());
+        let _ = self.vlist.sync_viewport(self.list_scroll_y, screen_h, self.list_order_rev, self.filtered_keys.as_slice());
         self.mark_layout_dirty(driver);
         return true;
     }
 
+    // Select a step ONLY if it exists in current visible `filtered_indices` (UI-1 & UI-2)!
+    // Scrolls `list_scroll_y` so target row (including last row 519!) is GUARANTEED on-screen!
     pub fn select_step(self~, driver: zui_host.HostDriver~, step: i64) -> bool {
-        if step < 0 || step >= self.doc_a.len() {
+        let pos = self.find_filtered_pos(step);
+        if pos < 0 {
             return false;
         }
-        let key = self.doc_a.events.at(step).item_key;
+        let ent = self.visible_entries.as_slice()[pos];
+        let key = ent.item_key;
         self.selected_step = step;
         self.selected_key = key;
         let _ = self.selection.select_single(key);
         let _ = self.graph.set_i64(self.sig_selected_step, step);
 
         // Synchronize bottom TimelineView playhead & focus with selected step!
-        if step < self.timeline.items.len() {
+        if step >= 0 && step < self.timeline.items.len() {
             self.timeline.focused_index = step;
             self.timeline.selected_index = step;
-            let ts = f64(self.doc_a.events.at(step).timestamp_us);
+            let ts = f64(self.timeline.items.as_slice()[step].start_us);
             self.timeline.set_playhead(ts);
             self.timeline.center_on_time(ts);
         }
 
-        // Keep selected row scrolled into viewport if present in filtered results.
-        let pos = self.find_filtered_pos(step);
-        if pos >= 0 {
-            let lm = compute_responsive_layout(driver.env.viewport, self.split_ratio, self.filter_panel_open, self.has_error, self.swap_bar_open);
-            let row_y = self.vlist.row_offset_for(pos, self.filtered_keys.len());
-            if row_y < self.list_scroll_y || row_y + 28.0 > self.list_scroll_y + lm.list_body_h {
-                self.list_scroll_y = zui_abi.f64_max(0.0, row_y - 28.0);
-                let _ = self.vlist.sync_viewport(self.list_scroll_y, lm.list_body_h, self.list_order_rev, self.filtered_keys.as_slice());
-            }
+        // Scroll VirtualList so `pos` is strictly inside `[screen_start, screen_end)` (even for last row 519!).
+        let screen_h = self.effective_list_screen_h(driver.*^);
+        let total_h = f64(self.filtered_keys.len()) * 30.0;
+        let max_scroll = zui_abi.f64_max(0.0, total_h - screen_h);
+        let row_top = f64(pos) * 30.0;
+        let row_bottom = row_top + 30.0;
+        if row_top < self.list_scroll_y {
+            self.list_scroll_y = zui_abi.f64_clamp(row_top, 0.0, max_scroll);
+        } else if row_bottom > self.list_scroll_y + screen_h {
+            self.list_scroll_y = zui_abi.f64_clamp(row_bottom - screen_h, 0.0, max_scroll);
         }
+        let _ = self.vlist.sync_viewport(self.list_scroll_y, screen_h, self.list_order_rev, self.filtered_keys.as_slice());
         self.mark_layout_dirty(driver);
         return true;
     }
 
-    // Navigate strictly within current filtered visible list (UI-1 zero-match & filter obedience!).
     pub fn move_selection_in_filtered(self~, driver: zui_host.HostDriver~, delta: i64) -> bool {
         let n = self.filtered_indices.len();
         if n <= 0 {
@@ -1114,22 +1385,34 @@ impl InspectorCore {
         return self.select_step(driver, target_step);
     }
 
+    // Locate global first divergence: switches to Diff tab and selects the step ONLY if it is
+    // present in the current filtered results (NEVER leaks hidden step into empty filtered selection!).
     pub fn locate_first_diff(self~, driver: zui_host.HostDriver~) -> i64 {
         let step = self.diff_report.first_diff_step();
-        if step < 0 || step >= self.doc_a.len() {
-            self.active_tab = tab_key_diff();
-            let _ = self.graph.set_i64(self.sig_active_tab, i64(self.active_tab));
+        self.active_tab = tab_key_diff();
+        let _ = self.graph.set_i64(self.sig_active_tab, i64(self.active_tab));
+        if step < 0 || step >= self.bilateral_total_steps() {
             self.mark_layout_dirty(driver);
             return -1;
         }
-        self.active_tab = tab_key_diff();
-        let _ = self.graph.set_i64(self.sig_active_tab, i64(self.active_tab));
-        let _ = self.select_step(driver, step);
+        // Only update list selection when step is in current visible results!
+        if self.find_filtered_pos(step) >= 0 {
+            let _ = self.select_step(driver, step);
+        } else {
+            // Keep timeline centered on global first diff for visual inspection while list selection stays honest!
+            if step < self.timeline.items.len() {
+                self.timeline.focused_index = step;
+                let ts = f64(self.timeline.items.as_slice()[step].start_us);
+                self.timeline.set_playhead(ts);
+                self.timeline.center_on_time(ts);
+            }
+            self.mark_layout_dirty(driver);
+        }
         let _ = self.diag.record_action(
             self.last_output_seq * 16667u64,
             driver.root,
             self.locate_diff_el.node_id,
-            self.selected_key,
+            self.present_key_for_step(step),
             "locate_first_diff",
             zui_devtools.SensitivityLevel.Public,
         );
@@ -1149,7 +1432,7 @@ impl InspectorCore {
 
     pub fn format_selected_location(self^) -> string.String {
         var buf: Vec<u8> = Vec.new();
-        if self.selected_step < 0 || self.doc_a.len() == 0 {
+        if self.selected_step < 0 || !self.selected_key.is_valid() {
             push_bytes(buf~, "replay://empty");
             return zui_data.string_from_bytes_lossless(buf.as_slice());
         }
@@ -1164,11 +1447,15 @@ impl InspectorCore {
     }
 
     // ========================================================================
-    // Focus Return & Unified Command Dispatcher (UI-2)
+    // Focus Return (Key-Aware) & Unified Command Dispatcher (UI-2)
     // ========================================================================
 
     pub fn focused_node_id(self^) -> u64 {
         return self.focus.focused_node_id;
+    }
+
+    pub fn focused_item_key(self^) -> zui_abi.ItemKey {
+        return self.focus.focused_item_key;
     }
 
     pub fn is_search_focused(self^) -> bool {
@@ -1204,57 +1491,78 @@ impl InspectorCore {
         return false;
     }
 
+    fn save_return_focus_target(self~, prev_nid: u64, prev_key: zui_abi.ItemKey) {
+        if prev_key.is_valid() {
+            self.return_focus_item_key = prev_key;
+            self.return_focus_node_id = prev_nid;
+            return;
+        }
+        if prev_nid != 0u64 && prev_nid != self.search_el.node_id && prev_nid != self.swap_input_el.node_id {
+            self.return_focus_node_id = prev_nid;
+            self.return_focus_item_key = zui_abi.ItemKey.invalid();
+        } else if self.return_focus_node_id == 0u64 && !self.return_focus_item_key.is_valid() {
+            self.return_focus_item_key = self.selected_key;
+            self.return_focus_node_id = self.preferred_list_focus_node_id();
+        }
+    }
+
     fn restore_focus_to_return_target(self~) -> u64 {
-        // 1. Try explicit return target if it is still visible, focusable, and not an editor/overlay.
+        // 1. Prefer restoring by stable ItemKey if previous focus was a list item!
+        if self.return_focus_item_key.is_valid() {
+            if self.focus.focus_by_item_key(self.tree~, self.return_focus_item_key) {
+                return self.focus.focused_node_id;
+            }
+        }
+        // 2. Try explicit static return node_id (not an editor/overlay)
         let ret = self.return_focus_node_id;
         if ret != 0u64 && ret != self.search_el.node_id && ret != self.swap_input_el.node_id {
             if self.focus_control_id(ret) {
                 return ret;
             }
         }
-        // 2. Fall back to the selected (or first) visible event row in the list!
+        // 3. Fall back to selected visible row by ItemKey or first visible row
+        if self.selected_key.is_valid() {
+            if self.focus.focus_by_item_key(self.tree~, self.selected_key) {
+                return self.focus.focused_node_id;
+            }
+        }
         let list_nid = self.preferred_list_focus_node_id();
         if self.focus_control_id(list_nid) {
             return list_nid;
         }
-        // 3. Final fallback: Overview tab button.
         let _ = self.focus_control_id(self.tab_overview_btn_el.node_id);
         return self.focus.focused_node_id;
     }
 
     pub fn focus_search_box(self~, driver: zui_host.HostDriver~) -> bool {
         let prev = self.focus.focused_node_id;
-        if prev != 0u64 && prev != self.search_el.node_id && prev != self.swap_input_el.node_id {
-            self.return_focus_node_id = prev;
-        } else if self.return_focus_node_id == 0u64 {
-            self.return_focus_node_id = self.preferred_list_focus_node_id();
-        }
+        let prev_k = self.focus.focused_item_key;
+        self.save_return_focus_target(prev, prev_k);
         let ok = self.focus_control_id(self.search_el.node_id);
         if ok {
-            self.mark_paint_dirty(driver);
+            // Focus-only change: updates live semantics independently WITHOUT full layout!
+            self.mark_semantics_dirty(driver);
         }
         return ok;
     }
 
     pub fn open_swap_b_bar(self~, driver: zui_host.HostDriver~) {
         let prev = self.focus.focused_node_id;
-        if prev != 0u64 && prev != self.swap_input_el.node_id {
-            self.return_focus_node_id = prev;
-        }
+        let prev_k = self.focus.focused_item_key;
+        self.save_return_focus_target(prev, prev_k);
         self.swap_bar_open = true;
         let _ = self.swap_editor.set_text("", self.last_output_seq * 16667u64);
-        self.mark_layout_dirty(driver);
-        self.sync_ui_if_needed(driver);
+        // Unhide swap bar immediately so focus_control_id succeeds without running an extra layout pass!
+        let _ = self.tree.set_node_hidden(self.swap_bar_el.node_id, false);
         let _ = self.focus_control_id(self.swap_input_el.node_id);
-        self.mark_paint_dirty(driver);
+        self.mark_layout_dirty(driver);
     }
 
     pub fn close_swap_b_bar(self~, driver: zui_host.HostDriver~) {
         self.swap_bar_open = false;
-        self.mark_layout_dirty(driver);
-        self.sync_ui_if_needed(driver);
+        let _ = self.tree.set_node_hidden(self.swap_bar_el.node_id, true);
         let _ = self.restore_focus_to_return_target();
-        self.mark_paint_dirty(driver);
+        self.mark_layout_dirty(driver);
     }
 
     // Unified command handler shared by Mouse, Keyboard, Shortcuts, Touch, and Accessibility!
@@ -1284,7 +1592,6 @@ impl InspectorCore {
         }
         if act.action_id == act_toggle_only_diff() {
             self.only_diff = !self.only_diff;
-            let _ = self.graph.set_bool(self.sig_only_diff, self.only_diff);
             self.run_filter_sync(driver);
             res.needs_redraw = true;
             return res;
@@ -1297,15 +1604,18 @@ impl InspectorCore {
         }
         if act.action_id == act_toggle_only_failed() {
             self.only_failed = !self.only_failed;
-            let _ = self.graph.set_bool(self.sig_only_failed, self.only_failed);
             self.run_filter_sync(driver);
             res.needs_redraw = true;
             return res;
         }
         if act.action_id == act_locate_first_diff() {
             let _ = self.locate_first_diff(driver);
-            self.sync_ui_if_needed(driver);
-            let _ = self.focus_control_id(self.preferred_list_focus_node_id());
+            // Move focus to selected item if visible (without triggering a redundant extra layout!)
+            if self.selected_key.is_valid() {
+                if !self.focus.focus_by_item_key(self.tree~, self.selected_key) {
+                    let _ = self.focus_control_id(self.preferred_list_focus_node_id());
+                }
+            }
             res.needs_redraw = true;
             return res;
         }
@@ -1318,9 +1628,9 @@ impl InspectorCore {
             let path_copy = zui_data.string_from_bytes_lossless(self.swap_editor.committed_bytes());
             let _ = self.swap_recording_b(driver, string.as_bytes(path_copy^));
             self.swap_bar_open = false;
-            self.mark_layout_dirty(driver);
-            self.sync_ui_if_needed(driver);
+            let _ = self.tree.set_node_hidden(self.swap_bar_el.node_id, true);
             let _ = self.restore_focus_to_return_target();
+            self.mark_layout_dirty(driver);
             res.needs_redraw = true;
             return res;
         }
@@ -1338,21 +1648,23 @@ impl InspectorCore {
         }
         if act.action_id == act_toggle_theme() {
             self.dark_theme = !self.dark_theme;
-            let tid = if self.dark_theme { 1u64 } else { 2u64 };
-            let _ = self.themes.set_active_by_id(tid);
             let _ = self.graph.set_bool(self.sig_dark_theme, self.dark_theme);
-            // Pure theme switch: ONLY paint dirty (NO tree rebuild, NO full layout)!
-            self.mark_paint_dirty(driver);
+            // Theme toggle: ONLY paint + single-node button label paragraph relayout + live semantics!
+            // ZERO full layout_controls run, ZERO tree rebuild!
+            self.dirty_theme_label = true;
+            self.mark_semantics_dirty(driver);
             res.needs_redraw = true;
             return res;
         }
         if act.action_id == act_toggle_detail_popup() {
             if !self.popup_open {
                 let prev = self.focus.focused_node_id;
+                let prev_k = self.focus.focused_item_key;
                 if prev != 0u64 {
-                    self.return_focus_node_id = prev;
+                    self.save_return_focus_target(prev, prev_k);
                 } else {
                     self.return_focus_node_id = self.popup_btn_el.node_id;
+                    self.return_focus_item_key = zui_abi.ItemKey.invalid();
                 }
                 self.popup_open = true;
                 res.wants_popup_open = true;
@@ -1366,9 +1678,8 @@ impl InspectorCore {
         }
         if act.action_id == act_close_popup() {
             self.popup_open = false;
-            self.mark_layout_dirty(driver);
-            self.sync_ui_if_needed(driver);
             let _ = self.restore_focus_to_return_target();
+            self.mark_layout_dirty(driver);
             res.needs_redraw = true;
             return res;
         }
@@ -1389,15 +1700,13 @@ impl InspectorCore {
         if act.action_id == act_search_submit() {
             self.form_submit_count += 1u64;
             self.run_filter_sync(driver);
-            self.sync_ui_if_needed(driver);
             let _ = self.restore_focus_to_return_target();
             res.needs_redraw = true;
             return res;
         }
         if act.action_id == act_select_event() {
-            let step = self.doc_a.find_step_by_key(act.item_key);
-            if step >= 0 {
-                let _ = self.select_step(driver, step);
+            let step = self.find_step_by_item_key(act.item_key);
+            if step >= 0 && self.select_step(driver, step) {
                 res.needs_redraw = true;
                 return res;
             }
@@ -1407,35 +1716,30 @@ impl InspectorCore {
         return res;
     }
 
-    // Unified pointer event handler (Mouse + Touch, uses persistent ControlTree & GestureArena).
+    // Unified pointer handler: syncs geometry ONLY if dirty_layout (hit-testing needs live rects!).
     pub fn handle_pointer_event(self~, driver: zui_host.HostDriver~, pe: zui_abi.PointerEvent) -> InputResult {
-        self.sync_ui_if_needed(driver);
+        if !self.tree_built || self.dirty_tree || self.dirty_layout {
+            self.sync_ui_if_needed(driver);
+        }
         let prev_focus = self.focus.focused_node_id;
+        let prev_key = self.focus.focused_item_key;
         let prev_hover = self.arena.hovered_node_id;
 
         let pout = self.arena.process_pointer_event(self.tree~, self.focus~, self.router~, pe);
 
-        // Remember prior focus if clicking into search box or swap input!
         if self.focus.focused_node_id == self.search_el.node_id && prev_focus != self.search_el.node_id {
-            if prev_focus != 0u64 && prev_focus != self.swap_input_el.node_id {
-                self.return_focus_node_id = prev_focus;
-            } else {
-                self.return_focus_node_id = self.preferred_list_focus_node_id();
-            }
+            self.save_return_focus_target(prev_focus, prev_key);
         }
 
         if pout.activated {
-            let ares = self.apply_dispatched_action(driver, pout.action, pe.timestamp_ns);
-            return ares;
+            return self.apply_dispatched_action(driver, pout.action, pe.timestamp_ns);
         }
 
-        // Direct timeline click picking (when click landed inside bottom timeline dock).
         if self.timeline.viewport.contains(pe.pos) {
             let is_down = pe.phase match { zui_abi.PointerPhase.Down => true, _ => false };
             if is_down {
                 let idx = self.timeline.pick_index_at(pe.pos.x, pe.pos.y);
-                if idx >= 0 && idx < self.doc_a.len() {
-                    let _ = self.select_step(driver, idx);
+                if idx >= 0 && self.select_step(driver, idx) {
                     var r = InputResult.none();
                     r.handled = true;
                     r.needs_redraw = true;
@@ -1444,8 +1748,14 @@ impl InspectorCore {
             }
         }
 
-        // Pure hover / focus change only marks paint dirty (ZERO tree rebuild, ZERO layout run!).
-        if self.arena.hovered_node_id != prev_hover || self.focus.focused_node_id != prev_focus {
+        if self.focus.focused_node_id != prev_focus {
+            self.mark_semantics_dirty(driver);
+            var r = InputResult.none();
+            r.handled = true;
+            r.needs_redraw = true;
+            return r;
+        }
+        if self.arena.hovered_node_id != prev_hover {
             self.mark_paint_dirty(driver);
             var r = InputResult.none();
             r.handled = true;
@@ -1455,7 +1765,8 @@ impl InspectorCore {
         return InputResult.none();
     }
 
-    // Unified keyboard + UTF-8 text input handler (real X11/Win32 KeyPress + text commit + IME!).
+    // Unified keyboard + UTF-8 text handler: NEVER forces redundant per-keystroke full layout!
+    // Batched keystrokes coalesce cleanly into ONE layout+paint at the frame boundary!
     pub fn handle_key_and_text(
         self~,
         driver: zui_host.HostDriver~,
@@ -1463,13 +1774,15 @@ impl InspectorCore {
         keysym: u64,
         text_utf8: [u8]^,
     ) -> InputResult {
-        self.sync_ui_if_needed(driver);
+        if !self.tree_built {
+            self.sync_ui_if_needed(driver);
+        }
         var res = InputResult.none();
         if !ke.pressed {
             return res;
         }
 
-        // Global shortcuts: Ctrl+B (98 / 66) opens Swap-B bar; Ctrl+F handled via KeyIntent.Find!
+        // Ctrl+B opens Swap-B bar
         if (ke.modifiers.ctrl || ke.modifiers.meta) && (keysym == 98u64 || keysym == 66u64) {
             let act = zui_controls.DispatchedAction {
                 status: zui_controls.ActionStatus.Dispatched,
@@ -1486,7 +1799,7 @@ impl InspectorCore {
             return self.apply_dispatched_action(driver, act, ke.timestamp_ns);
         }
 
-        // 1. If Swap-B path input is focused, route text & editing keys there!
+        // 1. Focused Swap-B input
         if self.is_swap_input_focused() {
             let is_cancel = ke.intent match { zui_abi.KeyIntent.Cancel => true, _ => false };
             if is_cancel {
@@ -1551,9 +1864,8 @@ impl InspectorCore {
             };
         }
 
-        // 2. If Search Box is focused, route real UTF-8 text commit & editing keys directly to SharedTextEditor!
+        // 2. Focused Search Box
         if self.is_search_focused() {
-            // Printable UTF-8 text (ASCII or Chinese/Unicode!)
             if text_utf8.len() > 0 && !ke.modifiers.ctrl && !ke.modifiers.alt && !ke.modifiers.meta {
                 let _ = self.search_editor.insert_text(text_utf8, ke.timestamp_ns);
                 let _ = self.diag.record_text_session_edit(ke.timestamp_ns, self.search_editor.session^, self.search_editor.committed_bytes());
@@ -1584,7 +1896,6 @@ impl InspectorCore {
                     true
                 },
                 zui_controls.EditorKeyOutcome.SubmitRequested => {
-                    // Dispatch through unified ActionRouter -> act_search_submit()!
                     let act = self.router.dispatch_key_event(self.tree~, self.focus~, ke, false);
                     res = self.apply_dispatched_action(driver, act, ke.timestamp_ns);
                     true
@@ -1594,18 +1905,17 @@ impl InspectorCore {
             if handled_by_ed {
                 return res;
             }
-            // Esc with no preedit & no selection exits search box cleanly back to return_focus_node_id!
             let is_esc = ke.intent match { zui_abi.KeyIntent.Cancel => true, _ => false };
             if is_esc {
                 let _ = self.restore_focus_to_return_target();
-                self.mark_paint_dirty(driver);
+                self.mark_semantics_dirty(driver);
                 res.handled = true;
                 res.needs_redraw = true;
                 return res;
             }
         }
 
-        // 3. Global & List Keyboard Navigation (obeys filtered_indices strictly!)
+        // 3. Filtered-list keyboard navigation & layered Escape
         let handled_nav = ke.intent match {
             zui_abi.KeyIntent.ArrowDown => {
                 if self.move_selection_in_filtered(driver, 1) {
@@ -1636,23 +1946,24 @@ impl InspectorCore {
                 true
             },
             zui_abi.KeyIntent.Cancel => {
-                // Layered Esc: 1) IME preedit -> 2) Popup/Swap bar -> 3) Diff tab back to Overview + restore focus!
                 if self.popup_open {
                     self.popup_open = false;
-                    self.mark_layout_dirty(driver);
-                    self.sync_ui_if_needed(driver);
                     let _ = self.restore_focus_to_return_target();
+                    self.mark_layout_dirty(driver);
                 } else if self.swap_bar_open {
                     self.close_swap_b_bar(driver);
                 } else if self.active_tab == tab_key_diff() {
                     self.active_tab = tab_key_overview();
                     let _ = self.graph.set_i64(self.sig_active_tab, i64(self.active_tab));
+                    if self.selected_key.is_valid() {
+                        let _ = self.focus.focus_by_item_key(self.tree~, self.selected_key);
+                    } else {
+                        let _ = self.focus_control_id(self.preferred_list_focus_node_id());
+                    }
                     self.mark_layout_dirty(driver);
-                    self.sync_ui_if_needed(driver);
-                    let _ = self.focus_control_id(self.preferred_list_focus_node_id());
                 } else {
                     let _ = self.restore_focus_to_return_target();
-                    self.mark_paint_dirty(driver);
+                    self.mark_semantics_dirty(driver);
                 }
                 res.handled = true;
                 res.needs_redraw = true;
@@ -1664,14 +1975,14 @@ impl InspectorCore {
             return res;
         }
 
-        // 4. Unified ActionRouter dispatch (Ctrl+F -> act_focus_search, Tab/Shift+Tab, Space/Enter on focused button/checkbox/tab/row!)
+        // 4. Unified ActionRouter (Ctrl+F, Tab/Shift+Tab, Space/Enter on focused node!)
         let prev_focus = self.focus.focused_node_id;
         let act = self.router.dispatch_key_event(self.tree~, self.focus~, ke, self.search_editor.has_preedit());
         if zui_controls.action_status_is_ok(act.status) {
             return self.apply_dispatched_action(driver, act, ke.timestamp_ns);
         }
         if self.focus.focused_node_id != prev_focus {
-            self.mark_paint_dirty(driver);
+            self.mark_semantics_dirty(driver);
             res.handled = true;
             res.needs_redraw = true;
             return res;
@@ -1679,21 +1990,21 @@ impl InspectorCore {
         return res;
     }
 
-    // Unified Accessibility / Assistive Technology action handler (AT-SPI & UIA).
     pub fn handle_semantics_action(
         self~,
         driver: zui_host.HostDriver~,
         req: zui_host.SemanticsActionRequest,
         timestamp_ns: u64,
     ) -> InputResult {
-        self.sync_ui_if_needed(driver);
+        if !self.tree_built || self.dirty_layout {
+            self.sync_ui_if_needed(driver);
+        }
         let act = self.router.dispatch_semantics_action(self.tree~, self.focus~, self.a11y_tree^, req);
         return self.apply_dispatched_action(driver, act, timestamp_ns);
     }
 
     // ========================================================================
-    // Persistent ControlTree Construction (ONCE per row-slot capacity) +
-    // In-Place State Synchronization (ZERO full tree replacement on redraw!)
+    // Persistent ControlTree Construction & Key-Stable In-Place Reconciliation
     // ========================================================================
 
     fn build_persistent_tree(self~, driver: zui_host.HostDriver~, lm: LayoutMetrics) {
@@ -1702,12 +2013,12 @@ impl InspectorCore {
         let root = driver.root;
         var u = zui_controls.UiBuilder.begin(root, self.build_round);
 
-        // 1. Toolbar controls (responsive sizing with generous horizontal padding at 640x400 and 960x540)
+        // 1. Toolbar controls
         let sw: i64 = if lm.compact { 120 } else { 200 };
         let bw_sm: i64 = if lm.compact { 46 } else { 64 };
         let bw_md: i64 = if lm.compact { 70 } else { 84 };
         let bw_c: i64 = if lm.compact { 52 } else { 84 };
-        let th = i64(lm.toolbar_h);
+        let th = i64(zui_abi.f64_floor(lm.toolbar_h));
         let sec_pre = if lm.compact { "Sec px-4" } else { "Sec" };
         let act_pre = if lm.compact { "Act px-4" } else { "Act" };
 
@@ -1734,7 +2045,11 @@ impl InspectorCore {
         let copy_el = u.name(copy_raw, "复制位置");
 
         let theme_tok = make_size_tokens(sec_pre, bw_c, th);
-        let theme_lbl = if lm.compact { "浅色" } else { "切换浅色" };
+        let theme_lbl = if lm.compact {
+            if self.dark_theme { "浅色" } else { "深色" }
+        } else {
+            if self.dark_theme { "切换浅色" } else { "切换深色" }
+        };
         let theme_raw = u.btn(theme_tok.as_slice(), theme_lbl, act_toggle_theme());
         let theme_el = u.name(theme_raw, "切换主题");
 
@@ -1750,11 +2065,11 @@ impl InspectorCore {
         let tb_gap = if lm.compact { "p-4 gap-4 items-center" } else { "p-4 gap-6 items-center" };
         let toolbar = u.row(tb_gap, tb_items[0..8]^);
 
-        // 2. Visible Error Banner slot (crisp unclipped text with compact py-4 padding!)
+        // 2. Error Banner
         let err_tok = make_size_tokens("Ctl px-8 py-4", lm.split_w, 30);
         let error_banner_el = u.txt(err_tok.as_slice(), "");
 
-        // 3. Inline Swap-B Path Bar (hidden when !swap_bar_open)
+        // 3. Inline Swap-B Path Bar
         let swap_in_w = zui_abi.i64_max(180, lm.split_w - 190);
         let swap_in_tok = make_size_tokens("Ctl", swap_in_w, 30);
         let swap_in_raw = u.inp(swap_in_tok.as_slice(), "", "输入候选录制 B 路径 (.zrec) 后回车", act_submit_swap_b());
@@ -1765,33 +2080,40 @@ impl InspectorCore {
         let swap_can_el = u.name(swap_can_raw, "取消切换B");
         let swap_bar_el = u.row3("Panel px-6 py-2 gap-6 items-center", swap_input_el, swap_sub_el, swap_can_el);
 
-        // 4. Filter Bar (hidden when !filter_panel_open)
+        // 4. Filter Bar (compact-aware scope hint so 640x400 never truncates mid-word!)
         let chk_diff_raw = u.check("w-116 h-24", "仅看差异", self.only_diff, act_toggle_only_diff());
         let chk_diff_el = u.name(chk_diff_raw, "仅看差异");
         let chk_fail_raw = u.check("w-108 h-24", "仅看失败", self.only_failed, act_toggle_only_failed());
         let chk_fail_el = u.name(chk_fail_raw, "仅看失败");
-        let hint_w = zui_abi.i64_max(140, lm.split_w - 260);
+        let hint_w = zui_abi.i64_max(140, lm.split_w - 252);
         let hint_tok = make_size_tokens("tx-mut", hint_w, 22);
-        let filter_hint_el = u.txt(hint_tok.as_slice(), zui_data.comparison_scope_description_cn());
+        let hint_text = if lm.compact {
+            "比对: 键/类/级/哈希/标题/目标/详情"
+        } else {
+            zui_data.comparison_scope_description_cn()
+        };
+        let filter_hint_el = u.txt(hint_tok.as_slice(), hint_text);
         let filter_bar_el = u.row3("px-6 py-2 gap-8 items-center", chk_diff_el, chk_fail_el, filter_hint_el);
 
-        // 5. Left Pane: Recycled visible row slots (exact capacity for current viewport height!)
+        // 5. Left Pane: Stable Key-Reconciled Virtual List Row Pool
         self.row_slot_els.truncate(0);
+        self.row_slot_node_ids.truncate(0);
         var left_children: Vec<zui_controls.El> = Vec.new();
-        let row_tok = make_size_tokens("Event", lm.left_inner_w, 24);
+        let row_tok = make_size_tokens("Event py-2", lm.left_inner_w, 28);
         var r: i64 = 0;
         while r < lm.visible_row_capacity {
             let row_el = u.list_item(row_tok.as_slice(), zui_abi.ItemKey.invalid(), false, "", act_select_event());
             self.row_slot_els.push(row_el);
+            self.row_slot_node_ids.push(row_el.node_id);
             left_children.push(row_el);
             r += 1;
         }
         let empty_tok = make_size_tokens("tx-mut", lm.left_inner_w, 26);
         let empty_list_el = u.txt(empty_tok.as_slice(), "无匹配回放事件（请调整中文搜索词或过滤条件）");
         left_children.push(empty_list_el);
-        let left_pane = u.col("Panel p-6 gap-4", left_children.as_slice());
+        let left_pane = u.col("Panel p-6 gap-2", left_children.as_slice());
 
-        // 6. Right Pane: Distinct Tabs (`TabAct` 3px accent underline vs `TabIdle`) + Clipped Details
+        // 6. Right Pane: Distinct Tabs & Detail Lines
         let tab_ov_raw = u.tab_btn("w-96 h-28", "概览页签", self.active_tab == tab_key_overview(), act_tab_overview());
         let tab_ov_btn = u.name(tab_ov_raw, "概览页签");
         let tab_df_raw = u.tab_btn("w-96 h-28", "差异页签", self.active_tab == tab_key_diff(), act_tab_diff());
@@ -1824,7 +2146,7 @@ impl InspectorCore {
         let main_children: [zui_controls.El; 5] = [toolbar, error_banner_el, swap_bar_el, filter_bar_el, split_el];
         let main_col = u.col("p-8 gap-6", main_children[0..5]^);
 
-        // 7. GM #1 Parent-Relative Detail Popup (zero global screen coordinates!)
+        // 7. GM #1 Parent-Relative Detail Popup
         let pop_txt = u.txt("w-210 h-24", "事件详情弹窗（父表面相对锚点）");
         let pop_close_raw = u.btn("Act w-88 h-28", "关闭弹窗", act_close_popup());
         let pop_close = u.name(pop_close_raw, "关闭弹窗");
@@ -1861,6 +2183,7 @@ impl InspectorCore {
         self.only_failed_el = chk_fail_el;
         self.filter_hint_el = filter_hint_el;
         self.split_el = split_el;
+        self.left_pane_el = left_pane;
         self.empty_list_el = empty_list_el;
         self.tab_overview_btn_el = tab_ov_btn;
         self.tab_diff_btn_el = tab_df_btn;
@@ -1876,115 +2199,36 @@ impl InspectorCore {
         self.popup_el = pop_el;
         self.popup_close_el = pop_close;
 
-        // Reconcile FocusManager against rebuilt tree safely.
-        self.focus.reconcile_after_rebuild(self.tree~);
+        // Force detail & theme reactive sync on newly built tree
+        self.applied_detail_key = -999999;
     }
 
-    // Mutate existing ControlTree nodes in-place (preserving node_id, focus, and editor state!).
-    fn sync_nodes_in_place(self~, driver: zui_host.HostDriver~, lm: LayoutMetrics) {
-        // 1. Search editor text & selection
-        let disp_search = self.search_editor.display_text_bytes();
-        let _ = self.tree.set_node_text(self.search_el.node_id, disp_search.as_slice());
-        self.tree.set_node_selection(self.search_el.node_id, self.search_editor.sel_anchor(), self.search_editor.caret_byte());
-
-        // 2. Toolbar labels & badge
-        let _ = self.tree.set_node_expanded(self.filter_toggle_el.node_id, self.filter_panel_open);
-        let theme_label = if lm.compact {
-            if self.dark_theme { "浅色" } else { "深色" }
-        } else {
-            if self.dark_theme { "切换浅色" } else { "切换深色" }
+    // Consume real ReactiveGraph Calc subscriptions (theme_id & detail_key)!
+    fn pull_reactive_theme(self~, lm: LayoutMetrics) -> bool {
+        let tid = self.graph.eval_calc_i64(self.calc_theme_id) match {
+            .ok(v) => v,
+            .err(_) => if self.dark_theme { 1 } else { 2 },
         };
-        let _ = self.tree.set_node_text(self.theme_btn_el.node_id, theme_label);
-
-        var badge_buf: Vec<u8> = Vec.new();
-        push_bytes(badge_buf~, "共 ");
-        push_i64(badge_buf~, self.filtered_indices.len());
-        push_bytes(badge_buf~, "/");
-        push_i64(badge_buf~, self.doc_a.len());
-        push_bytes(badge_buf~, " 条");
-        let _ = self.tree.set_node_text(self.badge_el.node_id, badge_buf.as_slice());
-
-        // 3. Error banner visibility & text
-        let _ = self.tree.set_node_hidden(self.error_banner_el.node_id, !self.has_error);
-        if self.has_error {
-            let err_tok = make_size_tokens("Ctl px-8 py-4", lm.split_w, 30);
-            let _ = self.tree.set_node_style_tokens(self.error_banner_el.node_id, err_tok.as_slice());
-            let _ = self.tree.set_node_text(self.error_banner_el.node_id, string.as_bytes(self.error_banner^));
+        var changed = false;
+        if tid != self.applied_theme_id {
+            self.applied_theme_id = tid;
+            let _ = self.themes.set_active_by_id(u64(tid));
+            self.dirty_theme_label = true;
+            changed = true;
         }
-
-        // 4. Swap-B bar visibility & editor text
-        let _ = self.tree.set_node_hidden(self.swap_bar_el.node_id, !self.swap_bar_open);
-        if self.swap_bar_open {
-            let disp_swap = self.swap_editor.display_text_bytes();
-            let _ = self.tree.set_node_text(self.swap_input_el.node_id, disp_swap.as_slice());
-            self.tree.set_node_selection(self.swap_input_el.node_id, self.swap_editor.sel_anchor(), self.swap_editor.caret_byte());
+        let theme_label = if lm.compact {
+            if tid == 1 { "浅色" } else { "深色" }
+        } else {
+            if tid == 1 { "切换浅色" } else { "切换深色" }
+        };
+        if self.tree.set_node_text(self.theme_btn_el.node_id, theme_label) {
+            self.dirty_theme_label = true;
+            changed = true;
         }
+        return changed;
+    }
 
-        // 5. Filter bar visibility, checkbox labels & states
-        let _ = self.tree.set_node_hidden(self.filter_bar_el.node_id, !self.filter_panel_open);
-        let diff_chk_lbl = if self.mode.is_single_file() { "仅看录制标记" } else { "仅看差异" };
-        let _ = self.tree.set_node_text(self.only_diff_el.node_id, diff_chk_lbl);
-        let _ = self.tree.set_node_checked(self.only_diff_el.node_id, self.only_diff);
-        let _ = self.tree.set_node_checked(self.only_failed_el.node_id, self.only_failed);
-
-        // 6. Responsive split geometry
-        let split_tok = make_size_tokens("", lm.split_w, lm.split_h);
-        let _ = self.tree.set_node_style_tokens(self.split_el.node_id, split_tok.as_slice());
-        let _ = self.tree.set_node_split_ratio(self.split_el.node_id, self.split_ratio);
-
-        // 7. Left Pane visible rows (recycled persistent slots with ItemKey rebind safety!)
-        let _ = self.vlist.sync_viewport(self.list_scroll_y, lm.list_body_h, self.list_order_rev, self.filtered_keys.as_slice());
-        let vis_start = zui_abi.i64_clamp(self.vlist.visible_start, 0, zui_abi.i64_max(0, self.filtered_indices.len()));
-        let row_tok = make_size_tokens("Event", lm.left_inner_w, 24);
-        self.visible_row_els.truncate(0);
-        self.visible_row_steps.truncate(0);
-
-        let slot_count = self.row_slot_els.len();
-        var s: i64 = 0;
-        var shown_rows: i64 = 0;
-        while s < slot_count {
-            let slot_el = self.row_slot_els.as_slice()[s];
-            let filt_idx = vis_start + s;
-            if filt_idx < self.filtered_indices.len() {
-                let step = self.filtered_indices.as_slice()[filt_idx];
-                let ev = self.doc_a.events.at(step);
-                let is_sel = self.selection.is_selected(ev.item_key);
-                let _ = self.tree.set_node_hidden(slot_el.node_id, false);
-                let _ = self.tree.set_node_style_tokens(slot_el.node_id, row_tok.as_slice());
-                let _ = self.tree.set_node_item_key(slot_el.node_id, ev.item_key);
-                let _ = self.tree.set_node_selected(slot_el.node_id, is_sel);
-                let _ = self.tree.set_node_text(slot_el.node_id, string.as_bytes(ev.title^));
-
-                // Fetch live updated binding from tree so handles stay exact!
-                let live_idx = self.tree.find_index_by_node_id(slot_el.node_id);
-                var live_el = slot_el;
-                if live_idx >= 0 {
-                    live_el.binding = self.tree.nodes.as_slice()[live_idx].binding;
-                }
-                self.visible_row_els.push(live_el);
-                self.visible_row_steps.push(step);
-                shown_rows += 1;
-            } else {
-                let _ = self.tree.set_node_hidden(slot_el.node_id, true);
-                let _ = self.tree.set_node_selected(slot_el.node_id, false);
-            }
-            s += 1;
-        }
-        let _ = self.tree.set_node_hidden(self.empty_list_el.node_id, shown_rows > 0);
-        if shown_rows == 0 {
-            let emp_msg = if self.doc_a.len() == 0 {
-                if self.has_error { "录制 A 加载失败（请查看顶部错误提示并重新加载）" } else { "当前录制为空（0 条事件）" }
-            } else {
-                "无匹配回放事件（请调整中文搜索词或过滤条件）"
-            };
-            let _ = self.tree.set_node_text(self.empty_list_el.node_id, emp_msg);
-        }
-
-        // 8. Right Pane Tabs & Detail Lines (strictly guarded for empty doc_a / empty selection!)
-        let _ = self.tree.set_node_active_tab(self.tab_overview_btn_el.node_id, self.active_tab == tab_key_overview());
-        let _ = self.tree.set_node_active_tab(self.tab_diff_btn_el.node_id, self.active_tab == tab_key_diff());
-        let _ = self.tree.set_tabs_active_key(self.tabs_el.node_id, self.active_tab);
-
+    fn sync_detail_texts(self~, lm: LayoutMetrics) {
         let d_tok = make_size_tokens("", lm.right_inner_w, 24);
         let dm_tok = make_size_tokens("tx-mut", lm.right_inner_w, 22);
         let _ = self.tree.set_node_style_tokens(self.ov_t1_el.node_id, d_tok.as_slice());
@@ -1996,34 +2240,51 @@ impl InspectorCore {
         let _ = self.tree.set_node_style_tokens(self.df_t3_el.node_id, dm_tok.as_slice());
         let _ = self.tree.set_node_style_tokens(self.df_t4_el.node_id, dm_tok.as_slice());
 
-        if self.selected_step >= 0 && self.selected_step < self.doc_a.len() {
-            let sel_ev = self.doc_a.events.at(self.selected_step);
+        let has_sel_a = self.selected_step >= 0 && self.selected_step < self.doc_a.len();
+        let has_sel_b = self.selected_step >= 0 && self.mode.is_dual() && self.doc_b.is_present() && self.selected_step < self.doc_b.len();
+        if has_sel_a || has_sel_b {
+            let sel_ev = if has_sel_a {
+                self.doc_a.events.at(self.selected_step)
+            } else {
+                self.doc_b.events.at(self.selected_step)
+            };
+            var title_buf: Vec<u8> = Vec.new();
+            if self.mode.is_dual() && !has_sel_a {
+                push_bytes(title_buf~, "[仅 B 侧] ");
+            } else if self.mode.is_dual() && !has_sel_b {
+                push_bytes(title_buf~, "[仅 A 侧] ");
+            }
+            push_bytes(title_buf~, string.as_bytes(sel_ev.title^));
+
             var ov_tgt_buf: Vec<u8> = Vec.new();
             push_bytes(ov_tgt_buf~, "命中目标: ");
             push_bytes(ov_tgt_buf~, string.as_bytes(sel_ev.hit_target^));
 
             var ov_hash_buf: Vec<u8> = Vec.new();
             push_bytes(ov_hash_buf~, "步骤 #");
-            push_i64(ov_hash_buf~, sel_ev.step_index);
+            push_i64(ov_hash_buf~, self.selected_step);
+            push_bytes(ov_hash_buf~, " | 键=");
+            push_u64(ov_hash_buf~, sel_ev.item_key.item_id);
             push_bytes(ov_hash_buf~, " | 哈希: ");
             push_u64(ov_hash_buf~, sel_ev.state_hash);
-            push_bytes(ov_hash_buf~, " | ");
-            push_i64(ov_hash_buf~, sel_ev.timestamp_us / 1000);
-            push_bytes(ov_hash_buf~, "ms");
 
-            let _ = self.tree.set_node_text(self.ov_t1_el.node_id, string.as_bytes(sel_ev.title^));
+            let _ = self.tree.set_node_text(self.ov_t1_el.node_id, title_buf.as_slice());
             let _ = self.tree.set_node_text(self.ov_t2_el.node_id, string.as_bytes(sel_ev.detail^));
             let _ = self.tree.set_node_text(self.ov_t3_el.node_id, ov_tgt_buf.as_slice());
             let _ = self.tree.set_node_text(self.ov_t4_el.node_id, ov_hash_buf.as_slice());
         } else {
-            let empty_hdr = if self.doc_a.len() == 0 { "无可用事件详情（录制为空或读取失败）" } else { "当前筛选无匹配项" };
+            let empty_hdr = if self.bilateral_total_steps() == 0 {
+                if self.has_error { "录制读取失败（请查看顶部错误提示）" } else { "当前录制为空（0 条事件）" }
+            } else {
+                "当前筛选无匹配项"
+            };
             let _ = self.tree.set_node_text(self.ov_t1_el.node_id, empty_hdr);
             let _ = self.tree.set_node_text(self.ov_t2_el.node_id, "列表选中与键盘导航严格服从当前可见筛选结果。");
             let _ = self.tree.set_node_text(self.ov_t3_el.node_id, "");
             let _ = self.tree.set_node_text(self.ov_t4_el.node_id, "");
         }
 
-        // Diff tab lines (honest status + comparison scope!)
+        // Diff tab lines (using bilateral FirstDiffInfo.present_key — NEVER invalid key 0!)
         var diff_l1: Vec<u8> = Vec.new();
         var diff_l2: Vec<u8> = Vec.new();
         var diff_l3: Vec<u8> = Vec.new();
@@ -2045,7 +2306,12 @@ impl InspectorCore {
                     push_bytes(diff_l1~, "首次差异步骤: #");
                     push_i64(diff_l1~, info.step_index);
                     push_bytes(diff_l1~, " (业务键 item_id=");
-                    push_u64(diff_l1~, info.key_a.item_id);
+                    push_u64(diff_l1~, info.present_key.item_id);
+                    if !info.has_a {
+                        push_bytes(diff_l1~, ", 仅B侧");
+                    } else if !info.has_b {
+                        push_bytes(diff_l1~, ", 仅A侧");
+                    }
                     push_bytes(diff_l1~, ")");
                     push_bytes(diff_l2~, "差异原因: ");
                     push_bytes(diff_l2~, diff_reason_cn(info.reason));
@@ -2067,12 +2333,151 @@ impl InspectorCore {
                     push_bytes(diff_l2~, string.as_bytes(self.error_banner^));
                 },
             };
-            push_bytes(diff_l4~, zui_data.comparison_scope_description_cn());
+            let scope_txt = if lm.compact {
+                "比对: 键/类/级/哈希/标题/目标/详情"
+            } else {
+                zui_data.comparison_scope_description_cn()
+            };
+            push_bytes(diff_l4~, scope_txt);
         }
         let _ = self.tree.set_node_text(self.df_t1_el.node_id, diff_l1.as_slice());
         let _ = self.tree.set_node_text(self.df_t2_el.node_id, diff_l2.as_slice());
         let _ = self.tree.set_node_text(self.df_t3_el.node_id, diff_l3.as_slice());
         let _ = self.tree.set_node_text(self.df_t4_el.node_id, diff_l4.as_slice());
+    }
+
+    // Mutate persistent ControlTree nodes in-place with KEY-STABLE virtual list reconciliation!
+    fn sync_nodes_in_place(self~, driver: zui_host.HostDriver~, lm: LayoutMetrics) {
+        let _ = self.pull_reactive_theme(lm);
+
+        // 1. Search editor text & selection
+        let disp_search = self.search_editor.display_text_bytes();
+        let _ = self.tree.set_node_text(self.search_el.node_id, disp_search.as_slice());
+        self.tree.set_node_selection(self.search_el.node_id, self.search_editor.sel_anchor(), self.search_editor.caret_byte());
+
+        // 2. Toolbar state & badge
+        let _ = self.tree.set_node_expanded(self.filter_toggle_el.node_id, self.filter_panel_open);
+        var badge_buf: Vec<u8> = Vec.new();
+        push_bytes(badge_buf~, "共 ");
+        push_i64(badge_buf~, self.filtered_indices.len());
+        push_bytes(badge_buf~, "/");
+        push_i64(badge_buf~, self.bilateral_total_steps());
+        push_bytes(badge_buf~, " 条");
+        let _ = self.tree.set_node_text(self.badge_el.node_id, badge_buf.as_slice());
+
+        // 3. Error banner
+        let _ = self.tree.set_node_hidden(self.error_banner_el.node_id, !self.has_error);
+        if self.has_error {
+            let err_tok = make_size_tokens("Ctl px-8 py-4", lm.split_w, 30);
+            let _ = self.tree.set_node_style_tokens(self.error_banner_el.node_id, err_tok.as_slice());
+            let _ = self.tree.set_node_text(self.error_banner_el.node_id, string.as_bytes(self.error_banner^));
+        }
+
+        // 4. Swap-B bar
+        let _ = self.tree.set_node_hidden(self.swap_bar_el.node_id, !self.swap_bar_open);
+        if self.swap_bar_open {
+            let disp_swap = self.swap_editor.display_text_bytes();
+            let _ = self.tree.set_node_text(self.swap_input_el.node_id, disp_swap.as_slice());
+            self.tree.set_node_selection(self.swap_input_el.node_id, self.swap_editor.sel_anchor(), self.swap_editor.caret_byte());
+        }
+
+        // 5. Filter bar
+        let _ = self.tree.set_node_hidden(self.filter_bar_el.node_id, !self.filter_panel_open);
+        let diff_chk_lbl = if self.mode.is_single_file() { "仅看录制标记" } else { "仅看差异" };
+        let _ = self.tree.set_node_text(self.only_diff_el.node_id, diff_chk_lbl);
+        let _ = self.tree.set_node_checked(self.only_diff_el.node_id, self.only_diff);
+        let _ = self.tree.set_node_checked(self.only_failed_el.node_id, self.only_failed);
+
+        // 6. Responsive split geometry
+        let split_tok = make_size_tokens("", lm.split_w, lm.split_h);
+        let _ = self.tree.set_node_style_tokens(self.split_el.node_id, split_tok.as_slice());
+        let _ = self.tree.set_node_split_ratio(self.split_el.node_id, self.split_ratio);
+
+        // 7. P0 KEY-STABLE VIRTUAL LIST MOUNTING (uses non-overscan `screen_start..screen_end`!)
+        //    Overlapping ItemKeys KEEP their exact node_id & BindingId across scroll;
+        //    evicted keys revoke old BindingId -> GestureArena cancels captures -> ZERO focus hijack!
+        let max_rows = zui_abi.i64_min(lm.visible_row_capacity, self.allocated_row_slots);
+        let screen_h = f64(max_rows) * 30.0;
+        let _ = self.vlist.sync_viewport(self.list_scroll_y, screen_h, self.list_order_rev, self.filtered_keys.as_slice());
+        var scr_end = zui_abi.i64_min(self.visible_entries.len(), self.vlist.screen_end);
+        var scr_start = zui_abi.i64_clamp(self.vlist.screen_start, 0, scr_end);
+        if scr_end - scr_start > max_rows {
+            if scr_end == self.visible_entries.len() {
+                scr_start = zui_abi.i64_max(0, scr_end - max_rows);
+            } else {
+                scr_end = scr_start + max_rows;
+            }
+        }
+
+        var desired_keys: Vec<zui_abi.ItemKey> = Vec.new();
+        var k = scr_start;
+        while k < scr_end {
+            desired_keys.push(self.visible_entries.as_slice()[k].item_key);
+            k += 1;
+        }
+        let trailing: [u64; 1] = [self.empty_list_el.node_id];
+        let rec = self.tree.reconcile_virtual_list_slots(
+            self.left_pane_el.node_id,
+            self.row_slot_node_ids.as_slice(),
+            trailing[0..1]^,
+            desired_keys.as_slice(),
+        );
+        if rec.revoked_bindings.len() > 0 {
+            self.arena.cancel_revoked_bindings(self.tree~, rec.revoked_bindings.as_slice());
+        }
+
+        let row_tok = make_size_tokens("Event py-2", lm.left_inner_w, 28);
+        self.visible_row_els.truncate(0);
+        self.visible_row_steps.truncate(0);
+
+        var m: i64 = 0;
+        while m < rec.mounted_node_ids.len() && scr_start + m < scr_end {
+            let nid = rec.mounted_node_ids.as_slice()[m];
+            let entry = self.visible_entries.as_slice()[scr_start + m];
+            let is_sel = self.selection.is_selected(entry.item_key);
+            let title_bytes = self.format_row_title(entry);
+            let _ = self.tree.set_node_style_tokens(nid, row_tok.as_slice());
+            let _ = self.tree.set_node_selected(nid, is_sel);
+            let _ = self.tree.set_node_text(nid, title_bytes.as_slice());
+
+            let live_idx = self.tree.find_index_by_node_id(nid);
+            if live_idx >= 0 {
+                let nd = self.tree.nodes.as_slice()[live_idx]^;
+                self.visible_row_els.push(zui_controls.El {
+                    root: self.tree.root,
+                    node_id: nd.node_id,
+                    slot: nd.slot,
+                    binding: nd.binding,
+                    round: self.tree.round,
+                });
+                self.visible_row_steps.push(entry.step_index);
+            }
+            m += 1;
+        }
+
+        let shown_rows = self.visible_row_els.len();
+        let _ = self.tree.set_node_hidden(self.empty_list_el.node_id, shown_rows > 0);
+        if shown_rows == 0 {
+            let emp_msg = if self.bilateral_total_steps() == 0 {
+                if self.has_error { "录制加载失败（请查看顶部错误提示并重新加载）" } else { "当前录制为空（0 条事件）" }
+            } else {
+                "无匹配回放事件（请调整中文搜索词或过滤条件）"
+            };
+            let _ = self.tree.set_node_text(self.empty_list_el.node_id, emp_msg);
+        }
+
+        // 8. Right Pane Tabs & Detail Lines (driven via reactive `calc_detail_key`!)
+        let _ = self.tree.set_node_active_tab(self.tab_overview_btn_el.node_id, self.active_tab == tab_key_overview());
+        let _ = self.tree.set_node_active_tab(self.tab_diff_btn_el.node_id, self.active_tab == tab_key_diff());
+        let _ = self.tree.set_tabs_active_key(self.tabs_el.node_id, self.active_tab);
+
+        let dkey = self.graph.eval_calc_i64(self.calc_detail_key) match {
+            .ok(v) => v,
+            .err(_) => -1,
+        };
+        let _ = dkey;
+        self.applied_detail_key = dkey;
+        self.sync_detail_texts(lm);
 
         // 9. Popup visibility
         let pidx = self.tree.find_index_by_node_id(self.popup_el.node_id);
@@ -2086,37 +2491,60 @@ impl InspectorCore {
         let _ = driver;
     }
 
-    // Incremental sync: ONLY rebuilds tree when capacity changed; ONLY re-runs layout when dirty_layout;
-    // on paint-only changes (hover/theme/expose), updates styles in-place with ZERO tree rebuild & ZERO layout run!
+    // Fine-grained incremental sync:
+    //   - Tree rebuild ONLY when initial or row capacity grows beyond allocated pool (NEVER on shrink / swap bar!)
+    //   - Full layout ONLY when `dirty_layout` is true
+    //   - Paint-only / theme-toggle: updates reactive `calc_theme_id`, re-shapes ONLY theme button
+    //     paragraph via `relayout_node_paragraph`, updates styles in-place (`update_styles_for_paint`),
+    //     and syncs live semantics independently (`sync_semantics_live`) with ZERO full layout!
     pub fn sync_ui_if_needed(self~, driver: zui_host.HostDriver~) {
         let lm = compute_responsive_layout(driver.env.viewport, self.split_ratio, self.filter_panel_open, self.has_error, self.swap_bar_open);
-        if !self.tree_built || self.dirty_tree || lm.visible_row_capacity != self.allocated_row_slots {
+        if !self.tree_built || self.dirty_tree || lm.visible_row_capacity > self.allocated_row_slots {
             self.build_persistent_tree(driver, lm);
             self.dirty_layout = true;
             self.dirty_paint = true;
+            self.dirty_semantics = true;
         }
 
-        let active_theme = self.themes.effective_theme(driver.env.high_contrast);
         if self.dirty_layout {
             self.sync_nodes_in_place(driver, lm);
             self.focus.reconcile_after_rebuild(self.tree~);
+            let active_theme = self.themes.effective_theme(driver.env.high_contrast);
             zui_controls.layout_controls(self.tree~, driver.env^, self.styles~, active_theme^, self.fonts~, self.unicode^);
             let _ = zui_controls.sync_semantics(self.tree^, self.a11y_tree~);
             self.layout_runs += 1u64;
+            self.semantics_updates += 1u64;
             self.dirty_layout = false;
+            self.dirty_theme_label = false;
+            self.dirty_semantics = false;
             self.dirty_paint = true;
-        } else if self.dirty_paint {
-            // Paint-only path (e.g. theme color switch, hover, focus ring, expose):
-            // Update label/theme text only if needed, re-resolve colors in-place, ZERO tree rebuild & ZERO layout run!
-            let theme_label = if self.dark_theme { "切换浅色" } else { "切换深色" };
-            let _ = self.tree.set_node_text(self.theme_btn_el.node_id, theme_label);
+        } else if self.dirty_paint || self.dirty_theme_label || self.dirty_semantics {
+            let theme_changed = self.pull_reactive_theme(lm);
             self.focus.reconcile_after_rebuild(self.tree~);
+            let active_theme = self.themes.effective_theme(driver.env.high_contrast);
             zui_controls.update_styles_for_paint(self.tree~, driver.env^, self.styles~, active_theme^);
+            if self.dirty_theme_label || theme_changed {
+                // Re-shape ONLY the theme button's paragraph in-place (ZERO full layout_controls!)
+                let _ = zui_controls.relayout_node_paragraph(
+                    self.tree~,
+                    self.theme_btn_el.node_id,
+                    driver.env^,
+                    self.fonts~,
+                    self.unicode^,
+                );
+                self.partial_text_updates += 1u64;
+                self.dirty_theme_label = false;
+            }
+            if self.dirty_semantics {
+                let _ = zui_controls.sync_semantics_live(self.tree^, self.a11y_tree~);
+                self.semantics_updates += 1u64;
+                self.dirty_semantics = false;
+            }
         }
     }
 
     // ========================================================================
-    // UI-3: Single Canonical Render Path (Identical for Live Window & PPM Export!)
+    // UI-3: Single Canonical Render Path with Real `env_rev` & Light Contrast!
     // ========================================================================
 
     pub fn render_frame_bundle(
@@ -2140,13 +2568,13 @@ impl InspectorCore {
         // Paint synchronized bottom TimelineView directly into the SAME DrawList!
         let tl_stats = self.timeline.record_draw_list(dl~);
 
-        // Paint crisp FreeType/HarfBuzz millisecond ruler ticks AND Chinese track lane labels
-        // identically on BOTH live window AND exported PPM!
-        let mut_col = active_theme.muted.default_shade();
+        // TimelineView renders on a dark slate surface regardless of app theme -> use high-contrast
+        // light-slate text color (WCAG AAA >= 9:1) so ruler ticks & Chinese labels are crisp in BOTH dark & light themes!
+        let tl_label_col = zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(214u8, 222u8, 234u8));
         var lbl_style = zui_abi.TextStyle.default_body();
         lbl_style.font_size = 11.0;
         lbl_style.line_height = 14.0;
-        lbl_style.color = mut_col;
+        lbl_style.color = tl_label_col;
 
         dl.push_clip(self.timeline.viewport, zui_abi.CornerRadiiF.zero());
         let ticks = self.timeline.compute_ruler_ticks(8);
@@ -2174,7 +2602,7 @@ impl InspectorCore {
             if gs.len() > 0 && tk.x + 36.0 <= self.timeline.content_right() {
                 dl.glyph_run(
                     zui_abi.PointF.new(tk.x + 3.0, self.timeline.viewport.y + 4.0),
-                    t_start, gs.len(), mut_col,
+                    t_start, gs.len(), tl_label_col,
                 );
             }
             ti += 1;
@@ -2215,17 +2643,18 @@ impl InspectorCore {
                 lgi += 1;
             }
             if lgs.len() > 0 {
-                dl.glyph_run(lp, l_start, lgs.len(), mut_col);
+                dl.glyph_run(lp, l_start, lgs.len(), tl_label_col);
             }
             trk += 1;
         }
         dl.pop_clip();
 
-        // Prepare GPU frame (real pass plan consumed by VulkanBackend on Linux and D3D12Backend on Win32!)
-        var opts = zui_gfx.PrepareOptions.standalone_window(
+        // Prepare GPU frame passing REAL `driver.env.rev` (NEVER hardcoded env_rev = 1!)
+        var opts = zui_gfx.PrepareOptions.standalone_window_with_env(
             driver.root,
             driver.surface,
             driver.device,
+            driver.env.rev,
             vp,
             scale,
         );
@@ -2235,7 +2664,6 @@ impl InspectorCore {
         let prepared = zui_gfx.prepare_frame(dl^, no_uploads.as_slice(), opts);
         let pass_count = prepared.passes.passes.len();
 
-        // Record diagnostics & populate InspectIndex
         let _ = self.diag.record_prepared_frame(self.last_output_seq * 16667u64, prepared^);
         self.inspect_index = zui_devtools.InspectIndex.new(driver.root, opts.output_seq);
         let nodes = self.tree.nodes.as_slice();
@@ -2262,7 +2690,6 @@ impl InspectorCore {
             ni += 1;
         }
 
-        // Rasterize onto linear-light SoftwareSurface at exact physical DPI resolution!
         let phys_w = zui_abi.snap_edge(vp.w, scale);
         let phys_h = zui_abi.snap_edge(vp.h, scale);
         var surf = zui_2d.SoftwareSurface.new(phys_w, phys_h, scale, driver.surface);
@@ -2272,7 +2699,6 @@ impl InspectorCore {
         let checksum = surf.checksum_u64();
         self.dirty_paint = false;
 
-        // Strictly ONLY encode & write PPM when explicitly requested by caller (ZERO wasted encoding in live window)!
         var ppm_ok = false;
         var ppm_len: i64 = 0;
         if write_ppm_path.len() > 0 {
@@ -2301,6 +2727,8 @@ impl InspectorCore {
             tree_rebuilds: self.tree_rebuilds,
             layout_runs: self.layout_runs,
             paint_runs: self.paint_runs,
+            partial_text_updates: self.partial_text_updates,
+            semantics_updates: self.semantics_updates,
         };
 
         return RenderedFrameBundle {

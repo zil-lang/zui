@@ -228,3 +228,186 @@ pub fn test_ui3_persistent_tree_incremental_paint_and_640x400_responsive_layout(
     if app.visible_row_els.len() >= 8 || app.visible_row_els.len() < 3 { return fail(11); }
     return 0;
 }
+
+// 4. R4-P0 + P1 Data: Strict MalformedRow rejection, bilateral 1v3 / 3v1 symmetry, and zero-match selection invariant.
+pub fn test_r4_p0_malformed_row_and_bilateral_symmetry_and_zero_match() -> i32 {
+    let a = zui_data.ReplayDocument.build_chinese_demo(1u64, 1u64, 520);
+    let b42 = zui_data.build_chinese_variant_diff_at(2u64, 1u64, 520, 42, false);
+    let c108 = zui_data.build_chinese_variant_diff_at(3u64, 1u64, 520, 108, true);
+    let _ = zui_data.save_recording_file("/tmp/zui_r4_a.zrec", a^);
+    let _ = zui_data.save_recording_file("/tmp/zui_r4_b42.zrec", b42^);
+    let _ = zui_data.save_recording_file("/tmp/zui_r4_c108.zrec", c108^);
+
+    // 4a. Append truncated 3-field row `520\t521\t100\n` to copy of A -> MUST fail with MalformedRow!
+    var bad_buf = zui_data.encode_recording_v1(a^);
+    core_mod.push_bytes(bad_buf~, "520\t521\t100\n");
+    let _ = fs.write_bytes("/tmp/zui_r4_a_malformed.zrec", bad_buf.as_slice());
+
+    var drv = make_driver(960.0, 540.0);
+    var app = core_mod.InspectorCore.new(drv~);
+
+    let r_bad = app.load_external_pair(drv~, "/tmp/zui_r4_a_malformed.zrec", "/tmp/zui_r4_a.zrec");
+    if r_bad.ok || r_bad.error_code != 3 || r_bad.error_line != 523 || r_bad.error_field != 4 {
+        return fail(2);
+    }
+    if !app.has_error || app.diff_report.is_no_diff() { return fail(3); }
+
+    // Valid A+B(#42) -> locate #42 -> swap B to malformed file -> MUST fail and preserve A+B(#42)!
+    let r_ok = app.load_external_pair(drv~, "/tmp/zui_r4_a.zrec", "/tmp/zui_r4_b42.zrec");
+    if !r_ok.ok || app.diff_report.first_diff_step() != 42 { return fail(4); }
+    let _ = app.locate_first_diff(drv~);
+    let r_swap_bad = app.swap_recording_b(drv~, "/tmp/zui_r4_a_malformed.zrec");
+    if r_swap_bad.ok || !r_swap_bad.preserved_previous || r_swap_bad.error_line != 523 || r_swap_bad.error_field != 4 {
+        return fail(5);
+    }
+    if app.diff_report.first_diff_step() != 42 || app.selected_step != 42 { return fail(6); }
+
+    // 4b. Bilateral 1-event A vs 3-event B AND 3-event A vs 1-event B -> symmetric 2 diffs, 2 visible rows, non-zero keys!
+    let d1 = zui_data.ReplayDocument.build_chinese_demo(10u64, 1u64, 1);
+    let d3 = zui_data.ReplayDocument.build_chinese_demo(11u64, 1u64, 3);
+    let _ = zui_data.save_recording_file("/tmp/zui_r4_1.zrec", d1^);
+    let _ = zui_data.save_recording_file("/tmp/zui_r4_3.zrec", d3^);
+
+    let r_1v3 = app.load_external_pair(drv~, "/tmp/zui_r4_1.zrec", "/tmp/zui_r4_3.zrec");
+    if !r_1v3.ok || app.diff_report.total_diff_steps != 2 || app.diff_report.first_diff_step() != 1 { return fail(7); }
+    app.only_diff = true;
+    app.run_filter_sync(drv~);
+    if app.filtered_indices.len() != 2 || app.filtered_indices.as_slice()[0] != 1 || app.filtered_indices.as_slice()[1] != 2 {
+        return fail(8);
+    }
+    if app.selected_step != 1 || !app.present_key_for_step(1).is_valid() || !app.present_key_for_step(2).is_valid() {
+        return fail(9);
+    }
+
+    let r_3v1 = app.load_external_pair(drv~, "/tmp/zui_r4_3.zrec", "/tmp/zui_r4_1.zrec");
+    if !r_3v1.ok || app.diff_report.total_diff_steps != 2 || app.diff_report.first_diff_step() != 1 { return fail(10); }
+    if app.filtered_indices.len() != 2 || app.filtered_indices.as_slice()[0] != 1 || app.filtered_indices.as_slice()[1] != 2 {
+        return fail(11);
+    }
+    if app.selected_step != 1 || !app.present_key_for_step(1).is_valid() || !app.present_key_for_step(2).is_valid() {
+        return fail(12);
+    }
+
+    // 4c. Zero-match query + locate_first_diff -> selected_step MUST remain -1 (never leak #108 into empty filtered list)!
+    app.only_diff = false;
+    let _ = app.load_external_pair(drv~, "/tmp/zui_r4_a.zrec", "/tmp/zui_r4_c108.zrec");
+    app.set_search_query(drv~, "不存在的事件");
+    let _ = app.locate_first_diff(drv~);
+    if app.filtered_indices.len() != 0 || app.selected_step != -1 { return fail(13); }
+    if app.diff_report.first_diff_step() != 108 { return fail(14); }
+    return 0;
+}
+
+// 5. R4-P0 Focus & Virtual List: Click step 3 -> scroll down 2 rows -> Space activates step 3 (NOT 4!); locate #519 visible!
+pub fn test_r4_p0_scroll_preserves_focus_and_last_row_519_visible() -> i32 {
+    let a = zui_data.ReplayDocument.build_chinese_demo(1u64, 1u64, 520);
+    let b519 = zui_data.build_chinese_variant_diff_at(2u64, 1u64, 520, 519, true);
+    let _ = zui_data.save_recording_file("/tmp/zui_r4_focus_a.zrec", a^);
+    let _ = zui_data.save_recording_file("/tmp/zui_r4_focus_b519.zrec", b519^);
+
+    var drv = make_driver(960.0, 540.0);
+    var app = core_mod.InspectorCore.new(drv~);
+    let _ = app.load_external_pair(drv~, "/tmp/zui_r4_focus_a.zrec", "/tmp/zui_r4_focus_b519.zrec");
+    let _ = app.render_frame_bundle(drv~, "");
+
+    // 5a. Click row step 3 via real pointer Down/Up
+    if app.visible_row_els.len() < 6 || app.visible_row_steps.as_slice()[3] != 3 { return fail(1); }
+    let row3_el = app.visible_row_els.as_slice()[3];
+    let step3_key = app.present_key_for_step(3);
+    let r3_idx = app.tree.find_index_by_node_id(row3_el.node_id);
+    if r3_idx < 0 { return fail(2); }
+    let r3_rect = app.tree.nodes.as_slice()[r3_idx].rect;
+    let r3_pt = zui_abi.PointF.new(r3_rect.x + 40.0, r3_rect.y + r3_rect.h * 0.5);
+    let rev1 = drv.env.rev;
+    let _ = app.handle_pointer_event(drv~, zui_abi.PointerEvent.mouse(zui_abi.PointerPhase.Down, r3_pt, rev1, 10u64, 100u64, 1u32));
+    let up3 = app.handle_pointer_event(drv~, zui_abi.PointerEvent.mouse(zui_abi.PointerPhase.Up, r3_pt, rev1, 10u64, 120u64, 0u32));
+    if !up3.handled || app.selected_step != 3 { return fail(3); }
+    if !app.focused_item_key().eq(step3_key) { return fail(4); }
+
+    // 5b. Scroll down 2 rows (56 px): step 3 stays visible & MUST retain focus (same node_id & item_key)!
+    let _ = app.scroll_list_by(drv~, 56.0);
+    let _ = app.render_frame_bundle(drv~, "");
+    if !app.focused_item_key().eq(step3_key) { return fail(5); }
+    if app.focused_node_id() != row3_el.node_id { return fail(6); }
+
+    // 5c. Press Space -> MUST activate step 3 (NOT step 4!)
+    let space_key = zui_abi.KeyEvent {
+        intent: zui_abi.KeyIntent.Space,
+        physical_key: 65u32,
+        pressed: true,
+        repeat: false,
+        modifiers: zui_abi.Modifiers.none(),
+        timestamp_ns: 200u64,
+    };
+    let r_sp = app.handle_key_and_text(drv~, space_key, 32u64, " ");
+    if !r_sp.handled || app.selected_step != 3 || !app.focused_item_key().eq(step3_key) { return fail(7); }
+
+    // 5d. Locate first diff at last row #519 -> #519 MUST be mounted in visible on-screen rows!
+    let _ = app.locate_first_diff(drv~);
+    let _ = app.render_frame_bundle(drv~, "");
+    if app.selected_step != 519 { return fail(8); }
+    var found_519 = false;
+    var k: i64 = 0;
+    while k < app.visible_row_steps.len() {
+        if app.visible_row_steps.as_slice()[k] == 519 {
+            found_519 = true;
+        }
+        k += 1;
+    }
+    if !found_519 { return fail(9); }
+    return 0;
+}
+
+// 6. R4-P1 Partial text/semantics update, real ReactiveGraph Calc consumption, and real env_rev propagation.
+pub fn test_r4_p1_partial_theme_text_semantics_and_env_rev() -> i32 {
+    var drv = make_driver(960.0, 540.0);
+    var app = core_mod.InspectorCore.new(drv~);
+    let b0 = app.render_frame_bundle(drv~, "");
+    if b0.prepared.passes.env_rev != drv.env.rev { return fail(1); }
+
+    let layouts_before = app.layout_runs;
+    let rebuilds_before = app.tree_rebuilds;
+    let partial_before = app.partial_text_updates;
+    let sem_before = app.semantics_updates;
+
+    // 6a. Toggle theme via real pointer click on "切换浅色" -> button text & cached paragraph MUST become "切换深色"
+    // with ZERO full layout_runs or tree_rebuilds, and Calc `calc_theme_id` MUST update from 1 -> 2!
+    let tidx = app.tree.find_index_by_node_id(app.theme_btn_el.node_id);
+    if tidx < 0 { return fail(2); }
+    let trect = app.tree.nodes.as_slice()[tidx].rect;
+    let tpt = zui_abi.PointF.new(trect.x + trect.w * 0.5, trect.y + trect.h * 0.5);
+    let rev1 = drv.env.rev;
+    let _ = app.handle_pointer_event(drv~, zui_abi.PointerEvent.mouse(zui_abi.PointerPhase.Down, tpt, rev1, 20u64, 100u64, 1u32));
+    let _ = app.handle_pointer_event(drv~, zui_abi.PointerEvent.mouse(zui_abi.PointerPhase.Up, tpt, rev1, 20u64, 120u64, 0u32));
+    let _ = app.render_frame_bundle(drv~, "");
+
+    if app.tree_rebuilds != rebuilds_before || app.layout_runs != layouts_before { return fail(3); }
+    if app.partial_text_updates <= partial_before { return fail(4); }
+    if app.semantics_updates <= sem_before { return fail(5); }
+    let tidx2 = app.tree.find_index_by_node_id(app.theme_btn_el.node_id);
+    if !bytes_eq(app.tree.nodes.as_slice()[tidx2].text.as_slice(), "切换深色") { return fail(6); }
+
+    // 6b. Ctrl+F focus shift MUST update semantics independently with ZERO full layout run!
+    let layouts_before_find = app.layout_runs;
+    let sem_before_find = app.semantics_updates;
+    let ctrl_f = zui_abi.KeyEvent {
+        intent: zui_abi.KeyIntent.Find,
+        physical_key: 41u32,
+        pressed: true,
+        repeat: false,
+        modifiers: zui_abi.Modifiers.new(false, true, false, false),
+        timestamp_ns: 300u64,
+    };
+    let _ = app.handle_key_and_text(drv~, ctrl_f, 102u64, "");
+    let _ = app.render_frame_bundle(drv~, "");
+    if app.layout_runs != layouts_before_find { return fail(7); }
+    if app.semantics_updates <= sem_before_find { return fail(8); }
+    if app.a11y_tree.focused_node_id != app.search_el.node_id { return fail(9); }
+
+    // 6c. Viewport resize increments drv.env.rev and propagates into RenderPlan.env_rev!
+    app.on_viewport_resized(drv~, 800.0, 500.0);
+    let b_res = app.render_frame_bundle(drv~, "");
+    if b_res.prepared.passes.env_rev != drv.env.rev || drv.env.rev <= 1u64 { return fail(10); }
+    return 0;
+}
+

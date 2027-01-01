@@ -435,3 +435,57 @@ pub fn test_stage5_external_zrec_swap_and_ruler_polish() -> i32 {
     if app.core.filtered_indices.len() != 1 || app.core.filtered_indices.as_slice()[0] != 42 { return fail(25); }
     return 0;
 }
+
+// Stage 6: Single-Present Receipt Discipline, Monotonic Clock + Real Scheduler Deadlines,
+// and VulkanBackend Stale-Surface Frame Rejection (§6.5).
+pub fn test_stage6_present_receipt_scheduler_and_vulkan_stale_rejection() -> i32 {
+    var app = inspector.InspectorApp.new(960.0, 540.0, 1.0);
+    let now0 = zui_platform_linux.monotonic_now_ns();
+    if now0 == 0u64 { return fail(1); }
+
+    // 1. Live-window target (`present_via_wl_shm == false`) MUST NOT clear dirty flags prematurely
+    //    until explicit `on_present_result(Accepted)` arrives!
+    app.core.mark_paint_dirty(app.host.driver~);
+    let (_, out_x11) = app.render_surface_for_target("", false);
+    if out_x11.checksum_u64 == 0u64 || out_x11.vulkan_passes < 1 { return fail(2); }
+    if !app.host.driver.dirty_paint { return fail(3); }
+
+    // Rejected present MUST preserve dirty_paint == true; Accepted clears dirty_paint!
+    let _ = app.host.driver.on_present_result(zui_host.PresentOutcome.DeferredBackpressure);
+    if !app.host.driver.dirty_paint { return fail(4); }
+    let _ = app.host.driver.on_present_result(zui_host.PresentOutcome.Accepted);
+    if app.host.driver.dirty_paint { return fail(5); }
+
+    // 2. Real HostDriver scheduler deadline scheduling -> earliest_deadline_ns wakes cleanly when due!
+    let due_ns = now0 + 5000000u64;
+    let _ = app.host.driver.schedule_wake_at(due_ns);
+    let st_before = app.host.driver.step(now0 + 1000000u64, 8);
+    if st_before.needs_frame || st_before.earliest_deadline_ns != due_ns { return fail(6); }
+    let st_due = app.host.driver.step(due_ns, 8);
+    if !st_due.needs_frame { return fail(7); }
+
+    // 3. Vulkan lifecycle: detach old surface -> pre-detach PreparedFrame MUST be rejected as StaleSurface!
+    let old_surf = app.host.driver.surface;
+    let b_old = app.core.render_frame_bundle(app.host.driver~, "");
+    app.host.driver.detach_surface();
+    let _ = app.vulkan.device_state.detach_surface(old_surf);
+    let new_surf = app.host.driver.attach_surface(960.0, 540.0, 1.0);
+    app.vulkan.device_state.attach_surface(new_surf);
+
+    let stale_out = app.vulkan.submit_prepared_frame_outcome(b_old.prepared^);
+    let stale_rejected = stale_out match {
+        zui_host.PresentOutcome.RejectedStaleSurface => true,
+        _ => false,
+    };
+    if !stale_rejected { return fail(8); }
+
+    let b_fresh = app.core.render_frame_bundle(app.host.driver~, "");
+    let fresh_out = app.vulkan.submit_prepared_frame_outcome(b_fresh.prepared^);
+    let fresh_ok = fresh_out match {
+        zui_host.PresentOutcome.Accepted => true,
+        _ => false,
+    };
+    if !fresh_ok { return fail(9); }
+    return 0;
+}
+

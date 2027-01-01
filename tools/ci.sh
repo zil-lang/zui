@@ -2,10 +2,19 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-ZIL="${ZIL:-/home/antigravity/zil-lang/zil/target/release/zil}"
+if [[ -z "${ZIL:-}" ]]; then
+  if command -v zil >/dev/null 2>&1; then
+    ZIL="$(command -v zil)"
+  elif [[ -x "$ROOT/../zil/target/release/zil" ]]; then
+    ZIL="$ROOT/../zil/target/release/zil"
+  else
+    echo "error: ZIL compiler not found; set ZIL=/path/to/zil or add zil to PATH" >&2
+    exit 1
+  fi
+fi
 
 if [[ ! -x "$ZIL" ]]; then
-  echo "error: ZIL compiler not found at $ZIL" >&2
+  echo "error: ZIL compiler not executable at $ZIL" >&2
   exit 1
 fi
 

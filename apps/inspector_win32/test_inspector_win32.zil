@@ -27,7 +27,11 @@ pub fn test_win32_dual_host_full_pipeline() -> i32 {
     if s.uia_node_count < 8 || !s.uia_invoke_accepted || !s.uia_stale_rejected { return 107; }
     if !s.popup_flipped_inside_work_area { return 108; }
     if !s.async_clipboard_roundtrip_ok { return 109; }
-    if s.d3d12_standalone_passes <= 0 || s.d3d12_borrowed_hud_passes <= 0 || !s.d3d12_device_removed_recovered {
+    if s.d3d12_standalone_passes <= 0
+        || s.d3d12_borrowed_hud_passes <= 0
+        || !s.d3d12_stale_pre_detach_rejected
+        || !s.d3d12_late_ticket_retired
+        || !s.d3d12_device_removed_recovered {
         return 110;
     }
     if s.glyph_count < 20 || s.mask_count < 10 { return 111; }

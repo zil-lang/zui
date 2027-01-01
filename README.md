@@ -4,25 +4,37 @@ Independent ZIL consumer project implementing the **ZUI v0.6.2** architecture (w
 
 ## Architecture Overview
 
-15 independent ZIL packages + 2 flagship applications organized as a strict unidirectional DAG (deleting `packages/zui_platform_win32` leaves every shared module, Linux host, and `apps/replay_inspector` building and passing cleanly):
+16 independent ZIL packages + 2 flagship applications organized as a strict unidirectional DAG (deleting `packages/zui_platform_win32` leaves every shared module, Linux host, and `apps/replay_inspector` building and passing cleanly):
 
 - **Foundation**: `packages/zui_abi`, `packages/zui_core`, `packages/zui_style`, `packages/zui_text`, `packages/zui_2d`, `packages/zui_gfx`, `packages/zui_host`, `packages/zui_data`
-- **Controls & Extensions**: `packages/zui_controls`, `packages/zui_timeline`, `packages/zui_ts_bridge`, `packages/zui_devtools`
+- **Controls, App Core & Extensions**: `packages/zui_controls`, `packages/zui_timeline`, `packages/zui_inspector_core`, `packages/zui_ts_bridge`, `packages/zui_devtools`
 - **Platform Adapters**: `packages/zui_platform_linux`, `packages/zui_platform_win32`, `packages/zui_web_mobile`
-- **Applications**: `apps/replay_inspector` (Linux headless + Wayland/Vulkan Chinese Replay Inspector & Offline Regression Diff Viewer), `apps/inspector_win32` (Win32/TSF/UIA/D3D12 dual-host consumer)
+- **Applications**: `apps/replay_inspector` (Linux headless + X11/Wayland/Vulkan Chinese Replay Inspector & Offline First-Diff Viewer), `apps/inspector_win32` (Win32/TSF/UIA/D3D12 dual-host consumer sharing `packages/zui_inspector_core`)
 
 ## Quick Start
 
 ```sh
-export ZIL=/home/antigravity/zil-lang/zil/target/release/zil
+# Optional if `zil` is already on PATH (otherwise point ZIL to your built compiler)
+export ZIL=/path/to/zil
 
-# Run full 17-target CI suite (133/133 tests + Win32 decoupling check)
+# Run full 18-target CI suite + Win32 zero-reverse-dependency boundary check
 ./tools/ci.sh
 
-# Build & run the Chinese Replay Inspector (exports 960x540 CJK PPM screenshot)
-$ZIL lock apps/replay_inspector
-$ZIL build apps/replay_inspector -o out/replay_inspector
-./out/replay_inspector
+# Build the Chinese Replay Inspector (O2 native binary)
+"$ZIL" lock apps/replay_inspector
+"$ZIL" build --opt O2 apps/replay_inspector -o out/replay_inspector
+
+# Headless dual-recording offline first-diff + PPM screenshot export
+./out/replay_inspector \
+  --a examples/recordings/baseline_a.zrec \
+  --b examples/recordings/candidate_c_diff108.zrec \
+  --only-diff --ppm /tmp/zui_inspector.ppm
+
+# Live Linux X11 desktop window (requires DISPLAY / Xvfb)
+./out/replay_inspector \
+  --a examples/recordings/baseline_a.zrec \
+  --b examples/recordings/candidate_c_diff108.zrec \
+  --live-window
 ```
 
 ## Documentation

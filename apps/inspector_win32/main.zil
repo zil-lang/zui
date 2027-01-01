@@ -48,6 +48,8 @@ pub struct VerificationSummary {
     pub async_clipboard_roundtrip_ok: bool,
     pub d3d12_standalone_passes: i64,
     pub d3d12_borrowed_hud_passes: i64,
+    pub d3d12_stale_pre_detach_rejected: bool,
+    pub d3d12_late_ticket_retired: bool,
     pub d3d12_device_removed_recovered: bool,
     pub glyph_count: i64,
     pub mask_count: i64,
@@ -72,6 +74,8 @@ fn empty_summary(code: i32) -> VerificationSummary {
         async_clipboard_roundtrip_ok: false,
         d3d12_standalone_passes: 0,
         d3d12_borrowed_hud_passes: 0,
+        d3d12_stale_pre_detach_rejected: false,
+        d3d12_late_ticket_retired: false,
         d3d12_device_removed_recovered: false,
         glyph_count: 0,
         mask_count: 0,
@@ -133,6 +137,21 @@ pub fn run_win32_dual_host_verification() -> VerificationSummary {
     if core.tree_rebuilds != 1u64 {
         return empty_summary(27);
     }
+    if b150.prepared.passes.env_rev != host.driver.env.rev {
+        return empty_summary(29);
+    }
+
+    // 4b. Bind D3D12 Standalone SwapChain on the live 150% surface BEFORE detach and submit `b150`!
+    let surf_before_detach = host.driver.surface;
+    var d3d_standalone = win32.D3D12Backend.new_standalone(host.driver.device.id, surf_before_detach);
+    d3d_standalone.on_env_changed(host.driver.env.rev);
+    if b150.prepared.passes.pass_count() <= 0 || !d3d_standalone.encode_prepared(b150.prepared^) {
+        return empty_summary(22);
+    }
+    let ticket_150 = d3d_standalone.last_ticket_id;
+    if ticket_150 == 0u64 {
+        return empty_summary(30);
+    }
 
     // 5. TSF (`TsfTextStoreAdapter`) UTF-16 ACP Chinese IME lock + "差异" edit + TS_E_NOLAYOUT on surface detach
     let sess_id = host.driver.mint_text_session_id(core.search_el.slot);
@@ -156,7 +175,9 @@ pub fn run_win32_dual_host_verification() -> VerificationSummary {
     if ext_before.0 != win32.ts_s_ok() { return empty_summary(14); }
 
     // Detach surface -> GetTextExt returns TS_E_NOLAYOUT while preserving committed "差异" & selection!
+    // Also detach old surface on D3D12Backend (v0.6.2 §6.5).
     host.driver.detach_surface();
+    let _ = d3d_standalone.detach_surface(surf_before_detach);
     ts.on_surface_detached();
     let ext_detached = tsf.get_text_ext(ts^, host.driver.env.rev);
     let nolayout_ok = ext_detached.0 == win32.ts_e_nolayout()
@@ -166,8 +187,10 @@ pub fn run_win32_dual_host_verification() -> VerificationSummary {
     tsf.release_lock();
     if !nolayout_ok { return empty_summary(15); }
 
-    // Re-attach surface cleanly and apply committed query "差异" to shared InspectorCore
-    let _ = host.driver.attach_surface(960.0, 540.0, host.dpi.scale_factor());
+    // Re-attach NEW surface generation and apply committed query "差异" to shared InspectorCore
+    let new_surf = host.driver.attach_surface(960.0, 540.0, host.dpi.scale_factor());
+    if !new_surf.is_valid() || new_surf.eq(surf_before_detach) { return empty_summary(31); }
+    d3d_standalone.attach_surface_with_env(new_surf, host.driver.env.rev);
     core.set_search_query(host.driver~, ts.committed_bytes());
     let diff_matches = core.filtered_indices.len();
     if diff_matches <= 0 { return empty_summary(16); }
@@ -280,27 +303,43 @@ pub fn run_win32_dual_host_verification() -> VerificationSummary {
     }
     if !clip_ok { return empty_summary(21); }
 
-    // 9. D3D12Backend: Independent SwapChain directly from shared `b150.prepared` RenderPlan +
-    //    Borrowed CommandList HUD from `core.timeline` + `DXGI_ERROR_DEVICE_REMOVED` recovery
+    // 9. D3D12Backend strict §6.5 Frame/Surface/Device lifecycle verification:
     let vp = host.driver.env.viewport;
     let no_uploads: Vec<zui_gfx.PendingAtlasUpload> = Vec.new();
 
-    // 9a. Standalone SwapChain D3D12 encoding directly from `b150.prepared` (real shared RenderPlan!)
-    var d3d_standalone = win32.D3D12Backend.new_standalone(1u64, host.driver.surface);
-    if b150.prepared.passes.pass_count() <= 0
-        || !d3d_standalone.encode_prepared(b150.prepared^)
-        || d3d_standalone.recorded_passes != b150.prepared.passes.pass_count() {
-        return empty_summary(22);
+    // 9a. OLD pre-detach `b150.prepared` MUST BE REJECTED on the new re-attached surface!
+    let stale_accepted = d3d_standalone.encode_prepared(b150.prepared^);
+    let stale_rejected_ok = !stale_accepted && d3d_standalone.rejected_stale_frames >= 1u64;
+    if !stale_rejected_ok {
+        return empty_summary(32);
+    }
+
+    // Retire previously submitted pre-detach `ticket_150` -> MUST return false & count as retired_late_frames!
+    let late_live = d3d_standalone.complete_submitted_ticket(ticket_150);
+    let late_retired_ok = !late_live && d3d_standalone.retired_late_frames >= 1u64;
+    if !late_retired_ok {
+        return empty_summary(33);
+    }
+
+    // Re-prepare a fresh post-rebind frame on `new_surf` & current `host.driver.env.rev` -> MUST SUCCEED!
+    let b_rebound = core.render_frame_bundle(host.driver~, "");
+    if !b_rebound.prepared.surface.eq(new_surf)
+        || b_rebound.prepared.env_rev != host.driver.env.rev
+        || !d3d_standalone.encode_prepared(b_rebound.prepared^)
+        || !d3d_standalone.complete_submitted_ticket(d3d_standalone.last_ticket_id) {
+        return empty_summary(34);
     }
 
     // 9b. Borrowed CommandList HUD D3D12 encoding from `core.timeline` (MUST preserve host 3D scene!)
     var hud_dl = zui_2d.DrawList.new();
     let _ = core.timeline.record_draw_list(hud_dl~);
-    var d3d_hud = win32.D3D12Backend.new_borrowed_hud(2u64, host.driver.surface);
-    let opts_hud = zui_gfx.PrepareOptions.borrowed_hud(
+    var d3d_hud = win32.D3D12Backend.new_borrowed_hud(2u64, new_surf);
+    d3d_hud.on_env_changed(host.driver.env.rev);
+    let opts_hud = zui_gfx.PrepareOptions.borrowed_hud_with_env(
         host.driver.root,
-        host.driver.surface,
+        new_surf,
         d3d_hud.device_state.device,
+        host.driver.env.rev,
         vp,
         host.dpi.scale_factor(),
     );
@@ -319,19 +358,27 @@ pub fn run_win32_dual_host_verification() -> VerificationSummary {
         return empty_summary(25);
     }
 
-    // 9c. DXGI_ERROR_DEVICE_REMOVED retirement & clean recovery onto new device generation!
+    // 9c. DXGI_ERROR_DEVICE_REMOVED -> reject old frame, recover onto gen+1 DeviceId, re-prepare & succeed!
+    let prev_dev_gen = d3d_hud.device_state.device.gen;
     d3d_hud.on_dxgi_device_removed();
-    let lost_ok = d3d_hud.device_removed_count == 1 && !d3d_hud.root_signature_bound;
-    var d3d_recovered = win32.D3D12Backend.new_borrowed_hud(3u64, host.driver.surface);
-    let opts_rec = zui_gfx.PrepareOptions.borrowed_hud(
+    let lost_rejects_old = !d3d_hud.encode_prepared(prep_hud^);
+    let lost_ok = d3d_hud.device_removed_count == 1 && !d3d_hud.root_signature_bound && lost_rejects_old;
+    let rec_dev = d3d_hud.recover_device(new_surf);
+    let rec_rejects_old = !d3d_hud.encode_prepared(prep_hud^);
+    let opts_rec = zui_gfx.PrepareOptions.borrowed_hud_with_env(
         host.driver.root,
-        host.driver.surface,
-        d3d_recovered.device_state.device,
+        new_surf,
+        rec_dev,
+        host.driver.env.rev,
         vp,
         host.dpi.scale_factor(),
     );
     let prep_rec = zui_gfx.prepare_frame(hud_dl^, no_uploads.as_slice(), opts_rec);
-    let rec_ok = lost_ok && d3d_recovered.encode_prepared(prep_rec^);
+    let rec_ok = lost_ok
+        && rec_dev.gen == prev_dev_gen + 1u64
+        && rec_rejects_old
+        && d3d_hud.encode_prepared(prep_rec^)
+        && d3d_hud.complete_submitted_ticket(d3d_hud.last_ticket_id);
     if !rec_ok { return empty_summary(26); }
 
     return VerificationSummary {
@@ -351,6 +398,8 @@ pub fn run_win32_dual_host_verification() -> VerificationSummary {
         async_clipboard_roundtrip_ok: clip_ok,
         d3d12_standalone_passes: d3d_standalone.recorded_passes,
         d3d12_borrowed_hud_passes: d3d_hud.recorded_passes,
+        d3d12_stale_pre_detach_rejected: stale_rejected_ok,
+        d3d12_late_ticket_retired: late_retired_ok,
         d3d12_device_removed_recovered: rec_ok,
         glyph_count: glyph_cnt,
         mask_count: mask_cnt,
@@ -381,6 +430,8 @@ pub fn main() -> i32 {
     print_kv_i64("  UIA provider nodes synced                : ", s.uia_node_count);
     print_kv_i64("  D3D12 Standalone SwapChain passes        : ", s.d3d12_standalone_passes);
     print_kv_i64("  D3D12 Borrowed CommandList HUD passes    : ", s.d3d12_borrowed_hud_passes);
+    let _ = io.println("  D3D12 Stale pre-detach frame rejected    : PASS");
+    let _ = io.println("  D3D12 Late pre-detach ticket retired     : PASS");
     let _ = io.println("  TSF UTF-16 ACP IME + TS_E_NOLAYOUT       : PASS");
     let _ = io.println("  UIA '定位首差' invoke + stale rejection  : PASS");
     let _ = io.println("  GM #1 Win32 work-area popup flip/slide   : PASS");

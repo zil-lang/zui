@@ -63,6 +63,8 @@ pub struct RenderFrameOutcome {
     pub tree_rebuilds: u64,
     pub layout_runs: u64,
     pub paint_runs: u64,
+    pub partial_text_updates: u64,
+    pub semantics_updates: u64,
 }
 
 // ============================================================================
@@ -237,9 +239,16 @@ impl InspectorApp {
 
     // ========================================================================
     // UI-3: ONE SINGLE UNIFIED RENDER PATH (Live X11 Window == Headless PPM!)
+    // When `present_via_wl_shm == false` (X11 live window), NO redundant wl_shm
+    // BGRA conversion runs and dirty flags are cleared strictly ONLY after
+    // `X11LiveWindow.present_surface_checked` returns `PresentOutcome.Accepted`.
     // ========================================================================
 
-    pub fn render_to_surface(self~, write_ppm_path: [u8]^) -> (zui_2d.SoftwareSurface, RenderFrameOutcome) {
+    pub fn render_surface_for_target(
+        self~,
+        write_ppm_path: [u8]^,
+        present_via_wl_shm: bool,
+    ) -> (zui_2d.SoftwareSurface, RenderFrameOutcome) {
         // Propagate host-initiated dirty flags (e.g. fractional DPI change, surface attach).
         if self.host.driver.dirty_layout {
             self.core.dirty_layout = true;
@@ -250,8 +259,8 @@ impl InspectorApp {
 
         let bundle = self.core.render_frame_bundle(self.host.driver~, write_ppm_path);
 
-        // Compile real Vulkan render plan from bundle.prepared.passes (NEVER hardcoded).
-        let vk_passes: i64 = self.vulkan.compile_render_plan(bundle.prepared.passes^) match {
+        // Compile lifecycle-checked Vulkan render plan from bundle.prepared (device + surface + plan).
+        let vk_passes: i64 = self.vulkan.compile_prepared_frame(bundle.prepared^) match {
             .ok(plan) => plan.passes.len(),
             .err(_) => 0,
         };
@@ -259,13 +268,14 @@ impl InspectorApp {
         // Sync Linux AT-SPI bridge from shared SemanticsTree.
         self.sync_atspi();
 
-        // Present SoftwareSurface via wl_shm presenter and mark HostDriver presented.
+        // Present via wl_shm ONLY on headless/Wayland path (routes through HostDriver.on_present_result).
         let m = bundle.metrics;
-        let _ = self.host.present_software(
-            bundle.surface^,
-            zui_abi.RectI.new(0, 0, m.width_px, m.height_px),
-        );
-        self.host.driver.mark_frame_presented();
+        if present_via_wl_shm {
+            let _ = self.host.present_software(
+                bundle.surface^,
+                zui_abi.RectI.new(0, 0, m.width_px, m.height_px),
+            );
+        }
 
         let outcome = RenderFrameOutcome {
             width_px: m.width_px,
@@ -285,17 +295,23 @@ impl InspectorApp {
             tree_rebuilds: m.tree_rebuilds,
             layout_runs: m.layout_runs,
             paint_runs: m.paint_runs,
+            partial_text_updates: m.partial_text_updates,
+            semantics_updates: m.semantics_updates,
         };
         return (bundle.surface, outcome);
     }
 
+    pub fn render_to_surface(self~, write_ppm_path: [u8]^) -> (zui_2d.SoftwareSurface, RenderFrameOutcome) {
+        return self.render_surface_for_target(write_ppm_path, true);
+    }
+
     pub fn render_frame(self~, write_ppm_path: [u8]^) -> RenderFrameOutcome {
-        let (_, out) = self.render_to_surface(write_ppm_path);
+        let (_, out) = self.render_surface_for_target(write_ppm_path, true);
         return out;
     }
 
     // ========================================================================
-    // UI-2/UI-3: Zero-Busy-Wait Linux X11 Live OS Window Loop
+    // UI-2/UI-3: Real-Clock, Bounded-Batch, Single-Present Linux X11 Loop
     // ========================================================================
 
     pub fn run_live_x11_window(self~, max_events: i64, write_ppm_path: [u8]^) -> i32 {
@@ -311,24 +327,26 @@ impl InspectorApp {
             },
         };
 
-        // Initial render NEVER encodes PPM during live window frames!
-        let (surf0, _) = self.render_to_surface("");
-        let _ = win.present_surface(surf0^);
+        // Initial render + single X11 present exit with explicit PresentOutcome receipt!
+        let (surf0, _) = self.render_surface_for_target("", false);
+        let po0 = win.present_surface_checked(surf0^);
+        let _ = self.host.driver.on_present_result(po0);
         let _ = io.println("X11_LIVE_WINDOW_READY");
 
         var running = true;
         var close_requested = false;
         var handled: i64 = 0;
         var idle_waits: i64 = 0;
-        var tick: u64 = 1u64;
+        let max_events_per_batch: i64 = 16;
 
         while running {
             var need_redraw = false;
             var drained_any = false;
             var draining = true;
+            var batch_events: i64 = 0;
 
-            // 1. Drain ALL currently queued OS events in one batch (coalescing redraws).
-            while draining && !close_requested {
+            // 1. Drain a bounded batch (<= 16) of OS events so rapid input never starves rendering.
+            while draining && !close_requested && batch_events < max_events_per_batch {
                 let ev = win.poll_next_event(self.host.driver.env.rev);
                 ev match {
                     zui_platform_linux.X11OsEvent.None => {
@@ -336,18 +354,21 @@ impl InspectorApp {
                     },
                     zui_platform_linux.X11OsEvent.Expose => {
                         handled += 1;
+                        batch_events += 1;
                         drained_any = true;
                         self.core.mark_paint_dirty(self.host.driver~);
                         need_redraw = true;
                     },
                     zui_platform_linux.X11OsEvent.Resized(nw, nh) => {
                         handled += 1;
+                        batch_events += 1;
                         drained_any = true;
                         self.core.on_viewport_resized(self.host.driver~, f64(nw), f64(nh));
                         need_redraw = true;
                     },
                     zui_platform_linux.X11OsEvent.Pointer(pe) => {
                         handled += 1;
+                        batch_events += 1;
                         drained_any = true;
                         let r = self.core.handle_pointer_event(self.host.driver~, pe);
                         self.handle_input_result(r, pe.timestamp_ns);
@@ -357,6 +378,7 @@ impl InspectorApp {
                     },
                     zui_platform_linux.X11OsEvent.Scroll(_, dy, _, _) => {
                         handled += 1;
+                        batch_events += 1;
                         drained_any = true;
                         if self.core.scroll_list_by(self.host.driver~, dy) {
                             need_redraw = true;
@@ -364,6 +386,7 @@ impl InspectorApp {
                     },
                     zui_platform_linux.X11OsEvent.KeyInput(ki) => {
                         handled += 1;
+                        batch_events += 1;
                         drained_any = true;
                         let r = self.core.handle_key_and_text(
                             self.host.driver~,
@@ -378,6 +401,7 @@ impl InspectorApp {
                     },
                     zui_platform_linux.X11OsEvent.Key(ke) => {
                         handled += 1;
+                        batch_events += 1;
                         drained_any = true;
                         let r = self.core.handle_key_and_text(self.host.driver~, ke, 0u64, "");
                         self.handle_input_result(r, ke.timestamp_ns);
@@ -387,6 +411,7 @@ impl InspectorApp {
                     },
                     zui_platform_linux.X11OsEvent.FocusLost => {
                         handled += 1;
+                        batch_events += 1;
                         drained_any = true;
                         self.core.arena.on_surface_detached(self.core.tree~);
                         self.core.mark_paint_dirty(self.host.driver~);
@@ -394,6 +419,7 @@ impl InspectorApp {
                     },
                     zui_platform_linux.X11OsEvent.CloseRequested => {
                         handled += 1;
+                        batch_events += 1;
                         drained_any = true;
                         close_requested = true;
                         running = false;
@@ -408,27 +434,33 @@ impl InspectorApp {
                 idle_waits = 0;
             }
 
-            // 2. Render & present ONCE for this event batch (ZERO PPM encoding inside loop).
-            if need_redraw && !close_requested {
-                let (s_next, _) = self.render_to_surface("");
-                let _ = win.present_surface(s_next^);
+            // 2. Step real HostDriver scheduler with real CLOCK_MONOTONIC time & budget.
+            let now_ns = zui_platform_linux.monotonic_now_ns();
+            let step = self.host.driver.step(now_ns, 16);
+
+            // 3. Render & present ONCE through X11LiveWindow (single BGRA conversion, real receipt).
+            if (need_redraw || step.needs_frame) && !close_requested {
+                let (s_next, _) = self.render_surface_for_target("", false);
+                let po = win.present_surface_checked(s_next^);
+                let _ = self.host.driver.on_present_result(po);
             }
 
-            // 3. Respect scripted --max-events exit condition after presenting final frame.
+            // 4. Respect scripted --max-events exit condition after presenting final frame.
             if max_events > 0 && handled >= max_events {
                 running = false;
             }
 
-            // 4. Kernel poll() sleep when idle -> ~0.00s CPU usage!
+            // 5. Deadline-driven kernel poll() sleep when idle -> ~0.00s CPU usage!
             if running {
-                let step = self.host.driver.step(tick * 16667000u64, 16);
-                tick += 1u64;
-                if step.needs_frame {
-                    let (s_next, _) = self.render_to_surface("");
-                    let _ = win.present_surface(s_next^);
-                } else {
-                    let timeout_ms: i32 = if max_events > 0 { 100 } else { 250 };
-                    let got_ev = win.wait_for_event(timeout_ms);
+                let after_ns = zui_platform_linux.monotonic_now_ns();
+                let post_step = self.host.driver.step(after_ns, 4);
+                if post_step.needs_frame && !close_requested {
+                    let (s_more, _) = self.render_surface_for_target("", false);
+                    let po_more = win.present_surface_checked(s_more^);
+                    let _ = self.host.driver.on_present_result(po_more);
+                } else if batch_events < max_events_per_batch {
+                    let max_wait_ms: i32 = if max_events > 0 { 100 } else { 250 };
+                    let got_ev = win.wait_for_event_deadline(after_ns, post_step.earliest_deadline_ns, max_wait_ms);
                     if !got_ev && max_events > 0 {
                         idle_waits += 1;
                         if idle_waits >= 50 {
@@ -457,6 +489,8 @@ impl InspectorApp {
         print_kv_u64("控件树重建次数(tree_rebuilds): ", self.core.tree_rebuilds);
         print_kv_u64("布局运行次数(layout_runs): ", self.core.layout_runs);
         print_kv_u64("绘制运行次数(paint_runs): ", self.core.paint_runs);
+        print_kv_u64("局部文本重排次数(partial_text_updates): ", self.core.partial_text_updates);
+        print_kv_u64("语义同步次数(semantics_updates): ", self.core.semantics_updates);
         return 0;
     }
 }
@@ -632,7 +666,6 @@ pub fn main() -> i32 {
     }
     if opt_only_diff {
         app.core.only_diff = true;
-        let _ = app.core.graph.set_bool(app.core.sig_only_diff, true);
         app.core.run_filter_sync(app.host.driver~);
     }
 
@@ -681,6 +714,8 @@ pub fn main() -> i32 {
     print_kv_u64("控件树重建次数(tree_rebuilds): ", out.tree_rebuilds);
     print_kv_u64("布局运行次数(layout_runs): ", out.layout_runs);
     print_kv_u64("绘制运行次数(paint_runs): ", out.paint_runs);
+    print_kv_u64("局部文本重排次数(partial_text_updates): ", out.partial_text_updates);
+    print_kv_u64("语义同步次数(semantics_updates): ", out.semantics_updates);
 
     if ppm_arg.len() > 0 {
         print_kv_i64("PPM 截图字节数: ", out.ppm_bytes);

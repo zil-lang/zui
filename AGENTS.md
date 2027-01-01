@@ -13,9 +13,10 @@
 ### 每次接手、完成一批或收尾前的标准步骤
 1. 在 `zil-lang/zil` 检出中只读拉取最新 `review-zui` 分支并完整阅读 `README.md`、`zui.md`、`zil.md`、`acceptance.md`：
    ```sh
-   git -C /home/antigravity/zil-lang/zil fetch origin review-zui:refs/remotes/origin/review-zui
+   ZIL_REPO="${ZIL_REPO:-../zil}"
+   git -C "$ZIL_REPO" fetch origin review-zui:refs/remotes/origin/review-zui
    for f in README zui zil acceptance; do
-     git -C /home/antigravity/zil-lang/zil show "origin/review-zui:zui-review/handoff/$f.md"
+     git -C "$ZIL_REPO" show "origin/review-zui:zui-review/handoff/$f.md"
    done
    ```
 2. 按 `acceptance.md` 与 `zil.md` 中的最新整改要求和上游状态推进本工程实施；正式产品代码、测试、文档全部提交在本仓库 `zil-lang/zui`，**严禁**将整棵产品源码或本机路径上传至 `review-zui`。
