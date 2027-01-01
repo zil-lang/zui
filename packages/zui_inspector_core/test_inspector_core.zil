@@ -637,4 +637,196 @@ pub fn test_r5_p1_detail_calc_gating_and_same_step_source_swap_invalidation() ->
     return 0;
 }
 
+// 12. R6-P0-1: Swap-B on Overview after clicking #3 -> swapping B to baseline_a (NoDiff) MUST keep
+//     selection, list highlight, detail, timeline, focus, and Space activation ALL unified on #3!
+//     Also verifies off-screen scroll preservation on ordinary swap-B.
+pub fn test_r6_p0_1_swap_b_unifies_selection_highlight_detail_timeline_focus_and_space() -> i32 {
+    let a = zui_data.ReplayDocument.build_chinese_demo(1u64, 1u64, 520);
+    let b42 = zui_data.build_chinese_variant_diff_at(2u64, 1u64, 520, 42, false);
+    let _ = zui_data.save_recording_file("/tmp/zui_r6_p01_a.zrec", a^);
+    let _ = zui_data.save_recording_file("/tmp/zui_r6_p01_b42.zrec", b42^);
+
+    var drv = make_driver(960.0, 540.0);
+    var app = core_mod.InspectorCore.new(drv~);
+    let r0 = app.load_external_pair(drv~, "/tmp/zui_r6_p01_a.zrec", "/tmp/zui_r6_p01_b42.zrec");
+    if !r0.ok || app.active_tab != core_mod.tab_key_overview() { return fail(1); }
+    let _ = app.render_frame_bundle(drv~, "");
+
+    // Click row #3 via real pointer Down/Up!
+    let row3_el = app.visible_row_els.as_slice()[3];
+    let r3_idx = app.tree.find_index_by_node_id(row3_el.node_id);
+    if r3_idx < 0 { return fail(2); }
+    let r3_rect = app.tree.nodes.as_slice()[r3_idx].rect;
+    let r3_pt = zui_abi.PointF.new(r3_rect.x + 40.0, r3_rect.y + r3_rect.h * 0.5);
+    let rev1 = drv.env.rev;
+    let _ = app.handle_pointer_event(drv~, zui_abi.PointerEvent.mouse(zui_abi.PointerPhase.Down, r3_pt, rev1, 1u64, 100u64, 1u32));
+    let _ = app.handle_pointer_event(drv~, zui_abi.PointerEvent.mouse(zui_abi.PointerPhase.Up, r3_pt, rev1, 1u64, 120u64, 0u32));
+    let _ = app.render_frame_bundle(drv~, "");
+    if app.selected_step != 3 || app.timeline.focused_index != 3 { return fail(3); }
+    let old_proj = app.selected_instance_key.projection_id;
+
+    // Ctrl+B -> type baseline_a path -> Enter (A == B, zero diffs!)
+    let ctrl_b = zui_abi.KeyEvent {
+        intent: zui_abi.KeyIntent.None,
+        physical_key: 56u32,
+        pressed: true,
+        repeat: false,
+        modifiers: zui_abi.Modifiers.new(false, true, false, false),
+        timestamp_ns: 200u64,
+    };
+    let _ = app.handle_key_and_text(drv~, ctrl_b, 98u64, "");
+    let plain_key = zui_abi.KeyEvent {
+        intent: zui_abi.KeyIntent.None,
+        physical_key: 0u32,
+        pressed: true,
+        repeat: false,
+        modifiers: zui_abi.Modifiers.none(),
+        timestamp_ns: 300u64,
+    };
+    let _ = app.handle_key_and_text(drv~, plain_key, 0u64, "/tmp/zui_r6_p01_a.zrec");
+    let enter_key = zui_abi.KeyEvent {
+        intent: zui_abi.KeyIntent.Confirm,
+        physical_key: 36u32,
+        pressed: true,
+        repeat: false,
+        modifiers: zui_abi.Modifiers.none(),
+        timestamp_ns: 400u64,
+    };
+    let _ = app.handle_key_and_text(drv~, enter_key, 65293u64, "");
+    let _ = app.render_frame_bundle(drv~, "");
+
+    // Verify ALL 6 views agree on #3 with the NEW projection_id!
+    if app.selected_step != 3 { return fail(4); }
+    if app.selected_instance_key.projection_id == old_proj { return fail(5); }
+    if app.timeline.focused_index != 3 || app.timeline.selected_index != 3 { return fail(6); }
+    if !app.focused_instance_key().eq(app.selected_instance_key) { return fail(7); }
+
+    // Verify list row #3 is highlighted and row #0 is NOT highlighted!
+    let r0_nid = app.visible_row_els.as_slice()[0].node_id;
+    let r3_nid = app.visible_row_els.as_slice()[3].node_id;
+    let i0 = app.tree.find_index_by_node_id(r0_nid);
+    let i3 = app.tree.find_index_by_node_id(r3_nid);
+    if i0 < 0 || i3 < 0 { return fail(8); }
+    if app.tree.nodes.as_slice()[i0].selected || !app.tree.nodes.as_slice()[i3].selected { return fail(9); }
+
+    // Verify detail overview line shows #3!
+    let ov_idx = app.tree.find_index_by_node_id(app.ov_t1_el.node_id);
+    if ov_idx < 0 || !zui_data.utf8_contains_fold(app.tree.nodes.as_slice()[ov_idx].text.as_slice(), "#3") {
+        return fail(10);
+    }
+
+    // Press Space -> MUST keep #3 (NEVER jump to #0!)
+    let space_key = zui_abi.KeyEvent {
+        intent: zui_abi.KeyIntent.Space,
+        physical_key: 65u32,
+        pressed: true,
+        repeat: false,
+        modifiers: zui_abi.Modifiers.none(),
+        timestamp_ns: 500u64,
+    };
+    let _ = app.handle_key_and_text(drv~, space_key, 32u64, " ");
+    if app.selected_step != 3 || app.timeline.focused_index != 3 { return fail(11); }
+
+    // Off-screen scroll preservation: scroll far down so #3 is off-screen, then swap B to A again ->
+    // selection stays #3 AND list_scroll_y is NOT yanked back to 0!
+    let _ = app.scroll_list_by(drv~, 600.0);
+    let _ = app.render_frame_bundle(drv~, "");
+    let scrolled_y = app.list_scroll_y;
+    if scrolled_y < 500.0 { return fail(12); }
+    let r_again = app.swap_recording_b(drv~, "/tmp/zui_r6_p01_a.zrec");
+    if !r_again.ok || app.selected_step != 3 || app.list_scroll_y < 500.0 { return fail(13); }
+    return 0;
+}
+
+// 13. R6-P0-2: Zero-collision DetailContentIdentity on exact (delta_src=+1, delta_step=-131072) pair,
+//     screen detail text verification on swap-B, and ZUI_PREFS_V1 cross-launch persistence roundtrip!
+pub fn test_r6_p0_2_collision_free_detail_identity_and_prefs_persistence() -> i32 {
+    // Exact mathematical collision pair from GPT-6 Round-5:
+    // Old formula: 1*1048576 + (131072+2)*8 + 2 == 2*1048576 + (0+2)*8 + 2 == 2097170!
+    // Exact DetailContentIdentity MUST treat them as strictly distinct!
+    let id_before = core_mod.DetailContentIdentity {
+        valid: true,
+        source_a_gen: 1u64,
+        source_b_gen: 2u64,
+        source_rev: 1,
+        selected_step: 131072,
+        selected_instance: zui_abi.InstanceKey.new(1u32, 10u64, zui_abi.ItemKey.new(1u64, 1u64, 131073u64, 1u64), 0u32),
+        active_tab: core_mod.tab_key_diff(),
+        mode_tag: 2u8,
+        total_diff_steps: 1,
+        first_diff_step: 131072,
+        has_error: false,
+    };
+    let id_after = core_mod.DetailContentIdentity {
+        valid: true,
+        source_a_gen: 1u64,
+        source_b_gen: 3u64,
+        source_rev: 2,
+        selected_step: 0,
+        selected_instance: zui_abi.InstanceKey.new(1u32, 11u64, zui_abi.ItemKey.new(1u64, 1u64, 1u64, 1u64), 0u32),
+        active_tab: core_mod.tab_key_diff(),
+        mode_tag: 2u8,
+        total_diff_steps: 1,
+        first_diff_step: 0,
+        has_error: false,
+    };
+    if id_before.eq(id_after) { return fail(1); }
+    if !id_before.eq(id_before) { return fail(2); }
+
+    // Even if we force source_rev +1 and step -131072 on a live InspectorCore with same tab & width,
+    // detail panel MUST refresh and display the new first diff step & item_id!
+    let a = zui_data.ReplayDocument.build_chinese_demo(1u64, 1u64, 10);
+    let b9 = zui_data.build_chinese_variant_diff_at(2u64, 1u64, 10, 9, false);
+    let c0 = zui_data.build_chinese_variant_diff_at(3u64, 1u64, 10, 0, false);
+    let _ = zui_data.save_recording_file("/tmp/zui_r6_det_a.zrec", a^);
+    let _ = zui_data.save_recording_file("/tmp/zui_r6_det_b9.zrec", b9^);
+    let _ = zui_data.save_recording_file("/tmp/zui_r6_det_c0.zrec", c0^);
+
+    var drv = make_driver(960.0, 540.0);
+    var app = core_mod.InspectorCore.new(drv~);
+    let _ = app.load_external_pair(drv~, "/tmp/zui_r6_det_a.zrec", "/tmp/zui_r6_det_b9.zrec");
+    app.only_diff = true;
+    app.run_filter_sync(drv~);
+    let _ = app.locate_first_diff(drv~);
+    let _ = app.render_frame_bundle(drv~, "");
+    // Simulate the exact previously-applied identity at step 131072 with same width & diff tab!
+    app.applied_detail_identity.selected_step = 131072;
+    app.applied_detail_identity.first_diff_step = 131072;
+
+    let r_sw = app.swap_recording_b(drv~, "/tmp/zui_r6_det_c0.zrec");
+    if !r_sw.ok || app.selected_step != 0 { return fail(3); }
+    let _ = app.render_frame_bundle(drv~, "");
+    let df1_idx = app.tree.find_index_by_node_id(app.df_t1_el.node_id);
+    if df1_idx < 0 { return fail(4); }
+    let df1_txt = app.tree.nodes.as_slice()[df1_idx].text.as_slice();
+    if !zui_data.utf8_contains_fold(df1_txt, "#0") || !zui_data.utf8_contains_fold(df1_txt, "item_id=1") {
+        return fail(5);
+    }
+
+    // Cross-launch ZUI_PREFS_V1 save/load file roundtrip + invalid file rejection!
+    var prefs = core_mod.InspectorPrefs.defaults();
+    prefs.split_ratio = 0.62;
+    prefs.dark_theme = false;
+    prefs.only_diff = true;
+    prefs.filter_panel_open = false;
+    prefs.active_tab = core_mod.tab_key_diff();
+    if !core_mod.save_prefs_file("/tmp/zui_r6_prefs.ini", prefs) { return fail(6); }
+    let loaded = core_mod.load_prefs_file("/tmp/zui_r6_prefs.ini") match {
+        Option.Some(p) => p,
+        Option.None() => { return fail(7); },
+    };
+    if zui_abi.f64_abs(loaded.split_ratio - 0.62) > 0.002 || loaded.dark_theme || !loaded.only_diff {
+        return fail(8);
+    }
+    if loaded.filter_panel_open || loaded.active_tab != core_mod.tab_key_diff() { return fail(9); }
+    let _ = fs.write_bytes("/tmp/zui_r6_prefs_bad.ini", "NOT_PREFS\n");
+    let bad_ok = core_mod.load_prefs_file("/tmp/zui_r6_prefs_bad.ini") match {
+        Option.Some(_) => true,
+        Option.None() => false,
+    };
+    if bad_ok { return fail(10); }
+    return 0;
+}
+
+
 
