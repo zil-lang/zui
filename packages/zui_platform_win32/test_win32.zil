@@ -3,6 +3,7 @@
 
 import std.string;
 import zui_abi;
+import zui_text;
 import zui_2d;
 import zui_gfx;
 import zui_host;
@@ -668,6 +669,279 @@ pub fn test_r7_same_physical_size_dpi_change_rejects_stale_frame_and_separates_d
     if host.driver.dirty_layout || host.driver.dirty_paint || host.driver.pending_wake { return 43; }
     return 0;
 }
+
+fn bytes_eq_local(a: [u8]^, b: [u8]^) -> bool {
+    if a.len() != b.len() { return false; }
+    var i: i64 = 0;
+    while i < a.len() {
+        if a[i] != b[i] { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+// Round-8 GPT-6 Counterexample (UI-3 P1):
+// Same surface, same DPI (96 -> 1.0), same non-zero env_rev (1), same physical size (96x72).
+// Prepare frame A -> call `host.driver.mark_paint_dirty()` (paint_dirty_rev advances 1 -> 2) ->
+// submit A via BOTH simplified `host.present_frame(A.surface^)` AND checked `present_frame_checked`
+// AND an uncredentialed surface (`credential.valid == false`) -> assert `host.driver.dirty_paint == true`
+// AND `host.driver.pending_wake == true` (NEVER cleared!); then prepare frame B covering new
+// `paint_dirty_rev` (2) -> submit B via `host.present_frame(B.surface^)` -> assert
+// `dirty_paint == false` AND `pending_wake == false`!
+pub fn test_r8_prepared_frame_dirty_coverage_preserves_new_paint_dirty_on_simplified_and_checked() -> i32 {
+    var host = win32.Win32Host.new(1u64, 96.0, 72.0, 96u32);
+    let sid = host.driver.surface;
+    let dev = host.driver.device;
+    if host.driver.env.rev != 1u64 || host.dpi.scale_factor() != 1.0 { return 1; }
+    if host.driver.layout_dirty_rev != 1u64 || host.driver.paint_dirty_rev != 1u64 { return 2; }
+
+    var dl_a = zui_2d.DrawList.new();
+    dl_a.fill_rect(
+        zui_abi.RectF.new(0.0, 0.0, 96.0, 72.0),
+        zui_abi.CornerRadiiF.zero(),
+        zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(180u8, 80u8, 50u8)),
+    );
+
+    // Prepare frame A (for simplified `present_frame`) and frame A_chk (for `present_frame_checked`)
+    // BEFORE `mark_paint_dirty()` advances paint_dirty_rev!
+    var frame_a = host.prepare_software_surface(96, 72);
+    frame_a.surface.rasterize(dl_a^);
+    if !frame_a.surface.credential.valid
+        || !frame_a.surface.credential.surface.eq(sid)
+        || !frame_a.surface.credential.device.eq(dev)
+        || frame_a.surface.credential.env_rev != 1u64
+        || frame_a.surface.credential.scale != 1.0
+        || frame_a.surface.credential.output_seq != frame_a.candidate.output_seq
+        || frame_a.surface.credential.width_px != 96
+        || frame_a.surface.credential.height_px != 72
+        || frame_a.surface.credential.covered_layout_rev != 1u64
+        || frame_a.surface.credential.covered_paint_rev != 1u64
+    {
+        return 3;
+    }
+
+    var frame_a_chk = host.prepare_software_surface(96, 72);
+    frame_a_chk.surface.rasterize(dl_a^);
+    if !frame_a_chk.surface.credential.valid
+        || frame_a_chk.surface.credential.covered_paint_rev != 1u64
+        || frame_a_chk.candidate.output_seq <= frame_a.candidate.output_seq
+    {
+        return 4;
+    }
+
+    // Also prepare an uncredentialed surface (same surface, DPI, env_rev=1, 96x72, credential.valid == false).
+    var uncred_surf = zui_2d.SoftwareSurface.new_for_env(96, 72, 1.0, sid, 1u64);
+    uncred_surf.rasterize(dl_a^);
+    if uncred_surf.credential.valid { return 5; }
+
+    // Advance paint dirty revision on the SAME surface, SAME DPI, SAME non-zero env_rev, SAME size!
+    host.driver.mark_paint_dirty();
+    if !host.driver.surface.eq(sid)
+        || host.driver.env.rev != 1u64
+        || host.driver.paint_dirty_rev != 2u64
+        || !host.driver.dirty_paint
+        || !host.driver.pending_wake
+    {
+        return 6;
+    }
+
+    // 1. Submit A via simplified `host.present_frame(A.surface^)`:
+    //    MUST use prepare-time credential (covered_paint_rev=1 < 2), so dirty_paint & pending_wake MUST stay true!
+    let pkt_a = host.present_frame(frame_a.surface^) match {
+        Option.Some(p) => p,
+        Option.None() => { return 7; }
+    };
+    if pkt_a.candidate.covered_paint_rev != 1u64
+        || pkt_a.candidate.output_seq != frame_a.candidate.output_seq
+    {
+        return 8;
+    }
+    if host.driver.dirty_layout { return 9; }
+    if !host.driver.dirty_paint || !host.driver.pending_wake { return 10; }
+    if host.frames_presented != 1 { return 11; }
+
+    // Duplicate submission of A via simplified `present_frame` MUST be rejected (non-monotonic output_seq)!
+    host.present_frame(frame_a.surface^) match {
+        Option.None() => {}
+        Option.Some(_) => { return 12; }
+    };
+    if host.frames_presented != 1 || !host.driver.dirty_paint || !host.driver.pending_wake { return 13; }
+
+    // 2. Submit A_chk via checked `host.present_frame_checked`:
+    //    covered_paint_rev=1 < 2, so dirty_paint & pending_wake MUST STILL remain true!
+    let chk_a = host.present_frame_checked(frame_a_chk.candidate, frame_a_chk.surface^);
+    if !chk_a.0.is_accepted() { return 14; }
+    let pkt_a_chk = chk_a.1 match {
+        Option.Some(p) => p,
+        Option.None() => { return 15; }
+    };
+    if pkt_a_chk.candidate.covered_paint_rev != 1u64 { return 16; }
+    if !host.driver.dirty_paint || !host.driver.pending_wake { return 17; }
+    if host.frames_presented != 2 { return 18; }
+
+    // Forging a newer PresentCandidate (covered_paint_rev=2) onto credentialed A_chk (covered_paint_rev=1) MUST reject!
+    let forged_cand = host.capture_present_candidate();
+    let forged_res = host.present_frame_checked(forged_cand, frame_a_chk.surface^);
+    if !forged_res.0.eq(zui_host.PresentOutcome.RejectedStaleEnv) { return 19; }
+    forged_res.1 match { Option.None() => {} Option.Some(_) => { return 20; } };
+    if !host.driver.dirty_paint || !host.driver.pending_wake { return 21; }
+
+    // 3. Submit uncredentialed surface via simplified `host.present_frame(uncred_surf^)`:
+    //    MUST use covered_layout_rev=0, covered_paint_rev=0 -> MUST NEVER clear dirty_paint / pending_wake!
+    let pkt_uncred = host.present_frame(uncred_surf^) match {
+        Option.Some(p) => p,
+        Option.None() => { return 22; }
+    };
+    if pkt_uncred.candidate.covered_layout_rev != 0u64
+        || pkt_uncred.candidate.covered_paint_rev != 0u64
+    {
+        return 23;
+    }
+    if !host.driver.dirty_paint || !host.driver.pending_wake { return 24; }
+    if host.frames_presented != 3 { return 25; }
+
+    // Also verify on a fresh host that uncredentialed `present_frame` NEVER clears dirty_layout either!
+    var host_uncred = win32.Win32Host.new(2u64, 96.0, 72.0, 96u32);
+    var uncred2 = zui_2d.SoftwareSurface.new_for_env(96, 72, 1.0, host_uncred.driver.surface, 1u64);
+    uncred2.rasterize(dl_a^);
+    host_uncred.present_frame(uncred2^) match {
+        Option.Some(p) => {
+            if p.candidate.covered_layout_rev != 0u64 || p.candidate.covered_paint_rev != 0u64 {
+                return 26;
+            }
+        }
+        Option.None() => { return 27; }
+    };
+    if !host_uncred.driver.dirty_layout || !host_uncred.driver.dirty_paint || !host_uncred.driver.pending_wake {
+        return 28;
+    }
+
+    // 4. Prepare frame B covering the new paint_dirty_rev (2) -> submit via simplified `host.present_frame(B.surface^)`:
+    //    MUST clear BOTH dirty_paint AND pending_wake!
+    var dl_b = zui_2d.DrawList.new();
+    dl_b.fill_rect(
+        zui_abi.RectF.new(0.0, 0.0, 96.0, 72.0),
+        zui_abi.CornerRadiiF.zero(),
+        zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(50u8, 190u8, 110u8)),
+    );
+    var frame_b = host.prepare_software_surface(96, 72);
+    frame_b.surface.rasterize(dl_b^);
+    if !frame_b.surface.credential.valid || frame_b.surface.credential.covered_paint_rev != 2u64 {
+        return 29;
+    }
+    let pkt_b = host.present_frame(frame_b.surface^) match {
+        Option.Some(p) => p,
+        Option.None() => { return 30; }
+    };
+    if pkt_b.candidate.covered_paint_rev != 2u64 || pkt_b.candidate.output_seq != frame_b.candidate.output_seq {
+        return 31;
+    }
+    if host.driver.dirty_layout || host.driver.dirty_paint || host.driver.pending_wake {
+        return 32;
+    }
+    if host.frames_presented != 4 { return 33; }
+    return 0;
+}
+
+// Round-8 Win32 Host Font Adapter Test (ZERO dlopen/dlsym/dlclose).
+pub fn test_r8_win32_font_adapter_discovers_windows_fonts_without_dlopen() -> i32 {
+    let specs = win32.discover_win32_system_fonts();
+    if specs.len() < 5 { return 1; }
+
+    var has_segoe = false;
+    var has_msyh_ttc = false;
+    var has_msyh_ttf = false;
+    var has_simhei = false;
+    var has_consola = false;
+    var i: i64 = 0;
+    let sl = specs.as_slice();
+    while i < sl.len() {
+        let p = sl[i].path.as_slice();
+        if bytes_eq_local(p, "C:\\Windows\\Fonts\\segoeui.ttf") { has_segoe = true; }
+        if bytes_eq_local(p, "C:\\Windows\\Fonts\\msyh.ttc") { has_msyh_ttc = true; }
+        if bytes_eq_local(p, "C:\\Windows\\Fonts\\msyh.ttf") { has_msyh_ttf = true; }
+        if bytes_eq_local(p, "C:\\Windows\\Fonts\\simhei.ttf") { has_simhei = true; }
+        if bytes_eq_local(p, "C:\\Windows\\Fonts\\consola.ttf") { has_consola = true; }
+        i += 1;
+    }
+    if !has_segoe || !has_msyh_ttc || !has_msyh_ttf || !has_simhei || !has_consola {
+        return 2;
+    }
+
+    var reg = win32.create_win32_font_registry();
+    // Native Windows font rasterizer is not injected yet -> has_freetype == false, procedural fallback registered.
+    if reg.has_freetype() || reg.has_harfbuzz() { return 3; }
+    if reg.face_count() < 1 { return 4; }
+    reg.resolve_font_for_codepoint(0x4E2Du32, 400u16, false) match {
+        Option.Some(_) => {}
+        Option.None() => { return 5; }
+    };
+    return 0;
+}
+
+// Round-8 Win32 Native Window OS-Boundary & Honest Capability Probe Test.
+pub fn test_r8_win32_native_window_interface_blit_desc_and_honest_probe() -> i32 {
+    let probe = win32.Win32StandaloneWindowHost.probe_runtime_availability();
+    if probe.available { return 1; }
+    if !probe.status.eq(win32.Win32OsWindowStatus.NotAvailableOnNonWindowsHost) { return 2; }
+    if probe.status.is_live() { return 3; }
+    if string.byte_len(probe.diagnostic^) == 0 { return 4; }
+    if win32.Win32StandaloneWindowHost.live_window_runtime_available() { return 5; }
+
+    let cfg = win32.Win32NativeWindowConfig.desktop_default("ZUI Replay Inspector", 96.0, 72.0);
+    if !cfg.is_valid() || !cfg.per_monitor_dpi_v2 { return 6; }
+
+    let st = win32.Win32StandaloneWindowHost.probe_native_window_state(cfg^);
+    if st.is_live_hwnd() || st.hwnd != 0u64 || st.hdc != 0u64 { return 7; }
+    if !st.status.eq(win32.Win32OsWindowStatus.NotAvailableOnNonWindowsHost) { return 8; }
+    if st.client_width_px != 96 || st.client_height_px != 72 { return 9; }
+
+    // try_open_with_config MUST honestly reject on Linux without faking an HWND.
+    win32.Win32StandaloneWindowHost.try_open_with_config(1u64, cfg) match {
+        .ok(_) => { return 10; }
+        .err(e) => {
+            e match {
+                win32.Win32WindowOpenError.UnsupportedNonWindowsHost => {}
+                _ => { return 11; }
+            };
+        }
+    };
+
+    // Package a prepared DIB and verify Win32DibPresentBlitDesc is StretchDIBits-ready!
+    var host = win32.Win32Host.new(1u64, 96.0, 72.0, 96u32);
+    var dl = zui_2d.DrawList.new();
+    dl.fill_rect(
+        zui_abi.RectF.new(0.0, 0.0, 96.0, 72.0),
+        zui_abi.CornerRadiiF.zero(),
+        zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(30u8, 120u8, 210u8)),
+    );
+    var prep = host.prepare_software_surface(96, 72);
+    prep.surface.rasterize(dl^);
+    let pkg = host.package_dib_checked(prep.candidate, prep.surface^);
+    if !pkg.0.is_accepted() { return 12; }
+    let pkt = pkg.1 match {
+        Option.Some(p) => p,
+        Option.None() => { return 13; }
+    };
+    let blit = st.prepare_stretch_dibits_blit(pkt^) match {
+        Option.Some(d) => d,
+        Option.None() => { return 14; }
+    };
+    if !blit.is_ready_for_stretch_dibits() { return 15; }
+    if blit.header.bi_width != 96 || blit.header.bi_height != -72 || blit.bgra_byte_len != 96 * 72 * 4 {
+        return 16;
+    }
+    if blit.candidate.output_seq != prep.candidate.output_seq || blit.checksum != pkt.checksum {
+        return 17;
+    }
+    // Commit via embedded packet candidate (`present_packaged_dib`) succeeds cleanly!
+    if !host.present_packaged_dib(pkt).is_accepted() { return 18; }
+    if host.frames_presented != 1 || host.driver.dirty_layout || host.driver.dirty_paint || host.driver.pending_wake {
+        return 19;
+    }
+    return 0;
+}
+
 
 
 

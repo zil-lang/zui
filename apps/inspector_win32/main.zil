@@ -705,8 +705,10 @@ pub fn run_win32_standalone_window(
                     return 3;
                 }
                 win32.Win32WindowOpenError.UnsupportedNonWindowsHost => {
+                    let probe = win32.Win32StandaloneWindowHost.probe_runtime_availability();
                     let _ = io.println("=== ZUI Chinese Replay Inspector · Win32 Standalone Window Entry (`--live-window`) ===");
                     let _ = io.println("DIAGNOSTIC: Live Win32 standalone window host is NOT available on this non-Windows (Linux) host.");
+                    let _ = io.println(string.as_bytes(probe.diagnostic^));
                     let _ = io.println("  Required Windows x64 bindings: CreateWindowExW, WM_DPICHANGED, StretchDIBits (present_frame_checked),");
                     let _ = io.println("                                 OS-TSF (ITextStoreACP), OS-UIA (IRawElementProviderSimple), D3D12 SwapChain.");
                     print_kv_i64("  Validated logical width  (px) : ", i64(spec.width_logical));

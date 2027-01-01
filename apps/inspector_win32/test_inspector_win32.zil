@@ -240,8 +240,16 @@ pub fn test_win32_standalone_window_entry_separated_from_protocol_verification()
         return 2;
     }
     // 3. Honest live-window runtime availability contract on non-Windows Linux hosts.
+    let probe = win32.Win32StandaloneWindowHost.probe_runtime_availability();
+    if probe.available || !probe.status.eq(win32.Win32OsWindowStatus.NotAvailableOnNonWindowsHost) {
+        return 3;
+    }
     if win32.Win32StandaloneWindowHost.live_window_runtime_available() {
         return 3;
+    }
+    let win_fonts = win32.create_win32_font_registry();
+    if win_fonts.face_count() < 1 {
+        return 10;
     }
     let bad_spec = win32.Win32StandaloneWindowSpec.desktop_default(32.0, 24.0);
     if bad_spec.is_valid() { return 4; }
