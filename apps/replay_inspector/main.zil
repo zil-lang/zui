@@ -326,21 +326,18 @@ impl InspectorApp {
     }
 
     fn present_live_x11_frame(self~, win: zui_platform_linux.X11LiveWindow~) {
-        let frame_env_rev = self.host.driver.env.rev;
-        let cov_layout_rev = self.host.driver.layout_dirty_rev;
-        let cov_paint_rev = self.host.driver.paint_dirty_rev;
+        var cand = zui_host.PresentCandidate.capture(self.host.driver^, self.core.last_output_seq + 1u64);
         let (surf, _) = self.render_surface_for_target("", false);
+        cand.output_seq = self.core.last_output_seq;
+        cand.width_px = surf.width;
+        cand.height_px = surf.height;
+        let pre_ok = self.host.driver.validate_present_candidate(cand);
+        if !pre_ok.is_accepted() {
+            let _ = self.host.driver.on_present_receipt(cand.into_receipt(pre_ok));
+            return;
+        }
         let po = win.present_surface_checked(surf^);
-        let receipt = zui_host.PresentReceipt {
-            surface: self.host.driver.surface,
-            device: self.host.driver.device,
-            env_rev: frame_env_rev,
-            output_seq: self.core.last_output_seq,
-            covered_layout_rev: cov_layout_rev,
-            covered_paint_rev: cov_paint_rev,
-            outcome: po,
-        };
-        let _ = self.host.driver.on_present_receipt(receipt);
+        let _ = self.host.driver.on_present_receipt(cand.into_receipt(po));
     }
 
     // ========================================================================
@@ -590,6 +587,7 @@ pub fn main() -> i32 {
     var path_b: Vec<u8> = Vec.new();
     var swap_b: Vec<u8> = Vec.new();
     var query_arg: Vec<u8> = Vec.new();
+    var prefs_arg: Vec<u8> = Vec.new();
     // Default ppm_arg is EMPTY: strictly ONLY encode & write PPM when --ppm <path> is passed!
     var ppm_arg: Vec<u8> = Vec.new();
     var opt_only_diff = false;
@@ -619,6 +617,9 @@ pub fn main() -> i32 {
                 } else if bytes_eq(s, "--query") && i + 1 < argc {
                     i += 1;
                     env.arg(i) match { Option.Some(v) => { query_arg = v; }, Option.None() => {} };
+                } else if bytes_eq(s, "--prefs") && i + 1 < argc {
+                    i += 1;
+                    env.arg(i) match { Option.Some(v) => { prefs_arg = v; }, Option.None() => {} };
                 } else if bytes_eq(s, "--only-diff") {
                     opt_only_diff = true;
                 } else if bytes_eq(s, "--ppm") && i + 1 < argc {
@@ -691,6 +692,16 @@ pub fn main() -> i32 {
         }
     }
 
+    // Cross-launch layout/theme/filter preference restoration BEFORE explicit CLI overrides!
+    if prefs_arg.len() > 0 {
+        zui_inspector_core.load_prefs_file(prefs_arg.as_slice()) match {
+            Option.Some(saved_p) => {
+                app.core.restore_prefs(app.host.driver~, saved_p);
+            },
+            Option.None() => {},
+        };
+    }
+
     if query_arg.len() > 0 {
         app.core.set_search_query(app.host.driver~, query_arg.as_slice());
     }
@@ -712,10 +723,18 @@ pub fn main() -> i32 {
     }
 
     if live_window {
-        return app.run_live_x11_window(max_events, ppm_arg.as_slice());
+        let rc_live = app.run_live_x11_window(max_events, ppm_arg.as_slice());
+        print_kv_i64("X11 实窗深色主题(dark_theme): ", if app.core.dark_theme { 1 } else { 0 });
+        if prefs_arg.len() > 0 {
+            let _ = zui_inspector_core.save_prefs_file(prefs_arg.as_slice(), app.core.save_prefs());
+        }
+        return rc_live;
     }
 
     let out = app.render_frame(ppm_arg.as_slice());
+    if prefs_arg.len() > 0 {
+        let _ = zui_inspector_core.save_prefs_file(prefs_arg.as_slice(), app.core.save_prefs());
+    }
     let mode_lbl = app.core.mode match {
         zui_inspector_core.CompareMode.BuiltinDemo => "内置演示双录制 (BuiltinDemo)",
         zui_inspector_core.CompareMode.DualCompare => "外部双录制比对 (DualCompare)",
@@ -731,6 +750,7 @@ pub fn main() -> i32 {
     print_kv_i64("差异总步数: ", app.core.diff_report.total_diff_steps);
     print_kv_i64("离线首差定位步骤: #", first_diff);
     print_kv_i64("当前选中步骤: #", app.core.selected_step);
+    print_kv_i64("深色主题(dark_theme): ", if app.core.dark_theme { 1 } else { 0 });
     print_kv_i64("渲染分辨率宽(px): ", out.width_px);
     print_kv_i64("渲染分辨率高(px): ", out.height_px);
     print_kv_i64("绘制指令数(DrawOps): ", out.draw_ops);
