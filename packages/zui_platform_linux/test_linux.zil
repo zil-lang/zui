@@ -1642,5 +1642,277 @@ pub fn test_r8_wayland_live_client_symbols_and_absent_display_guard() -> i32 {
     return 0;
 }
 
+pub fn test_r9_linux_prepare_reserves_monotonic_seq_and_rejects_pixel_credential_mismatch() -> i32 {
+    let probe = zlinux.probe_linux_runtime();
+
+    // =========================================================================
+    // Counterexample 1: Stale red pixels A (seq 11) MUST NEVER confirm blue
+    // candidate B (seq 12) at either package_software_surface OR commit_packaged_surface!
+    // =========================================================================
+    var host1 = zlinux.WaylandHost.new_desktop_wayland(1u64, 100.0, 60.0, 1.5, probe);
+    if host1.driver.env.rev != 1u64 || host1.driver.paint_dirty_rev != 1u64 { return 1; }
+
+    var red_a = host1.prepare_software_surface_with_seq(11u64);
+    if !red_a.credential.valid || red_a.credential.output_seq != 11u64 { return 2; }
+    if host1.shm.next_frame_seq != 12u64 { return 3; }
+    red_a.clear(zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(220u8, 30u8, 30u8)));
+
+    let (pkg_a_out, pkg_a_opt) = host1.package_prepared_surface(red_a^, zui_abi.RectI.zero());
+    if !pkg_a_out.is_accepted() { return 4; }
+    let pkt_a = pkg_a_opt match {
+        Option.Some(p) => p,
+        Option.None() => { return 5; }
+    };
+    if pkt_a.frame_seq != 11u64 || pkt_a.candidate.output_seq != 11u64 { return 6; }
+
+    // New paint mutation arrives -> paint_dirty_rev == 2 -> prepare real blue frame B (seq 12).
+    host1.driver.mark_paint_dirty();
+    if host1.driver.paint_dirty_rev != 2u64 { return 7; }
+    var blue_b = host1.prepare_software_surface_with_seq(12u64);
+    if !blue_b.credential.valid || blue_b.credential.output_seq != 12u64 { return 8; }
+    if blue_b.credential.covered_paint_rev != 2u64 { return 9; }
+    blue_b.clear(zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(30u8, 90u8, 230u8)));
+    let cand_b = zui_host.PresentCandidate.from_credential(blue_b.credential);
+
+    // 1a. Pairing stale red_a pixels with blue cand_b at package_software_surface MUST be rejected
+    //     BEFORE touching any slot, presented_frames, or HostDriver dirty/wake flags!
+    let (bad_pkg_out, bad_pkg_opt) = host1.shm.package_software_surface(
+        host1.driver^,
+        red_a^,
+        zui_abi.RectI.zero(),
+        cand_b
+    );
+    if !bad_pkg_out.eq(zui_host.PresentOutcome.RejectedStaleEnv) { return 10; }
+    bad_pkg_opt match {
+        Option.None() => {}
+        Option.Some(_) => { return 11; }
+    };
+    if host1.shm.active_slot != 0 || host1.shm.presented_frames != 0 { return 12; }
+    if !host1.driver.dirty_paint || !host1.driver.pending_wake { return 13; }
+
+    // 1b. Pairing stale pkt_a (red, seq 11) with cand_b (blue, seq 12) at commit_packaged_surface
+    //     MUST be rejected with ZERO slot flip, ZERO presented_frames bump, ZERO last_presented_output_seq
+    //     advance, and MUST preserve dirty_paint && pending_wake!
+    let prev_rejected = host1.shm.rejected_stale_presents;
+    let prev_late = host1.driver.late_present_receipts;
+    let (bad_commit_out, bad_commit_opt) = host1.shm.commit_packaged_surface(
+        host1.driver~,
+        cand_b,
+        pkt_a,
+        zui_host.PresentOutcome.Accepted
+    );
+    if !bad_commit_out.eq(zui_host.PresentOutcome.RejectedStaleEnv) { return 14; }
+    bad_commit_opt match {
+        Option.None() => {}
+        Option.Some(_) => { return 15; }
+    };
+    if host1.shm.active_slot != 0 || host1.shm.presented_frames != 0 { return 16; }
+    if host1.driver.last_presented_output_seq != 0u64 { return 17; }
+    if !host1.driver.dirty_paint || !host1.driver.pending_wake { return 18; }
+    if host1.shm.rejected_stale_presents != prev_rejected + 1u64 { return 19; }
+    if host1.driver.late_present_receipts != prev_late + 1u64 { return 20; }
+
+    // 1c. Submitting real blue_b (seq 12) NOW SUCCEEDS and clears dirty_layout, dirty_paint, pending_wake!
+    let (pkg_b_out, pkg_b_opt) = host1.package_prepared_surface(blue_b^, zui_abi.RectI.zero());
+    if !pkg_b_out.is_accepted() { return 21; }
+    let pkt_b = pkg_b_opt match {
+        Option.Some(p) => p,
+        Option.None() => { return 22; }
+    };
+    let (commit_b_out, commit_b_opt) = host1.commit_packaged_frame(pkt_b, zui_host.PresentOutcome.Accepted);
+    if !commit_b_out.is_accepted() { return 23; }
+    let committed_b = commit_b_opt match {
+        Option.Some(p) => p,
+        Option.None() => { return 24; }
+    };
+    if committed_b.frame_seq != 12u64 || committed_b.checksum_u64 != blue_b.checksum_u64() { return 25; }
+    if host1.shm.active_slot != 1 || host1.shm.presented_frames != 1 { return 26; }
+    if host1.driver.last_presented_output_seq != 12u64 { return 27; }
+    if host1.driver.dirty_layout || host1.driver.dirty_paint || host1.driver.pending_wake { return 28; }
+
+    // =========================================================================
+    // Counterexample 2: Overlapping unprepared/uncommitted frames MUST reserve
+    // distinct monotonic output_seq (1, 2); A -> B both commit cleanly;
+    // fresh C(3) -> dirty -> D(4) submitted out of order D -> C commits ONLY D!
+    // =========================================================================
+    let probe2 = zlinux.probe_linux_runtime();
+    var host2 = zlinux.WaylandHost.new_desktop_wayland(2u64, 120.0, 80.0, 1.0, probe2);
+    var surf_a = host2.prepare_software_surface();
+    host2.driver.mark_paint_dirty();
+    var surf_b = host2.prepare_software_surface();
+
+    if surf_a.credential.output_seq != 1u64 || surf_b.credential.output_seq != 2u64 { return 29; }
+    if host2.shm.next_frame_seq != 3u64 { return 30; }
+    surf_a.clear(zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(40u8, 80u8, 120u8)));
+    surf_b.clear(zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(60u8, 140u8, 200u8)));
+
+    // Commit A (seq 1) then B (seq 2): BOTH succeed; A leaves dirty_paint armed, B clears all dirty/wake!
+    let res_a = host2.present_software(surf_a^, zui_abi.RectI.zero()) match {
+        Option.Some(p) => p,
+        Option.None() => { return 31; }
+    };
+    if res_a.frame_seq != 1u64 || !host2.driver.dirty_paint || !host2.driver.pending_wake { return 32; }
+
+    let res_b = host2.present_software(surf_b^, zui_abi.RectI.zero()) match {
+        Option.Some(p) => p,
+        Option.None() => { return 33; }
+    };
+    if res_b.frame_seq != 2u64 || host2.driver.last_presented_output_seq != 2u64 { return 34; }
+    if host2.driver.dirty_layout || host2.driver.dirty_paint || host2.driver.pending_wake { return 35; }
+    if host2.shm.presented_frames != 2 { return 36; }
+
+    // Prepare C (seq 3), mark paint dirty, prepare D (seq 4), then commit OUT OF ORDER: D then C!
+    host2.driver.mark_paint_dirty();
+    var surf_c = host2.prepare_software_surface();
+    host2.driver.mark_paint_dirty();
+    var surf_d = host2.prepare_software_surface();
+    if surf_c.credential.output_seq != 3u64 || surf_d.credential.output_seq != 4u64 { return 37; }
+    surf_c.clear(zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(180u8, 40u8, 40u8)));
+    surf_d.clear(zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(40u8, 180u8, 90u8)));
+
+    let res_d = host2.present_software(surf_d^, zui_abi.RectI.zero()) match {
+        Option.Some(p) => p,
+        Option.None() => { return 38; }
+    };
+    if res_d.frame_seq != 4u64 || host2.driver.last_presented_output_seq != 4u64 { return 39; }
+    if host2.driver.dirty_paint || host2.driver.pending_wake { return 40; }
+
+    // Late C (seq 3 <= 4) MUST be rejected while D stays live and clean!
+    host2.present_software(surf_c^, zui_abi.RectI.zero()) match {
+        Option.None() => {}
+        Option.Some(_) => { return 41; }
+    };
+    if host2.driver.last_presented_output_seq != 4u64 { return 42; }
+    if host2.shm.presented_frames != 3 { return 43; }
+    if host2.driver.dirty_paint || host2.driver.pending_wake { return 44; }
+    return 0;
+}
+
+pub fn test_r9_wayland_live_window_absent_display_returns_none_cleanly() -> i32 {
+    // 1. Explicit nonexistent Wayland display MUST return Option.None() cleanly.
+    zlinux.WaylandLiveWindow.open_display(
+        "zui-nonexistent-wayland-display-999999",
+        "ZUI Absent Check",
+        320,
+        240
+    ) match {
+        Option.None() => {}
+        Option.Some(_) => { return 1; }
+    };
+
+    // 2. Absolute nonexistent socket path MUST return Option.None() cleanly.
+    zlinux.WaylandLiveWindow.open_display(
+        "/tmp/zui-nonexistent-wayland-sock-999999",
+        "ZUI Absent Abs Check",
+        320,
+        240
+    ) match {
+        Option.None() => {}
+        Option.Some(_) => { return 2; }
+    };
+
+    // 3. When WAYLAND_DISPLAY is unset, WaylandLiveWindow.open MUST return Option.None() without guessing.
+    let rt_probe = zlinux.probe_linux_runtime();
+    if !rt_probe.wayland_display_env_set {
+        zlinux.WaylandLiveWindow.open("ZUI Unset Env Check", 320, 240) match {
+            Option.None() => {}
+            Option.Some(_) => { return 3; }
+        };
+    }
+
+    // 4. Verify evdev keycode -> keysym mapping for core navigation & text keys.
+    if zlinux.wl_evdev_keycode_to_keysym(1u32, false) != 65307u64 { return 4; }  // Escape
+    if zlinux.wl_evdev_keycode_to_keysym(14u32, false) != 65288u64 { return 5; } // Backspace
+    if zlinux.wl_evdev_keycode_to_keysym(15u32, false) != 65289u64 { return 6; } // Tab
+    if zlinux.wl_evdev_keycode_to_keysym(28u32, false) != 65293u64 { return 7; } // Enter
+    if zlinux.wl_evdev_keycode_to_keysym(57u32, false) != 32u64 { return 8; }    // Space
+    if zlinux.wl_evdev_keycode_to_keysym(103u32, false) != 65362u64 { return 9; } // Up
+    if zlinux.wl_evdev_keycode_to_keysym(108u32, false) != 65364u64 { return 10; } // Down
+    if zlinux.wl_evdev_keycode_to_keysym(105u32, false) != 65361u64 { return 11; } // Left
+    if zlinux.wl_evdev_keycode_to_keysym(106u32, false) != 65363u64 { return 12; } // Right
+    if zlinux.wl_evdev_keycode_to_keysym(30u32, false) != 97u64 { return 13; }    // 'a'
+    if zlinux.wl_evdev_keycode_to_keysym(30u32, true) != 65u64 { return 14; }     // 'A'
+    if zlinux.wl_evdev_keycode_to_keysym(2u32, false) != 49u64 { return 15; }     // '1'
+    return 0;
+}
+
+pub fn test_r9_wayland_live_window_weston_shm_configure_and_buffer_release() -> i32 {
+    let rt_probe = zlinux.probe_linux_runtime();
+    if !rt_probe.wayland_display_env_set {
+        // No live Wayland compositor configured in environment -> verified by absent-display test above.
+        return 0;
+    }
+
+    var win = zlinux.WaylandLiveWindow.open("ZUI Wayland Live", 960, 540) match {
+        Option.Some(w) => w,
+        Option.None() => { return 1; }
+    };
+    if !win.is_open || win.connection_fd() < 0 { return 2; }
+    if win.configure_acks_count < 1u64 { return 3; }
+    if win.protocol_errors_count != 0u64 { return 4; }
+
+    let sid = zui_abi.SurfaceId.new(1u64, 1u64);
+    var frame1 = zui_2d.SoftwareSurface.new(960, 540, 1.0, sid);
+    frame1.clear(zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(32u8, 64u8, 128u8)));
+    let out1 = win.present_surface_checked(frame1^);
+    if !out1.is_accepted() || win.frames_committed_count != 1u64 { return 5; }
+
+    var frame2 = zui_2d.SoftwareSurface.new(960, 540, 1.0, sid);
+    frame2.clear(zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(40u8, 150u8, 95u8)));
+    let out2 = win.present_surface_checked(frame2^);
+    if !out2.is_accepted() || win.frames_committed_count != 2u64 { return 6; }
+
+    if !win.roundtrip() { return 7; }
+    if win.protocol_errors_count != 0u64 { return 8; }
+
+    // Commit Frame 3: MUST wait for/observe real Weston wl_buffer.release before reusing a slot!
+    var frame3 = zui_2d.SoftwareSurface.new(960, 540, 1.0, sid);
+    frame3.clear(zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(210u8, 130u8, 45u8)));
+    let out3 = win.present_surface_checked(frame3^);
+    if !out3.is_accepted() || win.frames_committed_count != 3u64 { return 9; }
+
+    if !win.roundtrip() { return 10; }
+    if win.buffers_released_count < 1u64 { return 11; }
+    if win.protocol_errors_count != 0u64 { return 12; }
+
+    // Resize surface to 640x360 -> cleanly recreates double-buffered wl_shm pool and commits Frames 4 & 5!
+    let prev_releases = win.buffers_released_count;
+    var frame4 = zui_2d.SoftwareSurface.new(640, 360, 1.0, sid);
+    frame4.clear(zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(120u8, 60u8, 190u8)));
+    let out4 = win.present_surface_checked(frame4^);
+    if !out4.is_accepted() || win.frames_committed_count != 4u64 { return 13; }
+
+    var frame5 = zui_2d.SoftwareSurface.new(640, 360, 1.0, sid);
+    frame5.clear(zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(45u8, 180u8, 210u8)));
+    let out5 = win.present_surface_checked(frame5^);
+    if !out5.is_accepted() || win.frames_committed_count != 5u64 { return 14; }
+
+    if !win.roundtrip() { return 15; }
+    if win.buffers_released_count <= prev_releases { return 16; }
+    if win.protocol_errors_count != 0u64 { return 17; }
+
+    // Verify deadline-aware poll(2) idle wait & clean programmatic close event delivery.
+    let now_ns = zlinux.monotonic_now_ns();
+    let _ = win.wait_for_event_deadline(now_ns, now_ns +% 5000000u64, 10);
+    win.request_close();
+    var saw_close = false;
+    var guard: i32 = 0;
+    while guard < 16 && !saw_close {
+        win.poll_next_event(1u64) match {
+            zlinux.WaylandOsEvent.CloseRequested => { saw_close = true; }
+            zlinux.WaylandOsEvent.None => { guard = 16; }
+            _ => {}
+        };
+        guard += 1;
+    }
+    if !saw_close { return 18; }
+
+    win.close();
+    if win.is_open || win.connection_fd() != -1 { return 19; }
+    if win.protocol_errors_count != 0u64 { return 20; }
+    return 0;
+}
+
+
 
 
