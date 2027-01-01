@@ -24,6 +24,7 @@ extern "C" fn dlclose(handle: c_handle) -> i32;
 extern "C" fn malloc(size: usize) -> c_handle;
 extern "C" fn free(ptr: c_handle);
 extern "C" fn memcpy(dst: c_handle, src: u8^&, n: usize) -> c_handle;
+extern "C" fn poll(fds: u8~&, nfds: u64, timeout: i32) -> i32;
 
 pub fn package_version() -> u32 {
     return 602u32;
@@ -1723,6 +1724,22 @@ fn call_x_lookup_keysym(sym: c_handle, ev_buf: [u8]~, index: i32) -> u64 {
     }
 }
 
+fn call_x_lookup_string(sym: c_handle, ev_buf: [u8]~, out_buf: [u8]~, buf_len: i32) -> i32 {
+    var h = sym;
+    trust {
+        let f = (h.^&.cast.<fn(u8~&, u8~&, i32, c_handle, c_handle) -> i32>()).*;
+        return f(ev_buf[0].~&, out_buf[0].~&, buf_len, c_null(), c_null());
+    }
+}
+
+fn call_x_connection_number(sym: c_handle, display: c_handle) -> i32 {
+    var h = sym;
+    trust {
+        let f = (h.^&.cast.<fn(c_handle) -> i32>()).*;
+        return f(display);
+    }
+}
+
 fn call_x_create_image(
     sym: c_handle,
     display: c_handle,
@@ -1834,12 +1851,191 @@ pub fn x11_keysym_to_intent(keysym: u64, mods: zui_abi.Modifiers) -> zui_abi.Key
     return zui_abi.KeyIntent.None;
 }
 
+fn x11_push_utf8_scalar(out: Vec<u8>~, cp: u64) {
+    // Skip UTF-16 surrogates (0xd800..=0xdfff) and out-of-range scalars (> 0x10ffff).
+    if (cp >= 55296u64 && cp <= 57343u64) || cp > 1114111u64 {
+        return;
+    }
+    if cp <= 127u64 {
+        if cp >= 32u64 && cp <= 126u64 {
+            out.push(u8(cp));
+        }
+        return;
+    }
+    if cp <= 2047u64 {
+        out.push(u8(192u64 | (cp >> 6u64)));
+        out.push(u8(128u64 | (cp & 63u64)));
+        return;
+    }
+    if cp <= 65535u64 {
+        out.push(u8(224u64 | (cp >> 12u64)));
+        out.push(u8(128u64 | ((cp >> 6u64) & 63u64)));
+        out.push(u8(128u64 | (cp & 63u64)));
+        return;
+    }
+    out.push(u8(240u64 | (cp >> 18u64)));
+    out.push(u8(128u64 | ((cp >> 12u64) & 63u64)));
+    out.push(u8(128u64 | ((cp >> 6u64) & 63u64)));
+    out.push(u8(128u64 | (cp & 63u64)));
+}
+
+pub fn x11_keysym_to_utf8(keysym: u64, mods: zui_abi.Modifiers) -> Vec<u8> {
+    var out: Vec<u8> = Vec.new();
+    // Keyboard shortcuts (Ctrl/Alt/Meta) are never text input.
+    if mods.ctrl || mods.alt || mods.meta {
+        return out;
+    }
+    // Printable ASCII (0x20..=0x7e)
+    if keysym >= 32u64 && keysym <= 126u64 {
+        out.push(u8(keysym));
+        return out;
+    }
+    // Keypad digits XK_KP_0..XK_KP_9 (0xffb0..=0xffb9)
+    if keysym >= 65456u64 && keysym <= 65465u64 {
+        out.push(u8(48u64 + (keysym - 65456u64)));
+        return out;
+    }
+    // Latin-1 printable (0xa0..=0xff) -> 2-byte UTF-8
+    if keysym >= 160u64 && keysym <= 255u64 {
+        x11_push_utf8_scalar(out~, keysym);
+        return out;
+    }
+    // Standard X11 Unicode keysym: (keysym & 0xff000000) == 0x01000000 -> cp = keysym & 0x00ffffff
+    if (keysym & 4278190080u64) == 16777216u64 {
+        let cp = keysym & 16777215u64;
+        x11_push_utf8_scalar(out~, cp);
+        return out;
+    }
+    return out;
+}
+
+pub struct X11PointerTracker {
+    pub is_down: bool,
+    pub active_seq_gen: u64,
+    pub last_x: f64,
+    pub last_y: f64,
+}
+
+impl X11PointerTracker {
+    pub fn new() -> X11PointerTracker {
+        return X11PointerTracker {
+            is_down: false,
+            active_seq_gen: 0u64,
+            last_x: 0.0,
+            last_y: 0.0,
+        };
+    }
+
+    pub fn on_button_down(
+        self~,
+        x: f64,
+        y: f64,
+        env_rev: u64,
+        ts_ns: u64,
+        buttons: u32,
+        mods: zui_abi.Modifiers
+    ) -> zui_abi.PointerEvent {
+        if !self.is_down {
+            self.active_seq_gen += 1u64;
+            self.is_down = true;
+        }
+        self.last_x = x;
+        self.last_y = y;
+        var pe = zui_abi.PointerEvent.mouse(
+            zui_abi.PointerPhase.Down,
+            zui_abi.PointF.new(x, y),
+            env_rev,
+            self.active_seq_gen,
+            ts_ns,
+            buttons
+        );
+        pe.modifiers = mods;
+        return pe;
+    }
+
+    pub fn on_motion(
+        self~,
+        x: f64,
+        y: f64,
+        env_rev: u64,
+        ts_ns: u64,
+        buttons: u32,
+        mods: zui_abi.Modifiers
+    ) -> zui_abi.PointerEvent {
+        self.last_x = x;
+        self.last_y = y;
+        let gen = if self.is_down { self.active_seq_gen } else { 0u64 };
+        var pe = zui_abi.PointerEvent.mouse(
+            zui_abi.PointerPhase.Move,
+            zui_abi.PointF.new(x, y),
+            env_rev,
+            gen,
+            ts_ns,
+            buttons
+        );
+        pe.modifiers = mods;
+        return pe;
+    }
+
+    pub fn on_button_up(
+        self~,
+        x: f64,
+        y: f64,
+        env_rev: u64,
+        ts_ns: u64,
+        buttons: u32,
+        mods: zui_abi.Modifiers
+    ) -> zui_abi.PointerEvent {
+        self.last_x = x;
+        self.last_y = y;
+        let gen = self.active_seq_gen;
+        if buttons == 0u32 {
+            self.is_down = false;
+        }
+        var pe = zui_abi.PointerEvent.mouse(
+            zui_abi.PointerPhase.Up,
+            zui_abi.PointF.new(x, y),
+            env_rev,
+            gen,
+            ts_ns,
+            buttons
+        );
+        pe.modifiers = mods;
+        return pe;
+    }
+
+    pub fn on_focus_out(self~, env_rev: u64, ts_ns: u64) -> Option<zui_abi.PointerEvent> {
+        if self.is_down {
+            self.is_down = false;
+            let pe = zui_abi.PointerEvent.mouse(
+                zui_abi.PointerPhase.Cancel,
+                zui_abi.PointF.new(self.last_x, self.last_y),
+                env_rev,
+                self.active_seq_gen,
+                ts_ns,
+                0u32
+            );
+            return Option.<zui_abi.PointerEvent>.Some(pe);
+        }
+        return Option.<zui_abi.PointerEvent>.None();
+    }
+}
+
+pub struct X11KeyInput {
+    pub key: zui_abi.KeyEvent,
+    pub keysym: u64,
+    pub text_utf8: Vec<u8>,
+}
+
 pub enum X11OsEvent {
     None,
     Expose,
     Resized(i64, i64),
     Pointer(zui_abi.PointerEvent),
+    Scroll(f64, f64, f64, f64),
     Key(zui_abi.KeyEvent),
+    KeyInput(X11KeyInput),
+    FocusLost,
     CloseRequested,
 }
 
@@ -1855,8 +2051,11 @@ pub struct X11LiveWindow {
     pub height: i64,
     pub is_open: bool,
     pub presented_frames: i64,
+    pub pointer_tracker: X11PointerTracker,
     wm_delete_atom: u64,
     event_buf: Vec<u8>,
+    key_str_buf: Vec<u8>,
+    poll_buf: Vec<u8>,
     sym_x_close_display: c_handle,
     sym_x_destroy_window: c_handle,
     sym_x_flush: c_handle,
@@ -1864,6 +2063,8 @@ pub struct X11LiveWindow {
     sym_x_pending: c_handle,
     sym_x_next_event: c_handle,
     sym_x_lookup_keysym: c_handle,
+    sym_x_lookup_string: c_handle,
+    sym_x_connection_number: c_handle,
     sym_x_create_image: c_handle,
     sym_x_put_image: c_handle,
     sym_x_destroy_image: c_handle,
@@ -1900,6 +2101,8 @@ impl X11LiveWindow {
         let sym_pending = x11_dlsym(x11_dl, "XPending");
         let sym_next_event = x11_dlsym(x11_dl, "XNextEvent");
         let sym_lookup_keysym = x11_dlsym(x11_dl, "XLookupKeysym");
+        let sym_lookup_string = x11_dlsym(x11_dl, "XLookupString");
+        let sym_connection_number = x11_dlsym(x11_dl, "XConnectionNumber");
         let sym_create_image = x11_dlsym(x11_dl, "XCreateImage");
         let sym_put_image = x11_dlsym(x11_dl, "XPutImage");
         let sym_destroy_image = x11_dlsym(x11_dl, "XDestroyImage");
@@ -1998,8 +2201,9 @@ impl X11LiveWindow {
         }
 
         // KeyPressMask(0x1) | KeyReleaseMask(0x2) | ButtonPressMask(0x4) | ButtonReleaseMask(0x8)
-        // | PointerMotionMask(0x40) | ExposureMask(0x8000) | StructureNotifyMask(0x20000) = 0x2804f (163919)
-        let event_mask: i64 = 163919;
+        // | PointerMotionMask(0x40) | ExposureMask(0x8000) | StructureNotifyMask(0x20000)
+        // | FocusChangeMask(0x200000) = 0x22804f (2261071)
+        let event_mask: i64 = 2261071;
         let _ = call_x_select_input(sym_select_input, display, window, event_mask);
         let _ = call_x_map_window(sym_map_win, display, window);
         let _ = call_x_sync(sym_sync, display, 0);
@@ -2011,6 +2215,23 @@ impl X11LiveWindow {
         var i: i64 = 0;
         while i < 192 {
             ev_buf.push(0u8);
+            i += 1;
+        }
+
+        // Pre-allocate reusable 32-byte XLookupString buffer and 8-byte struct pollfd buffer.
+        var key_str_buf: Vec<u8> = Vec.new();
+        let _ = key_str_buf.reserve(32);
+        i = 0;
+        while i < 32 {
+            key_str_buf.push(0u8);
+            i += 1;
+        }
+
+        var poll_buf: Vec<u8> = Vec.new();
+        let _ = poll_buf.reserve(8);
+        i = 0;
+        while i < 8 {
+            poll_buf.push(0u8);
             i += 1;
         }
 
@@ -2026,8 +2247,11 @@ impl X11LiveWindow {
             height: eff_h,
             is_open: true,
             presented_frames: 0,
+            pointer_tracker: X11PointerTracker.new(),
             wm_delete_atom: wm_delete_atom,
             event_buf: ev_buf,
+            key_str_buf: key_str_buf,
+            poll_buf: poll_buf,
             sym_x_close_display: sym_close,
             sym_x_destroy_window: sym_destroy_win,
             sym_x_flush: sym_flush,
@@ -2035,6 +2259,8 @@ impl X11LiveWindow {
             sym_x_pending: sym_pending,
             sym_x_next_event: sym_next_event,
             sym_x_lookup_keysym: sym_lookup_keysym,
+            sym_x_lookup_string: sym_lookup_string,
+            sym_x_connection_number: sym_connection_number,
             sym_x_create_image: sym_create_image,
             sym_x_put_image: sym_put_image,
             sym_x_destroy_image: sym_destroy_image,
@@ -2043,6 +2269,48 @@ impl X11LiveWindow {
 
     pub fn window_id(self^) -> u64 {
         return self.window;
+    }
+
+    pub fn connection_fd(self^) -> i32 {
+        if !self.is_open || self.display == c_null() || self.sym_x_connection_number == c_null() {
+            return -1;
+        }
+        return call_x_connection_number(self.sym_x_connection_number, self.display);
+    }
+
+    // Kernel-level idle wait on the X11 display socket via libc poll().
+    // Returns true if events are already queued or became readable before timeout_ms.
+    pub fn wait_for_event(self~, timeout_ms: i32) -> bool {
+        if !self.is_open || self.display == c_null() {
+            return false;
+        }
+        if call_x_pending(self.sym_x_pending, self.display) > 0 {
+            return true;
+        }
+        let _ = call_x_flush(self.sym_x_flush, self.display);
+        if call_x_pending(self.sym_x_pending, self.display) > 0 {
+            return true;
+        }
+        let fd = self.connection_fd();
+        if fd < 0 {
+            return false;
+        }
+        let fd_u = u32(fd);
+        let pfd = self.poll_buf.as_mut_slice();
+        // struct pollfd (Linux x86_64): int fd (0..4), short events = POLLIN (1) (4..6), short revents = 0 (6..8)
+        pfd[0] = u8(fd_u & 255u32);
+        pfd[1] = u8((fd_u >> 8u32) & 255u32);
+        pfd[2] = u8((fd_u >> 16u32) & 255u32);
+        pfd[3] = u8((fd_u >> 24u32) & 255u32);
+        pfd[4] = 1u8;
+        pfd[5] = 0u8;
+        pfd[6] = 0u8;
+        pfd[7] = 0u8;
+        var rc: i32 = 0;
+        trust {
+            rc = poll(pfd[0].~&, 1u64, timeout_ms);
+        }
+        return rc > 0;
     }
 
     pub fn flush(self~) {
@@ -2125,9 +2393,10 @@ impl X11LiveWindow {
     }
 
     // Non-blocking OS event poll using XPending + XNextEvent.
-    // Skips unrecognized internal X11 events (e.g. MapNotify/NoExpose) so returning
-    // X11OsEvent.None strictly indicates no actionable OS events remain queued.
-    pub fn poll_event(self~, env_rev: u64, seq_gen: u64) -> X11OsEvent {
+    // Tracks pointer gesture seq_gen lifecycle internally via pointer_tracker.
+    // Skips unrecognized internal X11 events (e.g. MapNotify/NoExpose/wheel ButtonRelease)
+    // so returning X11OsEvent.None strictly indicates no actionable OS events remain queued.
+    pub fn poll_next_event(self~, env_rev: u64) -> X11OsEvent {
         if !self.is_open || self.display == c_null() {
             return X11OsEvent.None;
         }
@@ -2140,6 +2409,14 @@ impl X11LiveWindow {
             // Expose (12)
             if ev_type == 12 {
                 return X11OsEvent.Expose;
+            }
+
+            // FocusOut (10)
+            if ev_type == 10 {
+                self.pointer_tracker.on_focus_out(env_rev, 0u64) match {
+                    Option.Some(cancel_pe) => { return X11OsEvent.Pointer(cancel_pe); }
+                    Option.None() => { return X11OsEvent.FocusLost; }
+                };
             }
 
             // ConfigureNotify (22): width=56, height=60
@@ -2160,26 +2437,26 @@ impl X11LiveWindow {
                 let y = f64(x11_read_i32_le(ev, 68));
                 let state = x11_read_u32_le(ev, 80);
                 let button = x11_read_u32_le(ev, 84);
-                let mods = x11_modifiers_from_state(state);
-                let btn_bit = x11_button_mask_for_code(button);
-                var buttons = x11_button_bits_from_state(state);
-                let phase = if ev_type == 4 {
-                    buttons = buttons | btn_bit;
-                    zui_abi.PointerPhase.Down
-                } else {
-                    buttons = buttons & (!btn_bit);
-                    zui_abi.PointerPhase.Up
-                };
-                var pe = zui_abi.PointerEvent.mouse(
-                    phase,
-                    zui_abi.PointF.new(x, y),
-                    env_rev,
-                    seq_gen,
-                    t_ms *% 1000000u64,
-                    buttons
-                );
-                pe.modifiers = mods;
-                return X11OsEvent.Pointer(pe);
+                // Mouse wheel: button 4 = scroll up (-48.0), button 5 = scroll down (+48.0).
+                // Ignore ButtonRelease (ev_type == 5) for wheel buttons.
+                if button == 4u32 || button == 5u32 {
+                    if ev_type == 4 {
+                        let dy = if button == 4u32 { -48.0 } else { 48.0 };
+                        return X11OsEvent.Scroll(0.0, dy, x, y);
+                    }
+                } else if button == 1u32 || button == 2u32 || button == 3u32 {
+                    let mods = x11_modifiers_from_state(state);
+                    let btn_bit = x11_button_mask_for_code(button);
+                    var buttons = x11_button_bits_from_state(state);
+                    let ts_ns = t_ms *% 1000000u64;
+                    if ev_type == 4 {
+                        buttons = buttons | btn_bit;
+                        return X11OsEvent.Pointer(self.pointer_tracker.on_button_down(x, y, env_rev, ts_ns, buttons, mods));
+                    } else {
+                        buttons = buttons & (!btn_bit);
+                        return X11OsEvent.Pointer(self.pointer_tracker.on_button_up(x, y, env_rev, ts_ns, buttons, mods));
+                    }
+                }
             }
 
             // MotionNotify (6): time=56, x=64, y=68, state=80
@@ -2190,16 +2467,9 @@ impl X11LiveWindow {
                 let state = x11_read_u32_le(ev, 80);
                 let mods = x11_modifiers_from_state(state);
                 let buttons = x11_button_bits_from_state(state);
-                var pe = zui_abi.PointerEvent.mouse(
-                    zui_abi.PointerPhase.Move,
-                    zui_abi.PointF.new(x, y),
-                    env_rev,
-                    seq_gen,
-                    t_ms *% 1000000u64,
-                    buttons
+                return X11OsEvent.Pointer(
+                    self.pointer_tracker.on_motion(x, y, env_rev, t_ms *% 1000000u64, buttons, mods)
                 );
-                pe.modifiers = mods;
-                return X11OsEvent.Pointer(pe);
             }
 
             // KeyPress (2) / KeyRelease (3): time=56, state=80, keycode=84
@@ -2208,15 +2478,62 @@ impl X11LiveWindow {
                 let state = x11_read_u32_le(ev, 80);
                 let keycode = x11_read_u32_le(ev, 84);
                 let mods = x11_modifiers_from_state(state);
-                let keysym = call_x_lookup_keysym(self.sym_x_lookup_keysym, self.event_buf.as_mut_slice(), 0);
+                var keysym = call_x_lookup_keysym(
+                    self.sym_x_lookup_keysym,
+                    self.event_buf.as_mut_slice(),
+                    if mods.shift { 1 } else { 0 }
+                );
+                if keysym == 0u64 {
+                    keysym = call_x_lookup_keysym(self.sym_x_lookup_keysym, self.event_buf.as_mut_slice(), 0);
+                }
                 let intent = x11_keysym_to_intent(keysym, mods);
-                return X11OsEvent.Key(zui_abi.KeyEvent {
-                    intent: intent,
-                    physical_key: keycode,
-                    pressed: ev_type == 2,
-                    repeat: false,
-                    modifiers: mods,
-                    timestamp_ns: t_ms *% 1000000u64,
+                var text_utf8: Vec<u8> = Vec.new();
+                if ev_type == 2 && !mods.ctrl && !mods.alt && !mods.meta {
+                    var got_ascii = false;
+                    if self.sym_x_lookup_string != c_null() {
+                        let n = call_x_lookup_string(
+                            self.sym_x_lookup_string,
+                            self.event_buf.as_mut_slice(),
+                            self.key_str_buf.as_mut_slice(),
+                            32
+                        );
+                        if n > 0 && n <= 32 {
+                            let sbuf = self.key_str_buf.as_slice();
+                            var all_printable = true;
+                            var k: i64 = 0;
+                            let n64 = i64(n);
+                            while k < n64 {
+                                let b = sbuf[k];
+                                if b < 32u8 || b > 126u8 {
+                                    all_printable = false;
+                                }
+                                k += 1;
+                            }
+                            if all_printable {
+                                k = 0;
+                                while k < n64 {
+                                    text_utf8.push(sbuf[k]);
+                                    k += 1;
+                                }
+                                got_ascii = true;
+                            }
+                        }
+                    }
+                    if !got_ascii {
+                        text_utf8 = x11_keysym_to_utf8(keysym, mods);
+                    }
+                }
+                return X11OsEvent.KeyInput(X11KeyInput {
+                    key: zui_abi.KeyEvent {
+                        intent: intent,
+                        physical_key: keycode,
+                        pressed: ev_type == 2,
+                        repeat: false,
+                        modifiers: mods,
+                        timestamp_ns: t_ms *% 1000000u64,
+                    },
+                    keysym: keysym,
+                    text_utf8: text_utf8,
                 });
             }
 
@@ -2231,6 +2548,11 @@ impl X11LiveWindow {
         }
 
         return X11OsEvent.None;
+    }
+
+    // Backwards-compatible wrapper forwarding to poll_next_event (pointer seq_gen is tracked internally).
+    pub fn poll_event(self~, env_rev: u64, _ignored_seq: u64) -> X11OsEvent {
+        return self.poll_next_event(env_rev);
     }
 
     // Idempotent resource cleanup (safe to call explicitly and again from Drop).

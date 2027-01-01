@@ -497,6 +497,7 @@ pub fn test_x11_runtime_probe_and_live_window_if_display_present() -> i32 {
         Option.None() => { return 16; }
     };
     if !win.is_open || win.window_id() == 0u64 { return 17; }
+    if win.connection_fd() < 0 { return 26; }
     if win.width != 320 || win.height != 240 { return 18; }
 
     var surf = zui_2d.SoftwareSurface.new(320, 240, 1.0, zui_abi.SurfaceId.new(1u64, 1u64));
@@ -511,6 +512,7 @@ pub fn test_x11_runtime_probe_and_live_window_if_display_present() -> i32 {
     if win.presented_frames != 2 { return 21; }
 
     win.sync();
+    let _ = win.wait_for_event(0);
     var drained: i64 = 0;
     var saw_expose = false;
     while drained < 32 {
@@ -525,10 +527,14 @@ pub fn test_x11_runtime_probe_and_live_window_if_display_present() -> i32 {
     }
     // Under Xvfb/X11, mapping the window should deliver at least one Expose event.
     if !saw_expose { return 22; }
+    // Once queue is drained, kernel poll() with short 5ms timeout should sleep and return false cleanly.
+    if win.wait_for_event(5) { return 29; }
 
     // Explicit close + idempotent second close + Drop safety.
     win.close();
     if win.is_open { return 23; }
+    if win.connection_fd() != -1 { return 27; }
+    if win.wait_for_event(0) { return 28; }
     if win.present_surface(surf^) { return 24; }
     let after_close = win.poll_event(1u64, 99u64) match {
         zlinux.X11OsEvent.None => { true }
@@ -538,5 +544,106 @@ pub fn test_x11_runtime_probe_and_live_window_if_display_present() -> i32 {
     win.close();
     return 0;
 }
+
+pub fn test_x11_pointer_tracker_seq_gen_and_focus_out_cancel() -> i32 {
+    var tr = zlinux.X11PointerTracker.new();
+    let no_mod = zui_abi.Modifiers.none();
+
+    // Hover motion before any press uses seq_gen == 0.
+    let hover = tr.on_motion(10.0, 20.0, 1u64, 100u64, 0u32, no_mod);
+    if hover.seq_gen != 0u64 || tr.is_down { return 1; }
+    let hover_is_move = hover.phase match { zui_abi.PointerPhase.Move => { true } _ => { false } };
+    if !hover_is_move { return 2; }
+
+    // Gesture #1: Down -> Move -> Up MUST share identical seq_gen == 1.
+    let d1 = tr.on_button_down(50.0, 60.0, 1u64, 200u64, 1u32, no_mod);
+    let m1 = tr.on_motion(55.0, 65.0, 1u64, 300u64, 1u32, no_mod);
+    let u1 = tr.on_button_up(60.0, 70.0, 1u64, 400u64, 0u32, no_mod);
+    let d1_ok = d1.phase match { zui_abi.PointerPhase.Down => { true } _ => { false } };
+    let m1_ok = m1.phase match { zui_abi.PointerPhase.Move => { true } _ => { false } };
+    let u1_ok = u1.phase match { zui_abi.PointerPhase.Up => { true } _ => { false } };
+    if !d1_ok || !m1_ok || !u1_ok { return 3; }
+    if d1.seq_gen != 1u64 || m1.seq_gen != 1u64 || u1.seq_gen != 1u64 { return 4; }
+    if tr.is_down { return 5; }
+
+    // Gesture #2: Down -> Up MUST share identical seq_gen == 2.
+    let d2 = tr.on_button_down(80.0, 90.0, 1u64, 500u64, 1u32, no_mod);
+    let u2 = tr.on_button_up(82.0, 92.0, 1u64, 600u64, 0u32, no_mod);
+    if d2.seq_gen != 2u64 || u2.seq_gen != 2u64 || tr.is_down { return 6; }
+
+    // Gesture #3: Down -> FocusOut MUST emit Some(PointerPhase.Cancel) with seq_gen == 3 and reset is_down.
+    let d3 = tr.on_button_down(120.0, 140.0, 2u64, 700u64, 1u32, no_mod);
+    if d3.seq_gen != 3u64 || !tr.is_down { return 7; }
+
+    tr.on_focus_out(2u64, 800u64) match {
+        Option.None() => { return 8; }
+        Option.Some(cancel_pe) => {
+            let is_cancel = cancel_pe.phase match { zui_abi.PointerPhase.Cancel => { true } _ => { false } };
+            if !is_cancel { return 9; }
+            if cancel_pe.seq_gen != 3u64 { return 10; }
+            if cancel_pe.pos.x != 120.0 || cancel_pe.pos.y != 140.0 { return 11; }
+            if cancel_pe.button_bits != 0u32 { return 12; }
+        }
+    };
+    if tr.is_down { return 13; }
+
+    // Subsequent FocusOut while not down MUST return None.
+    tr.on_focus_out(2u64, 900u64) match {
+        Option.None() => {}
+        Option.Some(_) => { return 14; }
+    };
+    return 0;
+}
+
+pub fn test_x11_keysym_to_utf8_ascii_cjk_and_shortcuts() -> i32 {
+    let no_mod = zui_abi.Modifiers.none();
+    let ctrl_mod = zui_abi.Modifiers.new(false, true, false, false);
+    let alt_mod = zui_abi.Modifiers.new(false, false, true, false);
+    let meta_mod = zui_abi.Modifiers.new(false, false, false, true);
+
+    // Printable ASCII digits '1'..'5' and '/'.
+    let b1 = zlinux.x11_keysym_to_utf8(49u64, no_mod);
+    let b2 = zlinux.x11_keysym_to_utf8(50u64, no_mod);
+    let b3 = zlinux.x11_keysym_to_utf8(51u64, no_mod);
+    let b4 = zlinux.x11_keysym_to_utf8(52u64, no_mod);
+    let b5 = zlinux.x11_keysym_to_utf8(53u64, no_mod);
+    let bslash = zlinux.x11_keysym_to_utf8(47u64, no_mod);
+    if !bytes_eq(b1.as_slice(), "1") { return 1; }
+    if !bytes_eq(b2.as_slice(), "2") { return 2; }
+    if !bytes_eq(b3.as_slice(), "3") { return 3; }
+    if !bytes_eq(b4.as_slice(), "4") { return 4; }
+    if !bytes_eq(b5.as_slice(), "5") { return 5; }
+    if !bytes_eq(bslash.as_slice(), "/") { return 6; }
+
+    // Keypad digit XK_KP_7 (0xffb7 = 65463) and Latin-1 'é' (0x00e9 = 233).
+    let bkp7 = zlinux.x11_keysym_to_utf8(65463u64, no_mod);
+    if !bytes_eq(bkp7.as_slice(), "7") { return 7; }
+    let be = zlinux.x11_keysym_to_utf8(233u64, no_mod);
+    if !bytes_eq(be.as_slice(), "é") { return 8; }
+
+    // CJK Unicode keysyms: 0x01008f93 -> "输", 0x01005165 -> "入", 0x01006cd5 -> "法".
+    let c1 = zlinux.x11_keysym_to_utf8(16813971u64, no_mod);
+    let c2 = zlinux.x11_keysym_to_utf8(16798053u64, no_mod);
+    let c3 = zlinux.x11_keysym_to_utf8(16805077u64, no_mod);
+    if !bytes_eq(c1.as_slice(), "输") { return 9; }
+    if !bytes_eq(c2.as_slice(), "入") { return 10; }
+    if !bytes_eq(c3.as_slice(), "法") { return 11; }
+
+    // 4-byte Unicode keysym: 0x0101f600 (16905728) -> U+1F600 (F0 9F 98 80).
+    let emoji = zlinux.x11_keysym_to_utf8(16905728u64, no_mod);
+    let es = emoji.as_slice();
+    if es.len() != 4 || es[0] != 240u8 || es[1] != 159u8 || es[2] != 152u8 || es[3] != 128u8 { return 12; }
+
+    // Invalid UTF-16 surrogate (0x0100d800 = 16832512) and > 0x10ffff (0x01110000 = 17891328) -> empty.
+    if zlinux.x11_keysym_to_utf8(16832512u64, no_mod).len() != 0 { return 13; }
+    if zlinux.x11_keysym_to_utf8(17891328u64, no_mod).len() != 0 { return 14; }
+
+    // Shortcuts (Ctrl+F, Alt+A, Meta+C) MUST produce empty UTF-8 bytes!
+    if zlinux.x11_keysym_to_utf8(102u64, ctrl_mod).len() != 0 { return 15; }
+    if zlinux.x11_keysym_to_utf8(97u64, alt_mod).len() != 0 { return 16; }
+    if zlinux.x11_keysym_to_utf8(99u64, meta_mod).len() != 0 { return 17; }
+    return 0;
+}
+
 
 
