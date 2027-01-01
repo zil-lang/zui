@@ -265,3 +265,74 @@ pub fn test_present_outcome_receipt_preserves_damage_on_rejection() -> i32 {
     if idle_step.needs_frame { return 18; }
     return 0;
 }
+
+pub fn test_present_receipt_stale_env_and_partial_dirty_coverage() -> i32 {
+    let o_stale_env = zui_host.PresentOutcome.RejectedStaleEnv;
+    if o_stale_env.is_accepted() { return 1; }
+    if !o_stale_env.eq(zui_host.PresentOutcome.RejectedStaleEnv) { return 2; }
+    if o_stale_env.eq(zui_host.PresentOutcome.RejectedStaleSurface) { return 3; }
+
+    var host = zui_host.HostDriver.new_headless(1u64, 640.0, 480.0, 1.0);
+    if host.env.rev != 1u64 || host.layout_dirty_rev != 1u64 || host.paint_dirty_rev != 1u64 { return 4; }
+
+    // Viewport change advances env.rev -> 2 and bumps layout/paint dirty revisions.
+    host.on_viewport_changed(900.0, 600.0, 1.0);
+    if host.env.rev != 2u64 || host.layout_dirty_rev != 2u64 || host.paint_dirty_rev != 2u64 { return 5; }
+    if !host.dirty_layout || !host.dirty_paint || !host.pending_wake { return 6; }
+
+    // 1. Late/stale env_rev == 1 accepted receipt MUST be rejected and preserve ALL dirty flags!
+    let stale_env_rcpt = zui_host.PresentReceipt.accepted(
+        host.surface, host.device, 1u64, 1u64, 1u64, 1u64
+    );
+    if host.on_present_receipt(stale_env_rcpt) { return 7; }
+    if !host.dirty_layout || !host.dirty_paint || !host.pending_wake { return 8; }
+    if host.late_present_receipts != 1u64 { return 9; }
+
+    // 2. Rejected stale-env receipt also increments late_present_receipts and preserves dirty flags.
+    let rej_env_rcpt = zui_host.PresentReceipt.rejected(
+        host.surface, host.device, 1u64, 2u64, zui_host.PresentOutcome.RejectedStaleEnv
+    );
+    if host.on_present_receipt(rej_env_rcpt) { return 10; }
+    if !host.dirty_layout || !host.dirty_paint || !host.pending_wake { return 11; }
+    if host.late_present_receipts != 2u64 { return 12; }
+
+    // 3. Stale surface receipt MUST be rejected and preserve dirty flags.
+    let wrong_surf = zui_abi.SurfaceId.new(1u64, 99u64);
+    let stale_surf_rcpt = zui_host.PresentReceipt.accepted(
+        wrong_surf, host.device, 2u64, 3u64, 2u64, 2u64
+    );
+    if host.on_present_receipt(stale_surf_rcpt) { return 13; }
+    if !host.dirty_layout || !host.dirty_paint || !host.pending_wake { return 14; }
+    if host.late_present_receipts != 3u64 { return 15; }
+
+    // 4. Same env_rev == 2, but newer layout_dirty_rev == 3 while receipt only covered layout_rev == 2!
+    host.mark_layout_dirty();
+    if host.layout_dirty_rev != 3u64 || host.paint_dirty_rev != 3u64 { return 16; }
+
+    let partial_rcpt = zui_host.PresentReceipt.accepted(
+        host.surface, host.device, 2u64, 4u64, 2u64, 3u64
+    );
+    if !host.on_present_receipt(partial_rcpt) { return 17; }
+    // Newer dirty_layout MUST remain true, and pending_wake MUST stay true because dirty_layout is still set!
+    if !host.dirty_layout || host.dirty_paint || !host.pending_wake { return 18; }
+    if host.last_presented_env_rev != 2u64 || host.last_presented_output_seq != 4u64 { return 19; }
+
+    // 5. Same env_rev == 2 with newer paint_dirty_rev == 4 while receipt covers layout 3 but only paint 3.
+    host.mark_paint_dirty();
+    if host.paint_dirty_rev != 4u64 { return 20; }
+    let partial_paint_rcpt = zui_host.PresentReceipt.accepted(
+        host.surface, host.device, 2u64, 5u64, 3u64, 3u64
+    );
+    if !host.on_present_receipt(partial_paint_rcpt) { return 21; }
+    if host.dirty_layout || !host.dirty_paint || !host.pending_wake { return 22; }
+
+    // 6. Full coverage receipt (env_rev == 2, layout >= 3, paint >= 4) clears ALL 3 flags!
+    let full_rcpt = zui_host.PresentReceipt.accepted(
+        host.surface, host.device, 2u64, 6u64, host.layout_dirty_rev, host.paint_dirty_rev
+    );
+    if !host.on_present_receipt(full_rcpt) { return 23; }
+    if host.dirty_layout || host.dirty_paint || host.pending_wake { return 24; }
+    if host.last_presented_env_rev != 2u64 || host.last_presented_output_seq != 6u64 { return 25; }
+    return 0;
+}
+

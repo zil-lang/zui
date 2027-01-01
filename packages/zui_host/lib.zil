@@ -953,6 +953,7 @@ pub enum PresentOutcome {
     RejectedStaleSurface,
     RejectedDeviceLost,
     DeferredBackpressure,
+    RejectedStaleEnv,
 }
 
 impl PresentOutcome {
@@ -969,11 +970,61 @@ impl PresentOutcome {
             PresentOutcome.RejectedStaleSurface => 2u32,
             PresentOutcome.RejectedDeviceLost => 3u32,
             PresentOutcome.DeferredBackpressure => 4u32,
+            PresentOutcome.RejectedStaleEnv => 5u32,
         };
     }
 
     pub fn eq(self^, other: PresentOutcome) -> bool {
         return self.tag() == other.tag();
+    }
+}
+
+pub struct PresentReceipt {
+    pub surface: zui_abi.SurfaceId,
+    pub device: zui_abi.DeviceId,
+    pub env_rev: u64,
+    pub output_seq: u64,
+    pub covered_layout_rev: u64,
+    pub covered_paint_rev: u64,
+    pub outcome: PresentOutcome,
+}
+
+impl PresentReceipt {
+    pub fn accepted(
+        surface: zui_abi.SurfaceId,
+        device: zui_abi.DeviceId,
+        env_rev: u64,
+        output_seq: u64,
+        covered_layout_rev: u64,
+        covered_paint_rev: u64,
+    ) -> PresentReceipt {
+        return PresentReceipt {
+            surface: surface,
+            device: device,
+            env_rev: env_rev,
+            output_seq: output_seq,
+            covered_layout_rev: covered_layout_rev,
+            covered_paint_rev: covered_paint_rev,
+            outcome: PresentOutcome.Accepted,
+        };
+    }
+
+    pub fn rejected(
+        surface: zui_abi.SurfaceId,
+        device: zui_abi.DeviceId,
+        env_rev: u64,
+        output_seq: u64,
+        outcome: PresentOutcome,
+    ) -> PresentReceipt {
+        return PresentReceipt {
+            surface: surface,
+            device: device,
+            env_rev: env_rev,
+            output_seq: output_seq,
+            covered_layout_rev: 0u64,
+            covered_paint_rev: 0u64,
+            outcome: outcome,
+        };
     }
 }
 
@@ -1013,6 +1064,11 @@ pub struct HostDriver {
     pub pending_wake: bool,
     pub dirty_paint: bool,
     pub dirty_layout: bool,
+    pub layout_dirty_rev: u64,
+    pub paint_dirty_rev: u64,
+    pub last_presented_env_rev: u64,
+    pub last_presented_output_seq: u64,
+    pub late_present_receipts: u64,
     pub next_gesture_seq: u64,
     pub next_surface_gen: u64,
     pub next_view_gen: u64,
@@ -1046,6 +1102,11 @@ impl HostDriver {
             pending_wake: true,
             dirty_paint: true,
             dirty_layout: true,
+            layout_dirty_rev: 1u64,
+            paint_dirty_rev: 1u64,
+            last_presented_env_rev: 0u64,
+            last_presented_output_seq: 0u64,
+            late_present_receipts: 0u64,
             next_gesture_seq: 1u64,
             next_surface_gen: 2u64,
             next_view_gen: 2u64,
@@ -1081,12 +1142,40 @@ impl HostDriver {
         return zui_abi.SessionId.new(self.root, self.host_view, slot, gen);
     }
 
+    pub fn mark_layout_dirty(self~) {
+        self.dirty_layout = true;
+        self.dirty_paint = true;
+        self.pending_wake = true;
+        self.layout_dirty_rev += 1u64;
+        self.paint_dirty_rev += 1u64;
+    }
+
+    pub fn mark_paint_dirty(self~) {
+        self.dirty_paint = true;
+        self.pending_wake = true;
+        self.paint_dirty_rev += 1u64;
+    }
+
+    pub fn on_viewport_changed(self~, width: f64, height: f64, scale: f64) {
+        self.env.viewport = zui_abi.RectF.new(0.0, 0.0, width, height);
+        if scale > 0.0 {
+            self.env.scale = scale;
+        }
+        self.env.rev += 1u64;
+        self.dirty_layout = true;
+        self.dirty_paint = true;
+        self.pending_wake = true;
+        self.layout_dirty_rev += 1u64;
+        self.paint_dirty_rev += 1u64;
+    }
+
     // §6.5 detach_surface: stop surface rendering, cancel active pointer capture on that surface,
     // invalidate spatial hit/a11y bounds, WITHOUT killing root, drafts, or valid text sessions!
     pub fn detach_surface(self~) {
         if !self.surface_attached { return; }
         self.surface_attached = false;
         self.surface = zui_abi.SurfaceId.invalid();
+        self.layout_dirty_rev += 1u64;
         if self.active_pointer_down {
             self.active_pointer_down = false;
             self.active_pointer_surface = zui_abi.SurfaceId.invalid();
@@ -1105,6 +1194,8 @@ impl HostDriver {
         self.dirty_layout = true;
         self.dirty_paint = true;
         self.pending_wake = true;
+        self.layout_dirty_rev += 1u64;
+        self.paint_dirty_rev += 1u64;
         return self.surface;
     }
 
@@ -1129,6 +1220,7 @@ impl HostDriver {
         self.device_ready = false;
         self.device = zui_abi.DeviceId.invalid();
         self.dirty_paint = true;
+        self.paint_dirty_rev += 1u64;
     }
 
     pub fn restore_device(self~) -> zui_abi.DeviceId {
@@ -1137,6 +1229,7 @@ impl HostDriver {
         self.device = zui_abi.DeviceId.new(1u64, gen);
         self.device_ready = true;
         self.dirty_paint = true;
+        self.paint_dirty_rev += 1u64;
         self.pending_wake = true;
         return self.device;
     }
@@ -1224,6 +1317,7 @@ impl HostDriver {
             resolved_rect: rect,
         });
         self.dirty_paint = true;
+        self.paint_dirty_rev += 1u64;
         self.pending_wake = true;
         return rect;
     }
@@ -1341,9 +1435,11 @@ impl HostDriver {
         if (processed_flags & layout_bits) != 0u32 {
             self.dirty_layout = true;
             self.dirty_paint = true;
-        }
-        if (processed_flags & paint_bits) != 0u32 || fired_deadlines > 0 || processed_targets > 0 {
+            self.layout_dirty_rev += 1u64;
+            self.paint_dirty_rev += 1u64;
+        } else if (processed_flags & paint_bits) != 0u32 || fired_deadlines > 0 || processed_targets > 0 {
             self.dirty_paint = true;
+            self.paint_dirty_rev += 1u64;
         }
 
         let rem_targets = self.scheduler.dirty_target_count();
@@ -1384,6 +1480,48 @@ impl HostDriver {
         };
     }
 
+    // Coverage-checked present receipt (Round 5):
+    // Rejects stale surface, mismatched device, or stale env_rev without clearing newer dirty flags.
+    // Even on matching env_rev, only clears dirty_layout / dirty_paint when covered revisions catch up!
+    pub fn on_present_receipt(self~, receipt: PresentReceipt) -> bool {
+        if !receipt.outcome.is_accepted() {
+            let is_stale_outcome = receipt.outcome.eq(PresentOutcome.RejectedStaleEnv)
+                || receipt.outcome.eq(PresentOutcome.RejectedStaleSurface);
+            let is_stale_meta = !self.surface_attached
+                || !receipt.surface.eq(self.surface)
+                || !receipt.device.eq(self.device)
+                || receipt.env_rev < self.env.rev;
+            if is_stale_outcome || is_stale_meta {
+                self.late_present_receipts += 1u64;
+            }
+            if receipt.outcome.eq(PresentOutcome.DeferredBackpressure) {
+                self.pending_wake = true;
+            }
+            self.dirty_paint = true;
+            return false;
+        }
+        if !self.surface_attached || !receipt.surface.eq(self.surface) || !receipt.device.eq(self.device) {
+            self.late_present_receipts += 1u64;
+            return false;
+        }
+        if receipt.env_rev < self.env.rev || receipt.env_rev != self.env.rev {
+            self.late_present_receipts += 1u64;
+            return false;
+        }
+        if receipt.covered_layout_rev >= self.layout_dirty_rev {
+            self.dirty_layout = false;
+        }
+        if receipt.covered_paint_rev >= self.paint_dirty_rev {
+            self.dirty_paint = false;
+        }
+        if !self.dirty_layout && !self.dirty_paint {
+            self.pending_wake = false;
+        }
+        self.last_presented_env_rev = receipt.env_rev;
+        self.last_presented_output_seq = receipt.output_seq;
+        return true;
+    }
+
     // Contract 3: Explicit present receipt.
     // ONLY clears dirty_layout / dirty_paint / pending_wake on PresentOutcome.Accepted!
     // On any rejection or backpressure, preserves dirty_paint so pending damage is NEVER lost.
@@ -1393,6 +1531,7 @@ impl HostDriver {
                 self.dirty_layout = false;
                 self.dirty_paint = false;
                 self.pending_wake = false;
+                self.last_presented_env_rev = self.env.rev;
                 return true;
             }
             PresentOutcome.DeferredBackpressure => {
@@ -1402,6 +1541,12 @@ impl HostDriver {
             }
             PresentOutcome.RejectedStaleSurface => {
                 self.dirty_paint = true;
+                self.late_present_receipts += 1u64;
+                return false;
+            }
+            PresentOutcome.RejectedStaleEnv => {
+                self.dirty_paint = true;
+                self.late_present_receipts += 1u64;
                 return false;
             }
             PresentOutcome.RejectedDeviceLost => {

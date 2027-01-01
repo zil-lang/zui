@@ -808,6 +808,111 @@ pub fn test_x11_present_surface_checked_and_wait_for_event_deadline() -> i32 {
     return 0;
 }
 
+pub fn test_old_frame_never_wipes_new_layout_on_configure_counterexample() -> i32 {
+    // Reproduces GPT-6 Round-4 P1 exact counterexample:
+    // Prepare 640x480 rev-1 frame -> xdg_toplevel_configure(900, 600) on SAME surface ->
+    // submitting old rev-1 frame MUST return RejectedStaleEnv and preserve all new dirty flags!
+    let probe = zlinux.probe_linux_runtime();
+    var host = zlinux.WaylandHost.new_desktop_wayland(1u64, 640.0, 480.0, 1.0, probe);
+    let dev = host.driver.device;
+    let surf_id = host.driver.surface;
+    var vk = zlinux.VulkanBackend.new(dev, host.probe^);
+    vk.device_state.attach_surface(surf_id);
 
+    var dl_old = zui_2d.DrawList.new();
+    let c_old = zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(40u8, 80u8, 120u8));
+    dl_old.fill_rect(zui_abi.RectF.new(0.0, 0.0, 640.0, 480.0), zui_abi.CornerRadiiF.zero(), c_old);
+    var uploads: Vec<zui_gfx.PendingAtlasUpload> = Vec.new();
 
+    // 1. Prepare 640x480 frame at env_rev == 1 on surface.
+    let opts_rev1 = zui_gfx.PrepareOptions.standalone_window_with_env(
+        host.driver.root,
+        surf_id,
+        dev,
+        host.driver.env.rev,
+        zui_abi.RectF.new(0.0, 0.0, 640.0, 480.0),
+        1.0
+    );
+    let old_frame = zui_gfx.prepare_frame(dl_old^, uploads.as_slice(), opts_rev1);
+    if old_frame.env_rev != 1u64 || old_frame.passes.env_rev != 1u64 { return 1; }
 
+    // 2. On the SAME surface, compositor delivers xdg_toplevel.configure(900, 600).
+    host.on_xdg_toplevel_configure(900.0, 600.0);
+    if !host.driver.surface.eq(surf_id) { return 2; }
+    if host.driver.env.rev != 2u64 { return 3; }
+    if !host.driver.dirty_layout || !host.driver.dirty_paint || !host.driver.pending_wake { return 4; }
+    if host.driver.layout_dirty_rev != 2u64 || host.driver.paint_dirty_rev != 2u64 { return 5; }
+
+    // 3. Submit old rev-1 frame via driver-coupled submit -> MUST return RejectedStaleEnv
+    //    and preserve dirty_layout, dirty_paint, pending_wake, and increment late_present_receipts!
+    let stale_out = vk.submit_prepared_frame_for_driver(host.driver~, old_frame^, 1u64, 1u64);
+    if !stale_out.eq(zui_host.PresentOutcome.RejectedStaleEnv) { return 6; }
+    if !host.driver.dirty_layout || !host.driver.dirty_paint || !host.driver.pending_wake { return 7; }
+    if host.driver.late_present_receipts < 1u64 { return 8; }
+
+    // 4. Direct Vulkan compile & outcome helper also enforce min_env_rev == 2 (StaleEnvRev / RejectedStaleEnv).
+    if vk.min_env_rev != 2u64 { return 9; }
+    vk.compile_prepared_frame(old_frame^) match {
+        .ok(_) => { return 10; }
+        .err(e) => {
+            e match {
+                zlinux.VkFrameCompileError.StaleEnvRev => {}
+                _ => { return 11; }
+            };
+        }
+    };
+    let direct_stale = vk.submit_prepared_frame_outcome(old_frame^);
+    if !direct_stale.eq(zui_host.PresentOutcome.RejectedStaleEnv) { return 12; }
+
+    // 5. WlShmPresenter.present_software_surface_checked also rejects stale env_rev == 1 while preserving dirty flags!
+    var sw_old = zui_2d.SoftwareSurface.new(64, 48, 1.0, surf_id);
+    host.shm.present_software_surface_checked(
+        host.driver~, sw_old^, zui_abi.RectI.zero(), 1u64, 1u64, 1u64, 1u64
+    ) match {
+        Option.None() => {}
+        Option.Some(_) => { return 13; }
+    };
+    if !host.driver.dirty_layout || !host.driver.dirty_paint || !host.driver.pending_wake { return 14; }
+    if host.driver.late_present_receipts < 2u64 { return 15; }
+
+    // 6. Prepare fresh 900x600 rev-2 frame with current layout_dirty_rev / paint_dirty_rev ->
+    //    MUST return Accepted AND clear all 3 dirty flags!
+    var dl_new = zui_2d.DrawList.new();
+    let c_new = zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(80u8, 160u8, 220u8));
+    dl_new.fill_rect(zui_abi.RectF.new(0.0, 0.0, 900.0, 600.0), zui_abi.CornerRadiiF.zero(), c_new);
+    var opts_rev2 = zui_gfx.PrepareOptions.standalone_window_with_env(
+        host.driver.root,
+        surf_id,
+        dev,
+        host.driver.env.rev,
+        zui_abi.RectF.new(0.0, 0.0, 900.0, 600.0),
+        1.0
+    );
+    opts_rev2.output_seq = zui_abi.OutputSeq { seq: 2u64 };
+    let fresh_frame = zui_gfx.prepare_frame(dl_new^, uploads.as_slice(), opts_rev2);
+
+    let cov_layout = host.driver.layout_dirty_rev;
+    let cov_paint = host.driver.paint_dirty_rev;
+    let fresh_out = vk.submit_prepared_frame_for_driver(host.driver~, fresh_frame^, cov_layout, cov_paint);
+    if !fresh_out.eq(zui_host.PresentOutcome.Accepted) { return 16; }
+    if host.driver.dirty_layout || host.driver.dirty_paint || host.driver.pending_wake { return 17; }
+    if host.driver.last_presented_env_rev != 2u64 || host.driver.last_presented_output_seq != 2u64 { return 18; }
+
+    // 7. Same-env partial coverage: mark_layout_dirty bumps revs to 3; submitting rev-2 frame
+    //    that only covered rev 2 MUST NOT clear newer dirty_layout/dirty_paint/pending_wake!
+    host.driver.mark_layout_dirty();
+    if host.driver.layout_dirty_rev != 3u64 || host.driver.paint_dirty_rev != 3u64 { return 19; }
+    let partial_out = vk.submit_prepared_frame_for_driver(host.driver~, fresh_frame^, 2u64, 2u64);
+    if !partial_out.eq(zui_host.PresentOutcome.Accepted) { return 20; }
+    if !host.driver.dirty_layout || !host.driver.dirty_paint || !host.driver.pending_wake { return 21; }
+
+    // Submitting with full rev 3 coverage clears all 3 dirty flags cleanly.
+    let cov_layout3 = host.driver.layout_dirty_rev;
+    let cov_paint3 = host.driver.paint_dirty_rev;
+    let full_out = vk.submit_prepared_frame_for_driver(
+        host.driver~, fresh_frame^, cov_layout3, cov_paint3
+    );
+    if !full_out.eq(zui_host.PresentOutcome.Accepted) { return 22; }
+    if host.driver.dirty_layout || host.driver.dirty_paint || host.driver.pending_wake { return 23; }
+    return 0;
+}
