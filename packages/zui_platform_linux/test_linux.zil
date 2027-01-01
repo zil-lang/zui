@@ -7,6 +7,7 @@ import zui_abi;
 import zui_2d;
 import zui_gfx;
 import zui_host;
+import zui_text;
 import std.string as string;
 
 fn bytes_eq(a: [u8]^, b: [u8]^) -> bool {
@@ -1325,8 +1326,9 @@ pub fn test_r7_wl_shm_rejects_same_physical_size_dpi_stale_surface() -> i32 {
     }
     if host.driver.late_present_receipts != 4u64 { return 22; }
 
-    // 4. Fresh 96x72 @ 2.0 surface bound to env_rev == 2 presents cleanly and clears dirty flags!
-    var fresh_surf = zui_2d.SoftwareSurface.new_for_env(96, 72, 2.0, surf_id, host.driver.env.rev);
+    // 4. Fresh credentialed 96x72 @ 2.0 surface prepared for env_rev == 2 presents cleanly and clears dirty flags!
+    var fresh_surf = host.prepare_software_surface();
+    if !fresh_surf.credential.valid || fresh_surf.width != 96 || fresh_surf.height != 72 { return 23; }
     fresh_surf.clear(zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(80u8, 160u8, 220u8)));
     let pkt = host.present_software(fresh_surf^, zui_abi.RectI.zero()) match {
         Option.Some(p) => p,
@@ -1452,5 +1454,193 @@ pub fn test_r7_wayland_host_configure_syncs_vulkan_and_rejects_rev1_on_all_entri
     }
     return 0;
 }
+
+pub fn test_r8_prepared_frame_dirty_coverage_preserves_new_paint_dirty_on_simplified_and_checked() -> i32 {
+    // Exact GPT-6 Round-7 P1 counterexample:
+    // Same surface, same DPI (1.5x), same non-zero env_rev (1), same physical size (150x90).
+    // 1. Prepare credentialed frame A (covers layout_rev=1, paint_rev=1).
+    // 2. Call driver.mark_paint_dirty() -> paint_dirty_rev=2 while A is still in flight.
+    // 3. Submit A via simplified `host.present_software` -> MUST preserve dirty_paint && pending_wake!
+    // 4. Submit an uncredentialed SoftwareSurface via simplified `host.present_software` ->
+    //    MUST pass 0u64 coverage and NEVER clear dirty_paint or pending_wake!
+    // 5. Submit credentialed frame A2 (prepared before paint_rev=3) via checked entrypoint even if
+    //    caller passes inflated covered_paint_rev=3 -> credential cap preserves dirty_paint && pending_wake!
+    // 6. Prepare fresh credentialed frame B covering paint_rev=3 -> submit via `present_software` ->
+    //    clears dirty_layout, dirty_paint, and pending_wake cleanly!
+    let probe = zlinux.probe_linux_runtime();
+    var host = zlinux.WaylandHost.new_desktop_wayland(1u64, 100.0, 60.0, 1.5, probe);
+    if host.driver.env.rev != 1u64 { return 1; }
+    if host.driver.layout_dirty_rev != 1u64 || host.driver.paint_dirty_rev != 1u64 { return 2; }
+    if !host.driver.dirty_layout || !host.driver.dirty_paint || !host.driver.pending_wake { return 3; }
+
+    // 1. Prepare credentialed frame A.
+    var surf_a = host.prepare_software_surface();
+    if !surf_a.credential.valid { return 4; }
+    if surf_a.width != 150 || surf_a.height != 90 { return 5; }
+    if surf_a.credential.env_rev != 1u64
+        || surf_a.credential.covered_layout_rev != 1u64
+        || surf_a.credential.covered_paint_rev != 1u64
+    {
+        return 6;
+    }
+    surf_a.clear(zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(30u8, 60u8, 90u8)));
+
+    // 2. New paint mutation arrives BEFORE frame A presents (same surface, DPI, env_rev=1, size).
+    host.driver.mark_paint_dirty();
+    if host.driver.paint_dirty_rev != 2u64 || !host.driver.dirty_paint || !host.driver.pending_wake {
+        return 7;
+    }
+
+    // 3. Submit credentialed frame A via simplified `host.present_software`.
+    let pkt_a = host.present_software(surf_a^, zui_abi.RectI.zero()) match {
+        Option.Some(p) => p,
+        Option.None() => { return 8; }
+    };
+    if pkt_a.candidate.covered_layout_rev != 1u64 || pkt_a.candidate.covered_paint_rev != 1u64 {
+        return 9;
+    }
+    // Layout rev 1 was covered, but paint rev 2 was NOT covered -> dirty_paint && pending_wake MUST remain true!
+    if host.driver.dirty_layout { return 10; }
+    if !host.driver.dirty_paint || !host.driver.pending_wake { return 11; }
+
+    // 4. Submit an uncredentialed SoftwareSurface via simplified `host.present_software`:
+    //    MUST NOT substitute commit-time paint_dirty_rev (2) or clear dirty_paint/pending_wake!
+    var uncred_surf = zui_2d.SoftwareSurface.new_for_env(
+        150, 90, 1.5, host.driver.surface, host.driver.env.rev
+    );
+    if uncred_surf.credential.valid { return 12; }
+    uncred_surf.clear(zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(50u8, 80u8, 110u8)));
+    let pkt_uncred = host.present_software(uncred_surf^, zui_abi.RectI.zero()) match {
+        Option.Some(p) => p,
+        Option.None() => { return 13; }
+    };
+    if pkt_uncred.candidate.covered_layout_rev != 0u64 || pkt_uncred.candidate.covered_paint_rev != 0u64 {
+        return 14;
+    }
+    if !host.driver.dirty_paint || !host.driver.pending_wake { return 15; }
+
+    // 5. Prepare credentialed frame A2 (covers paint_rev=2), then bump paint_dirty_rev -> 3,
+    //    and call checked entrypoint with inflated covered_paint_rev=3: credential cap MUST preserve dirty!
+    var surf_a2 = host.prepare_software_surface();
+    if !surf_a2.credential.valid || surf_a2.credential.covered_paint_rev != 2u64 { return 16; }
+    surf_a2.clear(zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(70u8, 100u8, 130u8)));
+    host.driver.mark_paint_dirty();
+    if host.driver.paint_dirty_rev != 3u64 { return 17; }
+    let inflated_l = host.driver.layout_dirty_rev;
+    let inflated_p = host.driver.paint_dirty_rev;
+    let pkt_a2 = host.present_software_checked(
+        surf_a2^,
+        zui_abi.RectI.zero(),
+        host.driver.env.rev,
+        surf_a2.credential.output_seq,
+        inflated_l,
+        inflated_p
+    ) match {
+        Option.Some(p) => p,
+        Option.None() => { return 18; }
+    };
+    if pkt_a2.candidate.covered_paint_rev != 2u64 { return 19; }
+    if !host.driver.dirty_paint || !host.driver.pending_wake { return 20; }
+
+    // 6. Prepare fresh credentialed frame B covering paint_dirty_rev == 3 -> submit -> all clean!
+    var surf_b = host.prepare_software_surface();
+    if !surf_b.credential.valid || surf_b.credential.covered_paint_rev != 3u64 { return 21; }
+    surf_b.clear(zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(90u8, 160u8, 220u8)));
+    let pkt_b = host.present_software(surf_b^, zui_abi.RectI.zero()) match {
+        Option.Some(p) => p,
+        Option.None() => { return 22; }
+    };
+    if pkt_b.candidate.covered_paint_rev != 3u64 { return 23; }
+    if host.driver.dirty_layout || host.driver.dirty_paint || host.driver.pending_wake {
+        return 24;
+    }
+    return 0;
+}
+
+pub fn test_r8_linux_host_font_adapter_loads_real_freetype_harfbuzz_cjk() -> i32 {
+    let specs = zlinux.discover_linux_system_fonts();
+    if specs.len() < 2 { return 1; }
+
+    var fonts = zlinux.create_linux_font_registry();
+    if !fonts.has_freetype() { return 2; }
+    if !fonts.has_harfbuzz() { return 3; }
+    if fonts.face_count() < 2 { return 4; }
+
+    let provider = zui_text.UnicodeProvider.builtin();
+    var style = zui_abi.TextStyle.default_body();
+    style.font_size = 16.0;
+    style.line_height = 24.0;
+    style.wrap = zui_abi.TextWrap.NoWrap;
+
+    let sample = "搜索事件 42";
+    let lay = zui_text.layout_paragraph(sample, 1u64, style, 400.0, zui_abi.TextDirection.Ltr, fonts~, provider^);
+    if lay.missing_glyph_count != 0 { return 5; }
+    if lay.glyphs.len() != 7 { return 6; }
+    if lay.metrics.width <= 40.0 { return 7; }
+
+    // Verify every non-space glyph shapes to a real FreeType glyph_id and rasterizes non-empty pixels.
+    var i: i64 = 0;
+    while i < lay.glyphs.len() {
+        let g = lay.glyphs.as_slice()[i];
+        if g.codepoint != 0x0020u32 {
+            if g.glyph_id == 0u32 || g.advance <= 0.0 { return 8; }
+            let mask = fonts.rasterize_glyph(g.font, g.glyph_id, g.codepoint, 16.0);
+            if mask.width <= 0 || mask.height <= 0 { return 9; }
+            var nz: i64 = 0;
+            var p: i64 = 0;
+            while p < mask.pixels.len() {
+                if mask.pixels.as_slice()[p] > 0u8 { nz += 1; }
+                p += 1;
+            }
+            if nz < 10 { return 10; }
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+pub fn test_r8_wayland_live_client_symbols_and_absent_display_guard() -> i32 {
+    // 1. All 7 live Wayland client C ABI symbols must resolve in `libwayland-client.so.0`.
+    let sym_probe = zlinux.WaylandLiveClient.probe_symbols();
+    if !sym_probe.lib_loaded { return 1; }
+    if !sym_probe.has_connect
+        || !sym_probe.has_get_fd
+        || !sym_probe.has_dispatch_pending
+        || !sym_probe.has_flush
+        || !sym_probe.has_roundtrip
+        || !sym_probe.has_disconnect
+        || !sym_probe.has_proxy_marshal_flags
+        || !sym_probe.all_present()
+    {
+        return 2;
+    }
+
+    // 2. Non-existent Wayland socket MUST return Option.None() cleanly (never fake success).
+    zlinux.WaylandLiveClient.connect("zui-nonexistent-wayland-display-999999") match {
+        Option.None() => {}
+        Option.Some(_) => { return 3; }
+    };
+
+    // 3. Default connect honors WAYLAND_DISPLAY truthfully (None when absent, live fd/flush/roundtrip when present).
+    let rt_probe = zlinux.probe_linux_runtime();
+    zlinux.WaylandLiveClient.connect_default() match {
+        Option.None() => {
+            if rt_probe.wayland_connected { return 4; }
+        }
+        Option.Some(client_val) => {
+            var client = client_val;
+            if !rt_probe.wayland_display_env_set { return 5; }
+            if !client.is_connected() || !client.has_proxy_marshal_flags() { return 6; }
+            if client.fd() < 0 { return 7; }
+            if client.flush() < 0 || client.dispatch_pending() < 0 || client.roundtrip() < 0 {
+                return 8;
+            }
+            client.disconnect();
+            if client.is_connected() || client.fd() != -1 { return 9; }
+        }
+    };
+    return 0;
+}
+
 
 
