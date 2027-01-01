@@ -299,6 +299,93 @@ impl TsfTextStoreAdapter {
             zui_host.GeometryStatus.SessionRevoked => (ts_e_invalidpos(), zui_abi.RectI.zero()),
         };
     }
+
+    // Helper converting UTF-8 byte offset to exact UTF-16 ACP code-unit count (surrogate-pair aware).
+    pub fn utf8_byte_to_utf16_acp(bytes: [u8]^, byte_off: i64) -> i64 {
+        if byte_off < 0 || byte_off > bytes.len() {
+            return -1;
+        }
+        var at: i64 = 0;
+        var acp: i64 = 0;
+        while at < byte_off {
+            let sc = utf8.decode(bytes, at);
+            if sc.status != 1 {
+                return -1;
+            }
+            acp += if sc.value > 65535 { 2 } else { 1 };
+            at = sc.next;
+        }
+        if at != byte_off {
+            return -1;
+        }
+        return acp;
+    }
+
+    // ITextStoreACP::GetSelection — returns UTF-16 ACP anchor & active offsets (surrogate-pair safe).
+    pub fn get_selection_acp(self^, ts: zui_host.TextSession^) -> (i32, i64, i64) {
+        let locked = self.lock_kind match { TsfLockKind.None => false, _ => true };
+        if !locked { return (ts_e_nolock(), 0, 0); }
+        if !ts.active || !ts.session.eq(self.session_id) {
+            return (ts_e_invalidpos(), 0, 0);
+        }
+        let bytes = ts.committed_bytes();
+        let a_acp = TsfTextStoreAdapter.utf8_byte_to_utf16_acp(bytes, ts.sel_anchor_byte);
+        let b_acp = TsfTextStoreAdapter.utf8_byte_to_utf16_acp(bytes, ts.sel_active_byte);
+        if a_acp < 0 || b_acp < 0 {
+            return (ts_e_invalidpos(), 0, 0);
+        }
+        return (ts_s_ok(), a_acp, b_acp);
+    }
+
+    // ITfContextOwnerCompositionSink::OnStartComposition / OnUpdateComposition (UTF-16 cursor -> UTF-8 byte).
+    pub fn update_composition(
+        self~,
+        ts: zui_host.TextSession~,
+        preedit_utf8: [u8]^,
+        cursor_utf16: i64,
+    ) -> i32 {
+        let has_write = self.lock_kind match { TsfLockKind.ReadWrite => true, _ => false };
+        if !has_write { return ts_e_nolock(); }
+        let cur_b = zui_host.utf16_to_utf8_byte(preedit_utf8, cursor_utf16);
+        if cur_b < 0 { return ts_e_invalidpos(); }
+        let seq = self.next_req_seq;
+        self.next_req_seq += 1u64;
+        let st = ts.set_preedit(self.session_id, ts.doc_rev, seq, preedit_utf8, cur_b);
+        return st match {
+            zui_host.EditStatus.Accepted => ts_s_ok(),
+            _ => ts_e_invalidpos(),
+        };
+    }
+
+    // ITfContextOwnerCompositionSink::OnEndComposition (commit single atomic mutation -> doc_rev + 1).
+    pub fn end_composition_commit(
+        self~,
+        ts: zui_host.TextSession~,
+        committed_utf8: [u8]^,
+    ) -> i32 {
+        let has_write = self.lock_kind match { TsfLockKind.ReadWrite => true, _ => false };
+        if !has_write { return ts_e_nolock(); }
+        let seq = self.next_req_seq;
+        self.next_req_seq += 1u64;
+        let st = ts.commit_preedit(self.session_id, ts.doc_rev, seq, committed_utf8);
+        return st match {
+            zui_host.EditStatus.Accepted => ts_s_ok(),
+            _ => ts_e_invalidpos(),
+        };
+    }
+
+    // Cancel active TSF composition without auto-committing preedit bytes.
+    pub fn cancel_composition(self~, ts: zui_host.TextSession~) -> i32 {
+        let has_write = self.lock_kind match { TsfLockKind.ReadWrite => true, _ => false };
+        if !has_write { return ts_e_nolock(); }
+        let seq = self.next_req_seq;
+        self.next_req_seq += 1u64;
+        let st = ts.cancel_preedit(self.session_id, seq);
+        return st match {
+            zui_host.EditStatus.Accepted => ts_s_ok(),
+            _ => ts_e_invalidpos(),
+        };
+    }
 }
 
 // ===== 3. UI Automation (UIA) Provider -> Shared zui_host.SemanticsTree (v0.6.2 §5.7) =====
@@ -331,6 +418,21 @@ pub struct UiaProviderNode {
     pub has_value_pattern: bool,
     pub is_enabled: bool,
     pub is_focused: bool,
+    pub is_offscreen: bool,
+    pub is_checked: bool,
+}
+
+pub struct UiaPropertySnapshot {
+    pub runtime_id: u64,
+    pub control_type_id: i32,
+    pub is_live: bool,
+    pub is_enabled: bool,
+    pub is_offscreen: bool,
+    pub has_keyboard_focus: bool,
+    pub is_checked: bool,
+    pub has_invoke_pattern: bool,
+    pub has_toggle_pattern: bool,
+    pub has_value_pattern: bool,
 }
 
 pub struct UiaBridge {
@@ -370,6 +472,8 @@ impl UiaBridge {
                 has_value_pattern: (n.action_mask & zui_host.act_set_value()) != 0u32,
                 is_enabled: n.flags.enabled && !n.flags.incomplete_content,
                 is_focused: n.flags.focused,
+                is_offscreen: n.flags.hidden || !n.has_bounds,
+                is_checked: n.flags.checked,
             });
             i += 1;
         }
@@ -389,6 +493,24 @@ impl UiaBridge {
         return 0u64;
     }
 
+    fn dispatch_pattern_action(
+        self^,
+        tree: zui_host.SemanticsTree^,
+        runtime_id: u64,
+        binding: zui_abi.BindingId,
+        action_bit: u32,
+    ) -> zui_host.SemanticsActionOutcome {
+        let req = zui_host.SemanticsActionRequest {
+            root: self.root,
+            tree_gen: self.synced_tree_gen,
+            node_id: runtime_id,
+            binding: binding,
+            action_bit: action_bit,
+            item_key: zui_abi.ItemKey.invalid(),
+        };
+        return tree.validate_action(req);
+    }
+
     // IInvokeProvider::Invoke -> dispatches liveness-checked SemanticsActionRequest.
     pub fn invoke_node(
         self^,
@@ -396,15 +518,78 @@ impl UiaBridge {
         runtime_id: u64,
         binding: zui_abi.BindingId,
     ) -> zui_host.SemanticsActionOutcome {
-        let req = zui_host.SemanticsActionRequest {
-            root: self.root,
-            tree_gen: self.synced_tree_gen,
-            node_id: runtime_id,
-            binding: binding,
-            action_bit: zui_host.act_click(),
-            item_key: zui_abi.ItemKey.invalid(),
-        };
-        return tree.validate_action(req);
+        return self.dispatch_pattern_action(tree, runtime_id, binding, zui_host.act_click());
+    }
+
+    // IToggleProvider::Toggle -> dispatches liveness-checked act_toggle().
+    pub fn toggle_node(
+        self^,
+        tree: zui_host.SemanticsTree^,
+        runtime_id: u64,
+        binding: zui_abi.BindingId,
+    ) -> zui_host.SemanticsActionOutcome {
+        return self.dispatch_pattern_action(tree, runtime_id, binding, zui_host.act_toggle());
+    }
+
+    // IValueProvider::SetValue -> dispatches liveness-checked act_set_value().
+    pub fn set_value_node(
+        self^,
+        tree: zui_host.SemanticsTree^,
+        runtime_id: u64,
+        binding: zui_abi.BindingId,
+    ) -> zui_host.SemanticsActionOutcome {
+        return self.dispatch_pattern_action(tree, runtime_id, binding, zui_host.act_set_value());
+    }
+
+    // IRawElementProviderFragment::SetFocus -> dispatches liveness-checked act_focus().
+    pub fn set_focus_node(
+        self^,
+        tree: zui_host.SemanticsTree^,
+        runtime_id: u64,
+        binding: zui_abi.BindingId,
+    ) -> zui_host.SemanticsActionOutcome {
+        return self.dispatch_pattern_action(tree, runtime_id, binding, zui_host.act_focus());
+    }
+
+    // Query live UIA property snapshot verifying tree_gen & BindingId against the live SemanticsTree.
+    pub fn query_node_properties(
+        self^,
+        tree: zui_host.SemanticsTree^,
+        runtime_id: u64,
+    ) -> Option<UiaPropertySnapshot> {
+        let s = self.nodes.as_slice();
+        var i: i64 = 0;
+        while i < s.len() {
+            if s[i].runtime_id == runtime_id {
+                let p = s[i];
+                var live = false;
+                if self.root.eq(tree.root) && self.synced_tree_gen != 0u64 && self.synced_tree_gen == tree.tree_gen {
+                    let ts = tree.nodes.as_slice();
+                    var j: i64 = 0;
+                    while j < ts.len() {
+                        if ts[j].node_id == runtime_id && ts[j].binding.eq(p.binding) {
+                            live = true;
+                            break;
+                        }
+                        j += 1;
+                    }
+                }
+                return Option.<UiaPropertySnapshot>.Some(UiaPropertySnapshot {
+                    runtime_id: p.runtime_id,
+                    control_type_id: p.control_type_id,
+                    is_live: live,
+                    is_enabled: live && p.is_enabled,
+                    is_offscreen: !live || p.is_offscreen,
+                    has_keyboard_focus: live && p.is_focused,
+                    is_checked: p.is_checked,
+                    has_invoke_pattern: p.has_invoke_pattern,
+                    has_toggle_pattern: p.has_toggle_pattern,
+                    has_value_pattern: p.has_value_pattern,
+                });
+            }
+            i += 1;
+        }
+        return Option.<UiaPropertySnapshot>.None();
     }
 }
 
