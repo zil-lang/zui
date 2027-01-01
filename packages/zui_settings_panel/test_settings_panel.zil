@@ -1066,4 +1066,98 @@ pub fn test_w1_incremental_setting_toggle_and_undo_redo_auto_sync() -> i32 {
     return 0;
 }
 
+fn count_bright_text_pixels(surf: zui_2d.SoftwareSurface^) -> i64 {
+    var count: i64 = 0;
+    var y: i64 = 0;
+    while y < surf.height {
+        var x: i64 = 0;
+        while x < surf.width {
+            let px = surf.get_srgb8(x, y);
+            if px.r > 160u8 && px.g > 160u8 && px.b > 160u8 {
+                count += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    return count;
+}
+
+fn verify_settings_masks_at_scale(dl: zui_2d.DrawList^, scale: f64) -> bool {
+    let ms = dl.masks.as_slice();
+    if ms.len() <= 0 { return false; }
+    let q12 = zui_abi.quantize_glyph_pixel_size_q4(12.0 * scale);
+    let q13 = zui_abi.quantize_glyph_pixel_size_q4(13.0 * scale);
+    let q14 = zui_abi.quantize_glyph_pixel_size_q4(14.0 * scale);
+    var i: i64 = 0;
+    while i < ms.len() {
+        let q = ms[i].pixel_size_q4;
+        if q != q12 && q != q13 && q != q14 {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// Test 11 (R15 HiDPI Shared Glyph Preparation):
+// SettingsWorkbench rendered at 100%, 125%, and 200% DPI MUST prepare exact physical-size
+// GlyphMasks matching `1.0x`, `1.25x`, and `2.0x` (zero 1.0x cache misses!) and produce
+// strictly increasing bright text pixel area: area(2.0) > area(1.25) > area(1.0) > 0.
+pub fn test_settings_workbench_hidpi_100_125_200() -> i32 {
+    let root_id = zui_abi.RootId.new(60u64, 1u64);
+    var wb = sp.SettingsWorkbench.new_with_fonts(root_id, zui_text.FontRegistry.with_default_linux_fonts());
+    let bg = wb.themes.effective_theme(zui_abi.HighContrast.Standard).back.default_shade();
+
+    // 100% DPI (scale = 1.0)
+    let env100 = zui_abi.LayoutEnv.desktop(560.0, 420.0, 1.0, 1u64);
+    let dl100 = wb.build_draw_list(env100^);
+    if !verify_settings_masks_at_scale(dl100^, 1.0) { return 1; }
+    var s100 = zui_2d.SoftwareSurface.new(
+        zui_abi.snap_edge(env100.viewport.w, 1.0),
+        zui_abi.snap_edge(env100.viewport.h, 1.0),
+        1.0,
+        zui_abi.SurfaceId.new(100u64, 1u64),
+    );
+    s100.clear(bg);
+    s100.rasterize(dl100^);
+    let area100 = count_bright_text_pixels(s100^);
+    if area100 <= 0 { return 2; }
+
+    // 125% DPI (scale = 1.25)
+    let env125 = zui_abi.LayoutEnv.desktop(560.0, 420.0, 1.25, 2u64);
+    let dl125 = wb.build_draw_list(env125^);
+    if !verify_settings_masks_at_scale(dl125^, 1.25) { return 3; }
+    var s125 = zui_2d.SoftwareSurface.new(
+        zui_abi.snap_edge(env125.viewport.w, 1.25),
+        zui_abi.snap_edge(env125.viewport.h, 1.25),
+        1.25,
+        zui_abi.SurfaceId.new(125u64, 1u64),
+    );
+    s125.clear(bg);
+    s125.rasterize(dl125^);
+    let area125 = count_bright_text_pixels(s125^);
+    if area125 <= 0 { return 4; }
+
+    // 200% DPI (scale = 2.0)
+    let env200 = zui_abi.LayoutEnv.desktop(560.0, 420.0, 2.0, 3u64);
+    let dl200 = wb.build_draw_list(env200^);
+    if !verify_settings_masks_at_scale(dl200^, 2.0) { return 5; }
+    var s200 = zui_2d.SoftwareSurface.new(
+        zui_abi.snap_edge(env200.viewport.w, 2.0),
+        zui_abi.snap_edge(env200.viewport.h, 2.0),
+        2.0,
+        zui_abi.SurfaceId.new(200u64, 1u64),
+    );
+    s200.clear(bg);
+    s200.rasterize(dl200^);
+    let area200 = count_bright_text_pixels(s200^);
+    if area200 <= 0 { return 6; }
+
+    // Strict physical scaling: area(2.0) > area(1.25) > area(1.0)
+    if area125 <= area100 { return 7; }
+    if area200 <= area125 { return 8; }
+    return 0;
+}
+
 

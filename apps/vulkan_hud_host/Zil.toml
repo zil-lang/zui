@@ -1,0 +1,10 @@
+[package]
+root = "main.zil"
+tests = ["test_vulkan_hud.zil"]
+
+[dependencies]
+zui_abi = { path = "../../packages/zui_abi" }
+zui_2d = { path = "../../packages/zui_2d" }
+zui_text = { path = "../../packages/zui_text" }
+zui_gfx = { path = "../../packages/zui_gfx" }
+zui_vulkan_backend = { path = "../../packages/zui_vulkan_backend" }

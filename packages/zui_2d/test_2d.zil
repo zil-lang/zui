@@ -172,6 +172,7 @@ pub fn test_glyph_mask_line_and_external_surface() -> i32 {
     let mask = zui_abi.GlyphMask {
         font: font,
         glyph_id: 65u32,
+        pixel_size_q4: zui_abi.quantize_glyph_pixel_size_q4(14.0),
         width: 2,
         height: 2,
         bearing_x: 0,
@@ -327,4 +328,169 @@ pub fn test_nested_opacity_rounded_clip_and_inlist_fragment() -> i32 {
     if surf_f.get_srgb8(9, 2).a != 0u8 { return 6; }
     return 0;
 }
+
+pub fn test_draw_list_and_raster_glyph_mask_size_keyed() -> i32 {
+    let font = zui_abi.FontFaceId.new(2u64, 1u64);
+    let q18 = zui_abi.quantize_glyph_pixel_size_q4(18.0);
+    let q48 = zui_abi.quantize_glyph_pixel_size_q4(48.0);
+
+    var px_small: Vec<u8> = Vec.new();
+    var i: i64 = 0;
+    while i < 4 { px_small.push(255u8); i += 1; }
+    var px_big: Vec<u8> = Vec.new();
+    i = 0;
+    while i < 36 { px_big.push(255u8); i += 1; }
+
+    var dl = zui_2d.DrawList.new();
+    let idx18 = dl.push_mask(zui_abi.GlyphMask {
+        font: font, glyph_id: 90u32, pixel_size_q4: q18,
+        width: 2, height: 2, bearing_x: 0, bearing_y: 2, pixels: px_small,
+    });
+    if dl.find_mask_index(font, 90u32, q18) != idx18 { return 1; }
+    if dl.find_mask_index(font, 90u32, q48) >= 0 { return 2; }
+
+    let idx48 = dl.push_mask(zui_abi.GlyphMask {
+        font: font, glyph_id: 90u32, pixel_size_q4: q48,
+        width: 6, height: 6, bearing_x: 0, bearing_y: 6, pixels: px_big,
+    });
+    if dl.find_mask_index(font, 90u32, q18) != idx18 { return 3; }
+    if dl.find_mask_index(font, 90u32, q48) != idx48 { return 4; }
+
+    let g1 = dl.push_glyph(zui_abi.PlacedGlyph {
+        font: font, glyph_id: 90u32, codepoint: 90u32,
+        x: 2.0, y: 10.0, advance: 8.0, byte_start: 0, byte_end: 1, font_size_px: 18.0f32,
+    });
+    let g2 = dl.push_glyph(zui_abi.PlacedGlyph {
+        font: font, glyph_id: 90u32, codepoint: 90u32,
+        x: 16.0, y: 10.0, advance: 20.0, byte_start: 1, byte_end: 2, font_size_px: 48.0f32,
+    });
+    let white = zui_abi.LinearRgba.from_straight(1.0f32, 1.0f32, 1.0f32, 1.0f32);
+    dl.glyph_run(zui_abi.PointF.new(0.0, 0.0), g1, 2, white);
+
+    var surf = zui_2d.SoftwareSurface.new(32, 16, 1.0, zui_abi.SurfaceId.new(12u64, 1u64));
+    surf.clear(zui_abi.LinearRgba.transparent());
+    surf.rasterize(dl^);
+
+    // 18px mask covers (2..4, 8..10) -> 2x2 only (so (5, 8) is transparent)
+    if surf.get_srgb8(2, 8).a != 255u8 || surf.get_srgb8(5, 8).a != 0u8 { return 5; }
+    // 48px mask covers (16..22, 4..10) -> 6x6 (so (21, 5) is opaque)
+    if surf.get_srgb8(16, 4).a != 255u8 || surf.get_srgb8(21, 5).a != 255u8 { return 6; }
+    return 0;
+}
+
+pub fn test_collect_glyph_raster_demands_hidpi_and_nested_transform() -> i32 {
+    let font = zui_abi.FontFaceId.new(7u64, 1u64);
+    let bad_font = zui_abi.FontFaceId.invalid();
+    let white = zui_abi.LinearRgba.from_straight(1.0f32, 1.0f32, 1.0f32, 1.0f32);
+
+    let q_125 = zui_abi.quantize_glyph_pixel_size_q4(14.0 * 1.25);
+    let q_250 = zui_abi.quantize_glyph_pixel_size_q4(14.0 * 1.25 * 2.0);
+    if q_125 == q_250 { return 1; }
+
+    var dl = zui_2d.DrawList.new();
+    // Pre-populate glyph 67 at 1.25x so collect_glyph_raster_demands MUST skip it.
+    var pre_px: Vec<u8> = Vec.new();
+    pre_px.push(255u8);
+    let _ = dl.push_mask(zui_abi.GlyphMask {
+        font: font, glyph_id: 67u32, pixel_size_q4: q_125,
+        width: 1, height: 1, bearing_x: 0, bearing_y: 1, pixels: pre_px,
+    });
+
+    // Run 1 at identity transform:
+    //   - glyph 65 ('A') repeated twice (must dedup)
+    //   - whitespace (32, 9, 10, 13) (must skip)
+    //   - invalid font glyph 66 (must skip)
+    //   - already-masked glyph 67 (must skip)
+    let r1_start = dl.glyph_count();
+    let _ = dl.push_glyph(zui_abi.PlacedGlyph {
+        font: font, glyph_id: 65u32, codepoint: 65u32,
+        x: 0.0, y: 14.0, advance: 8.0, byte_start: 0, byte_end: 1, font_size_px: 14.0f32,
+    });
+    let _ = dl.push_glyph(zui_abi.PlacedGlyph {
+        font: font, glyph_id: 65u32, codepoint: 65u32,
+        x: 8.0, y: 14.0, advance: 8.0, byte_start: 1, byte_end: 2, font_size_px: 14.0f32,
+    });
+    let _ = dl.push_glyph(zui_abi.PlacedGlyph {
+        font: font, glyph_id: 1u32, codepoint: 32u32,
+        x: 16.0, y: 14.0, advance: 4.0, byte_start: 2, byte_end: 3, font_size_px: 14.0f32,
+    });
+    let _ = dl.push_glyph(zui_abi.PlacedGlyph {
+        font: font, glyph_id: 2u32, codepoint: 9u32,
+        x: 20.0, y: 14.0, advance: 4.0, byte_start: 3, byte_end: 4, font_size_px: 14.0f32,
+    });
+    let _ = dl.push_glyph(zui_abi.PlacedGlyph {
+        font: font, glyph_id: 3u32, codepoint: 10u32,
+        x: 24.0, y: 14.0, advance: 4.0, byte_start: 4, byte_end: 5, font_size_px: 14.0f32,
+    });
+    let _ = dl.push_glyph(zui_abi.PlacedGlyph {
+        font: font, glyph_id: 4u32, codepoint: 13u32,
+        x: 28.0, y: 14.0, advance: 4.0, byte_start: 5, byte_end: 6, font_size_px: 14.0f32,
+    });
+    let _ = dl.push_glyph(zui_abi.PlacedGlyph {
+        font: bad_font, glyph_id: 66u32, codepoint: 66u32,
+        x: 32.0, y: 14.0, advance: 8.0, byte_start: 6, byte_end: 7, font_size_px: 14.0f32,
+    });
+    let _ = dl.push_glyph(zui_abi.PlacedGlyph {
+        font: font, glyph_id: 67u32, codepoint: 67u32,
+        x: 40.0, y: 14.0, advance: 8.0, byte_start: 7, byte_end: 8, font_size_px: 14.0f32,
+    });
+    dl.glyph_run(zui_abi.PointF.new(4.0, 4.0), r1_start, 8, white);
+
+    // Run 2 under nested PushTransform(scale(2.0)): same glyph 65 -> distinct 35.0px demand (deduped)!
+    dl.push_transform(zui_abi.Transform2D.scale(2.0, 2.0));
+    let r2_start = dl.glyph_count();
+    let _ = dl.push_glyph(zui_abi.PlacedGlyph {
+        font: font, glyph_id: 65u32, codepoint: 65u32,
+        x: 0.0, y: 14.0, advance: 8.0, byte_start: 0, byte_end: 1, font_size_px: 14.0f32,
+    });
+    let _ = dl.push_glyph(zui_abi.PlacedGlyph {
+        font: font, glyph_id: 65u32, codepoint: 65u32,
+        x: 8.0, y: 14.0, advance: 8.0, byte_start: 1, byte_end: 2, font_size_px: 14.0f32,
+    });
+    dl.glyph_run(zui_abi.PointF.new(4.0, 24.0), r2_start, 2, white);
+    dl.pop_transform();
+
+    // Run 3 back at identity transform: glyph 65 at 1.25x again -> MUST dedup against Run 1!
+    let r3_start = dl.glyph_count();
+    let _ = dl.push_glyph(zui_abi.PlacedGlyph {
+        font: font, glyph_id: 65u32, codepoint: 65u32,
+        x: 0.0, y: 14.0, advance: 8.0, byte_start: 0, byte_end: 1, font_size_px: 14.0f32,
+    });
+    dl.glyph_run(zui_abi.PointF.new(4.0, 60.0), r3_start, 1, white);
+
+    let demands = zui_2d.collect_glyph_raster_demands(dl^, 1.25);
+    let ds = demands.as_slice();
+    if ds.len() != 2 { return 2; }
+    if ds[0].glyph_id != 65u32 || ds[0].pixel_size_q4 != q_125 { return 3; }
+    if zui_abi.f64_abs(ds[0].pixel_size_px - 17.5) > 0.01 { return 4; }
+    if ds[1].glyph_id != 65u32 || ds[1].pixel_size_q4 != q_250 { return 5; }
+    if zui_abi.f64_abs(ds[1].pixel_size_px - 35.0) > 0.01 { return 6; }
+
+    // Verify DrawList.append_masks deduplicates (3 input masks with 1 duplicate -> +2 masks total).
+    var batch: Vec<zui_abi.GlyphMask> = Vec.new();
+    var p1: Vec<u8> = Vec.new(); p1.push(255u8);
+    var p2: Vec<u8> = Vec.new(); p2.push(255u8);
+    var p3: Vec<u8> = Vec.new(); p3.push(255u8);
+    batch.push(zui_abi.GlyphMask {
+        font: font, glyph_id: 65u32, pixel_size_q4: q_125,
+        width: 1, height: 1, bearing_x: 0, bearing_y: 1, pixels: p1,
+    });
+    batch.push(zui_abi.GlyphMask {
+        font: font, glyph_id: 65u32, pixel_size_q4: q_125,
+        width: 1, height: 1, bearing_x: 0, bearing_y: 1, pixels: p2,
+    });
+    batch.push(zui_abi.GlyphMask {
+        font: font, glyph_id: 65u32, pixel_size_q4: q_250,
+        width: 1, height: 1, bearing_x: 0, bearing_y: 1, pixels: p3,
+    });
+    dl.append_masks(batch.as_slice());
+    if dl.mask_count() != 3 { return 7; }
+
+    // All demands are now satisfied -> second collection MUST return 0 demands!
+    let demands_after = zui_2d.collect_glyph_raster_demands(dl^, 1.25);
+    if demands_after.len() != 0 { return 8; }
+    return 0;
+}
+
+
 

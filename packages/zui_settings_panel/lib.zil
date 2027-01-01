@@ -1519,13 +1519,17 @@ impl SettingsWorkbench {
         var dl = zui_2d.DrawList.new();
         dl.fill_rect(env.viewport, zui_abi.CornerRadiiF.zero(), bg_col);
         if self.mounted && !self.unmounted {
-            zui_controls.paint_controls(
+            zui_controls.paint_controls_logical(
                 self.tree^,
                 self.styles^,
                 active_theme^,
+                dl~,
+            );
+            let _ = zui_controls.prepare_draw_list_glyphs(
+                dl~,
+                env.scale,
                 self.fonts~,
                 self.raster_cache~,
-                dl~,
             );
         }
         self.paint_runs += 1u64;
