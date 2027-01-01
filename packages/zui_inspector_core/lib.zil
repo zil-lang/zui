@@ -20,6 +20,8 @@
 import std.env;
 import std.fs;
 import std.string;
+import std.task;
+import std.time;
 import zui_abi;
 import zui_core;
 import zui_style;
@@ -2509,6 +2511,402 @@ pub fn compute_responsive_layout(
 }
 
 // ============================================================================
+// 4b. Real Background Search Worker (Zero Per-Keystroke Recording Copy,
+//     Bounded Single-Latest Queue, Immediate Cancellation & Clean Shutdown)
+// ============================================================================
+
+// Calibrated via paired O2 threshold sweep (520..131,073 rows):
+// - <= 16,384 rows: Sync p95 stays 0.20-3.39ms (well under 8.3ms half-frame), avoiding snapshot build (0.1-3.6ms) and RSS overhead.
+// - > 16,384 rows (32k/65k/131k): Sync hits 5.8-29.4ms while Async cuts UI stall to ~0.03ms and 1ms-poll q2r beats Sync ~2x end-to-end.
+pub fn default_async_search_threshold() -> i64 {
+    return 16384;
+}
+
+pub enum SearchExecutionMode {
+    Auto,
+    ForceSync,
+    ForceSyncSnapshot,
+    ForceAsync,
+}
+
+impl SearchExecutionMode {
+    pub fn eq(self^, other: SearchExecutionMode) -> bool {
+        let a: i32 = self.* match {
+            SearchExecutionMode.Auto => 0,
+            SearchExecutionMode.ForceSync => 1,
+            SearchExecutionMode.ForceSyncSnapshot => 2,
+            SearchExecutionMode.ForceAsync => 3,
+        };
+        let b: i32 = other match {
+            SearchExecutionMode.Auto => 0,
+            SearchExecutionMode.ForceSync => 1,
+            SearchExecutionMode.ForceSyncSnapshot => 2,
+            SearchExecutionMode.ForceAsync => 3,
+        };
+        return a == b;
+    }
+}
+
+pub struct BgSearchJob {
+    pub job_seq: i64,
+    pub receipt: zui_data.QueryReceipt,
+    pub opts: zui_data.PairFilterOptions,
+    pub source_rev: i64,
+    pub doc_a_gen: u64,
+    pub doc_b_gen: u64,
+    pub result_rev: u64,
+    pub submitted_ns: u64,
+    pub test_delay_ms: u64,
+}
+
+pub struct BgSearchResult {
+    pub job_seq: i64,
+    pub receipt: zui_data.QueryReceipt,
+    pub source_rev: i64,
+    pub doc_a_gen: u64,
+    pub doc_b_gen: u64,
+    pub submitted_ns: u64,
+    pub completed_ns: u64,
+    pub filter_result: zui_data.PairFilterResult,
+}
+
+pub struct BgWorkerStats {
+    pub snapshots_installed: i64,
+    pub jobs_started: i64,
+    pub jobs_completed: i64,
+    pub jobs_cancelled_in_flight: i64,
+    pub jobs_cancelled_queued: i64,
+}
+
+pub enum BgSearchCommand {
+    InstallSnapshot(zui_data.BilateralSearchSnapshot),
+    RunQuery(BgSearchJob),
+    Shutdown,
+}
+
+pub struct BgSearchBus {
+    pub cmd_chan: task.Chan<BgSearchCommand>,
+    pub result_chan: task.Chan<BgSearchResult>,
+    pub latest_job_seq: AtomicI64,
+    pub latest_source_rev: AtomicI64,
+    pub stop_flag: AtomicI32,
+    pub worker_busy: AtomicI32,
+    pub snapshots_installed: AtomicI64,
+    pub jobs_started: AtomicI64,
+    pub jobs_completed: AtomicI64,
+    pub jobs_cancelled_in_flight: AtomicI64,
+    pub jobs_cancelled_queued: AtomicI64,
+    // Optional deterministic test-only barrier hooks (0 = disabled, zero cost in production).
+    // mode 1: pause worker before draining cmd_chan
+    // mode 2: pause worker immediately after installing a snapshot
+    // mode 3: pause worker immediately after starting a job (mid-flight)
+    pub test_barrier_mode: AtomicI32,
+    pub test_barrier_reached: AtomicI32,
+    pub test_barrier_release: AtomicI32,
+}
+
+impl BgSearchBus {
+    pub fn new() -> BgSearchBus {
+        return BgSearchBus {
+            cmd_chan: task.Chan.<BgSearchCommand>.new(64i64),
+            result_chan: task.Chan.<BgSearchResult>.new(4i64),
+            latest_job_seq: AtomicI64.new(0i64),
+            latest_source_rev: AtomicI64.new(0i64),
+            stop_flag: AtomicI32.new(0),
+            worker_busy: AtomicI32.new(0),
+            snapshots_installed: AtomicI64.new(0i64),
+            jobs_started: AtomicI64.new(0i64),
+            jobs_completed: AtomicI64.new(0i64),
+            jobs_cancelled_in_flight: AtomicI64.new(0i64),
+            jobs_cancelled_queued: AtomicI64.new(0i64),
+            test_barrier_mode: AtomicI32.new(0),
+            test_barrier_reached: AtomicI32.new(0),
+            test_barrier_release: AtomicI32.new(0),
+        };
+    }
+
+    pub fn stats(self^) -> BgWorkerStats {
+        return BgWorkerStats {
+            snapshots_installed: atomic_load_ordered(self.snapshots_installed^, MemoryOrder.Acquire),
+            jobs_started: atomic_load_ordered(self.jobs_started^, MemoryOrder.Acquire),
+            jobs_completed: atomic_load_ordered(self.jobs_completed^, MemoryOrder.Acquire),
+            jobs_cancelled_in_flight: atomic_load_ordered(self.jobs_cancelled_in_flight^, MemoryOrder.Acquire),
+            jobs_cancelled_queued: atomic_load_ordered(self.jobs_cancelled_queued^, MemoryOrder.Acquire),
+        };
+    }
+
+    pub fn is_busy(self^) -> bool {
+        return atomic_load_ordered(self.worker_busy^, MemoryOrder.Acquire) != 0;
+    }
+
+    pub fn try_recv_result(self^) -> Option<BgSearchResult> {
+        return self.result_chan.try_recv();
+    }
+
+    pub fn recv_result_blocking(self^) -> Option<BgSearchResult> {
+        return self.result_chan.recv();
+    }
+
+    pub fn arm_test_barrier(self^, mode: i32) {
+        atomic_store_ordered(self.test_barrier_reached^, 0, MemoryOrder.Release);
+        atomic_store_ordered(self.test_barrier_release^, 0, MemoryOrder.Release);
+        atomic_store_ordered(self.test_barrier_mode^, mode, MemoryOrder.Release);
+    }
+
+    pub fn release_test_barrier(self^) {
+        atomic_store_ordered(self.test_barrier_release^, 1, MemoryOrder.Release);
+    }
+
+    pub fn wait_test_barrier_reached(self^, timeout_ms: u64) -> bool {
+        let deadline = time.monotonic_ns() +% timeout_ms * 1000000u64;
+        while atomic_load_ordered(self.test_barrier_reached^, MemoryOrder.Acquire) == 0 {
+            if time.monotonic_ns() >= deadline {
+                return false;
+            }
+            task.sleep_ms(1u64);
+        }
+        return true;
+    }
+}
+
+fn push_coalesced_result<@a>(bus: BgSearchBus@a, res: BgSearchResult) {
+    bus.result_chan.try_send(res) match {
+        Option.None() => {}
+        Option.Some(returned) => {
+            let _ = bus.result_chan.try_recv();
+            let _ = bus.result_chan.try_send(returned);
+        }
+    };
+}
+
+fn apply_bg_search_command<@a>(
+    bus: BgSearchBus@a,
+    cmd: BgSearchCommand,
+    active_snap: zui_data.BilateralSearchSnapshot~,
+    has_snap: bool~,
+    pending_job: Option<BgSearchJob>~,
+    stopping: bool~,
+) {
+    cmd match {
+        BgSearchCommand.InstallSnapshot(next_snap) => {
+            active_snap.* = next_snap;
+            has_snap.* = true;
+            let _ = atomic_fetch_add_ordered(bus.snapshots_installed^, 1i64, MemoryOrder.Relaxed);
+            // Discard pending_job ONLY if it is strictly older than the newly installed snapshot.
+            let old_pj = replace(pending_job.*, Option.None());
+            old_pj match {
+                Option.Some(pj) => {
+                    if pj.source_rev < active_snap.source_rev {
+                        let _ = atomic_fetch_add_ordered(bus.jobs_cancelled_queued^, 1i64, MemoryOrder.Relaxed);
+                    } else {
+                        pending_job.* = Option.Some(pj);
+                    }
+                }
+                Option.None() => {}
+            };
+            // Optional deterministic test barrier mode 2: pause immediately after installing snapshot.
+            if atomic_load_ordered(bus.test_barrier_mode^, MemoryOrder.Acquire) == 2 {
+                atomic_store_ordered(bus.test_barrier_reached^, 1, MemoryOrder.Release);
+                while atomic_load_ordered(bus.test_barrier_release^, MemoryOrder.Acquire) == 0
+                    && atomic_load_ordered(bus.stop_flag^, MemoryOrder.Acquire) == 0
+                    && !is_cancelled()
+                {
+                    task.sleep_ms(1u64);
+                }
+                atomic_store_ordered(bus.test_barrier_mode^, 0, MemoryOrder.Release);
+            }
+        }
+        BgSearchCommand.RunQuery(next_job) => {
+            pending_job.* match {
+                Option.Some(_) => {
+                    let _ = atomic_fetch_add_ordered(bus.jobs_cancelled_queued^, 1i64, MemoryOrder.Relaxed);
+                }
+                Option.None() => {}
+            };
+            pending_job.* = Option.Some(next_job);
+        }
+        BgSearchCommand.Shutdown => {
+            stopping.* = true;
+        }
+    };
+}
+
+// Persistent single-worker background search loop designed for ZIL `go@scope bg_search_worker_loop(bus)`.
+// - Unified single FIFO `cmd_chan` guarantees `InstallSnapshot(rev)` is ALWAYS observed before `RunQuery(rev)`.
+// - Defense-in-depth: NEVER discards a `pending_job` whose `source_rev > active_snap.source_rev` (or while
+//   snapshot is absent); keeps `pending_job` intact and parks on `cmd_chan.recv()` until matching snapshot arrives.
+// - Coalesces rapid bursts to the single latest job and aborts in-flight scans every 1024 steps (<0.1ms).
+// - Parks with zero CPU when idle via `cmd_chan.recv()` and exits cleanly when `Shutdown` / `stop_flag` / close fires.
+pub fn bg_search_worker_loop<@a>(bus: BgSearchBus@a) -> BgWorkerStats {
+    var active_snap = zui_data.BilateralSearchSnapshot.empty();
+    var has_snap = false;
+    var pending_job: Option<BgSearchJob> = Option.None();
+    var stopping = false;
+
+    loop {
+        if stopping || atomic_load_ordered(bus.stop_flag^, MemoryOrder.Acquire) != 0 || is_cancelled() {
+            break;
+        }
+
+        // Optional deterministic test barrier mode 1: pause before draining cmd_chan.
+        if atomic_load_ordered(bus.test_barrier_mode^, MemoryOrder.Acquire) == 1 {
+            atomic_store_ordered(bus.test_barrier_reached^, 1, MemoryOrder.Release);
+            while atomic_load_ordered(bus.test_barrier_release^, MemoryOrder.Acquire) == 0
+                && atomic_load_ordered(bus.stop_flag^, MemoryOrder.Acquire) == 0
+                && !is_cancelled()
+            {
+                task.sleep_ms(1u64);
+            }
+            atomic_store_ordered(bus.test_barrier_mode^, 0, MemoryOrder.Release);
+            if atomic_load_ordered(bus.stop_flag^, MemoryOrder.Acquire) != 0 || is_cancelled() {
+                break;
+            }
+        }
+
+        // 1. Drain all currently queued commands from the single FIFO cmd_chan in order.
+        var draining = true;
+        while draining && !stopping {
+            bus.cmd_chan.try_recv() match {
+                Option.Some(cmd) => {
+                    apply_bg_search_command(bus, cmd, active_snap~, has_snap~, pending_job~, stopping~);
+                }
+                Option.None() => {
+                    draining = false;
+                }
+            };
+        }
+
+        if stopping || atomic_load_ordered(bus.stop_flag^, MemoryOrder.Acquire) != 0 || is_cancelled() {
+            break;
+        }
+
+        // 2. Decide whether pending_job is stale, ready to run, or waiting for a newer snapshot.
+        var job_to_run: Option<BgSearchJob> = Option.None();
+        let cand = replace(pending_job, Option.None());
+        cand match {
+            Option.Some(job) => {
+                let cur_seq = atomic_load_ordered(bus.latest_job_seq^, MemoryOrder.Acquire);
+                let cur_rev = atomic_load_ordered(bus.latest_source_rev^, MemoryOrder.Acquire);
+                let stale_seq = cur_seq > 0i64 && job.job_seq < cur_seq;
+                let stale_rev = cur_rev > 0i64 && job.source_rev < cur_rev;
+                let stale_vs_snap = has_snap && job.source_rev < active_snap.source_rev;
+                if stale_seq || stale_rev || stale_vs_snap {
+                    let _ = atomic_fetch_add_ordered(bus.jobs_cancelled_queued^, 1i64, MemoryOrder.Relaxed);
+                } else if has_snap && active_snap.is_valid() && active_snap.source_rev == job.source_rev {
+                    job_to_run = Option.Some(job);
+                } else {
+                    // CRITICAL DEFENSE-IN-DEPTH INVARIANT:
+                    // active_snap is absent or older than job.source_rev -> NEVER discard pending_job!
+                    // Keep pending_job intact and park on cmd_chan.recv() until InstallSnapshot arrives.
+                    pending_job = Option.Some(job);
+                }
+            }
+            Option.None() => {}
+        };
+
+        job_to_run match {
+            Option.Some(job) => {
+                atomic_store_ordered(bus.worker_busy^, 1, MemoryOrder.Release);
+                let _ = atomic_fetch_add_ordered(bus.jobs_started^, 1i64, MemoryOrder.Relaxed);
+
+                // Optional deterministic test barrier mode 3: pause mid-flight right after job starts.
+                var aborted_mid = false;
+                if atomic_load_ordered(bus.test_barrier_mode^, MemoryOrder.Acquire) == 3 {
+                    atomic_store_ordered(bus.test_barrier_reached^, 1, MemoryOrder.Release);
+                    while atomic_load_ordered(bus.test_barrier_release^, MemoryOrder.Acquire) == 0 {
+                        if atomic_load_ordered(bus.stop_flag^, MemoryOrder.Acquire) != 0
+                            || is_cancelled()
+                            || atomic_load_ordered(bus.latest_job_seq^, MemoryOrder.Acquire) != job.job_seq
+                            || atomic_load_ordered(bus.latest_source_rev^, MemoryOrder.Acquire) != job.source_rev
+                        {
+                            aborted_mid = true;
+                            break;
+                        }
+                        task.sleep_ms(1u64);
+                    }
+                    atomic_store_ordered(bus.test_barrier_mode^, 0, MemoryOrder.Release);
+                }
+
+                // Optional deterministic test delay (0 in production) broken into 1ms cancellable steps.
+                if !aborted_mid && job.test_delay_ms > 0u64 {
+                    var waited: u64 = 0u64;
+                    while waited < job.test_delay_ms {
+                        if atomic_load_ordered(bus.stop_flag^, MemoryOrder.Acquire) != 0
+                            || is_cancelled()
+                            || atomic_load_ordered(bus.latest_job_seq^, MemoryOrder.Acquire) != job.job_seq
+                            || atomic_load_ordered(bus.latest_source_rev^, MemoryOrder.Acquire) != job.source_rev
+                        {
+                            aborted_mid = true;
+                            break;
+                        }
+                        task.sleep_ms(1u64);
+                        waited += 1u64;
+                    }
+                }
+
+                if aborted_mid {
+                    let _ = atomic_fetch_add_ordered(bus.jobs_cancelled_in_flight^, 1i64, MemoryOrder.Relaxed);
+                    atomic_store_ordered(bus.worker_busy^, 0, MemoryOrder.Release);
+                    continue;
+                }
+
+                let fres_opt = zui_data.filter_search_snapshot_cancellable(
+                    active_snap^,
+                    job.opts^,
+                    job.result_rev,
+                    bus.latest_job_seq^,
+                    job.job_seq,
+                    bus.latest_source_rev^,
+                    job.source_rev,
+                    bus.stop_flag^,
+                );
+                atomic_store_ordered(bus.worker_busy^, 0, MemoryOrder.Release);
+
+                fres_opt match {
+                    Option.Some(fres) => {
+                        let still_live = atomic_load_ordered(bus.stop_flag^, MemoryOrder.Acquire) == 0
+                            && !is_cancelled()
+                            && atomic_load_ordered(bus.latest_job_seq^, MemoryOrder.Acquire) == job.job_seq
+                            && atomic_load_ordered(bus.latest_source_rev^, MemoryOrder.Acquire) == job.source_rev;
+                        if still_live {
+                            let done_ns = time.monotonic_ns();
+                            let _ = atomic_fetch_add_ordered(bus.jobs_completed^, 1i64, MemoryOrder.Relaxed);
+                            push_coalesced_result(bus, BgSearchResult {
+                                job_seq: job.job_seq,
+                                receipt: job.receipt,
+                                source_rev: job.source_rev,
+                                doc_a_gen: job.doc_a_gen,
+                                doc_b_gen: job.doc_b_gen,
+                                submitted_ns: job.submitted_ns,
+                                completed_ns: done_ns,
+                                filter_result: fres,
+                            });
+                        } else {
+                            let _ = atomic_fetch_add_ordered(bus.jobs_cancelled_in_flight^, 1i64, MemoryOrder.Relaxed);
+                        }
+                    }
+                    Option.None() => {
+                        let _ = atomic_fetch_add_ordered(bus.jobs_cancelled_in_flight^, 1i64, MemoryOrder.Relaxed);
+                    }
+                };
+            }
+            Option.None() => {
+                // Zero-CPU park until a new InstallSnapshot, RunQuery, or Shutdown/close arrives.
+                bus.cmd_chan.recv() match {
+                    Option.None() => { break; }
+                    Option.Some(cmd) => {
+                        apply_bg_search_command(bus, cmd, active_snap~, has_snap~, pending_job~, stopping~);
+                    }
+                };
+            }
+        };
+    }
+
+    bus.result_chan.close();
+    return bus.stats();
+}
+
+// ============================================================================
 // 5. Shared Cross-Platform InspectorCore
 // ============================================================================
 
@@ -2532,6 +2930,28 @@ pub struct InspectorCore {
     pub filtered_keys: Vec<zui_abi.InstanceKey>,
     pub list_order_rev: u64,
     pub list_scroll_y: f64,
+
+    // Real Background Search State & Version/Close Gating (G9.11)
+    pub search_exec_mode: SearchExecutionMode,
+    pub async_search_threshold: i64,
+    pub bg_search_attached: bool,
+    pub search_in_flight: bool,
+    pub search_snapshot_dirty: bool,
+    pub closing: bool,
+    pub next_bg_job_seq: i64,
+    pub active_bg_job_seq: i64,
+    pub bg_test_delay_ms: u64,
+    pub last_sent_snapshot_rev: i64,
+    pub pending_bg_snapshot: Option<zui_data.BilateralSearchSnapshot>,
+    pub pending_bg_job: Option<BgSearchJob>,
+    pub cached_search_snapshot: zui_data.BilateralSearchSnapshot,
+    pub async_jobs_submitted: u64,
+    pub async_results_accepted: u64,
+    pub async_stale_query_discards: u64,
+    pub async_stale_source_discards: u64,
+    pub async_close_discards: u64,
+    pub last_snapshot_copy_bytes: i64,
+    pub total_query_copy_bytes: i64,
 
     // Real Reactive Graph (`Sig` -> `Calc` downstream subscribers, zero write-only signals!)
     pub graph: zui_core.ReactiveGraph,
@@ -2734,6 +3154,26 @@ impl InspectorCore {
             filtered_keys: Vec.new(),
             list_order_rev: 0u64,
             list_scroll_y: 0.0,
+            search_exec_mode: SearchExecutionMode.Auto,
+            async_search_threshold: default_async_search_threshold(),
+            bg_search_attached: false,
+            search_in_flight: false,
+            search_snapshot_dirty: true,
+            closing: false,
+            next_bg_job_seq: 0i64,
+            active_bg_job_seq: 0i64,
+            bg_test_delay_ms: 0u64,
+            last_sent_snapshot_rev: 0i64,
+            pending_bg_snapshot: Option.None(),
+            pending_bg_job: Option.None(),
+            cached_search_snapshot: zui_data.BilateralSearchSnapshot.empty(),
+            async_jobs_submitted: 0u64,
+            async_results_accepted: 0u64,
+            async_stale_query_discards: 0u64,
+            async_stale_source_discards: 0u64,
+            async_close_discards: 0u64,
+            last_snapshot_copy_bytes: 0,
+            total_query_copy_bytes: 0,
             graph: graph,
             sig_dark_theme: sig_dark_theme,
             calc_theme_id: calc_theme_id,
@@ -2927,6 +3367,11 @@ impl InspectorCore {
     fn bump_source_rev(self~) {
         self.source_rev += 1;
         let _ = self.graph.set_i64(self.sig_source_rev, self.source_rev);
+        self.search_snapshot_dirty = true;
+        self.pending_bg_snapshot = Option.None();
+        self.cached_search_snapshot = zui_data.BilateralSearchSnapshot.empty();
+        self.pending_bg_job = Option.None();
+        self.search_in_flight = false;
     }
 
     fn clear_selection_state(self~) {
@@ -3346,9 +3791,138 @@ impl InspectorCore {
         );
     }
 
+    pub fn set_search_execution_mode(self~, mode: SearchExecutionMode) {
+        self.search_exec_mode = mode;
+        if !mode.eq(SearchExecutionMode.ForceSyncSnapshot) {
+            self.cached_search_snapshot = zui_data.BilateralSearchSnapshot.empty();
+        }
+        if self.bg_search_attached && self.should_use_bg_snapshot() && self.last_sent_snapshot_rev != self.source_rev {
+            self.search_snapshot_dirty = true;
+        }
+    }
+
+    pub fn set_async_search_threshold(self~, threshold: i64) {
+        self.async_search_threshold = if threshold > 0 { threshold } else { 0 };
+        if self.bg_search_attached && self.should_use_bg_snapshot() && self.last_sent_snapshot_rev != self.source_rev {
+            self.search_snapshot_dirty = true;
+        }
+    }
+
+    pub fn attach_bg_search(self~, attached: bool) {
+        self.bg_search_attached = attached;
+        self.pending_bg_snapshot = Option.None();
+        self.last_sent_snapshot_rev = 0i64;
+        if attached {
+            self.search_snapshot_dirty = true;
+        } else {
+            self.pending_bg_job = Option.None();
+            self.search_in_flight = false;
+        }
+    }
+
+    pub fn begin_close(self~) {
+        self.closing = true;
+        self.pending_bg_snapshot = Option.None();
+        self.pending_bg_job = Option.None();
+        self.search_in_flight = false;
+        self.query_coord.cancel();
+    }
+
+    pub fn should_use_bg_snapshot(self^) -> bool {
+        if !self.bg_search_attached || self.closing {
+            return false;
+        }
+        return self.search_exec_mode match {
+            SearchExecutionMode.ForceAsync => true,
+            SearchExecutionMode.Auto => self.bilateral_total_steps() > self.async_search_threshold,
+            _ => false,
+        };
+    }
+
+    pub fn should_dispatch_bg_search(self^) -> bool {
+        return self.should_use_bg_snapshot();
+    }
+
+    pub fn take_pending_bg_job(self~) -> Option<BgSearchJob> {
+        return replace(self.pending_bg_job, Option.None());
+    }
+
     pub fn set_search_query(self~, driver: zui_host.HostDriver~, query_utf8: [u8]^) {
         let _ = self.search_editor.set_text(query_utf8, self.last_output_seq * 16667u64);
-        self.run_filter_sync(driver);
+        self.request_filter_update(driver);
+    }
+
+    pub fn request_filter_update(self~, driver: zui_host.HostDriver~) {
+        if self.closing {
+            return;
+        }
+        if self.search_exec_mode.eq(SearchExecutionMode.ForceSyncSnapshot) {
+            self.run_filter_sync_snapshot(driver);
+            return;
+        }
+        if !self.should_dispatch_bg_search() {
+            self.run_filter_sync(driver);
+            return;
+        }
+        let qf = self.current_query_filter();
+        let receipt = self.query_coord.submit_pair(qf, self.doc_a.source_gen, self.doc_b.source_gen);
+        let opts = self.current_pair_filter();
+        self.next_bg_job_seq += 1i64;
+        let seq = self.next_bg_job_seq;
+        self.active_bg_job_seq = seq;
+        self.total_query_copy_bytes += string.as_bytes(opts.query_text^).len() + 64;
+        self.pending_bg_job = Option.Some(BgSearchJob {
+            job_seq: seq,
+            receipt: receipt,
+            opts: opts,
+            source_rev: self.source_rev,
+            doc_a_gen: self.doc_a.source_gen,
+            doc_b_gen: self.doc_b.source_gen,
+            result_rev: self.list_order_rev + 1u64,
+            submitted_ns: time.monotonic_ns(),
+            test_delay_ms: self.bg_test_delay_ms,
+        });
+        self.search_in_flight = true;
+        self.async_jobs_submitted += 1u64;
+        // Keep the UI responsive immediately (search box text / checkbox visual feedback).
+        self.mark_paint_dirty(driver);
+    }
+
+    pub fn apply_bg_search_result(
+        self~,
+        driver: zui_host.HostDriver~,
+        res: BgSearchResult,
+    ) -> zui_data.CompleteOutcome {
+        // Gate 1: Never publish after window close begins.
+        if self.closing {
+            self.async_close_discards += 1u64;
+            return zui_data.CompleteOutcome.DiscardedCancelled;
+        }
+        // Gate 2: Reject results computed against an older recording A/B snapshot (`source_rev` + source gens).
+        if res.source_rev != self.source_rev
+            || res.doc_a_gen != self.doc_a.source_gen
+            || res.doc_b_gen != self.doc_b.source_gen
+        {
+            self.query_coord.stale_discard_count += 1u64;
+            self.async_stale_source_discards += 1u64;
+            return zui_data.CompleteOutcome.DiscardedStale;
+        }
+        // Gate 3: Strict monotonic query ticket gating via AsyncQueryCoordinator.
+        let outcome = self.query_coord.complete_pair(
+            res.receipt,
+            res.filter_result.matched_indices,
+            res.doc_a_gen,
+            res.doc_b_gen,
+        );
+        if outcome.eq(zui_data.CompleteOutcome.Accepted) {
+            self.visible_entries = res.filter_result.rows;
+            self.search_in_flight = false;
+            self.async_results_accepted += 1u64;
+            self.apply_committed_query_to_vlist_inner(driver, self.list_scroll_y, false);
+        } else {
+            self.async_stale_query_discards += 1u64;
+        }
+        return outcome;
     }
 
     pub fn submit_async_query(self~, filter: zui_data.QueryFilter) -> zui_data.QueryReceipt {
@@ -3388,6 +3962,37 @@ impl InspectorCore {
         return outcome;
     }
 
+    pub fn run_filter_sync_snapshot(self~, driver: zui_host.HostDriver~) {
+        if !self.cached_search_snapshot.is_valid() || self.cached_search_snapshot.source_rev != self.source_rev {
+            self.cached_search_snapshot = zui_data.build_bilateral_search_snapshot(
+                self.doc_a^,
+                self.doc_b^,
+                self.diff_report^,
+                self.source_rev,
+            );
+            self.last_snapshot_copy_bytes = self.cached_search_snapshot.estimated_bytes();
+        }
+        let qf = self.current_query_filter();
+        let receipt = self.query_coord.submit_pair(qf, self.doc_a.source_gen, self.doc_b.source_gen);
+        let opts = self.current_pair_filter();
+        let fres = zui_data.filter_search_snapshot_sync(
+            self.cached_search_snapshot^,
+            opts^,
+            self.list_order_rev + 1u64,
+        );
+        let outcome = self.query_coord.complete_pair(
+            receipt,
+            fres.matched_indices,
+            self.doc_a.source_gen,
+            self.doc_b.source_gen,
+        );
+        if outcome.eq(zui_data.CompleteOutcome.Accepted) {
+            self.visible_entries = fres.rows;
+            self.search_in_flight = false;
+            self.apply_committed_query_to_vlist_inner(driver, self.list_scroll_y, false);
+        }
+    }
+
     pub fn run_filter_sync(self~, driver: zui_host.HostDriver~) {
         self.run_filter_sync_with_scroll(driver, self.list_scroll_y, false);
     }
@@ -3411,6 +4016,7 @@ impl InspectorCore {
         );
         if outcome.eq(zui_data.CompleteOutcome.Accepted) {
             self.visible_entries = fres.rows;
+            self.search_in_flight = false;
             self.apply_committed_query_to_vlist_inner(driver, preserved_scroll_y, keep_scroll_override);
         }
     }
@@ -3820,19 +4426,19 @@ impl InspectorCore {
         }
         if act.action_id == act_toggle_only_diff() {
             self.only_diff = !self.only_diff;
-            self.run_filter_sync(driver);
+            self.request_filter_update(driver);
             res.needs_redraw = true;
             return res;
         }
         if act.action_id == act_toggle_recorded_flag() {
             self.only_recorded_flag = !self.only_recorded_flag;
-            self.run_filter_sync(driver);
+            self.request_filter_update(driver);
             res.needs_redraw = true;
             return res;
         }
         if act.action_id == act_toggle_only_failed() {
             self.only_failed = !self.only_failed;
-            self.run_filter_sync(driver);
+            self.request_filter_update(driver);
             res.needs_redraw = true;
             return res;
         }
@@ -3930,7 +4536,7 @@ impl InspectorCore {
         }
         if act.action_id == act_search_submit() {
             self.form_submit_count += 1u64;
-            self.run_filter_sync(driver);
+            self.request_filter_update(driver);
             let _ = self.restore_focus_to_return_target(driver);
             res.needs_redraw = true;
             return res;
@@ -4108,7 +4714,7 @@ impl InspectorCore {
             if text_utf8.len() > 0 && !ke.modifiers.ctrl && !ke.modifiers.alt && !ke.modifiers.meta {
                 let _ = self.search_editor.insert_text(text_utf8, ke.timestamp_ns);
                 let _ = self.diag.record_text_session_edit(ke.timestamp_ns, self.search_editor.session^, self.search_editor.committed_bytes());
-                self.run_filter_sync(driver);
+                self.request_filter_update(driver);
                 res.handled = true;
                 res.needs_redraw = true;
                 return res;
@@ -4117,13 +4723,13 @@ impl InspectorCore {
             let eout = self.search_editor.handle_key_event(ke, gesture, driver.services~, self.unicode^);
             let handled_by_ed = eout match {
                 zui_controls.EditorKeyOutcome.Handled => {
-                    self.run_filter_sync(driver);
+                    self.request_filter_update(driver);
                     res.handled = true;
                     res.needs_redraw = true;
                     true
                 },
                 zui_controls.EditorKeyOutcome.ImePreeditCommitted => {
-                    self.run_filter_sync(driver);
+                    self.request_filter_update(driver);
                     res.handled = true;
                     res.needs_redraw = true;
                     true
@@ -5111,4 +5717,172 @@ impl InspectorCore {
             ppm_error: ppm_err,
         };
     }
+}
+
+// ============================================================================
+// 6. Background Search Bus Host Helpers (UI Thread <-> Worker Thread Bridge)
+// ============================================================================
+
+// Synchronizes recording snapshot updates (ONCE per load/swap) and latest pending search
+// request into ONE single FIFO `cmd_chan` (zero per-keystroke recording copy, InstallSnapshot
+// ALWAYS enqueued strictly before any matching RunQuery; retries cleanly if channel is ever full).
+pub fn sync_bg_search_bus<@a>(bus: BgSearchBus@a, core: InspectorCore~) {
+    if core.closing {
+        atomic_store_ordered(bus.stop_flag^, 1, MemoryOrder.Release);
+        atomic_store_ordered(bus.latest_job_seq^, 0i64, MemoryOrder.Release);
+        return;
+    }
+
+    // Immediately propagate source_rev changes so any in-flight scan on an old recording aborts!
+    let prev_rev = atomic_load_ordered(bus.latest_source_rev^, MemoryOrder.Acquire);
+    if prev_rev != core.source_rev {
+        atomic_store_ordered(bus.latest_source_rev^, core.source_rev, MemoryOrder.Release);
+    }
+
+    if core.should_use_bg_snapshot() {
+        let has_staged_snap = core.pending_bg_snapshot match {
+            Option.Some(_) => true,
+            Option.None() => false,
+        };
+        if !has_staged_snap && (core.search_snapshot_dirty || core.last_sent_snapshot_rev != core.source_rev) {
+            let snap = zui_data.build_bilateral_search_snapshot(
+                core.doc_a^,
+                core.doc_b^,
+                core.diff_report^,
+                core.source_rev,
+            );
+            core.last_snapshot_copy_bytes = snap.estimated_bytes();
+            core.search_snapshot_dirty = false;
+            core.pending_bg_snapshot = Option.Some(snap);
+        }
+
+        let staged = replace(core.pending_bg_snapshot, Option.None());
+        staged match {
+            Option.Some(snap) => {
+                let snap_rev = snap.source_rev;
+                bus.cmd_chan.try_send(BgSearchCommand.InstallSnapshot(snap)) match {
+                    Option.None() => {
+                        core.last_sent_snapshot_rev = snap_rev;
+                    }
+                    Option.Some(returned_cmd) => {
+                        returned_cmd match {
+                            BgSearchCommand.InstallSnapshot(returned_snap) => {
+                                core.pending_bg_snapshot = Option.Some(returned_snap);
+                            }
+                            _ => {}
+                        };
+                    }
+                };
+            }
+            Option.None() => {}
+        };
+    }
+
+    // Only enqueue RunQuery once the matching InstallSnapshot has already entered cmd_chan
+    // so FIFO order guarantees InstallSnapshot(rev) ALWAYS precedes RunQuery(rev).
+    let snap_in_fifo = core.pending_bg_snapshot match {
+        Option.None() => !core.search_snapshot_dirty,
+        Option.Some(_) => false,
+    };
+    if snap_in_fifo {
+        core.take_pending_bg_job() match {
+            Option.Some(job) => {
+                // Bump latest_job_seq BEFORE enqueuing so any in-flight scan aborts immediately!
+                atomic_store_ordered(bus.latest_job_seq^, job.job_seq, MemoryOrder.Release);
+                bus.cmd_chan.try_send(BgSearchCommand.RunQuery(job)) match {
+                    Option.None() => {}
+                    Option.Some(returned_cmd) => {
+                        // Extreme burst backpressure: keep latest job staged to retry on next sync
+                        // without ever dropping the latest query or blocking the UI thread.
+                        returned_cmd match {
+                            BgSearchCommand.RunQuery(returned_job) => {
+                                core.pending_bg_job = Option.Some(returned_job);
+                            }
+                            _ => {}
+                        };
+                    }
+                };
+            }
+            Option.None() => {}
+        };
+    }
+}
+
+// Non-blocking drain of completed background search results on the UI thread.
+// Enforces close-gating, source_rev/doc_gen gating, and AsyncQueryCoordinator ticket gating.
+// Returns the number of newly accepted results (> 0 means UI needs redraw).
+pub fn poll_bg_search_bus<@a>(
+    bus: BgSearchBus@a,
+    core: InspectorCore~,
+    driver: zui_host.HostDriver~,
+) -> i64 {
+    var accepted: i64 = 0;
+    var draining = true;
+    while draining {
+        bus.try_recv_result() match {
+            Option.Some(res) => {
+                let outcome = core.apply_bg_search_result(driver, res);
+                if outcome.eq(zui_data.CompleteOutcome.Accepted) {
+                    accepted += 1;
+                }
+            }
+            Option.None() => {
+                draining = false;
+            }
+        };
+    }
+    return accepted;
+}
+
+// Blocking receive of the next background search result (sub-millisecond wakeup via channel condvar),
+// followed by non-blocking drain of any newer coalesced result. Returns number of accepted results.
+pub fn wait_bg_search_result_blocking<@a>(
+    bus: BgSearchBus@a,
+    core: InspectorCore~,
+    driver: zui_host.HostDriver~,
+) -> i64 {
+    var accepted: i64 = 0;
+    bus.recv_result_blocking() match {
+        Option.Some(res) => {
+            let outcome = core.apply_bg_search_result(driver, res);
+            if outcome.eq(zui_data.CompleteOutcome.Accepted) {
+                accepted += 1;
+            }
+            accepted += poll_bg_search_bus(bus, core, driver);
+        }
+        Option.None() => {}
+    };
+    return accepted;
+}
+
+// Bounded monotonic wait until `core.search_in_flight` becomes false (1ms sleep, zero busy spin,
+// zero infinite hang). Returns true when idle, false on deadline expiration.
+pub fn wait_bg_search_idle_bounded<@a>(
+    bus: BgSearchBus@a,
+    core: InspectorCore~,
+    driver: zui_host.HostDriver~,
+    timeout_ms: u64,
+) -> bool {
+    let deadline = time.monotonic_ns() +% timeout_ms * 1000000u64;
+    while core.search_in_flight {
+        sync_bg_search_bus(bus, core);
+        let _ = poll_bg_search_bus(bus, core, driver);
+        if !core.search_in_flight {
+            return true;
+        }
+        if time.monotonic_ns() >= deadline {
+            return false;
+        }
+        task.sleep_ms(1u64);
+    }
+    return true;
+}
+
+// Signals window close and wakes/closes the worker channel so `worker_task.wait()` joins cleanly.
+pub fn shutdown_bg_search_bus<@a>(bus: BgSearchBus@a, core: InspectorCore~) {
+    core.begin_close();
+    atomic_store_ordered(bus.stop_flag^, 1, MemoryOrder.Release);
+    atomic_store_ordered(bus.latest_job_seq^, 0i64, MemoryOrder.Release);
+    let _ = bus.cmd_chan.try_send(BgSearchCommand.Shutdown);
+    bus.cmd_chan.close();
 }
