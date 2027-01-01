@@ -4,6 +4,7 @@
 import std.string;
 import std.utf8;
 import zui_abi;
+import zui_core;
 
 // ===== text_session.zil =====
 // ZUI Host Contract: Bidirectional TextSession protocol (v0.6.2 §5.6 & §6.5).
@@ -945,6 +946,35 @@ impl AsyncServiceHub {
 // and first-class Windowless/Headless Consumer Host (Goal Stage 1).
 
 
+pub enum PresentOutcome {
+    Accepted,
+    RejectedStaleSurface,
+    RejectedDeviceLost,
+    DeferredBackpressure,
+}
+
+impl PresentOutcome {
+    pub fn is_accepted(self^) -> bool {
+        return self.* match {
+            PresentOutcome.Accepted => true,
+            _ => false,
+        };
+    }
+
+    fn tag(self^) -> u32 {
+        return self.* match {
+            PresentOutcome.Accepted => 1u32,
+            PresentOutcome.RejectedStaleSurface => 2u32,
+            PresentOutcome.RejectedDeviceLost => 3u32,
+            PresentOutcome.DeferredBackpressure => 4u32,
+        };
+    }
+
+    pub fn eq(self^, other: PresentOutcome) -> bool {
+        return self.tag() == other.tag();
+    }
+}
+
 pub struct PopupRequest {
     pub popup_id: u64,
     pub owner_binding: zui_abi.BindingId,
@@ -986,6 +1016,8 @@ pub struct HostDriver {
     pub next_view_gen: u64,
     pub next_device_gen: u64,
     pub next_session_gen: u64,
+    pub next_deadline_id: u64,
+    pub scheduler: zui_core.Scheduler,
     pub popups: Vec<PopupRequest>,
     pub services: AsyncServiceHub,
     pub a11y: SemanticsTree,
@@ -1017,6 +1049,8 @@ impl HostDriver {
             next_view_gen: 2u64,
             next_device_gen: 2u64,
             next_session_gen: 1u64,
+            next_deadline_id: 1u64,
+            scheduler: zui_core.Scheduler.new(),
             popups: Vec.new(),
             services: AsyncServiceHub.new(root, caps),
             a11y: SemanticsTree.new(root),
@@ -1192,10 +1226,68 @@ impl HostDriver {
         return rect;
     }
 
-    // Host-driven passive step (§2.5): returns needs_frame == false when idle or background/detached!
+    // Arm a real scheduler timer/animation wakeup at monotonic timestamp `deadline_ns`.
+    pub fn schedule_wake_at(self~, deadline_ns: u64) {
+        if self.closed {
+            return;
+        }
+        if deadline_ns == 0u64 {
+            self.pending_wake = true;
+            self.scheduler.request_wakeup(zui_core.wake_paint());
+            return;
+        }
+        let id = self.next_deadline_id;
+        self.next_deadline_id += 1u64;
+        self.scheduler.schedule_deadline(
+            id,
+            deadline_ns,
+            0u64,
+            zui_core.wake_paint() | zui_core.wake_timer(),
+        );
+    }
+
+    // Compute OS poll() timeout in ms until the earliest armed scheduler deadline.
+    // Returns 0 if immediate work is queued or a deadline is already due,
+    // clamps armed future deadlines to [0, default_idle_ms] (when default_idle_ms >= 0),
+    // or returns default_idle_ms (e.g. -1 for indefinite kernel poll) when no deadline is armed.
+    pub fn next_wake_timeout_ms(self^, now_ns: u64, default_idle_ms: i32) -> i32 {
+        if self.closed {
+            return 0;
+        }
+        if self.pending_wake
+            || self.scheduler.dirty_target_count() > 0
+            || self.scheduler.wakeup_flags() != 0u32
+        {
+            return 0;
+        }
+        self.scheduler.earliest_deadline_ns() match {
+            Option.None() => {
+                return default_idle_ms;
+            }
+            Option.Some(due_ns) => {
+                if due_ns <= now_ns {
+                    return 0;
+                }
+                let delta_ns = due_ns - now_ns;
+                var delta_ms_u64 = (delta_ns + 999999u64) / 1000000u64;
+                if delta_ms_u64 > 2147483647u64 {
+                    delta_ms_u64 = 2147483647u64;
+                }
+                var wait_ms = i32(delta_ms_u64);
+                if default_idle_ms >= 0 && wait_ms > default_idle_ms {
+                    wait_ms = default_idle_ms;
+                }
+                if wait_ms < 0 {
+                    wait_ms = 0;
+                }
+                return wait_ms;
+            }
+        };
+    }
+
+    // Host-driven passive step (§2.5): pumps real zui_core.Scheduler with monotonic now_ns
+    // and bounded budget_steps; returns needs_frame == false when idle or background/detached!
     pub fn step(self~, now_ns: u64, budget_steps: i64) -> StepOutcome {
-        let _ = now_ns;
-        let _ = budget_steps;
         if self.closed {
             return StepOutcome {
                 needs_frame: false,
@@ -1205,24 +1297,120 @@ impl HostDriver {
                 processed_events: 0,
             };
         }
+
+        var processed_events: i64 = 0;
+        var fired_deadlines: i64 = 0;
+        var processed_targets: i64 = 0;
+        var processed_flags: u32 = 0u32;
+        var scheduler_needs_frame = false;
+        var earliest_ns: u64 = 0u64;
+
+        if budget_steps > 0 {
+            self.scheduler.step(now_ns, budget_steps) match {
+                .ok(sr) => {
+                    processed_events = sr.steps_executed;
+                    fired_deadlines = sr.fired_deadlines;
+                    processed_targets = sr.processed_targets;
+                    processed_flags = sr.processed_flags;
+                    scheduler_needs_frame = sr.needs_frame;
+                    earliest_ns = sr.next_deadline_ns match {
+                        Option.Some(d) => d,
+                        Option.None() => 0u64,
+                    };
+                }
+                .err(_) => {
+                    earliest_ns = self.scheduler.earliest_deadline_ns() match {
+                        Option.Some(d) => d,
+                        Option.None() => 0u64,
+                    };
+                    scheduler_needs_frame = !self.scheduler.is_idle(now_ns);
+                }
+            };
+        } else {
+            earliest_ns = self.scheduler.earliest_deadline_ns() match {
+                Option.Some(d) => d,
+                Option.None() => 0u64,
+            };
+            scheduler_needs_frame = !self.scheduler.is_idle(now_ns);
+        }
+
+        let layout_bits = zui_core.wake_model() | zui_core.wake_projection() | zui_core.wake_layout();
+        let paint_bits = zui_core.wake_paint() | zui_core.wake_timer() | zui_core.wake_async();
+        if (processed_flags & layout_bits) != 0u32 {
+            self.dirty_layout = true;
+            self.dirty_paint = true;
+        }
+        if (processed_flags & paint_bits) != 0u32 || fired_deadlines > 0 || processed_targets > 0 {
+            self.dirty_paint = true;
+        }
+
+        let rem_targets = self.scheduler.dirty_target_count();
+        var rem_work: i64 = if rem_targets > 0 {
+            rem_targets
+        } else if self.scheduler.wakeup_flags() != 0u32 {
+            1
+        } else {
+            0
+        };
+        if earliest_ns > 0u64 && earliest_ns <= now_ns {
+            rem_work += 1;
+        }
+
         let can_present = self.foreground && self.surface_attached && self.device_ready
             && !self.env.viewport.is_empty();
-        let dirty: u32 = if self.dirty_layout || self.dirty_paint { 1u32 } else { 0u32 };
-        let wants_frame = can_present && dirty != 0u32;
-        self.pending_wake = false;
+        let scheduler_wants_frame = scheduler_needs_frame
+            || fired_deadlines > 0
+            || processed_targets > 0
+            || processed_flags != 0u32;
+
+        var dirty_mask: u32 = processed_flags;
+        if self.dirty_layout {
+            dirty_mask = dirty_mask | zui_core.wake_layout();
+        }
+        if self.dirty_paint {
+            dirty_mask = dirty_mask | zui_core.wake_paint();
+        }
+
+        let wants_frame = can_present && (self.dirty_layout || self.dirty_paint || scheduler_wants_frame);
+        self.pending_wake = rem_work > 0;
         return StepOutcome {
             needs_frame: wants_frame,
-            earliest_deadline_ns: 0u64,
-            dirty_targets: if can_present { dirty } else { 0u32 },
-            remaining_work: 0,
-            processed_events: 0,
+            earliest_deadline_ns: earliest_ns,
+            dirty_targets: if can_present { dirty_mask } else { 0u32 },
+            remaining_work: rem_work,
+            processed_events: processed_events,
+        };
+    }
+
+    // Contract 3: Explicit present receipt.
+    // ONLY clears dirty_layout / dirty_paint / pending_wake on PresentOutcome.Accepted!
+    // On any rejection or backpressure, preserves dirty_paint so pending damage is NEVER lost.
+    pub fn on_present_result(self~, outcome: PresentOutcome) -> bool {
+        outcome match {
+            PresentOutcome.Accepted => {
+                self.dirty_layout = false;
+                self.dirty_paint = false;
+                self.pending_wake = false;
+                return true;
+            }
+            PresentOutcome.DeferredBackpressure => {
+                self.dirty_paint = true;
+                self.pending_wake = true;
+                return false;
+            }
+            PresentOutcome.RejectedStaleSurface => {
+                self.dirty_paint = true;
+                return false;
+            }
+            PresentOutcome.RejectedDeviceLost => {
+                self.dirty_paint = true;
+                return false;
+            }
         };
     }
 
     pub fn mark_frame_presented(self~) {
-        self.dirty_layout = false;
-        self.dirty_paint = false;
-        self.pending_wake = false;
+        let _ = self.on_present_result(PresentOutcome.Accepted);
     }
 }
 
