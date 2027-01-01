@@ -584,11 +584,23 @@ pub fn test_r5_p1_shrink_window_preserves_visible_row_respects_scroll_and_thins_
     if b_small.metrics.timeline_labels_drawn >= 6 || b_small.metrics.timeline_labels_drawn < 1 {
         return fail(4);
     }
+    let copy_nid = app.copy_loc_el.node_id;
+    let copy_b = app.copy_loc_el.binding;
+    let copy_idx = app.tree.find_index_by_node_id(copy_nid);
+    let diff_chk_idx = app.tree.find_index_by_node_id(app.only_diff_el.node_id);
+    if copy_idx < 0 || diff_chk_idx < 0 { return fail(7); }
+    if !app.tree.nodes.as_slice()[copy_idx].binding.eq(copy_b) { return fail(8); }
+    if !bytes_eq(app.tree.nodes.as_slice()[copy_idx].text.as_slice(), "复制") { return fail(9); }
+    if !bytes_eq(app.tree.nodes.as_slice()[diff_chk_idx].text.as_slice(), "仅差异") { return fail(10); }
 
-    // 10b. Restore to 960x540, then scroll far away so #42 is OFF-screen (back to top),
+    // 10b. Restore to 960x540 -> regular labels restore in-place; then scroll far away so #42 is OFF-screen,
     //      then shrink to 640x400 -> MUST respect user scroll (MUST NOT yank back to #42!).
     app.on_viewport_resized(drv~, 960.0, 540.0);
     let _ = app.render_frame_bundle(drv~, "");
+    let copy_idx_reg = app.tree.find_index_by_node_id(copy_nid);
+    if copy_idx_reg < 0 || !bytes_eq(app.tree.nodes.as_slice()[copy_idx_reg].text.as_slice(), "复制位置") {
+        return fail(11);
+    }
     let _ = app.scroll_list_by(drv~, -5000.0);
     let _ = app.render_frame_bundle(drv~, "");
     if app.list_scroll_y > 1.0 { return fail(5); }

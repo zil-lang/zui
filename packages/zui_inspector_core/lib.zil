@@ -814,6 +814,7 @@ pub struct InspectorCore {
     pub last_output_seq: u64,
 
     // Stable Persistent Control Handles
+    pub toolbar_el: zui_controls.El,
     pub search_el: zui_controls.El,
     pub filter_toggle_el: zui_controls.El,
     pub locate_diff_el: zui_controls.El,
@@ -994,6 +995,7 @@ impl InspectorCore {
             form_submit_count: 0u64,
             last_copied_location: string.empty(),
             last_output_seq: 0u64,
+            toolbar_el: inv_el,
             search_el: inv_el,
             filter_toggle_el: inv_el,
             locate_diff_el: inv_el,
@@ -2571,6 +2573,7 @@ impl InspectorCore {
         self.allocated_row_slots = lm.visible_row_capacity;
         self.dirty_tree = false;
 
+        self.toolbar_el = toolbar;
         self.search_el = search_el;
         self.filter_toggle_el = filter_el;
         self.locate_diff_el = locate_el;
@@ -2605,9 +2608,84 @@ impl InspectorCore {
         self.popup_el = pop_el;
         self.popup_close_el = pop_close;
 
+        // Align toolbar & filter bar with single shared construction/resize compact chrome rule!
+        self.sync_responsive_chrome_in_place(driver.env.viewport.w, lm);
+
         // Force detail & theme reactive sync on newly built tree
         self.applied_detail_identity = DetailContentIdentity.empty();
         self.last_detail_width = -1;
+    }
+
+    // Single unified construction & resize rule for toolbar and filter bar (Workstream B + A):
+    // Updates widths, padding, placeholders, and compact/regular Chinese labels IN-PLACE while
+    // strictly preserving every mounted control's `node_id` and `BindingId` (zero tree rebuild!).
+    fn sync_responsive_chrome_in_place(self~, viewport_w: f64, lm: LayoutMetrics) {
+        let tm = zui_style.compute_toolbar_metrics(viewport_w);
+        let is_cmp = tm.density.is_compact();
+        let th = tm.toolbar_h;
+        let sec_pre = tm.button_style_prefix(false);
+        let act_pre = tm.button_style_prefix(true);
+
+        let _ = self.tree.set_node_style_tokens(self.toolbar_el.node_id, tm.toolbar_row_tokens());
+
+        let search_tok = zui_style.format_sized_tokens("Ctl", tm.search_w, th);
+        let _ = self.tree.set_node_style_tokens(self.search_el.node_id, search_tok.as_slice());
+        let search_ph = if is_cmp { "搜索事件/编号" } else { "搜索事件（中文/编号）" };
+        let _ = self.tree.set_node_placeholder(self.search_el.node_id, search_ph);
+
+        let filter_tok = zui_style.format_sized_tokens(sec_pre, tm.btn_filter_w, th);
+        let _ = self.tree.sync_node_style_and_text_in_place(self.filter_toggle_el.node_id, filter_tok.as_slice(), "筛选");
+
+        let locate_tok = zui_style.format_sized_tokens(act_pre, tm.btn_locate_w, th);
+        let locate_lbl = if is_cmp { "首差" } else { "定位首差" };
+        let _ = self.tree.sync_node_style_and_text_in_place(self.locate_diff_el.node_id, locate_tok.as_slice(), locate_lbl);
+
+        let swap_tok = zui_style.format_sized_tokens(sec_pre, tm.btn_swap_w, th);
+        let swap_lbl = if is_cmp { "换B" } else { "切换B" };
+        let _ = self.tree.sync_node_style_and_text_in_place(self.swap_btn_el.node_id, swap_tok.as_slice(), swap_lbl);
+
+        let copy_tok = zui_style.format_sized_tokens(sec_pre, tm.btn_copy_w, th);
+        let copy_lbl = if is_cmp { "复制" } else { "复制位置" };
+        let _ = self.tree.sync_node_style_and_text_in_place(self.copy_loc_el.node_id, copy_tok.as_slice(), copy_lbl);
+
+        let theme_tok = zui_style.format_sized_tokens(sec_pre, tm.btn_theme_w, th);
+        let theme_lbl = if is_cmp {
+            if self.dark_theme { "浅色" } else { "深色" }
+        } else {
+            if self.dark_theme { "切换浅色" } else { "切换深色" }
+        };
+        let _ = self.tree.sync_node_style_and_text_in_place(self.theme_btn_el.node_id, theme_tok.as_slice(), theme_lbl);
+
+        let pop_tok = zui_style.format_sized_tokens(sec_pre, tm.btn_popup_w, th);
+        let pop_lbl = if is_cmp { "弹窗" } else { "详情弹窗" };
+        let _ = self.tree.sync_node_style_and_text_in_place(self.popup_btn_el.node_id, pop_tok.as_slice(), pop_lbl);
+
+        let badge_w = zui_abi.f64_max(110.0, tm.badge_avail_width(viewport_w));
+        let badge_tok = zui_style.format_sized_tokens("", badge_w, th - 4.0);
+        let _ = self.tree.set_node_style_tokens(self.badge_el.node_id, badge_tok.as_slice());
+
+        // Filter bar: identical compact/regular widths and non-truncated labels at launch and on resize!
+        let _ = self.tree.set_node_style_tokens(self.filter_bar_el.node_id, tm.filter_bar_row_tokens());
+        let diff_chk_lbl = if self.mode.is_single_file() {
+            if is_cmp { "仅标记" } else { "仅看录制标记" }
+        } else {
+            if is_cmp { "仅差异" } else { "仅看差异" }
+        };
+        let diff_chk_tok = zui_style.format_sized_tokens("", tm.checkbox_diff_w, 24.0);
+        let _ = self.tree.sync_node_style_and_text_in_place(self.only_diff_el.node_id, diff_chk_tok.as_slice(), diff_chk_lbl);
+
+        let fail_chk_lbl = if is_cmp { "仅失败" } else { "仅看失败" };
+        let fail_chk_tok = zui_style.format_sized_tokens("", tm.checkbox_fail_w, 24.0);
+        let _ = self.tree.sync_node_style_and_text_in_place(self.only_failed_el.node_id, fail_chk_tok.as_slice(), fail_chk_lbl);
+
+        let hint_w = zui_abi.f64_max(140.0, f64(lm.split_w) - tm.checkbox_diff_w - tm.checkbox_fail_w - 32.0);
+        let hint_tok = zui_style.format_sized_tokens("tx-mut", hint_w, 22.0);
+        let hint_text = if is_cmp {
+            "比对: 键/类/级/哈希/标题/目标/详情"
+        } else {
+            zui_data.comparison_scope_description_cn()
+        };
+        let _ = self.tree.sync_node_style_and_text_in_place(self.filter_hint_el.node_id, hint_tok.as_slice(), hint_text);
     }
 
     pub fn current_detail_identity(self^) -> DetailContentIdentity {
@@ -2772,6 +2850,7 @@ impl InspectorCore {
     // Mutate persistent ControlTree nodes in-place with KEY-STABLE virtual list reconciliation!
     fn sync_nodes_in_place(self~, driver: zui_host.HostDriver~, lm: LayoutMetrics) {
         let _ = self.pull_reactive_theme(lm);
+        self.sync_responsive_chrome_in_place(driver.env.viewport.w, lm);
 
         // 1. Search editor text & selection
         let disp_search = self.search_editor.display_text_bytes();
@@ -2804,10 +2883,8 @@ impl InspectorCore {
             self.tree.set_node_selection(self.swap_input_el.node_id, self.swap_editor.sel_anchor(), self.swap_editor.caret_byte());
         }
 
-        // 5. Filter bar
+        // 5. Filter bar checked states (labels & widths already synced by sync_responsive_chrome_in_place!)
         let _ = self.tree.set_node_hidden(self.filter_bar_el.node_id, !self.filter_panel_open);
-        let diff_chk_lbl = if self.mode.is_single_file() { "仅看录制标记" } else { "仅看差异" };
-        let _ = self.tree.set_node_text(self.only_diff_el.node_id, diff_chk_lbl);
         let _ = self.tree.set_node_checked(self.only_diff_el.node_id, self.only_diff);
         let _ = self.tree.set_node_checked(self.only_failed_el.node_id, self.only_failed);
 
