@@ -300,9 +300,20 @@ pub enum PlanValidationError {
     BorrowedPassMutatesAttachmentOps(u64),
     InvalidDependencyOrder(i64),
     EmptyColorAttachments(u64),
+    DeviceLost,
+    DeviceMismatch,
+    SurfaceDetached,
+    SurfaceMismatch,
+    StaleEnvRev,
+    InvalidTicket,
 }
 
 pub struct RenderPlan {
+    pub root: zui_abi.RootId,
+    pub surface: zui_abi.SurfaceId,
+    pub device: zui_abi.DeviceId,
+    pub env_rev: u64,
+    pub output_seq: zui_abi.OutputSeq,
     pub passes: Vec<RenderPassPlan>,
     pub dependencies: Vec<PassDependency>,
 }
@@ -370,6 +381,29 @@ fn lower_attachment_for_backend(att: AttachmentAccess, backend: TargetBackend) -
 impl RenderPlan {
     pub fn new() -> RenderPlan {
         return RenderPlan {
+            root: zui_abi.RootId.invalid(),
+            surface: zui_abi.SurfaceId.invalid(),
+            device: zui_abi.DeviceId.invalid(),
+            env_rev: 0u64,
+            output_seq: zui_abi.OutputSeq { seq: 0u64 },
+            passes: Vec.new(),
+            dependencies: Vec.new(),
+        };
+    }
+
+    pub fn new_for_target(
+        root: zui_abi.RootId,
+        surface: zui_abi.SurfaceId,
+        device: zui_abi.DeviceId,
+        env_rev: u64,
+        output_seq: zui_abi.OutputSeq
+    ) -> RenderPlan {
+        return RenderPlan {
+            root: root,
+            surface: surface,
+            device: device,
+            env_rev: env_rev,
+            output_seq: output_seq,
             passes: Vec.new(),
             dependencies: Vec.new(),
         };
@@ -436,7 +470,13 @@ impl RenderPlan {
     // On WebGPU, maps DiscardPrevious -> Clear legally; on Vulkan/Metal, enables transient tile memory
     // when attachments discard without subsequent readers.
     pub fn lower_for_backend(self^, backend: TargetBackend) -> RenderPlan {
-        var out = RenderPlan.new();
+        var out = RenderPlan.new_for_target(
+            self.root,
+            self.surface,
+            self.device,
+            self.env_rev,
+            self.output_seq
+        );
         let ps = self.passes.as_slice();
         let supports_transient = backend match {
             TargetBackend.Vulkan => { true }
@@ -607,10 +647,11 @@ pub struct PrepareOptions {
 }
 
 impl PrepareOptions {
-    pub fn standalone_window(
+    pub fn standalone_window_with_env(
         root: zui_abi.RootId,
         surface: zui_abi.SurfaceId,
         device: zui_abi.DeviceId,
+        env_rev: u64,
         viewport: zui_abi.RectF,
         scale: f64
     ) -> PrepareOptions {
@@ -618,7 +659,7 @@ impl PrepareOptions {
             root: root,
             surface: surface,
             device: device,
-            env_rev: 1u64,
+            env_rev: env_rev,
             output_seq: zui_abi.OutputSeq { seq: 1u64 },
             viewport: viewport,
             scale: scale,
@@ -631,10 +672,21 @@ impl PrepareOptions {
         };
     }
 
-    pub fn borrowed_hud(
+    pub fn standalone_window(
         root: zui_abi.RootId,
         surface: zui_abi.SurfaceId,
         device: zui_abi.DeviceId,
+        viewport: zui_abi.RectF,
+        scale: f64
+    ) -> PrepareOptions {
+        return PrepareOptions.standalone_window_with_env(root, surface, device, 1u64, viewport, scale);
+    }
+
+    pub fn borrowed_hud_with_env(
+        root: zui_abi.RootId,
+        surface: zui_abi.SurfaceId,
+        device: zui_abi.DeviceId,
+        env_rev: u64,
         viewport: zui_abi.RectF,
         scale: f64
     ) -> PrepareOptions {
@@ -642,7 +694,7 @@ impl PrepareOptions {
             root: root,
             surface: surface,
             device: device,
-            env_rev: 1u64,
+            env_rev: env_rev,
             output_seq: zui_abi.OutputSeq { seq: 1u64 },
             viewport: viewport,
             scale: scale,
@@ -653,6 +705,16 @@ impl PrepareOptions {
             clear_color: zui_abi.LinearRgba.transparent(),
             incomplete_critical_content: false,
         };
+    }
+
+    pub fn borrowed_hud(
+        root: zui_abi.RootId,
+        surface: zui_abi.SurfaceId,
+        device: zui_abi.DeviceId,
+        viewport: zui_abi.RectF,
+        scale: f64
+    ) -> PrepareOptions {
+        return PrepareOptions.borrowed_hud_with_env(root, surface, device, 1u64, viewport, scale);
     }
 }
 
@@ -775,7 +837,7 @@ pub fn prepare_frame(
             authority: opts.authority,
             status: PreparedStatus.TargetIncompatible,
             batches: Vec.new(),
-            passes: RenderPlan.new(),
+            passes: RenderPlan.new_for_target(opts.root, opts.surface, opts.device, opts.env_rev, opts.output_seq),
             pending_uploads: copied_uploads,
             culled_ops: 0,
             total_draw_ops: 0,
@@ -950,7 +1012,7 @@ pub fn prepare_frame(
     }
 
     // Build RenderPlan according to host PassAuthority (v0.6.2 §6.1).
-    var plan = RenderPlan.new();
+    var plan = RenderPlan.new_for_target(opts.root, opts.surface, opts.device, opts.env_rev, opts.output_seq);
     var status = PreparedStatus.Ready;
 
     let has_uploads = copied_uploads.len() > 0;
@@ -1261,6 +1323,40 @@ impl DeviceState {
         return Option.<ResourceLease>.Some(lease);
     }
 
+    // v0.6.2 §6.5: Strict device/surface/env_rev validation before encoding or minting a FrameTicket.
+    pub fn validate_render_plan(
+        self^,
+        plan: RenderPlan^,
+        min_env_rev: u64
+    ) -> ()!PlanValidationError {
+        if !self.alive {
+            return .err(PlanValidationError.DeviceLost);
+        }
+        if !plan.device.eq(self.device) {
+            return .err(PlanValidationError.DeviceMismatch);
+        }
+        if !plan.surface.is_valid() || !self.is_surface_attached(plan.surface) {
+            return .err(PlanValidationError.SurfaceDetached);
+        }
+        if min_env_rev > 0u64 && plan.env_rev < min_env_rev {
+            return .err(PlanValidationError.StaleEnvRev);
+        }
+        plan.validate()!;
+        return ();
+    }
+
+    pub fn begin_plan_ticket(
+        self~,
+        plan: RenderPlan^,
+        min_env_rev: u64
+    ) -> FrameTicket!PlanValidationError {
+        self.validate_render_plan(plan, min_env_rev)!;
+        self.begin_frame_ticket(plan.root, plan.surface, plan.env_rev, plan.output_seq) match {
+            Option.Some(t) => { return t; }
+            Option.None() => { return .err(PlanValidationError.InvalidTicket); }
+        };
+    }
+
     pub fn begin_frame_ticket(
         self~,
         root: zui_abi.RootId,
@@ -1297,7 +1393,8 @@ impl DeviceState {
                     return false;
                 }
                 let surf = ts[i].surface;
-                if !self.is_surface_attached(surf) {
+                let dev = ts[i].device;
+                if !dev.eq(self.device) || !self.is_surface_attached(surf) {
                     let ts2 = self.tickets.as_mut_slice();
                     ts2[i].state = TicketState.Discarded;
                     return false;
@@ -1327,8 +1424,9 @@ impl DeviceState {
         }
         if found < 0 { return false; }
         let surf = ts[found].surface;
+        let dev = ts[found].device;
         let was_submitted = ticket_state_eq(ts[found].state, TicketState.Submitted);
-        let still_live = self.alive && self.is_surface_attached(surf);
+        let still_live = self.alive && dev.eq(self.device) && self.is_surface_attached(surf);
 
         let tsm = self.tickets.as_mut_slice();
         if !was_submitted {

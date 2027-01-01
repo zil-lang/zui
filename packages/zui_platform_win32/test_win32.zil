@@ -152,15 +152,152 @@ pub fn test_win32_async_clipboard_and_d3d12_borrowed_hud_and_device_removed() ->
     let no_uploads: Vec<zui_gfx.PendingAtlasUpload> = Vec.new();
     let prep = zui_gfx.prepare_frame(dl^, no_uploads.as_slice(), opts);
     if !d3d.encode_prepared(prep^) { return 7; }
+    if d3d.last_ticket_id == 0u64 { return 10; }
 
-    d3d.device_state.begin_frame_ticket(
-        host.driver.root, host.driver.surface, 1u64, zui_abi.OutputSeq { seq: 1u64 },
-    ) match {
-        Option.Some(tkt) => { let _ = d3d.device_state.submit_ticket(tkt.ticket_id); }
-        Option.None() => { return 10; }
-    };
     d3d.on_dxgi_device_removed();
     if d3d.device_removed_count != 1 { return 8; }
     if d3d.device_state.count_tickets_in_state(zui_gfx.TicketState.DeviceLost) != 1 { return 9; }
     return 0;
 }
+
+pub fn test_d3d12_surface_rebind_and_device_recovery_rejects_stale_plans() -> i32 {
+    let root = zui_abi.RootId.new(1u64, 1u64);
+    let s1 = zui_abi.SurfaceId.new(10u64, 1u64);
+    let s2 = zui_abi.SurfaceId.new(10u64, 2u64);
+    let s3 = zui_abi.SurfaceId.new(10u64, 3u64);
+    let vp = zui_abi.RectF.new(0.0, 0.0, 640.0, 480.0);
+
+    var d3d = win32.D3D12Backend.new_standalone(1u64, s1);
+    d3d.on_env_changed(2u64);
+    let dev1 = d3d.device_state.device;
+
+    var dl = zui_2d.DrawList.new();
+    dl.fill_rect(
+        zui_abi.RectF.new(16.0, 16.0, 200.0, 80.0),
+        zui_abi.CornerRadiiF.zero(),
+        zui_abi.LinearRgba.from_straight(0.2f32, 0.5f32, 0.8f32, 1.0f32),
+    );
+    let no_uploads: Vec<zui_gfx.PendingAtlasUpload> = Vec.new();
+
+    // 1. Prepare frame F1 on surface S1 (env_rev = 2) -> encode_render_plan(F1) succeeds (ticket_1).
+    let opts1 = zui_gfx.PrepareOptions.standalone_window_with_env(root, s1, dev1, 2u64, vp, 1.0);
+    let f1 = zui_gfx.prepare_frame(dl^, no_uploads.as_slice(), opts1);
+    let ticket_1 = d3d.encode_render_plan(f1.passes^) match {
+        .ok(enc) => {
+            if enc.passes.len() != 1 { return 1; }
+            enc.ticket_id
+        }
+        .err(_) => { return 2; }
+    };
+    if d3d.last_ticket_id != ticket_1 || d3d.recorded_passes != 1 { return 3; }
+
+    // Begin an unsubmitted pending ticket on S1 so detach_surface proves pending tickets are revoked.
+    d3d.device_state.begin_frame_ticket(root, s1, 2u64, zui_abi.OutputSeq { seq: 2u64 }) match {
+        Option.Some(_) => {}
+        Option.None() => { return 4; }
+    };
+
+    // 2. Detach S1 and attach S2 (gen + 1) -> encoding OLD frame F1 on S2 MUST FAIL (rejected_stale_frames == 1)!
+    let discarded = d3d.detach_surface(s1);
+    if discarded != 1 { return 5; }
+    d3d.attach_surface_with_env(s2, 3u64);
+
+    d3d.encode_render_plan(f1.passes^) match {
+        .ok(_) => { return 6; }
+        .err(e) => {
+            e match {
+                zui_gfx.PlanValidationError.SurfaceDetached => {}
+                _ => { return 7; }
+            };
+        }
+    };
+    if d3d.rejected_stale_frames != 1u64 { return 8; }
+    if d3d.recorded_passes != 1 { return 9; }
+
+    // 3. Retiring previously submitted ticket_1 after detach succeeds cleanly as late retirement!
+    if d3d.complete_submitted_ticket(ticket_1) { return 10; }
+    if d3d.retired_late_frames != 1u64 { return 11; }
+    d3d.device_state.get_ticket(ticket_1) match {
+        Option.Some(t) => {
+            if !zui_gfx.ticket_state_eq(t.state, zui_gfx.TicketState.Completed) || !t.is_late_receipt {
+                return 12;
+            }
+        }
+        Option.None() => { return 13; }
+    };
+
+    // Stale env_rev (2 < min_env_rev 3) on S2 MUST also fail before recording!
+    let opts_stale_env = zui_gfx.PrepareOptions.standalone_window_with_env(root, s2, dev1, 2u64, vp, 1.0);
+    let f_stale_env = zui_gfx.prepare_frame(dl^, no_uploads.as_slice(), opts_stale_env);
+    d3d.encode_render_plan(f_stale_env.passes^) match {
+        .ok(_) => { return 14; }
+        .err(e) => {
+            e match {
+                zui_gfx.PlanValidationError.StaleEnvRev => {}
+                _ => { return 15; }
+            };
+        }
+    };
+    if d3d.rejected_stale_frames != 2u64 { return 16; }
+
+    // 4. Re-preparing fresh frame F2 on S2 (env_rev = 3) -> encode_render_plan(F2) SUCCEEDS!
+    let opts2 = zui_gfx.PrepareOptions.standalone_window_with_env(root, s2, dev1, 3u64, vp, 1.0);
+    let f2 = zui_gfx.prepare_frame(dl^, no_uploads.as_slice(), opts2);
+    let ticket_2 = d3d.encode_render_plan(f2.passes^) match {
+        .ok(enc) => { enc.ticket_id }
+        .err(_) => { return 17; }
+    };
+    if d3d.last_ticket_id != ticket_2 || d3d.recorded_passes != 2 { return 18; }
+
+    // 5. After DXGI_ERROR_DEVICE_REMOVED + recovery (new DeviceId), old F2 is REJECTED
+    //    and fresh F3 on new DeviceId + SurfaceId SUCCEEDS!
+    d3d.on_dxgi_device_removed();
+    d3d.encode_render_plan(f2.passes^) match {
+        .ok(_) => { return 19; }
+        .err(e) => {
+            e match {
+                zui_gfx.PlanValidationError.DeviceLost => {}
+                _ => { return 20; }
+            };
+        }
+    };
+    if d3d.rejected_stale_frames != 3u64 { return 21; }
+
+    // Late completion of ticket_2 after device removal retires cleanly as late frame.
+    if d3d.complete_submitted_ticket(ticket_2) { return 22; }
+    if d3d.retired_late_frames != 2u64 { return 23; }
+
+    // Recover device: mints DeviceId with gen + 1 and attaches new surface S3.
+    let dev2 = d3d.recover_device(s3);
+    if dev2.gen != dev1.gen + 1u64 { return 24; }
+
+    // Old F2 (prepared for dev1 + s2) MUST be rejected with DeviceMismatch!
+    d3d.encode_render_plan(f2.passes^) match {
+        .ok(_) => { return 25; }
+        .err(e) => {
+            e match {
+                zui_gfx.PlanValidationError.DeviceMismatch => {}
+                _ => { return 26; }
+            };
+        }
+    };
+    if d3d.rejected_stale_frames != 4u64 { return 27; }
+
+    // encode_prepared(f1) MUST also fail (no bypass around encode_render_plan).
+    if d3d.encode_prepared(f1^) { return 28; }
+    if d3d.rejected_stale_frames != 5u64 { return 29; }
+
+    // Fresh frame F3 on recovered dev2 + s3 (env_rev = 4) SUCCEEDS and completes live!
+    d3d.on_env_changed(4u64);
+    let opts3 = zui_gfx.PrepareOptions.standalone_window_with_env(root, s3, dev2, 4u64, vp, 1.0);
+    let f3 = zui_gfx.prepare_frame(dl^, no_uploads.as_slice(), opts3);
+    let ticket_3 = d3d.encode_render_plan(f3.passes^) match {
+        .ok(enc) => { enc.ticket_id }
+        .err(_) => { return 30; }
+    };
+    if ticket_3 <= ticket_2 || d3d.recorded_passes != 3 { return 31; }
+    if !d3d.complete_submitted_ticket(ticket_3) { return 32; }
+    if d3d.retired_late_frames != 2u64 { return 33; }
+    return 0;
+}
+
