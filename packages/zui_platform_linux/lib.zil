@@ -949,8 +949,9 @@ impl WlShmPresenter {
     }
 
     // Stage 1 (Pre-validate & Package ONLY — NEVER flips buffer slot or clears HostDriver dirty flags!):
-    // Validates the unified `PresentCandidate` via `driver.validate_present_candidate(...)`
-    // BEFORE touching pixel buffers (`surf.to_bgra8()` / `checksum_u64()`).
+    // Validates `surf.surface_id`, unified `PresentCandidate` via `driver.validate_present_candidate(...)`,
+    // `surf.scale`, and `surf.env_rev` (DPI-invariant same-physical-size guard)
+    // BEFORE touching pixel buffers (`surf.to_bgra8()` / `checksum_u64()`) or HostDriver state.
     pub fn package_software_surface(
         self^,
         driver: zui_host.HostDriver^,
@@ -964,9 +965,20 @@ impl WlShmPresenter {
         {
             return (zui_host.PresentOutcome.RejectedStaleSurface, Option.<WlShmFramePacket>.None());
         }
+        if surf.surface_id.is_valid() && !surf.surface_id.eq(candidate.surface) {
+            return (zui_host.PresentOutcome.RejectedStaleSurface, Option.<WlShmFramePacket>.None());
+        }
         let pre_out = driver.validate_present_candidate(candidate);
         if !pre_out.is_accepted() {
             return (pre_out, Option.<WlShmFramePacket>.None());
+        }
+        if zui_abi.f64_abs(surf.scale - driver.env.scale) > 0.0001 {
+            return (zui_host.PresentOutcome.RejectedStaleEnv, Option.<WlShmFramePacket>.None());
+        }
+        if surf.env_rev != 0u64
+            && (surf.env_rev != candidate.env_rev || surf.env_rev != driver.env.rev)
+        {
+            return (zui_host.PresentOutcome.RejectedStaleEnv, Option.<WlShmFramePacket>.None());
         }
         let same_presented_target = driver.last_presented_surface.eq(driver.surface)
             && driver.last_presented_device.eq(driver.device)
@@ -1017,6 +1029,8 @@ impl WlShmPresenter {
             let live_out = driver.validate_present_candidate(candidate);
             if !live_out.is_accepted() {
                 eff_out = live_out;
+            } else if zui_abi.f64_abs(packet.scale - driver.env.scale) > 0.0001 {
+                eff_out = zui_host.PresentOutcome.RejectedStaleEnv;
             }
         }
         if !eff_out.is_accepted() {
@@ -1096,7 +1110,7 @@ impl WlShmPresenter {
         surf: zui_2d.SoftwareSurface^,
         damage: zui_abi.RectI
     ) -> Option<WlShmFramePacket> {
-        let env_rev = driver.env.rev;
+        let env_rev = if surf.env_rev != 0u64 { surf.env_rev } else { driver.env.rev };
         let layout_rev = driver.layout_dirty_rev;
         let paint_rev = driver.paint_dirty_rev;
         let same_presented_target = driver.last_presented_surface.eq(driver.surface)
@@ -1229,6 +1243,47 @@ impl WaylandHost {
     pub fn on_xdg_toplevel_configure(self~, width: f64, height: f64) {
         self.driver.on_viewport_changed(width, height, self.driver.env.scale);
         self.surface_reconfigure_count += 1;
+    }
+
+    // Host-coupled xdg_toplevel.configure helper: updates HostDriver viewport/env_rev
+    // via `on_xdg_toplevel_configure` AND immediately synchronizes `vk.on_env_changed`
+    // so both standalone and host-checked Vulkan entrypoints observe the exact same env_rev.
+    pub fn on_xdg_toplevel_configure_with_vulkan(
+        self~,
+        vk: VulkanBackend~,
+        width: i64,
+        height: i64
+    ) {
+        self.on_xdg_toplevel_configure(f64(width), f64(height));
+        vk.on_env_changed(self.driver.env.rev);
+    }
+
+    // Host-coupled Stage 1+2 Vulkan presentation: validates against live `self.driver`
+    // and compiles/queues strictly through `vk.prepare_and_queue_present(...)`.
+    pub fn prepare_vulkan_present(
+        self^,
+        vk: VulkanBackend~,
+        frame: zui_gfx.PreparedFrame^,
+        covered_layout_rev: u64,
+        covered_paint_rev: u64
+    ) -> (zui_host.PresentOutcome, PendingVulkanPresent) {
+        return vk.prepare_and_queue_present(
+            self.driver^,
+            frame,
+            covered_layout_rev,
+            covered_paint_rev
+        );
+    }
+
+    // Host-coupled Stage 3 Vulkan presentation completion: delivers the swapchain
+    // outcome strictly through `vk.complete_present(self.driver~, ...)`.
+    pub fn complete_vulkan_present(
+        self~,
+        vk: VulkanBackend~,
+        pending: PendingVulkanPresent,
+        swapchain_outcome: zui_host.PresentOutcome
+    ) -> zui_host.PresentOutcome {
+        return vk.complete_present(self.driver~, pending, swapchain_outcome);
     }
 
     // HostView swap revokes old text input and pending clipboard offers cleanly (§6.5).
@@ -1753,9 +1808,13 @@ impl VulkanBackend {
         };
     }
 
-    // Unified standalone submission entry: enforces identical device, surface,
-    // `env_rev >= min_env_rev` & `passes.env_rev >= min_env_rev`, readiness, and plan validity
-    // checks BEFORE compiling or touching GPU tickets, then queues & completes the GPU ticket.
+    // Standalone backend submission entry: without a `HostDriver`, an independent
+    // `VulkanBackend` can only validate backend-known state (`device`, attached `surface`,
+    // `min_env_rev`, readiness, and plan validity) BEFORE compiling or touching GPU tickets.
+    // Host-coupled applications MUST use `WaylandHost.prepare_vulkan_present` /
+    // `WaylandHost.complete_vulkan_present` (or `prepare_and_queue_present` / `complete_present`)
+    // and `WaylandHost.on_xdg_toplevel_configure_with_vulkan` so live host target validation
+    // and `min_env_rev` synchronization are always enforced together.
     pub fn submit_prepared_frame_outcome(
         self~,
         frame: zui_gfx.PreparedFrame^
