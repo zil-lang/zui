@@ -17,6 +17,7 @@
 //           coalesced layout (layout runs at render/hit-test boundary, never per keystroke),
 //           and real `env_rev` propagation into `RenderPlan` / `FrameTicket`.
 
+import std.env;
 import std.fs;
 import std.string;
 import zui_abi;
@@ -242,8 +243,115 @@ pub fn encode_prefs_v1(p: InspectorPrefs) -> Vec<u8> {
     return out;
 }
 
-pub fn decode_prefs_v1(data: [u8]^) -> Option<InspectorPrefs> {
-    if data.len() < 12 { return Option.None(); }
+pub enum PrefsLoadStatus {
+    Loaded,
+    MissingFile,
+    IncompatibleVersion,
+    UnrecognizedFormat,
+    MalformedContent,
+    ReadError,
+}
+
+impl PrefsLoadStatus {
+    fn tag(self^) -> u32 {
+        return self.* match {
+            PrefsLoadStatus.Loaded => 1u32,
+            PrefsLoadStatus.MissingFile => 2u32,
+            PrefsLoadStatus.IncompatibleVersion => 3u32,
+            PrefsLoadStatus.UnrecognizedFormat => 4u32,
+            PrefsLoadStatus.MalformedContent => 5u32,
+            PrefsLoadStatus.ReadError => 6u32,
+        };
+    }
+
+    pub fn eq(self^, other: PrefsLoadStatus) -> bool {
+        return self.tag() == other.tag();
+    }
+}
+
+pub struct PrefsLoadResult {
+    pub status: PrefsLoadStatus,
+    pub prefs: InspectorPrefs,
+    pub found_version: u32,
+    pub message: string.String,
+}
+
+pub enum PrefsSaveStatus {
+    Saved,
+    RefusedOverwriteUnknown,
+    RefusedIncompatibleVersion,
+    RefusedDirectoryTarget,
+    PathConflict,
+    WriteTempFailed,
+    RenameFailed,
+}
+
+impl PrefsSaveStatus {
+    fn tag(self^) -> u32 {
+        return self.* match {
+            PrefsSaveStatus.Saved => 1u32,
+            PrefsSaveStatus.RefusedOverwriteUnknown => 2u32,
+            PrefsSaveStatus.RefusedIncompatibleVersion => 3u32,
+            PrefsSaveStatus.RefusedDirectoryTarget => 4u32,
+            PrefsSaveStatus.PathConflict => 5u32,
+            PrefsSaveStatus.WriteTempFailed => 6u32,
+            PrefsSaveStatus.RenameFailed => 7u32,
+        };
+    }
+
+    pub fn eq(self^, other: PrefsSaveStatus) -> bool {
+        return self.tag() == other.tag();
+    }
+
+    pub fn is_ok(self^) -> bool {
+        return self.tag() == 1u32;
+    }
+}
+
+pub struct PrefsSaveResult {
+    pub status: PrefsSaveStatus,
+    pub message: string.String,
+}
+
+impl PrefsSaveResult {
+    pub fn is_ok(self^) -> bool {
+        return self.status.is_ok();
+    }
+}
+
+fn bytes_starts_with_ascii(s: [u8]^, prefix: [u8]^) -> bool {
+    if s.len() < prefix.len() { return false; }
+    var i: i64 = 0;
+    while i < prefix.len() {
+        if s[i] != prefix[i] { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn make_prefs_diag(prefix: [u8]^, path: [u8]^, suffix: [u8]^) -> string.String {
+    var buf: Vec<u8> = Vec.new();
+    push_bytes(buf~, prefix);
+    if path.len() > 0 {
+        push_bytes(buf~, " [");
+        push_bytes(buf~, path);
+        push_bytes(buf~, "]");
+    }
+    if suffix.len() > 0 {
+        push_bytes(buf~, suffix);
+    }
+    return zui_data.string_from_bytes_lossless(buf.as_slice());
+}
+
+pub fn decode_prefs_checked(data: [u8]^, path: [u8]^) -> PrefsLoadResult {
+    if data.len() < 12 {
+        return PrefsLoadResult {
+            status: PrefsLoadStatus.UnrecognizedFormat,
+            prefs: InspectorPrefs.defaults(),
+            found_version: 0u32,
+            message: make_prefs_diag("偏好文件格式无法识别（不是 ZUI_PREFS_V1）", path, "，原文件已保持不变"),
+        };
+    }
     var p = InspectorPrefs.defaults();
     var saw_header = false;
     var pos: i64 = 0;
@@ -255,10 +363,42 @@ pub fn decode_prefs_v1(data: [u8]^) -> Option<InspectorPrefs> {
         if end > pos {
             let line = data[pos..end];
             if !saw_header {
-                if !bytes_eq_ascii(line, "ZUI_PREFS_V1") {
-                    return Option.None();
+                if bytes_eq_ascii(line, "ZUI_PREFS_V1") {
+                    saw_header = true;
+                } else if bytes_starts_with_ascii(line, "ZUI_PREFS_V") && line.len() > 11 {
+                    let (ok_v, ver_n) = parse_pref_i64(line[11..line.len()]);
+                    if ok_v && ver_n > 0 {
+                        var mb: Vec<u8> = Vec.new();
+                        push_bytes(mb~, "偏好文件版本不兼容 (ZUI_PREFS_V");
+                        push_i64(mb~, ver_n);
+                        push_bytes(mb~, "，当前仅支持 V1)");
+                        if path.len() > 0 {
+                            push_bytes(mb~, " [");
+                            push_bytes(mb~, path);
+                            push_bytes(mb~, "]");
+                        }
+                        push_bytes(mb~, "，拒绝覆盖并保持原文件不变");
+                        return PrefsLoadResult {
+                            status: PrefsLoadStatus.IncompatibleVersion,
+                            prefs: InspectorPrefs.defaults(),
+                            found_version: u32(ver_n),
+                            message: zui_data.string_from_bytes_lossless(mb.as_slice()),
+                        };
+                    }
+                    return PrefsLoadResult {
+                        status: PrefsLoadStatus.UnrecognizedFormat,
+                        prefs: InspectorPrefs.defaults(),
+                        found_version: 0u32,
+                        message: make_prefs_diag("偏好文件头格式无法识别（不是 ZUI_PREFS_V1）", path, "，拒绝覆盖并保持原文件不变"),
+                    };
+                } else {
+                    return PrefsLoadResult {
+                        status: PrefsLoadStatus.UnrecognizedFormat,
+                        prefs: InspectorPrefs.defaults(),
+                        found_version: 0u32,
+                        message: make_prefs_diag("现有文件不是 ZUI_PREFS_V1 偏好文件", path, "，拒绝覆盖并保持原文件不变"),
+                    };
                 }
-                saw_header = true;
             } else {
                 var eq_i: i64 = -1;
                 var j: i64 = 0;
@@ -270,12 +410,24 @@ pub fn decode_prefs_v1(data: [u8]^) -> Option<InspectorPrefs> {
                     j += 1;
                 }
                 if eq_i <= 0 || eq_i + 1 >= line.len() {
-                    return Option.None();
+                    return PrefsLoadResult {
+                        status: PrefsLoadStatus.MalformedContent,
+                        prefs: InspectorPrefs.defaults(),
+                        found_version: 1u32,
+                        message: make_prefs_diag("偏好文件内容损坏（缺少合法键值项）", path, "，拒绝覆盖并保持原文件不变"),
+                    };
                 }
                 let k = line[0..eq_i];
                 let v = line[(eq_i + 1)..line.len()];
                 let (ok_n, num) = parse_pref_i64(v);
-                if !ok_n { return Option.None(); }
+                if !ok_n {
+                    return PrefsLoadResult {
+                        status: PrefsLoadStatus.MalformedContent,
+                        prefs: InspectorPrefs.defaults(),
+                        found_version: 1u32,
+                        message: make_prefs_diag("偏好文件字段值非法", path, "，拒绝覆盖并保持原文件不变"),
+                    };
+                }
                 if bytes_eq_ascii(k, "split_ratio_milli") {
                     p.split_ratio = zui_abi.f64_clamp(f64(num) / 1000.0, 0.30, 0.70);
                 } else if bytes_eq_ascii(k, "dark_theme") {
@@ -290,27 +442,320 @@ pub fn decode_prefs_v1(data: [u8]^) -> Option<InspectorPrefs> {
                     p.filter_panel_open = num != 0;
                 } else if bytes_eq_ascii(k, "active_tab") {
                     p.active_tab = if num == i64(tab_key_diff()) { tab_key_diff() } else { tab_key_overview() };
+                } else {
+                    return PrefsLoadResult {
+                        status: PrefsLoadStatus.MalformedContent,
+                        prefs: InspectorPrefs.defaults(),
+                        found_version: 1u32,
+                        message: make_prefs_diag("偏好文件包含未知配置项", path, "，拒绝覆盖并保持原文件不变"),
+                    };
                 }
             }
         }
         pos = end + 1;
     }
-    if !saw_header { return Option.None(); }
-    return Option.Some(p);
-}
-
-pub fn save_prefs_file(path: [u8]^, p: InspectorPrefs) -> bool {
-    let buf = encode_prefs_v1(p);
-    return fs.write_bytes(path, buf.as_slice()) match {
-        .ok(_) => true,
-        .err(_) => false,
+    if !saw_header {
+        return PrefsLoadResult {
+            status: PrefsLoadStatus.UnrecognizedFormat,
+            prefs: InspectorPrefs.defaults(),
+            found_version: 0u32,
+            message: make_prefs_diag("偏好文件为空或缺少 ZUI_PREFS_V1 文件头", path, "，拒绝覆盖并保持原文件不变"),
+        };
+    }
+    return PrefsLoadResult {
+        status: PrefsLoadStatus.Loaded,
+        prefs: p,
+        found_version: 1u32,
+        message: string.empty(),
     };
 }
 
-pub fn load_prefs_file(path: [u8]^) -> Option<InspectorPrefs> {
+pub fn decode_prefs_v1(data: [u8]^) -> Option<InspectorPrefs> {
+    let r = decode_prefs_checked(data, "");
+    if r.status.eq(PrefsLoadStatus.Loaded) {
+        return Option.Some(r.prefs);
+    }
+    return Option.None();
+}
+
+pub fn load_prefs_file_checked(path: [u8]^) -> PrefsLoadResult {
+    if !fs.exists(path) {
+        return PrefsLoadResult {
+            status: PrefsLoadStatus.MissingFile,
+            prefs: InspectorPrefs.defaults(),
+            found_version: 0u32,
+            message: string.empty(),
+        };
+    }
+    if fs.is_dir(path) {
+        return PrefsLoadResult {
+            status: PrefsLoadStatus.ReadError,
+            prefs: InspectorPrefs.defaults(),
+            found_version: 0u32,
+            message: make_prefs_diag("偏好路径指向目录而非文件", path, "，拒绝读取或写入"),
+        };
+    }
     return fs.read_to_bytes(path) match {
-        .ok(bytes) => decode_prefs_v1(bytes.as_slice()),
-        .err(_) => Option.None(),
+        .ok(bytes) => decode_prefs_checked(bytes.as_slice(), path),
+        .err(_) => PrefsLoadResult {
+            status: PrefsLoadStatus.ReadError,
+            prefs: InspectorPrefs.defaults(),
+            found_version: 0u32,
+            message: make_prefs_diag("无法读取现有偏好文件（请检查权限）", path, "，拒绝覆盖并保持原文件不变"),
+        },
+    };
+}
+
+// Atomic, overwrite-protected preference save (P0 · UI-1):
+// 1. Initializes ONLY when target does not exist, OR updates ONLY when existing file is valid ZUI_PREFS_V1.
+// 2. Refuses overwriting any unknown format (e.g. ZUI_REPLAY_V1), incompatible version (e.g. ZUI_PREFS_V2),
+//    malformed file, unreadable file, or directory target — leaving original bytes 100% untouched!
+// 3. Writes complete payload to sibling temporary file `<path>.zui_prefs_tmp` first, then atomically renames!
+pub fn save_prefs_file_checked(path: [u8]^, p: InspectorPrefs) -> PrefsSaveResult {
+    if path.len() == 0 {
+        return PrefsSaveResult {
+            status: PrefsSaveStatus.WriteTempFailed,
+            message: zui_data.string_from_bytes_lossless("偏好保存失败: 路径为空"),
+        };
+    }
+    if fs.is_dir(path) {
+        return PrefsSaveResult {
+            status: PrefsSaveStatus.RefusedDirectoryTarget,
+            message: make_prefs_diag("偏好保存失败: 目标路径是目录", path, ""),
+        };
+    }
+    if fs.exists(path) {
+        let existing = load_prefs_file_checked(path);
+        if existing.status.eq(PrefsLoadStatus.IncompatibleVersion) {
+            return PrefsSaveResult {
+                status: PrefsSaveStatus.RefusedIncompatibleVersion,
+                message: existing.message,
+            };
+        }
+        if !existing.status.eq(PrefsLoadStatus.Loaded) {
+            return PrefsSaveResult {
+                status: PrefsSaveStatus.RefusedOverwriteUnknown,
+                message: existing.message,
+            };
+        }
+    }
+
+    let buf = encode_prefs_v1(p);
+    var tmp_path: Vec<u8> = Vec.new();
+    push_bytes(tmp_path~, path);
+    push_bytes(tmp_path~, ".zui_prefs_tmp");
+
+    let wrote_tmp = fs.write_bytes(tmp_path.as_slice(), buf.as_slice()) match {
+        .ok(_) => true,
+        .err(_) => false,
+    };
+    if !wrote_tmp {
+        return PrefsSaveResult {
+            status: PrefsSaveStatus.WriteTempFailed,
+            message: make_prefs_diag("偏好保存失败: 无法写入临时文件（请确认父目录存在且可写）", path, ""),
+        };
+    }
+
+    let renamed = fs.rename(tmp_path.as_slice(), path) match {
+        .ok(_) => true,
+        .err(_) => false,
+    };
+    if !renamed {
+        let _ = fs.remove_file(tmp_path.as_slice());
+        return PrefsSaveResult {
+            status: PrefsSaveStatus.RenameFailed,
+            message: make_prefs_diag("偏好保存失败: 原子替换目标文件失败（原文件未改动）", path, ""),
+        };
+    }
+
+    return PrefsSaveResult {
+        status: PrefsSaveStatus.Saved,
+        message: string.empty(),
+    };
+}
+
+pub fn save_prefs_file(path: [u8]^, p: InspectorPrefs) -> bool {
+    return save_prefs_file_checked(path, p).is_ok();
+}
+
+pub fn load_prefs_file(path: [u8]^) -> Option<InspectorPrefs> {
+    let r = load_prefs_file_checked(path);
+    if r.status.eq(PrefsLoadStatus.Loaded) {
+        return Option.Some(r.prefs);
+    }
+    return Option.None();
+}
+
+// ============================================================================
+// Portable Lexical Path Normalization & Centralized Output-Path Conflict Guard
+// ============================================================================
+
+fn is_path_absolute(p: [u8]^) -> bool {
+    if p.len() >= 1 && (p[0] == 47u8 || p[0] == 92u8) {
+        return true;
+    }
+    if p.len() >= 3 && p[1] == 58u8 && (p[2] == 47u8 || p[2] == 92u8) {
+        return true;
+    }
+    return false;
+}
+
+pub fn normalize_path_lexical(cwd: [u8]^, raw_path: [u8]^) -> Vec<u8> {
+    var combined: Vec<u8> = Vec.new();
+    if raw_path.len() == 0 {
+        return combined;
+    }
+    if !is_path_absolute(raw_path) && cwd.len() > 0 {
+        push_bytes(combined~, cwd);
+        combined.push(47u8);
+    }
+    var i: i64 = 0;
+    while i < raw_path.len() {
+        let ch = raw_path[i];
+        combined.push(if ch == 92u8 { 47u8 } else { ch });
+        i += 1;
+    }
+
+    let s = combined.as_slice();
+    let leading_slash = s.len() > 0 && s[0] == 47u8;
+    var seg_starts: Vec<i64> = Vec.new();
+    var seg_lens: Vec<i64> = Vec.new();
+    var pos: i64 = 0;
+    while pos < s.len() {
+        while pos < s.len() && s[pos] == 47u8 {
+            pos += 1;
+        }
+        let st = pos;
+        while pos < s.len() && s[pos] != 47u8 {
+            pos += 1;
+        }
+        let ln = pos - st;
+        if ln == 0 {
+            continue;
+        }
+        if ln == 1 && s[st] == 46u8 {
+            continue;
+        }
+        if ln == 2 && s[st] == 46u8 && s[st + 1] == 46u8 {
+            let cur_n = seg_starts.len();
+            if cur_n > 0 {
+                let last_st = seg_starts.as_slice()[cur_n - 1];
+                let last_ln = seg_lens.as_slice()[cur_n - 1];
+                let last_is_dotdot = last_ln == 2 && s[last_st] == 46u8 && s[last_st + 1] == 46u8;
+                if !last_is_dotdot {
+                    seg_starts.truncate(cur_n - 1);
+                    seg_lens.truncate(cur_n - 1);
+                    continue;
+                }
+            }
+            if !leading_slash {
+                seg_starts.push(st);
+                seg_lens.push(ln);
+            }
+            continue;
+        }
+        seg_starts.push(st);
+        seg_lens.push(ln);
+    }
+
+    var out: Vec<u8> = Vec.new();
+    if leading_slash {
+        out.push(47u8);
+    }
+    var k: i64 = 0;
+    while k < seg_starts.len() {
+        if k > 0 {
+            out.push(47u8);
+        }
+        let st = seg_starts.as_slice()[k];
+        let ln = seg_lens.as_slice()[k];
+        var m: i64 = 0;
+        while m < ln {
+            out.push(s[st + m]);
+            m += 1;
+        }
+        k += 1;
+    }
+    return out;
+}
+
+pub fn current_working_dir_bytes() -> Vec<u8> {
+    return env.current_dir() match {
+        .ok(d) => d,
+        .err(_) => Vec.new(),
+    };
+}
+
+pub fn paths_lexically_equivalent(cwd: [u8]^, p1: [u8]^, p2: [u8]^) -> bool {
+    if p1.len() == 0 || p2.len() == 0 {
+        return false;
+    }
+    let n1 = normalize_path_lexical(cwd, p1);
+    let n2 = normalize_path_lexical(cwd, p2);
+    return bytes_eq_ascii(n1.as_slice(), n2.as_slice());
+}
+
+pub struct PathConflictReport {
+    pub ok: bool,
+    pub message: string.String,
+}
+
+fn make_conflict_err(role1: [u8]^, p1: [u8]^, role2: [u8]^, p2: [u8]^) -> PathConflictReport {
+    var buf: Vec<u8> = Vec.new();
+    push_bytes(buf~, "错误: 输出路径冲突 — ");
+    push_bytes(buf~, role1);
+    push_bytes(buf~, " [");
+    push_bytes(buf~, p1);
+    push_bytes(buf~, "] 与 ");
+    push_bytes(buf~, role2);
+    push_bytes(buf~, " [");
+    push_bytes(buf~, p2);
+    push_bytes(buf~, "] 指向同一文件，拒绝写入以保护只读录制及输出数据");
+    return PathConflictReport {
+        ok: false,
+        message: zui_data.string_from_bytes_lossless(buf.as_slice()),
+    };
+}
+
+// Centralized path-conflict validator covering `--prefs`, `--ppm`, `--a`, `--b`, `--swap-b`, and each other.
+pub fn check_output_path_conflicts(
+    cwd: [u8]^,
+    path_a: [u8]^,
+    path_b: [u8]^,
+    swap_b: [u8]^,
+    prefs_path: [u8]^,
+    ppm_path: [u8]^,
+) -> PathConflictReport {
+    if prefs_path.len() > 0 {
+        if paths_lexically_equivalent(cwd, prefs_path, path_a) {
+            return make_conflict_err("--prefs", prefs_path, "只读录制 --a", path_a);
+        }
+        if paths_lexically_equivalent(cwd, prefs_path, path_b) {
+            return make_conflict_err("--prefs", prefs_path, "只读录制 --b", path_b);
+        }
+        if paths_lexically_equivalent(cwd, prefs_path, swap_b) {
+            return make_conflict_err("--prefs", prefs_path, "只读替换源 --swap-b", swap_b);
+        }
+    }
+    if ppm_path.len() > 0 {
+        if paths_lexically_equivalent(cwd, ppm_path, path_a) {
+            return make_conflict_err("--ppm", ppm_path, "只读录制 --a", path_a);
+        }
+        if paths_lexically_equivalent(cwd, ppm_path, path_b) {
+            return make_conflict_err("--ppm", ppm_path, "只读录制 --b", path_b);
+        }
+        if paths_lexically_equivalent(cwd, ppm_path, swap_b) {
+            return make_conflict_err("--ppm", ppm_path, "只读替换源 --swap-b", swap_b);
+        }
+    }
+    if prefs_path.len() > 0 && ppm_path.len() > 0 {
+        if paths_lexically_equivalent(cwd, prefs_path, ppm_path) {
+            return make_conflict_err("--prefs", prefs_path, "截图输出 --ppm", ppm_path);
+        }
+    }
+    return PathConflictReport {
+        ok: true,
+        message: string.empty(),
     };
 }
 
@@ -728,6 +1173,8 @@ pub struct InspectorCore {
     pub doc_b: zui_data.ReplayDocument,
     pub path_a: string.String,
     pub path_b: string.String,
+    pub protected_prefs_path: string.String,
+    pub protected_ppm_path: string.String,
     pub diff_report: zui_data.DiffReport,
     pub has_error: bool,
     pub error_banner: string.String,
@@ -923,6 +1370,8 @@ impl InspectorCore {
             doc_b: doc_b,
             path_a: string.empty(),
             path_b: string.empty(),
+            protected_prefs_path: string.empty(),
+            protected_ppm_path: string.empty(),
             diff_report: diff_report,
             has_error: false,
             error_banner: string.empty(),
@@ -1274,10 +1723,40 @@ impl InspectorCore {
         };
     }
 
-    // Strict swap-B: rejects MissingFile, IncompatibleVersion, UnrecognizedFormat, AND MalformedRow
+    pub fn set_protected_output_paths(self~, prefs_path: [u8]^, ppm_path: [u8]^) {
+        self.protected_prefs_path = zui_data.string_from_bytes_lossless(prefs_path);
+        self.protected_ppm_path = zui_data.string_from_bytes_lossless(ppm_path);
+    }
+
+    // Strict swap-B: rejects PathConflict, MissingFile, IncompatibleVersion, UnrecognizedFormat, AND MalformedRow
     // BEFORE mutating current snapshot so previous valid pair stays 100% intact and usable!
     // On success, resolves ONE canonical target for selection, detail, timeline, semantics, and return-focus (P0-1).
     pub fn swap_recording_b(self~, driver: zui_host.HostDriver~, path_b: [u8]^) -> LoadOutcome {
+        let cwd = current_working_dir_bytes();
+        let conf = check_output_path_conflicts(
+            cwd.as_slice(),
+            "",
+            "",
+            path_b,
+            string.as_bytes(self.protected_prefs_path^),
+            string.as_bytes(self.protected_ppm_path^),
+        );
+        if !conf.ok {
+            self.has_error = true;
+            self.error_banner = zui_data.clone_string_safe(conf.message^);
+            self.mark_layout_dirty(driver);
+            return LoadOutcome {
+                ok: false,
+                error_code: 5,
+                status_a: zui_data.LoadRecordingStatus.Ok,
+                status_b: zui_data.LoadRecordingStatus.UnrecognizedFormat,
+                error_line: 0,
+                error_field: 0,
+                preserved_previous: true,
+                message: conf.message,
+            };
+        }
+
         let res_b = zui_data.load_recording_file_checked(path_b, 2u64, self.doc_b.source_gen + 1u64);
         let st_b = res_b.status;
         if !st_b.is_ok() {
@@ -3208,7 +3687,7 @@ impl InspectorCore {
 
         let phys_w = zui_abi.snap_edge(vp.w, scale);
         let phys_h = zui_abi.snap_edge(vp.h, scale);
-        var surf = zui_2d.SoftwareSurface.new(phys_w, phys_h, scale, driver.surface);
+        var surf = zui_2d.SoftwareSurface.new_for_env(phys_w, phys_h, scale, driver.surface, driver.env.rev);
         surf.clear(bg_col);
         surf.rasterize(dl^);
 
@@ -3220,10 +3699,22 @@ impl InspectorCore {
         if write_ppm_path.len() > 0 {
             let encoded = surf.encode_ppm();
             ppm_len = encoded.len();
-            surf.write_ppm(write_ppm_path) match {
-                .ok(_) => { ppm_ok = true; },
-                .err(_) => { ppm_ok = false; },
+            var tmp_ppm: Vec<u8> = Vec.new();
+            push_bytes(tmp_ppm~, write_ppm_path);
+            push_bytes(tmp_ppm~, ".zui_ppm_tmp");
+            let wrote_tmp = fs.write_bytes(tmp_ppm.as_slice(), encoded.as_slice()) match {
+                .ok(_) => true,
+                .err(_) => false,
             };
+            if wrote_tmp {
+                ppm_ok = fs.rename(tmp_ppm.as_slice(), write_ppm_path) match {
+                    .ok(_) => true,
+                    .err(_) => {
+                        let _ = fs.remove_file(tmp_ppm.as_slice());
+                        false
+                    },
+                };
+            }
         }
 
         let metrics = FrameMetrics {

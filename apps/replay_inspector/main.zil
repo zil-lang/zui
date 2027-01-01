@@ -16,6 +16,67 @@ import zui_controls;
 import zui_inspector_core;
 import zui_platform_linux;
 
+extern "C" fn realpath(path: u8^&, resolved: u8~&) -> usize;
+
+fn try_realpath_bytes(raw: [u8]^) -> Option<Vec<u8>> {
+    if raw.len() == 0 {
+        return Option.None();
+    }
+    var c_in: Vec<u8> = Vec.new();
+    zui_inspector_core.push_bytes(c_in~, raw);
+    c_in.push(0u8);
+    let in_s = c_in.as_slice();
+    var out_buf: [u8; 4096] = [0u8; 4096];
+    let rc = trust { realpath(in_s[0].^&, out_buf[0].~&) };
+    if rc == 0usize {
+        return Option.None();
+    }
+    var res: Vec<u8> = Vec.new();
+    var i: i64 = 0;
+    while i < 4096 && out_buf[i] != 0u8 {
+        res.push(out_buf[i]);
+        i += 1;
+    }
+    return Option.Some(res);
+}
+
+fn canonicalize_linux_path(cwd: [u8]^, raw: [u8]^) -> Vec<u8> {
+    if raw.len() == 0 {
+        return Vec.new();
+    }
+    try_realpath_bytes(raw) match {
+        Option.Some(p) => { return p; },
+        Option.None() => {},
+    };
+    let norm = zui_inspector_core.normalize_path_lexical(cwd, raw);
+    let ns = norm.as_slice();
+    var last_slash: i64 = -1;
+    var i: i64 = 0;
+    while i < ns.len() {
+        if ns[i] == 47u8 {
+            last_slash = i;
+        }
+        i += 1;
+    }
+    if last_slash > 0 && last_slash + 1 < ns.len() {
+        let parent = ns[0..last_slash];
+        let base = ns[(last_slash + 1)..ns.len()];
+        try_realpath_bytes(parent) match {
+            Option.Some(rp) => {
+                var joined: Vec<u8> = Vec.new();
+                zui_inspector_core.push_bytes(joined~, rp.as_slice());
+                if joined.len() == 0 || joined.as_slice()[joined.len() - 1] != 47u8 {
+                    joined.push(47u8);
+                }
+                zui_inspector_core.push_bytes(joined~, base);
+                return joined;
+            },
+            Option.None() => {},
+        };
+    }
+    return norm;
+}
+
 // ============================================================================
 // Re-exported Canonical Action IDs & Tab Keys (delegated to zui_inspector_core)
 // ============================================================================
@@ -667,7 +728,42 @@ pub fn main() -> i32 {
         return 4;
     }
 
+    // P0 · UI-1: Centralized read-only recording & output path conflict guard (covers lexical + realpath symlinks!).
+    let cwd = zui_inspector_core.current_working_dir_bytes();
+    let can_a = canonicalize_linux_path(cwd.as_slice(), path_a.as_slice());
+    let can_b = canonicalize_linux_path(cwd.as_slice(), path_b.as_slice());
+    let can_swap = canonicalize_linux_path(cwd.as_slice(), swap_b.as_slice());
+    let can_prefs = canonicalize_linux_path(cwd.as_slice(), prefs_arg.as_slice());
+    let can_ppm = canonicalize_linux_path(cwd.as_slice(), ppm_arg.as_slice());
+    let conflict = zui_inspector_core.check_output_path_conflicts(
+        cwd.as_slice(),
+        can_a.as_slice(),
+        can_b.as_slice(),
+        can_swap.as_slice(),
+        can_prefs.as_slice(),
+        can_ppm.as_slice(),
+    );
+    if !conflict.ok {
+        let _ = io.println(string.as_bytes(conflict.message^));
+        return 5;
+    }
+
+    // P0 · UI-1: Validate existing --prefs target BEFORE running or saving (NEVER overwrite unknown/V2 files!).
+    var has_loaded_prefs = false;
+    var loaded_prefs = zui_inspector_core.InspectorPrefs.defaults();
+    if prefs_arg.len() > 0 {
+        let pr = zui_inspector_core.load_prefs_file_checked(prefs_arg.as_slice());
+        if pr.status.eq(zui_inspector_core.PrefsLoadStatus.Loaded) {
+            has_loaded_prefs = true;
+            loaded_prefs = pr.prefs;
+        } else if !pr.status.eq(zui_inspector_core.PrefsLoadStatus.MissingFile) {
+            let _ = io.println(string.as_bytes(pr.message^));
+            return 6;
+        }
+    }
+
     var app = InspectorApp.new(win_w, win_h, 1.0);
+    app.core.set_protected_output_paths(can_prefs.as_slice(), can_ppm.as_slice());
 
     // Load external recording(s) cleanly with honest error reporting.
     if path_a.len() > 0 && path_b.len() > 0 {
@@ -693,13 +789,8 @@ pub fn main() -> i32 {
     }
 
     // Cross-launch layout/theme/filter preference restoration BEFORE explicit CLI overrides!
-    if prefs_arg.len() > 0 {
-        zui_inspector_core.load_prefs_file(prefs_arg.as_slice()) match {
-            Option.Some(saved_p) => {
-                app.core.restore_prefs(app.host.driver~, saved_p);
-            },
-            Option.None() => {},
-        };
+    if has_loaded_prefs {
+        app.core.restore_prefs(app.host.driver~, loaded_prefs);
     }
 
     if query_arg.len() > 0 {
@@ -726,14 +817,36 @@ pub fn main() -> i32 {
         let rc_live = app.run_live_x11_window(max_events, ppm_arg.as_slice());
         print_kv_i64("X11 实窗深色主题(dark_theme): ", if app.core.dark_theme { 1 } else { 0 });
         if prefs_arg.len() > 0 {
-            let _ = zui_inspector_core.save_prefs_file(prefs_arg.as_slice(), app.core.save_prefs());
+            let cur_a = canonicalize_linux_path(cwd.as_slice(), string.as_bytes(app.core.path_a^));
+            let cur_b = canonicalize_linux_path(cwd.as_slice(), string.as_bytes(app.core.path_b^));
+            let post_conf = zui_inspector_core.check_output_path_conflicts(
+                cwd.as_slice(),
+                cur_a.as_slice(),
+                cur_b.as_slice(),
+                "",
+                can_prefs.as_slice(),
+                can_ppm.as_slice(),
+            );
+            if !post_conf.ok {
+                let _ = io.println(string.as_bytes(post_conf.message^));
+                return 5;
+            }
+            let sr = zui_inspector_core.save_prefs_file_checked(prefs_arg.as_slice(), app.core.save_prefs());
+            if !sr.is_ok() {
+                let _ = io.println(string.as_bytes(sr.message^));
+                return 6;
+            }
         }
         return rc_live;
     }
 
     let out = app.render_frame(ppm_arg.as_slice());
     if prefs_arg.len() > 0 {
-        let _ = zui_inspector_core.save_prefs_file(prefs_arg.as_slice(), app.core.save_prefs());
+        let sr = zui_inspector_core.save_prefs_file_checked(prefs_arg.as_slice(), app.core.save_prefs());
+        if !sr.is_ok() {
+            let _ = io.println(string.as_bytes(sr.message^));
+            return 6;
+        }
     }
     let mode_lbl = app.core.mode match {
         zui_inspector_core.CompareMode.BuiltinDemo => "内置演示双录制 (BuiltinDemo)",

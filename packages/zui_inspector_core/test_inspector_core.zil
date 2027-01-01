@@ -840,5 +840,84 @@ pub fn test_r6_p0_2_collision_free_detail_identity_and_prefs_persistence() -> i3
     return 0;
 }
 
+// 14. R7-P0: Recording & Prefs overwrite protection (disposable copies byte-for-byte unchanged!),
+//     ZUI_PREFS_V2 refusal, missing parent dir error, lexical path conflicts, and SoftwareSurface.env_rev binding.
+pub fn test_r7_p0_prefs_overwrite_protection_and_path_conflicts() -> i32 {
+    // 14a. Disposable ZUI_REPLAY_V1 copy MUST NEVER be overwritten by save_prefs_file_checked!
+    let rec_bytes = "ZUI_REPLAY_V1\n# name=disposable_copy\n0\t1\t0\t0\t0\t1\t0\t标题\t详情\trow_0\n";
+    let rec_copy = "/tmp/zui_r7_disposable_rec_copy.zrec";
+    let _ = fs.write_bytes(rec_copy, rec_bytes);
+    let lr_rec = core_mod.load_prefs_file_checked(rec_copy);
+    if !lr_rec.status.eq(core_mod.PrefsLoadStatus.UnrecognizedFormat) { return fail(1); }
+    let sr_rec = core_mod.save_prefs_file_checked(rec_copy, core_mod.InspectorPrefs.defaults());
+    if sr_rec.is_ok() || !sr_rec.status.eq(core_mod.PrefsSaveStatus.RefusedOverwriteUnknown) { return fail(2); }
+    // Verify original recording bytes are 100% intact byte-for-byte!
+    let after_rec = fs.read_to_bytes(rec_copy) match {
+        .ok(b) => b,
+        .err(_) => { return fail(3); },
+    };
+    if !bytes_eq(after_rec.as_slice(), rec_bytes) { return fail(4); }
+
+    // 14b. Existing ZUI_PREFS_V2 file MUST be reported as IncompatibleVersion and NEVER downgraded to V1!
+    let v2_bytes = "ZUI_PREFS_V2\ndark_theme=0\n";
+    let v2_path = "/tmp/zui_r7_prefs_v2_copy.ini";
+    let _ = fs.write_bytes(v2_path, v2_bytes);
+    let lr_v2 = core_mod.load_prefs_file_checked(v2_path);
+    if !lr_v2.status.eq(core_mod.PrefsLoadStatus.IncompatibleVersion) || lr_v2.found_version != 2u32 {
+        return fail(5);
+    }
+    let sr_v2 = core_mod.save_prefs_file_checked(v2_path, core_mod.InspectorPrefs.defaults());
+    if sr_v2.is_ok() || !sr_v2.status.eq(core_mod.PrefsSaveStatus.RefusedIncompatibleVersion) {
+        return fail(6);
+    }
+    let after_v2 = fs.read_to_bytes(v2_path) match {
+        .ok(b) => b,
+        .err(_) => { return fail(7); },
+    };
+    if !bytes_eq(after_v2.as_slice(), v2_bytes) { return fail(8); }
+
+    // 14c. Missing parent directory MUST fail with WriteTempFailed (NEVER report Saved)!
+    let missing_parent = "/tmp/zui_r7_definitely_no_such_dir_999/prefs.ini";
+    let lr_miss = core_mod.load_prefs_file_checked(missing_parent);
+    if !lr_miss.status.eq(core_mod.PrefsLoadStatus.MissingFile) { return fail(9); }
+    let sr_miss = core_mod.save_prefs_file_checked(missing_parent, core_mod.InspectorPrefs.defaults());
+    if sr_miss.is_ok() || !sr_miss.status.eq(core_mod.PrefsSaveStatus.WriteTempFailed) { return fail(10); }
+
+    // 14d. Valid brand-new prefs file initializes cleanly and updates atomically!
+    let fresh_path = "/tmp/zui_r7_fresh_prefs.ini";
+    let _ = fs.remove_file(fresh_path);
+    var p1 = core_mod.InspectorPrefs.defaults();
+    p1.dark_theme = false;
+    let sr_new = core_mod.save_prefs_file_checked(fresh_path, p1);
+    if !sr_new.is_ok() { return fail(11); }
+    let lr_new = core_mod.load_prefs_file_checked(fresh_path);
+    if !lr_new.status.eq(core_mod.PrefsLoadStatus.Loaded) || lr_new.prefs.dark_theme { return fail(12); }
+
+    // 14e. Centralized lexical path conflict guard covers equivalent paths (`./`, `..`, `//`) & output pairs!
+    let cwd = "/work/proj";
+    let c1 = core_mod.check_output_path_conflicts(cwd, "rec/a.zrec", "", "", "./rec/../rec//a.zrec", "");
+    if c1.ok { return fail(13); }
+    let c2 = core_mod.check_output_path_conflicts(cwd, "rec/a.zrec", "rec/b.zrec", "", "", "/work/proj/rec/b.zrec");
+    if c2.ok { return fail(14); }
+    let c3 = core_mod.check_output_path_conflicts(cwd, "rec/a.zrec", "rec/b.zrec", "", "/tmp/out.ini", "/tmp/./out.ini");
+    if c3.ok { return fail(15); }
+    let c_ok = core_mod.check_output_path_conflicts(cwd, "rec/a.zrec", "rec/b.zrec", "", "/tmp/p.ini", "/tmp/s.ppm");
+    if !c_ok.ok { return fail(16); }
+
+    // 14f. Interactive swap_recording_b refuses path conflicting with protected --prefs!
+    var drv = make_driver(960.0, 540.0);
+    var app = core_mod.InspectorCore.new(drv~);
+    app.set_protected_output_paths(fresh_path, "");
+    let sw_conf = app.swap_recording_b(drv~, fresh_path);
+    if sw_conf.ok || sw_conf.error_code != 5 || !sw_conf.preserved_previous { return fail(17); }
+
+    // 14g. SoftwareSurface created by render_frame_bundle carries exact `driver.env.rev`!
+    app.on_viewport_resized(drv~, 800.0, 500.0);
+    let bun = app.render_frame_bundle(drv~, "");
+    if bun.surface.env_rev != drv.env.rev || bun.surface.env_rev < 2u64 { return fail(18); }
+    return 0;
+}
+
+
 
 
