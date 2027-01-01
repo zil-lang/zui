@@ -41,7 +41,7 @@ pub fn test_win32_dual_host_full_pipeline() -> i32 {
 
 // Test 2: Per-Monitor V2 DPI 125% -> 150% DIB top-down BGRA parity & persistent tree (1 rebuild) on `InspectorCore`.
 pub fn test_win32_dpi_transition_and_dib_packet() -> i32 {
-    var host = win32.Win32Host.new(1u64, 960.0, 540.0, 120u32);
+    var host = win32.Win32Host.new(1u64, 480.0, 280.0, 120u32);
     if host.dpi.scale_factor() != 1.25 { return 1; }
 
     var core = zui_inspector_core.InspectorCore.new(host.driver~);
@@ -55,12 +55,12 @@ pub fn test_win32_dpi_transition_and_dib_packet() -> i32 {
         Option.Some(p) => p,
         Option.None() => { return 2; }
     };
-    if p1.header.bi_height != (0 - i32(b1.surface.height)) || p1.checksum != b1.surface.checksum_u64() || p1.checksum == 0u64 {
+    if p1.header.bi_height != (0 - i32(b1.surface.height)) || p1.checksum != b1.metrics.checksum_u64 || p1.checksum == 0u64 {
         return 3;
     }
 
     // Transition to 150% DPI (144) — persistent ControlTree MUST NOT rebuild!
-    host.on_dpi_changed(144u32, 960.0, 540.0);
+    host.on_dpi_changed(144u32, 480.0, 280.0);
     if host.dpi.scale_factor() != 1.5 { return 4; }
     core.mark_layout_dirty(host.driver~);
     // Stale 125% surface MUST be rejected after WM_DPICHANGED to 150%!
@@ -76,7 +76,7 @@ pub fn test_win32_dpi_transition_and_dib_packet() -> i32 {
         Option.None() => { return 5; }
     };
     if p2.header.bi_height != (0 - i32(b2.surface.height))
-        || p2.checksum != b2.surface.checksum_u64()
+        || p2.checksum != b2.metrics.checksum_u64
         || p2.bgra_bytes.len() != b2.surface.width * b2.surface.height * 4 {
         return 5;
     }
@@ -114,7 +114,7 @@ pub fn test_tsf_chinese_ime_and_surface_detach_preservation() -> i32 {
 
 // Test 4: UIA sync from shared `core.a11y_tree`, "定位首差" invoke (step 42, action 1005), and stale BindingId rejection.
 pub fn test_uia_sync_jump_first_diff_and_stale_rejection() -> i32 {
-    var host = win32.Win32Host.new(3u64, 960.0, 540.0, 120u32);
+    var host = win32.Win32Host.new(3u64, 480.0, 280.0, 120u32);
     var core = zui_inspector_core.InspectorCore.new(host.driver~);
 
     let _ = core.focus.focus_node(core.tree~, core.locate_diff_el.node_id);
@@ -232,25 +232,40 @@ pub fn test_shared_action_id_parity_with_inspector_core() -> i32 {
 // Test 7: Standalone Win32 window entrypoint (`--live-window`) is cleanly separated from `--verify-protocol`.
 pub fn test_win32_standalone_window_entry_separated_from_protocol_verification() -> i32 {
     // 1. `--b` without `--a` is rejected explicitly with error code 4.
-    if app.run_win32_standalone_window(960.0, 540.0, "", "candidate.zrec") != 4 {
+    if app.run_win32_standalone_window(640.0, 360.0, "", "candidate.zrec") != 4 {
         return 1;
     }
     // 2. Invalid viewport dimensions (< 64x48) are rejected with error code 3.
     if app.run_win32_standalone_window(32.0, 24.0, "", "") != 3 {
         return 2;
     }
-    // 3. Valid standalone window request on non-Windows Linux prints honest diagnostic and returns clean 0
-    //    without faking a live HWND or running protocol verification tests.
+    // 3. Honest live-window runtime availability contract on non-Windows Linux hosts.
     if win32.Win32StandaloneWindowHost.live_window_runtime_available() {
         return 3;
     }
-    if app.run_win32_standalone_window(960.0, 540.0, "", "") != 0 {
-        return 4;
+    let bad_spec = win32.Win32StandaloneWindowSpec.desktop_default(32.0, 24.0);
+    if bad_spec.is_valid() { return 4; }
+    let ok_spec = win32.Win32StandaloneWindowSpec.desktop_default(640.0, 360.0);
+    if !ok_spec.is_valid() { return 5; }
+    win32.Win32StandaloneWindowHost.try_open(1u64, ok_spec) match {
+        .ok(_) => { return 6; }
+        .err(e) => {
+            e match {
+                win32.Win32WindowOpenError.UnsupportedNonWindowsHost => {}
+                _ => { return 7; }
+            };
+        }
+    };
+    // 4. Valid standalone window request on non-Windows Linux prints honest diagnostic and returns clean 0
+    //    without faking a live HWND or running the heavy protocol verification suite (covered by Test 1).
+    if app.run_win32_standalone_window(480.0, 280.0, "", "") != 0 {
+        return 8;
     }
-    // 4. Separate protocol verification entrypoint passes cleanly.
-    if app.run_win32_protocol_verification() != 0 {
-        return 5;
+    // 5. Nonexistent `--a` recording path fails explicitly without falling back to protocol verification.
+    if app.run_win32_standalone_window(480.0, 280.0, "/nonexistent/zui_win32_missing_a.zrec", "") == 0 {
+        return 9;
     }
     return 0;
 }
+
 

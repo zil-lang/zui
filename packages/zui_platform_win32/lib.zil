@@ -42,6 +42,7 @@ pub struct Win32BitmapInfoHeader {
 
 pub struct Win32DibPacket {
     pub surface_id: zui_abi.SurfaceId,
+    pub env_rev: u64,
     pub width: i64,
     pub height: i64,
     pub scale: f64,
@@ -65,6 +66,7 @@ pub fn present_software_to_dib(surface: zui_2d.SoftwareSurface^, sid: zui_abi.Su
     };
     return Win32DibPacket {
         surface_id: sid,
+        env_rev: surface.env_rev,
         width: surface.width,
         height: surface.height,
         scale: surface.scale,
@@ -377,6 +379,13 @@ impl UiaBridge {
 
 // ===== 4. Win32 Host + GM Rule #2 Immediate-Receipt Async Clipboard Adapter =====
 
+// Prepare-time bound Win32 software frame: binds PresentCandidate and env-tagged SoftwareSurface
+// at prepare time so submission never synthesizes a fresh target identity for stale pixels.
+pub struct PreparedWin32SoftwareFrame {
+    pub candidate: zui_host.PresentCandidate,
+    pub surface: zui_2d.SoftwareSurface,
+}
+
 pub struct Win32Host {
     pub driver: zui_host.HostDriver,
     pub dpi: Win32Dpi,
@@ -431,6 +440,25 @@ impl Win32Host {
         return zui_host.PresentCandidate.capture(self.driver^, seq);
     }
 
+    // Prepare-time frame binding: captures PresentCandidate AND constructs SoftwareSurface
+    // bound to the exact prepare-time (surface, scale, env_rev) BEFORE rasterization.
+    pub fn prepare_software_surface(self~, width: i64, height: i64) -> PreparedWin32SoftwareFrame {
+        let cand = self.capture_present_candidate();
+        let w = if width > 0 { width } else { cand.width_px };
+        let h = if height > 0 { height } else { cand.height_px };
+        let surf = zui_2d.SoftwareSurface.new_for_env(
+            w,
+            h,
+            self.driver.env.scale,
+            self.driver.surface,
+            self.driver.env.rev,
+        );
+        return PreparedWin32SoftwareFrame {
+            candidate: cand,
+            surface: surf,
+        };
+    }
+
     // GM Rule #2: Win32 fulfills clipboard read via the EXACT same async receipt contract
     // (can fulfill immediately on next micro-step without exposing a blocking read in shared layers!).
     pub fn pump_clipboard_requests(self~) -> i64 {
@@ -467,12 +495,12 @@ impl Win32Host {
         return fulfilled;
     }
 
-    // Round-6 unified pre-submit checked Win32 software presentation:
-    // Validates PresentCandidate, SoftwareSurface surface_id, exact physical pixel dimensions,
-    // and monotonic output_seq BEFORE packaging DIB or incrementing `frames_presented`.
-    // Rejections deliver a scoped PresentReceipt without clearing or re-dirtying a newer target.
-    pub fn present_frame_checked(
-        self~,
+    // Step 1 (Pure DIB Packaging — IMMUTABLE self^):
+    // Validates PresentCandidate, SoftwareSurface surface_id, DPI scale, prepare-time env_rev
+    // (when bound), exact physical pixel dimensions, and monotonic output_seq BEFORE packaging.
+    // NEVER mutates `frames_presented`, `last_dib_checksum`, or HostDriver dirty/wake flags!
+    pub fn package_dib_checked(
+        self^,
         cand: zui_host.PresentCandidate,
         surf: zui_2d.SoftwareSurface^,
     ) -> (zui_host.PresentOutcome, Option<Win32DibPacket>) {
@@ -490,7 +518,15 @@ impl Win32Host {
         let expected_w = zui_abi.snap_edge(self.driver.env.viewport.w, self.driver.env.scale);
         let expected_h = zui_abi.snap_edge(self.driver.env.viewport.h, self.driver.env.scale);
         if outcome.is_accepted() {
-            if surf.width <= 0
+            let scale_ok = zui_abi.f64_abs(surf.scale - self.driver.env.scale) <= 0.0001;
+            let env_rev_ok = if surf.env_rev != 0u64 {
+                surf.env_rev == cand.env_rev && surf.env_rev == self.driver.env.rev
+            } else {
+                true
+            };
+            if !scale_ok
+                || !env_rev_ok
+                || surf.width <= 0
                 || surf.height <= 0
                 || surf.width != cand.width_px
                 || surf.height != cand.height_px
@@ -512,8 +548,6 @@ impl Win32Host {
         }
 
         if !outcome.is_accepted() {
-            let _ = self.driver.on_present_receipt(cand.into_receipt(outcome));
-            self.rejected_stale_presents += 1u64;
             return (outcome, Option.<Win32DibPacket>.None());
         }
 
@@ -524,14 +558,75 @@ impl Win32Host {
             || pkt.header.bi_width != i32(surf.width)
             || pkt.header.bi_height != (0 - i32(surf.height))
         {
-            let _ = self.driver.on_present_receipt(cand.into_receipt(zui_host.PresentOutcome.RejectedStaleEnv));
-            self.rejected_stale_presents += 1u64;
             return (zui_host.PresentOutcome.RejectedStaleEnv, Option.<Win32DibPacket>.None());
+        }
+
+        return (zui_host.PresentOutcome.Accepted, Option.<Win32DibPacket>.Some(pkt));
+    }
+
+    // Step 2 (Actual Presentation Commit):
+    // Re-validates candidate and packaged DIB packet against live HostDriver BEFORE mutating
+    // `frames_presented`, `last_dib_checksum`, or confirming via `on_present_receipt`.
+    fn present_dib_packet_ref(
+        self~,
+        cand: zui_host.PresentCandidate,
+        pkt: Win32DibPacket^,
+    ) -> zui_host.PresentOutcome {
+        var outcome = self.driver.validate_present_candidate(cand);
+
+        if outcome.is_accepted() {
+            if !pkt.surface_id.is_valid()
+                || !pkt.surface_id.eq(cand.surface)
+                || !pkt.surface_id.eq(self.driver.surface)
+            {
+                outcome = zui_host.PresentOutcome.RejectedStaleSurface;
+            }
+        }
+
+        let expected_w = zui_abi.snap_edge(self.driver.env.viewport.w, self.driver.env.scale);
+        let expected_h = zui_abi.snap_edge(self.driver.env.viewport.h, self.driver.env.scale);
+        if outcome.is_accepted() {
+            let scale_ok = zui_abi.f64_abs(pkt.scale - self.driver.env.scale) <= 0.0001;
+            let env_rev_ok = if pkt.env_rev != 0u64 {
+                pkt.env_rev == cand.env_rev && pkt.env_rev == self.driver.env.rev
+            } else {
+                true
+            };
+            let expected_bytes = pkt.width * pkt.height * 4;
+            if !scale_ok
+                || !env_rev_ok
+                || pkt.width <= 0
+                || pkt.height <= 0
+                || pkt.width != cand.width_px
+                || pkt.height != cand.height_px
+                || pkt.width != expected_w
+                || pkt.height != expected_h
+                || pkt.bgra_bytes.len() != expected_bytes
+                || pkt.header.bi_width != i32(pkt.width)
+                || pkt.header.bi_height != (0 - i32(pkt.height))
+            {
+                outcome = zui_host.PresentOutcome.RejectedStaleEnv;
+            }
+        }
+
+        if outcome.is_accepted() {
+            let same_presented_target = self.driver.last_presented_surface.eq(self.driver.surface)
+                && self.driver.last_presented_device.eq(self.driver.device)
+                && self.driver.last_presented_env_rev == self.driver.env.rev;
+            if same_presented_target && cand.output_seq <= self.driver.last_presented_output_seq {
+                outcome = zui_host.PresentOutcome.RejectedStaleEnv;
+            }
+        }
+
+        if !outcome.is_accepted() {
+            let _ = self.driver.on_present_receipt(cand.into_receipt(outcome));
+            self.rejected_stale_presents += 1u64;
+            return outcome;
         }
 
         if !self.driver.on_present_receipt(cand.into_receipt(zui_host.PresentOutcome.Accepted)) {
             self.rejected_stale_presents += 1u64;
-            return (zui_host.PresentOutcome.RejectedStaleEnv, Option.<Win32DibPacket>.None());
+            return zui_host.PresentOutcome.RejectedStaleEnv;
         }
 
         self.last_dib_checksum = pkt.checksum;
@@ -539,18 +634,75 @@ impl Win32Host {
         if cand.output_seq >= self.next_output_seq {
             self.next_output_seq = cand.output_seq + 1u64;
         }
-        return (zui_host.PresentOutcome.Accepted, Option.<Win32DibPacket>.Some(pkt));
+        return zui_host.PresentOutcome.Accepted;
     }
 
-    // Hardened Win32 software presentation: rejects detached surface, lost device, stale surface_id,
-    // or mismatched pixel dimensions BEFORE touching DIB, `frames_presented`, or dirty/wake flags.
+    pub fn present_dib_packet(
+        self~,
+        cand: zui_host.PresentCandidate,
+        pkt: Win32DibPacket,
+    ) -> zui_host.PresentOutcome {
+        return self.present_dib_packet_ref(cand, pkt^);
+    }
+
+    // Unified pre-submit checked Win32 software presentation:
+    // Delegates cleanly to `package_dib_checked` (pure DIB packaging) -> `present_dib_packet` (commit).
+    // Rejections deliver a scoped PresentReceipt without clearing or re-dirtying a newer target.
+    pub fn present_frame_checked(
+        self~,
+        cand: zui_host.PresentCandidate,
+        surf: zui_2d.SoftwareSurface^,
+    ) -> (zui_host.PresentOutcome, Option<Win32DibPacket>) {
+        let packaged = self.package_dib_checked(cand, surf);
+        if !packaged.0.is_accepted() {
+            let _ = self.driver.on_present_receipt(cand.into_receipt(packaged.0));
+            self.rejected_stale_presents += 1u64;
+            return (packaged.0, Option.<Win32DibPacket>.None());
+        }
+        let pkt = packaged.1 match {
+            Option.Some(p) => p,
+            Option.None() => {
+                let _ = self.driver.on_present_receipt(cand.into_receipt(zui_host.PresentOutcome.RejectedStaleEnv));
+                self.rejected_stale_presents += 1u64;
+                return (zui_host.PresentOutcome.RejectedStaleEnv, Option.<Win32DibPacket>.None());
+            }
+        };
+        let out = self.present_dib_packet_ref(cand, pkt^);
+        if !out.is_accepted() {
+            return (out, Option.<Win32DibPacket>.None());
+        }
+        return (out, Option.<Win32DibPacket>.Some(pkt));
+    }
+
+    // Presents a prepare-time bound software frame carrying its original prepare-time candidate.
+    pub fn present_prepared_software_frame(
+        self~,
+        frame: PreparedWin32SoftwareFrame^,
+    ) -> (zui_host.PresentOutcome, Option<Win32DibPacket>) {
+        return self.present_frame_checked(frame.candidate, frame.surface^);
+    }
+
+    // Hardened simplified Win32 software presentation:
+    // NEVER synthesizes a fresh env_rev/scale candidate to excuse stale pixels!
+    // Validates surface_id, DPI scale (catching same-physical-size DPI changes like
+    // 96x72@96DPI -> 48x36@192DPI even when `surf.env_rev == 0`), prepare-time `env_rev`
+    // (when non-zero), and exact physical dimensions BEFORE packaging DIB, incrementing
+    // `frames_presented`, or clearing `dirty_layout`/`dirty_paint`/`pending_wake`.
     pub fn present_frame(self~, surf: zui_2d.SoftwareSurface^) -> Option<Win32DibPacket> {
         let expected_w = zui_abi.snap_edge(self.driver.env.viewport.w, self.driver.env.scale);
         let expected_h = zui_abi.snap_edge(self.driver.env.viewport.h, self.driver.env.scale);
+        let scale_ok = zui_abi.f64_abs(surf.scale - self.driver.env.scale) <= 0.0001;
+        let env_rev_ok = if surf.env_rev != 0u64 {
+            surf.env_rev == self.driver.env.rev
+        } else {
+            true
+        };
         if !self.driver.surface_attached
             || !self.driver.device_ready
             || !surf.surface_id.is_valid()
             || !surf.surface_id.eq(self.driver.surface)
+            || !scale_ok
+            || !env_rev_ok
             || surf.width <= 0
             || surf.height <= 0
             || surf.width != expected_w
@@ -561,7 +713,18 @@ impl Win32Host {
             self.rejected_stale_presents += 1u64;
             return Option.<Win32DibPacket>.None();
         }
-        let cand = self.capture_present_candidate();
+        let seq = self.allocate_output_seq();
+        let bound_env_rev = if surf.env_rev != 0u64 { surf.env_rev } else { self.driver.env.rev };
+        let cand = zui_host.PresentCandidate {
+            surface: surf.surface_id,
+            device: self.driver.device,
+            env_rev: bound_env_rev,
+            output_seq: seq,
+            covered_layout_rev: self.driver.layout_dirty_rev,
+            covered_paint_rev: self.driver.paint_dirty_rev,
+            width_px: surf.width,
+            height_px: surf.height,
+        };
         let res = self.present_frame_checked(cand, surf);
         return res.1;
     }

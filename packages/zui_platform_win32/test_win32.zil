@@ -516,4 +516,158 @@ pub fn test_win32_standalone_window_contract_honest_on_non_windows() -> i32 {
     return 0;
 }
 
+// Round-7 GPT-6 Counterexample (UI-3):
+// Same surface 96x72 @ 96 DPI (scale=1.0, env_rev=1) -> on_dpi_changed(192, 48.0, 36.0)
+// (48x36 @ 192 DPI, scale=2.0, env_rev=2, physical pixel size STILL 96x72!).
+// Verifies:
+//   1. `present_frame_checked`, `present_prepared_software_frame`, AND simplified `present_frame`
+//      (both with `env_rev=1` AND legacy `env_rev=0`) ALL reject the stale 96 DPI surface without
+//      incrementing `frames_presented` or clearing `dirty_layout`/`dirty_paint`/`pending_wake`.
+//   2. `package_dib_checked` (immutable self^) packages a valid 192 DPI DIB WITHOUT mutating
+//      `frames_presented`, `last_dib_checksum`, or dirty/wake flags.
+//   3. ONLY `present_dib_packet` commits presentation and clears dirty/wake flags — and rejects
+//      a packaged DIB if DPI changes again between packaging and presentation!
+pub fn test_r7_same_physical_size_dpi_change_rejects_stale_frame_and_separates_dib_packaging() -> i32 {
+    var host = win32.Win32Host.new(1u64, 96.0, 72.0, 96u32);
+    let sid = host.driver.surface;
+    if host.driver.env.rev != 1u64 || host.dpi.scale_factor() != 1.0 { return 1; }
+
+    var dl_old = zui_2d.DrawList.new();
+    dl_old.fill_rect(
+        zui_abi.RectF.new(0.0, 0.0, 96.0, 72.0),
+        zui_abi.CornerRadiiF.zero(),
+        zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(210u8, 50u8, 40u8)),
+    );
+
+    // Prepare 3 representations of the old 96x72 @ 96 DPI frame:
+    //   (a) env-tagged SoftwareSurface.new_for_env(..., env_rev=1) + old_cand
+    //   (b) legacy untagged SoftwareSurface.new(...) with env_rev==0
+    //   (c) prepare-time bound PreparedWin32SoftwareFrame via host.prepare_software_surface
+    var old_surf_env = zui_2d.SoftwareSurface.new_for_env(96, 72, 1.0, sid, 1u64);
+    old_surf_env.rasterize(dl_old^);
+    let old_cand = host.capture_present_candidate();
+
+    var old_surf_zero = zui_2d.SoftwareSurface.new(96, 72, 1.0, sid);
+    old_surf_zero.rasterize(dl_old^);
+    if old_surf_zero.env_rev != 0u64 { return 2; }
+
+    var prep_old = host.prepare_software_surface(96, 72);
+    prep_old.surface.rasterize(dl_old^);
+    if prep_old.candidate.env_rev != 1u64 || prep_old.surface.env_rev != 1u64 { return 3; }
+
+    // Switch DPI 96 -> 192 while halving logical viewport 96x72 -> 48x36:
+    // physical dimensions stay 96x72, surface_id stays identical, scale becomes 2.0, env_rev becomes 2!
+    host.on_dpi_changed(192u32, 48.0, 36.0);
+    if !host.driver.surface.eq(sid) || host.driver.env.rev != 2u64 || host.dpi.scale_factor() != 2.0 {
+        return 4;
+    }
+    if !host.driver.dirty_layout || !host.driver.dirty_paint || !host.driver.pending_wake {
+        return 5;
+    }
+
+    // 1. `present_frame_checked(old_cand, old_surf_env^)` MUST reject!
+    let r_chk = host.present_frame_checked(old_cand, old_surf_env^);
+    if !r_chk.0.eq(zui_host.PresentOutcome.RejectedStaleEnv) { return 6; }
+    r_chk.1 match { Option.None() => {} Option.Some(_) => { return 7; } };
+    if host.frames_presented != 0 || host.last_dib_checksum != 0u64 { return 8; }
+    if !host.driver.dirty_layout || !host.driver.dirty_paint || !host.driver.pending_wake { return 9; }
+
+    // 2. `present_prepared_software_frame(prep_old^)` MUST reject!
+    let r_prep = host.present_prepared_software_frame(prep_old^);
+    if !r_prep.0.eq(zui_host.PresentOutcome.RejectedStaleEnv) { return 10; }
+    r_prep.1 match { Option.None() => {} Option.Some(_) => { return 11; } };
+    if host.frames_presented != 0 || host.last_dib_checksum != 0u64 { return 12; }
+    if !host.driver.dirty_layout || !host.driver.dirty_paint || !host.driver.pending_wake { return 13; }
+
+    // 3. Simplified `present_frame(old_surf_env^)` (env_rev=1) MUST reject!
+    host.present_frame(old_surf_env^) match {
+        Option.None() => {}
+        Option.Some(_) => { return 14; }
+    };
+    if host.frames_presented != 0 || host.last_dib_checksum != 0u64 { return 15; }
+    if !host.driver.dirty_layout || !host.driver.dirty_paint || !host.driver.pending_wake { return 16; }
+
+    // 4. Simplified `present_frame(old_surf_zero^)` (env_rev=0!) MUST STILL reject via scale check!
+    host.present_frame(old_surf_zero^) match {
+        Option.None() => {}
+        Option.Some(_) => { return 17; }
+    };
+    if host.frames_presented != 0 || host.last_dib_checksum != 0u64 { return 18; }
+    if !host.driver.dirty_layout || !host.driver.dirty_paint || !host.driver.pending_wake { return 19; }
+
+    // 5. Even pairing a fresh 192 DPI candidate with old 96 DPI surfaces MUST reject in package_dib_checked!
+    let fresh_cand = host.capture_present_candidate();
+    let pkg_stale_env = host.package_dib_checked(fresh_cand, old_surf_env^);
+    if !pkg_stale_env.0.eq(zui_host.PresentOutcome.RejectedStaleEnv) { return 20; }
+    pkg_stale_env.1 match { Option.None() => {} Option.Some(_) => { return 21; } };
+    let pkg_stale_zero = host.package_dib_checked(fresh_cand, old_surf_zero^);
+    if !pkg_stale_zero.0.eq(zui_host.PresentOutcome.RejectedStaleEnv) { return 22; }
+    pkg_stale_zero.1 match { Option.None() => {} Option.Some(_) => { return 23; } };
+    if host.frames_presented != 0 { return 24; }
+    if !host.driver.dirty_layout || !host.driver.dirty_paint || !host.driver.pending_wake { return 25; }
+
+    // 6. Prepare valid 48x36 @ 192 DPI frame -> `package_dib_checked` packages DIB WITHOUT clearing dirty/wake!
+    var dl_new = zui_2d.DrawList.new();
+    dl_new.fill_rect(
+        zui_abi.RectF.new(0.0, 0.0, 48.0, 36.0),
+        zui_abi.CornerRadiiF.zero(),
+        zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(40u8, 190u8, 90u8)),
+    );
+    var prep_new = host.prepare_software_surface(96, 72);
+    prep_new.surface.rasterize(dl_new^);
+    if prep_new.surface.env_rev != 2u64 || prep_new.surface.scale != 2.0 { return 26; }
+
+    let pkg_ok = host.package_dib_checked(prep_new.candidate, prep_new.surface^);
+    if !pkg_ok.0.is_accepted() { return 27; }
+    let pkt_new = pkg_ok.1 match {
+        Option.Some(p) => p,
+        Option.None() => { return 28; }
+    };
+    let expected_csum = pkt_new.checksum;
+    if pkt_new.header.bi_height != -72
+        || pkt_new.bgra_bytes.len() != 96 * 72 * 4
+        || pkt_new.env_rev != 2u64
+        || pkt_new.scale != 2.0
+    {
+        return 29;
+    }
+    // Pure DIB packaging MUST NOT advance frames_presented, checksum, or clear dirty/wake flags!
+    if host.frames_presented != 0 || host.last_dib_checksum != 0u64 { return 30; }
+    if !host.driver.dirty_layout || !host.driver.dirty_paint || !host.driver.pending_wake { return 31; }
+
+    // 7. ONLY `present_dib_packet` commits the presentation and clears dirty/wake flags!
+    let commit_out = host.present_dib_packet(prep_new.candidate, pkt_new);
+    if !commit_out.is_accepted() { return 32; }
+    if host.frames_presented != 1 || host.last_dib_checksum != expected_csum { return 33; }
+    if host.driver.dirty_layout || host.driver.dirty_paint || host.driver.pending_wake { return 34; }
+
+    // 8. Packaging followed by another same-physical-size DPI change BEFORE presentation MUST reject on commit!
+    host.on_dpi_changed(144u32, 64.0, 48.0); // 64x48 @ 1.5x = still 96x72 px, env_rev=3
+    var prep_144 = host.prepare_software_surface(96, 72);
+    prep_144.surface.rasterize(dl_new^);
+    let pkg_144 = host.package_dib_checked(prep_144.candidate, prep_144.surface^);
+    if !pkg_144.0.is_accepted() { return 35; }
+    let pkt_144 = pkg_144.1 match {
+        Option.Some(p) => p,
+        Option.None() => { return 36; }
+    };
+    // DPI shifts again before `present_dib_packet` runs (back to 96x72 @ 1.0x, env_rev=4):
+    host.on_dpi_changed(96u32, 96.0, 72.0);
+    let stale_commit = host.present_dib_packet(prep_144.candidate, pkt_144);
+    if !stale_commit.eq(zui_host.PresentOutcome.RejectedStaleEnv) { return 37; }
+    if host.frames_presented != 1 { return 38; }
+    if !host.driver.dirty_layout || !host.driver.dirty_paint || !host.driver.pending_wake { return 39; }
+
+    // 9. Fresh prepare-time bound frame for env_rev=4 presents cleanly via `present_prepared_software_frame`!
+    var prep_final = host.prepare_software_surface(96, 72);
+    prep_final.surface.rasterize(dl_old^);
+    let final_res = host.present_prepared_software_frame(prep_final^);
+    if !final_res.0.is_accepted() { return 40; }
+    final_res.1 match { Option.Some(_) => {} Option.None() => { return 41; } };
+    if host.frames_presented != 2 { return 42; }
+    if host.driver.dirty_layout || host.driver.dirty_paint || host.driver.pending_wake { return 43; }
+    return 0;
+}
+
+
 
