@@ -1082,6 +1082,100 @@ pub fn test_r8_p0_exclusive_temp_preserves_preexisting_tmp_and_ppm_error() -> i3
     return 0;
 }
 
+// Test 16 (W1): Real call-site proof in InspectorCore:
+// 1. Theme toggle via mouse AND keyboard flips label + a11y name + theme colors with
+//    tree_rebuilds == 0, layout_runs == 0, binding_paint_only_updates >= 1, binding_zss_reparses == 0!
+// 2. Compact viewport width + single-file mode updates theme & only_diff labels from single declarations!
+// 3. Controlled `only_diff` switch parity across mouse & keyboard Space with visual + semantics sync!
+pub fn test_w1_inspector_declarative_theme_and_only_diff_call_sites() -> i32 {
+    var drv = make_driver(960.0, 540.0);
+    var app = core_mod.InspectorCore.new(drv~);
+    let b_init = app.render_frame_bundle(drv~, "");
 
+    // Verify theme button & only_diff switch are declaratively bound (2 active bindings).
+    if app.tree.active_binding_count() != 2 { return fail(1); }
+    let tidx = app.tree.find_index_by_node_id(app.theme_btn_el.node_id);
+    let oidx = app.tree.find_index_by_node_id(app.only_diff_el.node_id);
+    if tidx < 0 || oidx < 0 { return fail(2); }
+    if !bytes_eq(app.tree.nodes.as_slice()[tidx].text.as_slice(), "切换浅色") { return fail(3); }
+    if !bytes_eq(app.tree.nodes.as_slice()[tidx].a11y_name.as_slice(), "切换浅色") { return fail(4); }
+    if !bytes_eq(app.tree.nodes.as_slice()[oidx].text.as_slice(), "仅看差异") { return fail(5); }
 
+    let rebuilds0 = app.tree_rebuilds;
+    let layouts0 = app.layout_runs;
+    let paint_upd0 = app.binding_paint_only_updates;
+    let zss_rep0 = app.binding_zss_reparses;
+    let parse_cnt0 = app.styles.zss_parse_count();
 
+    // 1. Toggle theme via real MOUSE click -> light theme ("切换深色"), 0 rebuilds, 0 layouts, >= 1 paint_only, 0 ZSS reparses!
+    let trect = app.tree.nodes.as_slice()[tidx].rect;
+    let tpt = zui_abi.PointF.new(trect.x + trect.w * 0.5, trect.y + trect.h * 0.5);
+    let rev1 = drv.env.rev;
+    let _ = app.handle_pointer_event(drv~, zui_abi.PointerEvent.mouse(zui_abi.PointerPhase.Down, tpt, rev1, 1u64, 100u64, 1u32));
+    let up_t = app.handle_pointer_event(drv~, zui_abi.PointerEvent.mouse(zui_abi.PointerPhase.Up, tpt, rev1, 1u64, 120u64, 0u32));
+    if !up_t.handled || up_t.activated_action_id != core_mod.act_toggle_theme() { return fail(6); }
+    let b_light = app.render_frame_bundle(drv~, "");
+
+    if app.dark_theme { return fail(7); }
+    if app.tree_rebuilds != rebuilds0 || app.layout_runs != layouts0 { return fail(8); }
+    if app.binding_paint_only_updates <= paint_upd0 { return fail(9); }
+    if app.binding_zss_reparses != zss_rep0 || app.styles.zss_parse_count() != parse_cnt0 { return fail(10); }
+    if !bytes_eq(app.tree.nodes.as_slice()[tidx].text.as_slice(), "切换深色") { return fail(11); }
+    if !bytes_eq(app.tree.nodes.as_slice()[tidx].a11y_name.as_slice(), "切换深色") { return fail(12); }
+    if b_light.metrics.checksum_u64 == b_init.metrics.checksum_u64 { return fail(13); }
+
+    // 2. Toggle theme BACK via KEYBOARD Space on focused theme button -> dark theme ("切换浅色"), STILL 0 rebuilds, 0 layouts, 0 ZSS reparses!
+    let paint_upd1 = app.binding_paint_only_updates;
+    let space_key = zui_abi.KeyEvent {
+        intent: zui_abi.KeyIntent.Space,
+        physical_key: 65u32,
+        pressed: true,
+        repeat: false,
+        modifiers: zui_abi.Modifiers.none(),
+        timestamp_ns: 200u64,
+    };
+    let kb_t = app.handle_key_and_text(drv~, space_key, 32u64, " ");
+    if !kb_t.handled || kb_t.activated_action_id != core_mod.act_toggle_theme() { return fail(14); }
+    let _ = app.render_frame_bundle(drv~, "");
+    if !app.dark_theme { return fail(15); }
+    if app.tree_rebuilds != rebuilds0 || app.layout_runs != layouts0 { return fail(16); }
+    if app.binding_paint_only_updates <= paint_upd1 { return fail(17); }
+    if app.binding_zss_reparses != zss_rep0 || app.styles.zss_parse_count() != parse_cnt0 { return fail(18); }
+    if !bytes_eq(app.tree.nodes.as_slice()[tidx].text.as_slice(), "切换浅色") { return fail(19); }
+    if !bytes_eq(app.tree.nodes.as_slice()[tidx].a11y_name.as_slice(), "切换浅色") { return fail(20); }
+
+    // 3. Compact viewport toggle updates BOTH theme & only_diff labels from their single declarations!
+    app.on_viewport_resized(drv~, 640.0, 400.0);
+    let _ = app.render_frame_bundle(drv~, "");
+    if !bytes_eq(app.tree.nodes.as_slice()[tidx].text.as_slice(), "浅色") { return fail(21); }
+    if !bytes_eq(app.tree.nodes.as_slice()[oidx].text.as_slice(), "仅差异") { return fail(22); }
+
+    // Toggle theme while compact -> "深色", still 0 rebuilds, 0 layouts!
+    let layouts_cmp = app.layout_runs;
+    let _ = app.focus.focus_node(app.tree~, app.theme_btn_el.node_id);
+    let _ = app.handle_key_and_text(drv~, space_key, 32u64, " ");
+    let _ = app.render_frame_bundle(drv~, "");
+    if app.layout_runs != layouts_cmp || app.tree_rebuilds != rebuilds0 { return fail(23); }
+    if !bytes_eq(app.tree.nodes.as_slice()[tidx].text.as_slice(), "深色") { return fail(24); }
+
+    // 4. Controlled `only_diff` switch: keyboard Space & mouse click toggle `sig_only_diff` + visual + semantics!
+    let _ = app.focus.focus_node(app.tree~, app.only_diff_el.node_id);
+    let kb_od = app.handle_key_and_text(drv~, space_key, 32u64, " ");
+    if !kb_od.handled || kb_od.activated_action_id != core_mod.act_toggle_only_diff() { return fail(25); }
+    let _ = app.render_frame_bundle(drv~, "");
+    if !app.only_diff || !app.tree.nodes.as_slice()[oidx].checked { return fail(26); }
+
+    // Single-file mode updates `only_diff` label to "仅标记" (compact) and "仅看录制标记" (regular)!
+    let single_txt = "ZUI_REPLAY_V1\n# name=single_w1\n0\t1\t1000\t0\t0\t11111\t0\t事件0\t详情0\trow_0\n";
+    let _ = fs.write_bytes("/tmp/zui_w1_single.zrec", single_txt);
+    let r_sf = app.load_single_recording(drv~, "/tmp/zui_w1_single.zrec");
+    if !r_sf.ok { return fail(27); }
+    let _ = app.render_frame_bundle(drv~, "");
+    if !bytes_eq(app.tree.nodes.as_slice()[oidx].text.as_slice(), "仅标记") { return fail(28); }
+    app.on_viewport_resized(drv~, 960.0, 540.0);
+    let _ = app.render_frame_bundle(drv~, "");
+    if !bytes_eq(app.tree.nodes.as_slice()[oidx].text.as_slice(), "仅看录制标记") { return fail(29); }
+    let _ = fs.remove_file("/tmp/zui_w1_single.zrec");
+
+    return 0;
+}

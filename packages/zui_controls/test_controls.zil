@@ -2108,4 +2108,270 @@ pub fn test_selected_list_item_and_controls_wcag_aa_contrast_light_and_dark() ->
     return 0;
 }
 
+fn w1_test_theme_label_resolver(dark_i: i64, compact_i: i64) -> [u8]^ {
+    if compact_i != 0 {
+        return if dark_i != 0 { "浅色" } else { "深色" };
+    }
+    return if dark_i != 0 { "切换浅色" } else { "切换深色" };
+}
+
+fn w1_test_switch_label_resolver(compact_i: i64, single_i: i64) -> [u8]^ {
+    if single_i != 0 {
+        return if compact_i != 0 { "仅标记" } else { "仅看录制标记" };
+    }
+    return if compact_i != 0 { "仅差异" } else { "仅看差异" };
+}
+
+fn find_a11y_idx(a11y: zui_host.SemanticsTree^, node_id: u64) -> i64 {
+    var i: i64 = 0;
+    while i < a11y.nodes.len() {
+        if a11y.nodes.as_slice()[i].node_id == node_id {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// Test 23 (W1): Static fast path (0 subscriptions), single-declaration derived2 button,
+// minimal invalidation (paint-only vs layout), strict `dis:` precedence, zero-reparse drag,
+// controlled switch mouse/keyboard parity + rejection rollback, and scope unmount revocation!
+pub fn test_w1_declarative_binding_fast_path_dis_precedence_controlled_switch_and_unmount() -> i32 {
+    let root_id = zui_abi.RootId.new(1u64, 1u64);
+    var core_root = zui_core.Root.new(1u64, 1u64);
+    let panel_scope = core_root.create_scope(core_root.root_scope()) match {
+        .ok(s) => s,
+        .err(_) => { return 1; }
+    };
+    let static_scope = core_root.create_scope(core_root.root_scope()) match {
+        .ok(s) => s,
+        .err(_) => { return 2; }
+    };
+
+    var graph = zui_core.ReactiveGraph.new(1u64);
+    let sig_dark = graph.create_sig_bool(true) match { .ok(h) => h, .err(_) => { return 3; } };
+    let sig_compact = graph.create_sig_bool(false) match { .ok(h) => h, .err(_) => { return 4; } };
+    let sig_disabled = graph.create_sig_bool(false) match { .ok(h) => h, .err(_) => { return 5; } };
+    let sig_switch = graph.create_sig_bool(false) match { .ok(h) => h, .err(_) => { return 6; } };
+    let sig_single = graph.create_sig_bool(false) match { .ok(h) => h, .err(_) => { return 7; } };
+    let sig_width = graph.create_sig_f64(120.0) match { .ok(h) => h, .err(_) => { return 8; } };
+    let accent_packed = zui_controls.pack_srgb8_i64(210u8, 70u8, 50u8, 255u8);
+    let sig_bg = graph.create_sig_i64(accent_packed) match { .ok(h) => h, .err(_) => { return 9; } };
+
+    var u = zui_controls.UiBuilder.begin(root_id, 1u64);
+    let empty_kids: Vec<zui_controls.El> = Vec.new();
+    let root_el = u.col("p-8 gap-6", empty_kids.as_slice());
+    var tree = u.finish_build(root_el) match {
+        .ok(t) => t,
+        .err(_) => { return 10; }
+    };
+
+    // 1. Static Fast Path: constant text, constant disabled, constant style -> ZERO reactive subscriptions!
+    let static_btn_id = zui_controls.declare_bound_button(
+        tree~,
+        graph^,
+        static_scope,
+        root_el.node_id,
+        zui_controls.TextSource.constant("静态按钮"),
+        zui_controls.TextSource.same_as_label(),
+        zui_controls.BoolSource.constant(false),
+        "Sec w-96 h-32",
+        zui_controls.ZssBinding.none(),
+        9001u32,
+    );
+    let static_sw_id = zui_controls.declare_controlled_switch(
+        tree~,
+        graph^,
+        static_scope,
+        root_el.node_id,
+        zui_controls.TextSource.constant("非受控开关"),
+        zui_controls.TextSource.same_as_label(),
+        zui_controls.ControlledValue.uncontrolled(true, 9002u32),
+        zui_controls.BoolSource.constant(false),
+        "w-120 h-28",
+        zui_controls.ZssBinding.none(),
+    );
+    if static_btn_id == 0u64 || static_sw_id == 0u64 { return 11; }
+    if tree.binding_subscriptions() != 0 || tree.active_binding_count() != 0 { return 12; }
+
+    // 2. Single-declaration dynamic button (Derived2 text + SameAsLabel a11y + disabled sig + width/bg sigs)
+    var btn_zss = zui_controls.ZssBinding.with_size_sigs(
+        zui_style.DynamicStyleParams.with_size(120.0, 34.0),
+        sig_width,
+        zui_core.SigHandle.invalid(),
+    );
+    btn_zss.bg_rgba_sig = sig_bg;
+
+    let btn_id = zui_controls.declare_bound_button(
+        tree~,
+        graph^,
+        panel_scope,
+        root_el.node_id,
+        zui_controls.TextSource.derived2(sig_dark, sig_compact, w1_test_theme_label_resolver),
+        zui_controls.TextSource.same_as_label(),
+        zui_controls.BoolSource.signal(sig_disabled),
+        "Sec px-8 py-4 hov:bg-main dis:bg-mut dis:tx-mut dis:op-50",
+        btn_zss,
+        9010u32,
+    );
+    // 3. Single-declaration controlled switch
+    let sw_id = zui_controls.declare_controlled_switch(
+        tree~,
+        graph^,
+        panel_scope,
+        root_el.node_id,
+        zui_controls.TextSource.derived2(sig_compact, sig_single, w1_test_switch_label_resolver),
+        zui_controls.TextSource.same_as_label(),
+        zui_controls.ControlledValue.controlled(sig_switch, 9020u32),
+        zui_controls.BoolSource.signal(sig_disabled),
+        "px-4 py-2 dis:bg-mut dis:tx-mut",
+        zui_controls.ZssBinding.static_params(zui_style.DynamicStyleParams.with_size(120.0, 28.0)),
+    );
+    if btn_id == 0u64 || sw_id == 0u64 { return 13; }
+    if tree.binding_subscriptions() <= 0 || tree.active_binding_count() != 2 { return 14; }
+
+    var styles = zui_style.StyleRegistry.new();
+    var fonts = zui_text.FontRegistry.with_default_linux_fonts();
+    let provider = zui_text.UnicodeProvider.builtin();
+    let env = zui_abi.LayoutEnv.desktop(640.0, 400.0, 1.0, 1u64);
+    var dark = zui_style.Theme.dark();
+    var light = zui_style.Theme.light();
+    light.rev = 2u64;
+
+    zui_controls.layout_controls(tree~, env^, styles~, dark^, fonts~, provider^);
+    var a11y = zui_host.SemanticsTree.new(root_id);
+    let _ = zui_controls.sync_semantics(tree^, a11y~);
+
+    // Prime theme tracker once, then verify unchanged signals -> 0 evaluations!
+    let _ = zui_controls.sync_declarative_bindings_styled(tree~, graph^, sig_dark, dark^, styles~, env^);
+    let rep_idle = zui_controls.sync_declarative_bindings_styled(tree~, graph^, sig_dark, dark^, styles~, env^);
+    if rep_idle.bindings_evaluated != 0 || rep_idle.paint_only_updates != 0 || rep_idle.layout_updates != 0 {
+        return 15;
+    }
+
+    let parses_cached = styles.zss_parse_count();
+
+    // 4. Flip dark -> light (same-width text "切换浅色" -> "切换深色"): PAINT ONLY, 0 layout, 0 tree rebuild, 0 ZSS reparse!
+    let _ = graph.set_bool(sig_dark, false);
+    let rep_theme = zui_controls.sync_declarative_bindings_styled(tree~, graph^, sig_dark, light^, styles~, env^);
+    if rep_theme.bindings_evaluated != 1 { return 16; }
+    if rep_theme.paint_only_updates < 1 || rep_theme.layout_updates != 0 || rep_theme.needs_layout || rep_theme.needs_tree_rebuild {
+        return 17;
+    }
+    if rep_theme.semantics_updates < 1 || rep_theme.zss_reparses != 0 { return 18; }
+    let bidx = tree.find_index_by_node_id(btn_id);
+    if !bytes_match(tree.nodes.as_slice()[bidx].text.as_slice(), "切换深色") { return 19; }
+    if !bytes_match(tree.nodes.as_slice()[bidx].a11y_name.as_slice(), "切换深色") { return 20; }
+
+    // 5. Continuous 20-step drag on width_sig: localized layout ONLY, ZERO tree rebuild, ZERO ZSS reparse!
+    var step: i64 = 1;
+    while step <= 20 {
+        let _ = graph.set_f64(sig_width, 120.0 + f64(step) * 5.0);
+        let rep_drag = zui_controls.sync_declarative_bindings(tree~, graph^, sig_dark, light^);
+        if rep_drag.bindings_evaluated != 1 || rep_drag.layout_updates != 1 || rep_drag.needs_tree_rebuild || rep_drag.zss_reparses != 0 {
+            return 21;
+        }
+        zui_controls.update_styles_for_paint(tree~, env^, styles~, light^);
+        step += 1;
+    }
+    if styles.zss_parse_count() != parses_cached { return 22; }
+    if zui_abi.f64_abs(tree.nodes.as_slice()[bidx].resolved_style.width - 220.0) > 0.01 { return 23; }
+
+    // 6. Strict `dis:` precedence on bound button: even with bg_rgba_sig active + hovered + pressed,
+    //    enabling sig_disabled MUST apply `dis:bg-mut` and `dis:tx-mut`!
+    tree.nodes.as_mut_slice()[bidx].hovered = true;
+    tree.nodes.as_mut_slice()[bidx].pressed = true;
+    let _ = graph.set_bool(sig_disabled, true);
+    let rep_dis = zui_controls.sync_declarative_bindings_styled(tree~, graph^, sig_dark, light^, styles~, env^);
+    if rep_dis.bindings_evaluated != 2 || rep_dis.layout_updates != 0 || rep_dis.zss_reparses != 0 { return 24; }
+    let rs_dis = tree.nodes.as_slice()[bidx].resolved_style;
+    if !zui_style.linear_rgba_approx_eq(rs_dis.bg_color, light.muted.default_shade(), 0.001) { return 25; }
+    if !zui_style.linear_rgba_approx_eq(rs_dis.text_color, light.muted.default_shade(), 0.001) { return 26; }
+
+    // Disabled blocks mouse AND keyboard activation!
+    var focus = zui_controls.FocusManager.new();
+    var router = zui_controls.ActionRouter.new();
+    let btn_binding = tree.nodes.as_slice()[bidx].binding;
+    let act_dis = router.dispatch_control_activation(tree^, focus^, btn_id, btn_binding, zui_controls.ActionSource.Pointer);
+    if zui_controls.action_status_is_ok(act_dis.status) { return 27; }
+
+    // Re-enable controls
+    let _ = graph.set_bool(sig_disabled, false);
+    let _ = zui_controls.sync_declarative_bindings_styled(tree~, graph^, sig_dark, light^, styles~, env^);
+    let rs_en = tree.nodes.as_slice()[bidx].resolved_style;
+    let expected_bg = zui_controls.unpack_srgb8_i64(accent_packed);
+    if !zui_style.linear_rgba_approx_eq(rs_en.bg_color, expected_bg, 0.001) { return 28; }
+
+    // 7. Controlled switch: mouse click AND keyboard Space/Enter fire EXACT same action 9020!
+    zui_controls.layout_controls(tree~, env^, styles~, light^, fonts~, provider^);
+    let sw_idx = tree.find_index_by_node_id(sw_id);
+    let sw_rect = tree.nodes.as_slice()[sw_idx].rect;
+    let sw_pt = zui_abi.PointF.new(sw_rect.x + 12.0, sw_rect.y + sw_rect.h * 0.5);
+    var arena = zui_controls.GestureArena.new();
+    let _ = arena.process_pointer_event(tree~, focus~, router~, zui_abi.PointerEvent.mouse(zui_abi.PointerPhase.Down, sw_pt, 1u64, 1u64, 10u64, 1u32));
+    let up_sw = arena.process_pointer_event(tree~, focus~, router~, zui_abi.PointerEvent.mouse(zui_abi.PointerPhase.Up, sw_pt, 1u64, 1u64, 20u64, 0u32));
+    if !up_sw.activated || up_sw.action.action_id != 9020u32 || !up_sw.action.desired_bool { return 29; }
+    // Controller ACCEPTS -> updates source_sig to true -> visual + semantics both become true!
+    let _ = graph.set_bool(sig_switch, up_sw.action.desired_bool);
+    let _ = zui_controls.sync_declarative_bindings(tree~, graph^, sig_dark, light^);
+    let _ = zui_controls.sync_semantics(tree^, a11y~);
+    if !tree.nodes.as_slice()[sw_idx].checked { return 30; }
+    let sem_sw_idx = find_a11y_idx(a11y^, sw_id);
+    if sem_sw_idx < 0 || !a11y.nodes.as_slice()[sem_sw_idx].flags.checked { return 31; }
+
+    // Keyboard Space on focused switch fires EXACT same action 9020!
+    let sp_key = zui_abi.KeyEvent {
+        intent: zui_abi.KeyIntent.Space,
+        physical_key: 65u32,
+        pressed: true,
+        repeat: false,
+        modifiers: zui_abi.Modifiers.none(),
+        timestamp_ns: 30u64,
+    };
+    let act_kb = router.dispatch_key_event(tree~, focus~, sp_key, false);
+    if !zui_controls.action_status_is_ok(act_kb.status) || act_kb.action_id != 9020u32 || act_kb.desired_bool {
+        return 32;
+    }
+    // Simulate external controller REJECTION (leaves sig_switch == true, even if local checked was tentatively flipped):
+    let _ = tree.set_node_checked(sw_id, false);
+    let rep_reject = zui_controls.sync_declarative_bindings(tree~, graph^, sig_dark, light^);
+    let _ = zui_controls.sync_semantics(tree^, a11y~);
+    if rep_reject.paint_only_updates < 1 || rep_reject.semantics_updates < 1 { return 33; }
+    // Both visual checked AND accessible semantic checked MUST roll back to confirmed `true`!
+    if !tree.nodes.as_slice()[sw_idx].checked { return 34; }
+    let sem_sw_idx2 = find_a11y_idx(a11y^, sw_id);
+    if sem_sw_idx2 < 0 || !a11y.nodes.as_slice()[sem_sw_idx2].flags.checked { return 35; }
+
+    // 8. Unmount / Scope Revocation: revokes all bindings & actions in `panel_scope`!
+    let sw_old_binding = tree.nodes.as_slice()[sw_idx].binding;
+    let revoked_n = zui_controls.unmount_scope(tree~, panel_scope);
+    if revoked_n <= 0 || tree.binding_subscriptions() != 0 || tree.active_binding_count() != 0 { return 36; }
+
+    // Mutating all previously subscribed signals MUST produce 0 binding evaluations!
+    let _ = graph.set_bool(sig_dark, true);
+    let _ = graph.set_bool(sig_compact, true);
+    let _ = graph.set_bool(sig_switch, false);
+    let _ = graph.set_f64(sig_width, 300.0);
+    let rep_after_unmount = zui_controls.sync_declarative_bindings(tree~, graph^, zui_core.SigHandle.invalid(), light^);
+    if rep_after_unmount.bindings_evaluated != 0 || rep_after_unmount.layout_updates != 0 || rep_after_unmount.semantics_updates != 0 {
+        return 37;
+    }
+
+    // Dispatching actions on unmounted nodes MUST be rejected (0 invocations)!
+    let dispatched_before = router.dispatched_count();
+    let act_stale_btn = router.dispatch_control_activation(tree^, focus^, btn_id, btn_binding, zui_controls.ActionSource.Pointer);
+    let act_stale_sw = router.dispatch_control_activation(tree^, focus^, sw_id, sw_old_binding, zui_controls.ActionSource.Keyboard);
+    let act_inv_sw = router.dispatch_control_activation(tree^, focus^, sw_id, zui_abi.BindingId.invalid(), zui_controls.ActionSource.Pointer);
+    if zui_controls.action_status_is_ok(act_stale_btn.status)
+        || zui_controls.action_status_is_ok(act_stale_sw.status)
+        || zui_controls.action_status_is_ok(act_inv_sw.status)
+        || router.dispatched_count() != dispatched_before
+    {
+        return 38;
+    }
+
+    return 0;
+}
+
+
 

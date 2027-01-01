@@ -98,7 +98,7 @@ if [[ -z "$RESOLVED_CJK_FONT" ]]; then
 fi
 echo "PASS: CJK font available at $RESOLVED_CJK_FONT"
 
-# 2. Strictly verified test execution across all 18 ZUI targets (immune to false-PASS returns)
+# 2. Strictly verified test execution across all 19 ZUI targets (immune to false-PASS returns)
 python3 "$ROOT/tools/verify_ci_tests.py" \
   --zil "$ZIL" \
   --root "$ROOT" \
@@ -111,6 +111,7 @@ python3 "$ROOT/tools/verify_ci_tests.py" \
   packages/zui_host \
   packages/zui_data \
   packages/zui_controls \
+  packages/zui_settings_panel \
   packages/zui_platform_linux \
   packages/zui_platform_win32 \
   packages/zui_timeline \

@@ -1208,16 +1208,7 @@ fn empty_control_tree(root: zui_abi.RootId) -> zui_controls.ControlTree {
     let placeholder = u.txt("", "");
     return u.finish_build(placeholder) match {
         .ok(t) => t,
-        .err(_) => zui_controls.ControlTree {
-            root: root,
-            round: 0u64,
-            root_idx: 0,
-            nodes: Vec.new(),
-            paragraphs: Vec.new(),
-            active_popup_idx: -1,
-            active_modal_idx: -1,
-            env_rev: 0u64,
-        },
+        .err(_) => zui_controls.ControlTree.empty(root),
     };
 }
 
@@ -1419,6 +1410,22 @@ pub fn compute_responsive_layout(
 // 5. Shared Cross-Platform InspectorCore
 // ============================================================================
 
+// Single-source-of-truth declarative label resolvers (W1): declared ONCE and consumed
+// directly by `u.bound_btn` / `u.controlled_switch` (eliminates 3x duplicate label branches!).
+fn resolve_theme_btn_label(dark_i: i64, compact_i: i64) -> [u8]^ {
+    if compact_i != 0 {
+        return if dark_i != 0 { "浅色" } else { "深色" };
+    }
+    return if dark_i != 0 { "切换浅色" } else { "切换深色" };
+}
+
+fn resolve_only_diff_label(compact_i: i64, single_i: i64) -> [u8]^ {
+    if single_i != 0 {
+        return if compact_i != 0 { "仅标记" } else { "仅看录制标记" };
+    }
+    return if compact_i != 0 { "仅差异" } else { "仅看差异" };
+}
+
 pub struct InspectorCore {
     // Recordings, Mode, Error State & Bilateral Offline First-Diff Engine
     pub mode: CompareMode,
@@ -1439,9 +1446,18 @@ pub struct InspectorCore {
     pub list_order_rev: u64,
     pub list_scroll_y: f64,
 
-    // Real Reactive Graph (`Sig` -> `Calc` downstream subscribers, zero write-only signals!)
+    // Real Reactive Graph (`Sig` -> `Calc` & W1 Declarative Bindings — single source of truth!)
+    pub core_root: zui_core.Root,
+    pub ui_scope: zui_core.ScopeHandle,
     pub graph: zui_core.ReactiveGraph,
     pub sig_dark_theme: zui_core.SigHandle,
+    pub sig_compact_width: zui_core.SigHandle,
+    pub sig_only_diff: zui_core.SigHandle,
+    pub sig_single_file_mode: zui_core.SigHandle,
+    pub sig_theme_disabled: zui_core.SigHandle,
+    pub sig_theme_btn_w: zui_core.SigHandle,
+    pub sig_theme_btn_h: zui_core.SigHandle,
+    pub sig_only_diff_w: zui_core.SigHandle,
     pub calc_theme_id: zui_core.CalcHandle,
     pub sig_selected_step: zui_core.SigHandle,
     pub sig_active_tab: zui_core.SigHandle,
@@ -1478,7 +1494,6 @@ pub struct InspectorCore {
     pub dirty_tree: bool,
     pub dirty_layout: bool,
     pub dirty_paint: bool,
-    pub dirty_theme_label: bool,
     pub dirty_semantics: bool,
     pub tree_rebuilds: u64,
     pub layout_runs: u64,
@@ -1487,6 +1502,9 @@ pub struct InspectorCore {
     pub semantics_updates: u64,
     pub detail_text_updates: u64,
     pub detail_text_skips: u64,
+    pub binding_paint_only_updates: u64,
+    pub binding_layout_updates: u64,
+    pub binding_zss_reparses: u64,
 
     // Style, Theme, Fonts, Text, Timeline, Semantics & DevTools
     pub styles: zui_style.StyleRegistry,
@@ -1591,9 +1609,23 @@ impl InspectorCore {
             let _ = sel.select_single(first_key);
         }
 
-        // Real ReactiveGraph: ONLY signals with live downstream Calc subscribers!
+        // Real ReactiveGraph: single-source-of-truth signals for Calc & W1 Declarative Bindings!
+        var core_root = zui_core.Root.new(root.id, root.gen);
+        let ui_scope = core_root.create_scope(core_root.root_scope()) match {
+            .ok(s) => s,
+            .err(_) => core_root.root_scope(),
+        };
+        let tm_init = zui_style.compute_toolbar_metrics(vp.w);
+
         var graph = zui_core.ReactiveGraph.new(1u64);
         let sig_dark_theme = graph.create_sig_bool(true) match { .ok(h) => h, .err(_) => zui_core.SigHandle.invalid() };
+        let sig_compact_width = graph.create_sig_bool(tm_init.is_compact()) match { .ok(h) => h, .err(_) => zui_core.SigHandle.invalid() };
+        let sig_only_diff = graph.create_sig_bool(false) match { .ok(h) => h, .err(_) => zui_core.SigHandle.invalid() };
+        let sig_single_file_mode = graph.create_sig_bool(false) match { .ok(h) => h, .err(_) => zui_core.SigHandle.invalid() };
+        let sig_theme_disabled = graph.create_sig_bool(false) match { .ok(h) => h, .err(_) => zui_core.SigHandle.invalid() };
+        let sig_theme_btn_w = graph.create_sig_f64(tm_init.btn_theme_w) match { .ok(h) => h, .err(_) => zui_core.SigHandle.invalid() };
+        let sig_theme_btn_h = graph.create_sig_f64(tm_init.toolbar_h) match { .ok(h) => h, .err(_) => zui_core.SigHandle.invalid() };
+        let sig_only_diff_w = graph.create_sig_f64(tm_init.checkbox_diff_w) match { .ok(h) => h, .err(_) => zui_core.SigHandle.invalid() };
         var theme_in: Vec<zui_core.DepTarget> = Vec.new();
         theme_in.push(zui_core.DepTarget.Sig(sig_dark_theme));
         let calc_theme_id = graph.create_calc(calc_theme_id_fn, theme_in, 1) match {
@@ -1639,8 +1671,17 @@ impl InspectorCore {
             filtered_keys: Vec.new(),
             list_order_rev: 0u64,
             list_scroll_y: 0.0,
+            core_root: core_root,
+            ui_scope: ui_scope,
             graph: graph,
             sig_dark_theme: sig_dark_theme,
+            sig_compact_width: sig_compact_width,
+            sig_only_diff: sig_only_diff,
+            sig_single_file_mode: sig_single_file_mode,
+            sig_theme_disabled: sig_theme_disabled,
+            sig_theme_btn_w: sig_theme_btn_w,
+            sig_theme_btn_h: sig_theme_btn_h,
+            sig_only_diff_w: sig_only_diff_w,
             calc_theme_id: calc_theme_id,
             sig_selected_step: sig_selected_step,
             sig_active_tab: sig_active_tab,
@@ -1671,7 +1712,6 @@ impl InspectorCore {
             dirty_tree: true,
             dirty_layout: true,
             dirty_paint: true,
-            dirty_theme_label: false,
             dirty_semantics: true,
             tree_rebuilds: 0u64,
             layout_runs: 0u64,
@@ -1680,6 +1720,9 @@ impl InspectorCore {
             semantics_updates: 0u64,
             detail_text_updates: 0u64,
             detail_text_skips: 0u64,
+            binding_paint_only_updates: 0u64,
+            binding_layout_updates: 0u64,
+            binding_zss_reparses: 0u64,
             styles: zui_style.StyleRegistry.new(),
             themes: zui_style.ThemeRegistry.new(),
             fonts: fonts,
@@ -2210,8 +2253,8 @@ impl InspectorCore {
         self.split_ratio = zui_abi.f64_clamp(prefs.split_ratio, 0.30, 0.70);
         self.dark_theme = prefs.dark_theme;
         let _ = self.graph.set_bool(self.sig_dark_theme, self.dark_theme);
-        self.dirty_theme_label = true;
         self.only_diff = prefs.only_diff;
+        let _ = self.graph.set_bool(self.sig_only_diff, self.only_diff);
         self.only_recorded_flag = prefs.only_recorded_flag;
         self.only_failed = prefs.only_failed;
         self.filter_panel_open = prefs.filter_panel_open;
@@ -2293,6 +2336,8 @@ impl InspectorCore {
     }
 
     fn run_filter_sync_with_scroll(self~, driver: zui_host.HostDriver~, preserved_scroll_y: f64, keep_scroll_override: bool) {
+        let _ = self.graph.set_bool(self.sig_only_diff, self.only_diff);
+        let _ = self.graph.set_bool(self.sig_single_file_mode, self.mode.is_single_file());
         let qf = self.current_query_filter();
         let receipt = self.query_coord.submit_pair(qf, self.doc_a.source_gen, self.doc_b.source_gen);
         let opts = self.current_pair_filter();
@@ -2719,7 +2764,10 @@ impl InspectorCore {
             return res;
         }
         if act.action_id == act_toggle_only_diff() {
-            self.only_diff = !self.only_diff;
+            let cur_od = self.graph.get_bool(self.sig_only_diff) match { .ok(v) => v, .err(_) => self.only_diff };
+            let next_od = !cur_od;
+            let _ = self.graph.set_bool(self.sig_only_diff, next_od);
+            self.only_diff = next_od;
             self.run_filter_sync(driver);
             res.needs_redraw = true;
             return res;
@@ -2775,12 +2823,14 @@ impl InspectorCore {
             return res;
         }
         if act.action_id == act_toggle_theme() {
-            self.dark_theme = !self.dark_theme;
-            let _ = self.graph.set_bool(self.sig_dark_theme, self.dark_theme);
-            // Theme toggle: ONLY paint + single-node button label paragraph relayout + live semantics!
-            // ZERO full layout_controls run, ZERO tree rebuild!
-            self.dirty_theme_label = true;
-            self.mark_semantics_dirty(driver);
+            // W1 single source of truth: ONLY flip `sig_dark_theme`!
+            // Declarative binding sync automatically updates label, a11y name, theme colors,
+            // and targeted paragraph relayout with ZERO full layout and ZERO tree rebuild!
+            let cur_dark = self.graph.get_bool(self.sig_dark_theme) match { .ok(v) => v, .err(_) => self.dark_theme };
+            let next_dark = !cur_dark;
+            let _ = self.graph.set_bool(self.sig_dark_theme, next_dark);
+            self.dark_theme = next_dark;
+            self.mark_paint_dirty(driver);
             res.needs_redraw = true;
             return res;
         }
@@ -3188,14 +3238,30 @@ impl InspectorCore {
         let copy_raw = u.btn(copy_tok.as_slice(), copy_lbl, act_copy_location());
         let copy_el = u.name(copy_raw, "复制位置");
 
-        let theme_tok = make_size_tokens(sec_pre, bw_c, th);
-        let theme_lbl = if lm.compact {
-            if self.dark_theme { "浅色" } else { "深色" }
-        } else {
-            if self.dark_theme { "切换浅色" } else { "切换深色" }
-        };
-        let theme_raw = u.btn(theme_tok.as_slice(), theme_lbl, act_toggle_theme());
-        let theme_el = u.name(theme_raw, "切换主题");
+        let tm_build = zui_style.compute_toolbar_metrics(driver.env.viewport.w);
+        let _ = self.graph.set_bool(self.sig_compact_width, tm_build.is_compact());
+        let _ = self.graph.set_bool(self.sig_single_file_mode, self.mode.is_single_file());
+        let _ = self.graph.set_bool(self.sig_only_diff, self.only_diff);
+        let _ = self.graph.set_f64(self.sig_theme_btn_w, tm_build.btn_theme_w);
+        let _ = self.graph.set_f64(self.sig_theme_btn_h, tm_build.toolbar_h);
+        let _ = self.graph.set_f64(self.sig_only_diff_w, tm_build.checkbox_diff_w);
+
+        // W1 Single-Declaration Theme Button: label, a11y name, disabled state, cached ZSS rule,
+        // typed continuous width/height, and action declared ONCE!
+        let theme_el = u.bound_btn(
+            self.graph^,
+            self.ui_scope,
+            zui_controls.TextSource.derived2(self.sig_dark_theme, self.sig_compact_width, resolve_theme_btn_label),
+            zui_controls.TextSource.same_as_label(),
+            zui_controls.BoolSource.signal(self.sig_theme_disabled),
+            "Sec px-6 py-4 fs-13 lh-18 dis:bg-mut dis:tx-mut",
+            zui_controls.ZssBinding.with_size_sigs(
+                zui_style.DynamicStyleParams.with_size(tm_build.btn_theme_w, tm_build.toolbar_h),
+                self.sig_theme_btn_w,
+                self.sig_theme_btn_h,
+            ),
+            act_toggle_theme(),
+        );
 
         let pop_tok = make_size_tokens(sec_pre, bw_c, th);
         let pop_lbl = if lm.compact { "弹窗" } else { "详情弹窗" };
@@ -3224,9 +3290,21 @@ impl InspectorCore {
         let swap_can_el = u.name(swap_can_raw, "取消切换B");
         let swap_bar_el = u.row3("Panel px-6 py-2 gap-6 items-center", swap_input_el, swap_sub_el, swap_can_el);
 
-        // 4. Filter Bar (compact-aware scope hint so 640x400 never truncates mid-word!)
-        let chk_diff_raw = u.check("w-116 h-24", "仅看差异", self.only_diff, act_toggle_only_diff());
-        let chk_diff_el = u.name(chk_diff_raw, "仅看差异");
+        // 4. Filter Bar — W1 Single-Declaration Controlled `only_diff` Switch!
+        let chk_diff_el = u.controlled_switch(
+            self.graph^,
+            self.ui_scope,
+            zui_controls.TextSource.derived2(self.sig_compact_width, self.sig_single_file_mode, resolve_only_diff_label),
+            zui_controls.TextSource.same_as_label(),
+            zui_controls.ControlledValue.controlled(self.sig_only_diff, act_toggle_only_diff()),
+            zui_controls.BoolSource.constant(false),
+            "px-4 py-2 fs-13 lh-18",
+            zui_controls.ZssBinding.with_size_sigs(
+                zui_style.DynamicStyleParams.with_size(tm_build.checkbox_diff_w, 24.0),
+                self.sig_only_diff_w,
+                zui_core.SigHandle.invalid(),
+            ),
+        );
         let chk_fail_raw = u.check("w-108 h-24", "仅看失败", self.only_failed, act_toggle_only_failed());
         let chk_fail_el = u.name(chk_fail_raw, "仅看失败");
         let hint_w = zui_abi.i64_max(140, lm.split_w - 252);
@@ -3384,13 +3462,14 @@ impl InspectorCore {
         let copy_lbl = if is_cmp { "复制" } else { "复制位置" };
         let _ = self.tree.sync_node_style_and_text_in_place(self.copy_loc_el.node_id, copy_tok.as_slice(), copy_lbl);
 
-        let theme_tok = zui_style.format_sized_tokens(sec_pre, tm.btn_theme_w, th);
-        let theme_lbl = if is_cmp {
-            if self.dark_theme { "浅色" } else { "深色" }
-        } else {
-            if self.dark_theme { "切换浅色" } else { "切换深色" }
-        };
-        let _ = self.tree.sync_node_style_and_text_in_place(self.theme_btn_el.node_id, theme_tok.as_slice(), theme_lbl);
+        // Theme button & controlled `only_diff` switch are declaratively bound (W1):
+        // update ONLY authoritative signals (ZERO duplicate label branches, ZERO ZSS string rebuild!).
+        let _ = self.graph.set_bool(self.sig_compact_width, is_cmp);
+        let _ = self.graph.set_bool(self.sig_single_file_mode, self.mode.is_single_file());
+        let _ = self.graph.set_bool(self.sig_only_diff, self.only_diff);
+        let _ = self.graph.set_f64(self.sig_theme_btn_w, tm.btn_theme_w);
+        let _ = self.graph.set_f64(self.sig_theme_btn_h, th);
+        let _ = self.graph.set_f64(self.sig_only_diff_w, tm.checkbox_diff_w);
 
         let pop_tok = zui_style.format_sized_tokens(sec_pre, tm.btn_popup_w, th);
         let pop_lbl = if is_cmp { "弹窗" } else { "详情弹窗" };
@@ -3402,13 +3481,6 @@ impl InspectorCore {
 
         // Filter bar: identical compact/regular widths and non-truncated labels at launch and on resize!
         let _ = self.tree.set_node_style_tokens(self.filter_bar_el.node_id, tm.filter_bar_row_tokens());
-        let diff_chk_lbl = if self.mode.is_single_file() {
-            if is_cmp { "仅标记" } else { "仅看录制标记" }
-        } else {
-            if is_cmp { "仅差异" } else { "仅看差异" }
-        };
-        let diff_chk_tok = zui_style.format_sized_tokens("", tm.checkbox_diff_w, 24.0);
-        let _ = self.tree.sync_node_style_and_text_in_place(self.only_diff_el.node_id, diff_chk_tok.as_slice(), diff_chk_lbl);
 
         let fail_chk_lbl = if is_cmp { "仅失败" } else { "仅看失败" };
         let fail_chk_tok = zui_style.format_sized_tokens("", tm.checkbox_fail_w, 24.0);
@@ -3440,29 +3512,18 @@ impl InspectorCore {
         };
     }
 
-    // Consume real ReactiveGraph Calc subscriptions (theme_id & detail_key)!
-    fn pull_reactive_theme(self~, lm: LayoutMetrics) -> bool {
+    // Consume `calc_theme_id` to sync ThemeRegistry ONLY (zero manual button label patching!).
+    fn sync_active_theme_from_signal(self~) -> bool {
         let tid = self.graph.eval_calc_i64(self.calc_theme_id) match {
             .ok(v) => v,
             .err(_) => if self.dark_theme { 1 } else { 2 },
         };
-        var changed = false;
         if tid != self.applied_theme_id {
             self.applied_theme_id = tid;
             let _ = self.themes.set_active_by_id(u64(tid));
-            self.dirty_theme_label = true;
-            changed = true;
+            return true;
         }
-        let theme_label = if lm.compact {
-            if tid == 1 { "浅色" } else { "深色" }
-        } else {
-            if tid == 1 { "切换浅色" } else { "切换深色" }
-        };
-        if self.tree.set_node_text(self.theme_btn_el.node_id, theme_label) {
-            self.dirty_theme_label = true;
-            changed = true;
-        }
-        return changed;
+        return false;
     }
 
     fn sync_detail_texts(self~, lm: LayoutMetrics) {
@@ -3585,7 +3646,7 @@ impl InspectorCore {
 
     // Mutate persistent ControlTree nodes in-place with KEY-STABLE virtual list reconciliation!
     fn sync_nodes_in_place(self~, driver: zui_host.HostDriver~, lm: LayoutMetrics) {
-        let _ = self.pull_reactive_theme(lm);
+        let _ = self.sync_active_theme_from_signal();
         self.sync_responsive_chrome_in_place(driver.env.viewport.w, lm);
 
         // 1. Search editor text & selection
@@ -3619,9 +3680,8 @@ impl InspectorCore {
             self.tree.set_node_selection(self.swap_input_el.node_id, self.swap_editor.sel_anchor(), self.swap_editor.caret_byte());
         }
 
-        // 5. Filter bar checked states (labels & widths already synced by sync_responsive_chrome_in_place!)
+        // 5. Filter bar visibility & uncontrolled `only_failed` (`only_diff` is W1 declaratively bound!)
         let _ = self.tree.set_node_hidden(self.filter_bar_el.node_id, !self.filter_panel_open);
-        let _ = self.tree.set_node_checked(self.only_diff_el.node_id, self.only_diff);
         let _ = self.tree.set_node_checked(self.only_failed_el.node_id, self.only_failed);
 
         // 6. Responsive split geometry
@@ -3736,12 +3796,11 @@ impl InspectorCore {
         let _ = driver;
     }
 
-    // Fine-grained incremental sync:
+    // Fine-grained incremental sync powered by W1 `sync_declarative_bindings`:
     //   - Tree rebuild ONLY when initial or row capacity grows beyond allocated pool (NEVER on shrink / swap bar!)
-    //   - Full layout ONLY when `dirty_layout` is true
-    //   - Paint-only / theme-toggle: updates reactive `calc_theme_id`, re-shapes ONLY theme button
-    //     paragraph via `relayout_node_paragraph`, updates styles in-place (`update_styles_for_paint`),
-    //     and syncs live semantics independently (`sync_semantics_live`) with ZERO full layout!
+    //   - Full layout ONLY when `dirty_layout` or a width-changing declarative binding requires it
+    //   - Paint-only / theme-toggle: `sync_declarative_bindings` updates bound label + a11y name + theme
+    //     with ZERO full layout, ZERO tree rebuild, ZERO ZSS re-parse, and targeted `relayout_node_paragraph`!
     pub fn sync_ui_if_needed(self~, driver: zui_host.HostDriver~) {
         let lm = compute_responsive_layout(driver.env.viewport, self.split_ratio, self.filter_panel_open, self.has_error, self.swap_bar_open);
         if !self.tree_built || self.dirty_tree || lm.visible_row_capacity > self.allocated_row_slots {
@@ -3751,39 +3810,70 @@ impl InspectorCore {
             self.dirty_semantics = true;
         }
 
+        let _ = self.sync_active_theme_from_signal();
+        let active_theme = self.themes.effective_theme(driver.env.high_contrast);
+
         if self.dirty_layout {
             self.sync_nodes_in_place(driver, lm);
+            let bind_rep = zui_controls.sync_declarative_bindings(
+                self.tree~,
+                self.graph^,
+                self.sig_dark_theme,
+                active_theme^,
+            );
+            self.binding_paint_only_updates += u64(bind_rep.paint_only_updates);
+            self.binding_layout_updates += u64(bind_rep.layout_updates);
             self.focus.reconcile_after_rebuild(self.tree~);
-            let active_theme = self.themes.effective_theme(driver.env.high_contrast);
             zui_controls.layout_controls(self.tree~, driver.env^, self.styles~, active_theme^, self.fonts~, self.unicode^);
             let _ = zui_controls.sync_semantics(self.tree^, self.a11y_tree~);
             self.layout_runs += 1u64;
             self.semantics_updates += 1u64;
             self.dirty_layout = false;
-            self.dirty_theme_label = false;
             self.dirty_semantics = false;
             self.dirty_paint = true;
-        } else if self.dirty_paint || self.dirty_theme_label || self.dirty_semantics {
-            let theme_changed = self.pull_reactive_theme(lm);
-            self.focus.reconcile_after_rebuild(self.tree~);
-            let active_theme = self.themes.effective_theme(driver.env.high_contrast);
-            zui_controls.update_styles_for_paint(self.tree~, driver.env^, self.styles~, active_theme^);
-            if self.dirty_theme_label || theme_changed {
-                // Re-shape ONLY the theme button's paragraph in-place (ZERO full layout_controls!)
-                let _ = zui_controls.relayout_node_paragraph(
-                    self.tree~,
-                    self.theme_btn_el.node_id,
-                    driver.env^,
-                    self.fonts~,
-                    self.unicode^,
-                );
-                self.partial_text_updates += 1u64;
-                self.dirty_theme_label = false;
-            }
-            if self.dirty_semantics {
-                let _ = zui_controls.sync_semantics_live(self.tree^, self.a11y_tree~);
+        } else {
+            let bind_rep = zui_controls.sync_declarative_bindings(
+                self.tree~,
+                self.graph^,
+                self.sig_dark_theme,
+                active_theme^,
+            );
+            self.binding_paint_only_updates += u64(bind_rep.paint_only_updates);
+            self.binding_layout_updates += u64(bind_rep.layout_updates);
+
+            if bind_rep.needs_layout {
+                self.focus.reconcile_after_rebuild(self.tree~);
+                zui_controls.layout_controls(self.tree~, driver.env^, self.styles~, active_theme^, self.fonts~, self.unicode^);
+                let _ = zui_controls.sync_semantics(self.tree^, self.a11y_tree~);
+                self.layout_runs += 1u64;
                 self.semantics_updates += 1u64;
+                self.dirty_layout = false;
                 self.dirty_semantics = false;
+                self.dirty_paint = true;
+            } else if self.dirty_paint || self.dirty_semantics || bind_rep.needs_paint || bind_rep.semantics_updates > 0 {
+                self.focus.reconcile_after_rebuild(self.tree~);
+                let parses_before = self.styles.zss_parse_count();
+                zui_controls.update_styles_for_paint(self.tree~, driver.env^, self.styles~, active_theme^);
+                self.binding_zss_reparses += (self.styles.zss_parse_count() - parses_before);
+
+                let tc = bind_rep.text_changed_node_ids.as_slice();
+                var ti: i64 = 0;
+                while ti < tc.len() {
+                    let _ = zui_controls.relayout_node_paragraph(
+                        self.tree~,
+                        tc[ti],
+                        driver.env^,
+                        self.fonts~,
+                        self.unicode^,
+                    );
+                    self.partial_text_updates += 1u64;
+                    ti += 1;
+                }
+                if self.dirty_semantics || bind_rep.semantics_updates > 0 {
+                    let _ = zui_controls.sync_semantics_live(self.tree^, self.a11y_tree~);
+                    self.semantics_updates += 1u64;
+                    self.dirty_semantics = false;
+                }
             }
         }
     }

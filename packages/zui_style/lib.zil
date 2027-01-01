@@ -1091,6 +1091,20 @@ impl DynamicOverrides {
         });
     }
 
+    pub fn set_size(self~, prop: StyleProp, mode: SizeMode, val: f64, variant: DynamicVariant) {
+        self.upsert(DynamicOverride {
+            prop: prop,
+            variant: variant,
+            active: true,
+            num_val: val,
+            enum_val: size_mode_id(mode),
+            color_slot: ColorSlot.Transparent,
+            color_shade: 500u16,
+            has_direct_color: false,
+            direct_color: zui_abi.LinearRgba.transparent(),
+        });
+    }
+
     // §4.2 Rule 3: `clear` removes the binding and causes re-evaluation from recipe & state.
     pub fn clear(self~, prop: StyleProp) {
         self.clear_variant(prop, DynamicVariant.Normal);
@@ -1111,6 +1125,106 @@ impl DynamicOverrides {
 
     pub fn clear_all(self~) {
         self.items.truncate(0);
+    }
+}
+
+// Typed continuous style parameters (W1): drives continuous drag/resize/color/opacity updates
+// through plain typed numeric fields with ZERO ZSS string concatenation and ZERO ZSS re-parsing.
+// All fields apply at `DynamicVariant.Normal` precedence so explicit ZSS `dis:` declarations
+// ALWAYS win when `state.disabled == true`.
+pub struct DynamicStyleParams {
+    pub has_width: bool,
+    pub width: f64,
+    pub has_height: bool,
+    pub height: f64,
+    pub has_bg_override: bool,
+    pub bg_override: zui_abi.LinearRgba,
+    pub has_fg_override: bool,
+    pub fg_override: zui_abi.LinearRgba,
+    pub has_border_override: bool,
+    pub border_override: zui_abi.LinearRgba,
+    pub has_opacity: bool,
+    pub opacity: f32,
+}
+
+impl DynamicStyleParams {
+    pub fn none() -> DynamicStyleParams {
+        return DynamicStyleParams {
+            has_width: false,
+            width: 0.0,
+            has_height: false,
+            height: 0.0,
+            has_bg_override: false,
+            bg_override: zui_abi.LinearRgba.transparent(),
+            has_fg_override: false,
+            fg_override: zui_abi.LinearRgba.transparent(),
+            has_border_override: false,
+            border_override: zui_abi.LinearRgba.transparent(),
+            has_opacity: false,
+            opacity: 1.0f32,
+        };
+    }
+
+    pub fn with_size(width: f64, height: f64) -> DynamicStyleParams {
+        var p = DynamicStyleParams.none();
+        p.has_width = true;
+        p.width = width;
+        p.has_height = true;
+        p.height = height;
+        return p;
+    }
+
+    pub fn is_empty(self^) -> bool {
+        return !self.has_width
+            && !self.has_height
+            && !self.has_bg_override
+            && !self.has_fg_override
+            && !self.has_border_override
+            && !self.has_opacity;
+    }
+
+    pub fn eq(self^, other: DynamicStyleParams) -> bool {
+        if self.has_width != other.has_width { return false; }
+        if self.has_width && zui_abi.f64_abs(self.width - other.width) > 1.0e-6 { return false; }
+        if self.has_height != other.has_height { return false; }
+        if self.has_height && zui_abi.f64_abs(self.height - other.height) > 1.0e-6 { return false; }
+        if self.has_bg_override != other.has_bg_override { return false; }
+        if self.has_bg_override && !linear_rgba_approx_eq(self.bg_override, other.bg_override, 0.00001) { return false; }
+        if self.has_fg_override != other.has_fg_override { return false; }
+        if self.has_fg_override && !linear_rgba_approx_eq(self.fg_override, other.fg_override, 0.00001) { return false; }
+        if self.has_border_override != other.has_border_override { return false; }
+        if self.has_border_override && !linear_rgba_approx_eq(self.border_override, other.border_override, 0.00001) { return false; }
+        if self.has_opacity != other.has_opacity { return false; }
+        if self.has_opacity && zui_abi.f64_abs(f64(self.opacity) - f64(other.opacity)) > 1.0e-5 { return false; }
+        return true;
+    }
+
+    pub fn to_overrides_for_root_font(self^, root_font_px: f64) -> DynamicOverrides {
+        var ov = DynamicOverrides.new();
+        let rem = if root_font_px > 0.0 { root_font_px / 16.0 } else { 1.0 };
+        if self.has_width {
+            ov.set_size(StyleProp.Width, SizeMode.Fixed, self.width / rem, DynamicVariant.Normal);
+        }
+        if self.has_height {
+            ov.set_size(StyleProp.Height, SizeMode.Fixed, self.height / rem, DynamicVariant.Normal);
+        }
+        if self.has_bg_override {
+            ov.set_color(StyleProp.BgColor, self.bg_override, DynamicVariant.Normal);
+        }
+        if self.has_fg_override {
+            ov.set_color(StyleProp.TextColor, self.fg_override, DynamicVariant.Normal);
+        }
+        if self.has_border_override {
+            ov.set_color(StyleProp.BorderColor, self.border_override, DynamicVariant.Normal);
+        }
+        if self.has_opacity {
+            ov.set_number(StyleProp.Opacity, zui_abi.f64_clamp(f64(self.opacity), 0.0, 1.0), DynamicVariant.Normal);
+        }
+        return ov;
+    }
+
+    pub fn to_overrides(self^) -> DynamicOverrides {
+        return self.to_overrides_for_root_font(16.0);
     }
 }
 
@@ -1843,6 +1957,7 @@ impl StyleRegistry {
     pub fn cache_len(self^) -> i64 { return self.cache.len(); }
     pub fn cache_hits(self^) -> u64 { return self.cache_hits; }
     pub fn cache_misses(self^) -> u64 { return self.cache_misses; }
+    pub fn zss_parse_count(self^) -> u64 { return self.cache_misses; }
 
     fn find_custom_rule(self^, name: [u8]^) -> i64 {
         let n = self.custom_rules.len();
@@ -2159,6 +2274,32 @@ impl StyleRegistry {
         let idx = self.parse_cached_index(input);
         let pack = self.cached_pack(idx);
         return resolve_style(pack, theme, root_font_px, state, overrides);
+    }
+
+    // Single ZSS rule + typed continuous `DynamicStyleParams` (ZERO string re-parse on drag/resize/color change!).
+    pub fn resolve_tokens_with_params(
+        self~,
+        input: [u8]^,
+        theme: Theme^,
+        root_font_px: f64,
+        state: StyleState,
+        params: DynamicStyleParams^,
+    ) -> ResolvedStyle {
+        let idx = self.parse_cached_index(input);
+        let pack = self.cached_pack(idx);
+        return resolve_style_with_params(pack, theme, root_font_px, state, params);
+    }
+
+    pub fn resolve_cached_with_params(
+        self^,
+        idx: i64,
+        theme: Theme^,
+        root_font_px: f64,
+        state: StyleState,
+        params: DynamicStyleParams^,
+    ) -> ResolvedStyle {
+        let pack = self.cached_pack(idx);
+        return resolve_style_with_params(pack, theme, root_font_px, state, params);
     }
 }
 
@@ -2481,6 +2622,21 @@ pub fn resolve_style(
     if w_fw.found { out.font_weight = w_fw.enum_val; }
 
     return out;
+}
+
+// Resolve a single cached `StylePack` with typed continuous `DynamicStyleParams`.
+// Explicit ZSS `dis:` declarations strictly win over normal `DynamicStyleParams` overrides
+// and hover/active states whenever `state.disabled == true`.
+pub fn resolve_style_with_params(
+    pack: StylePack^,
+    theme: Theme^,
+    root_font_px: f64,
+    state: StyleState,
+    params: DynamicStyleParams^,
+) -> ResolvedStyle {
+    let eff_root = if root_font_px > 0.0 { root_font_px } else { theme.root_font_px };
+    let ov = params.to_overrides_for_root_font(eff_root);
+    return resolve_style(pack, theme, root_font_px, state, ov^);
 }
 
 // ============================================================================

@@ -847,6 +847,69 @@ pub fn test_selection_and_accent_wcag_aa_contrast() -> i32 {
     return 0;
 }
 
+// W1: Continuous typed DynamicStyleParams (ZERO ZSS re-parse during 20-step drag)
+// AND strict `dis:` precedence over dynamic bg/fg/opacity overrides & hover/active states!
+pub fn test_w1_dynamic_style_params_zero_reparse_and_dis_precedence() -> i32 {
+    var reg = zui_style.StyleRegistry.new();
+    let dark = zui_style.Theme.dark();
+    let light = zui_style.Theme.light();
+    let rule = "Sec px-8 py-4 hov:bg-main act:bg-err dis:bg-mut dis:tx-mut dis:op-50";
 
+    var params = zui_style.DynamicStyleParams.with_size(120.0, 32.0);
+    let custom_bg = zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(220u8, 60u8, 40u8));
+    let custom_fg = zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(240u8, 250u8, 120u8));
+    params.has_bg_override = true;
+    params.bg_override = custom_bg;
+    params.has_fg_override = true;
+    params.fg_override = custom_fg;
+    params.has_opacity = true;
+    params.opacity = 0.92f32;
 
+    var st_norm = zui_style.StyleState.normal(true, false);
+    let rs0 = reg.resolve_tokens_with_params(rule, dark^, 16.0, st_norm, params^);
+    let parses_after_first = reg.zss_parse_count();
+    if parses_after_first != 1u64 { return 1; }
+    if zui_style.size_mode_id(rs0.width_mode) != zui_style.size_mode_id(zui_style.SizeMode.Fixed) { return 2; }
+    if !approx_eq(rs0.width, 120.0, 0.001) || !approx_eq(rs0.height, 32.0, 0.001) { return 3; }
+    if !zui_style.linear_rgba_approx_eq(rs0.bg_color, custom_bg, 0.001) { return 4; }
+    if !zui_style.linear_rgba_approx_eq(rs0.text_color, custom_fg, 0.001) { return 5; }
+    if !approx_eq(rs0.opacity, 0.92, 0.001) { return 6; }
 
+    // 20-step continuous drag + theme switch: ZERO ZSS re-parses!
+    var step: i64 = 1;
+    while step <= 20 {
+        params.width = 120.0 + f64(step) * 8.5;
+        params.height = 32.0 + f64(step) * 0.5;
+        let rs_step = reg.resolve_tokens_with_params(rule, dark^, 16.0, st_norm, params^);
+        if !approx_eq(rs_step.width, params.width, 0.001) { return 7; }
+        if !approx_eq(rs_step.height, params.height, 0.001) { return 8; }
+        step += 1;
+    }
+    let st_light = zui_style.StyleState.normal(false, false);
+    let _ = reg.resolve_tokens_with_params(rule, light^, 16.0, st_light, params^);
+    if reg.zss_parse_count() != parses_after_first { return 9; }
+
+    // Strict `dis:` precedence: disabled + hovered + active + bg_override/fg_override/opacity ->
+    // explicit `dis:bg-mut`, `dis:tx-mut`, `dis:op-50` MUST ALWAYS win!
+    var st_dis = zui_style.StyleState.normal(true, false);
+    st_dis.disabled = true;
+    st_dis.hovered = true;
+    st_dis.active = true;
+    let rs_dis = reg.resolve_tokens_with_params(rule, dark^, 16.0, st_dis, params^);
+    if !zui_style.linear_rgba_approx_eq(rs_dis.bg_color, dark.muted.default_shade(), 0.001) { return 10; }
+    if !zui_style.linear_rgba_approx_eq(rs_dis.text_color, dark.muted.default_shade(), 0.001) { return 11; }
+    if !approx_eq(rs_dis.opacity, 0.5, 0.001) { return 12; }
+    if zui_style.linear_rgba_approx_eq(rs_dis.bg_color, custom_bg, 0.01) { return 13; }
+    if zui_style.linear_rgba_approx_eq(rs_dis.text_color, custom_fg, 0.01) { return 14; }
+    // And still ZERO ZSS re-parses!
+    if reg.zss_parse_count() != parses_after_first { return 15; }
+
+    // Re-enabling restores dynamic overrides cleanly
+    st_dis.disabled = false;
+    let rs_reenabled = reg.resolve_tokens_with_params(rule, dark^, 16.0, st_dis, params^);
+    if !zui_style.linear_rgba_approx_eq(rs_reenabled.bg_color, custom_bg, 0.001) { return 16; }
+    if !zui_style.linear_rgba_approx_eq(rs_reenabled.text_color, custom_fg, 0.001) { return 17; }
+    if reg.zss_parse_count() != parses_after_first { return 18; }
+
+    return 0;
+}
