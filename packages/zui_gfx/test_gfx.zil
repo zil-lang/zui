@@ -693,18 +693,31 @@ pub fn test_bounded_ticket_reclamation_512_frames_and_generation_safety() -> i32
     if state.in_flight_count() != 0 || state.active_slot_count() != 0 { return 20; }
     if state.total_completed_tickets != 513u64 { return 21; }
 
-    // Repeated detach without late completion callbacks leaks zero slots!
+    // Repeated detach: Pending tickets reclaim immediately, while Submitted tickets retain bounded
+    // GPU ownership (DetachedPendingComplete) until complete_ticket() retires them as false!
     var d_iter: u64 = 1u64;
     while d_iter <= 32u64 {
         let s_tmp = zui_abi.SurfaceId.new(100u64, d_iter);
         state.attach_surface(s_tmp);
+        let td_pend = state.begin_frame_ticket(root, s_tmp, 1u64, zui_abi.OutputSeq { seq: 550u64 + d_iter }) match {
+            Option.Some(tk) => { tk.ticket_id }
+            Option.None() => { return 22; }
+        };
+        let _ = td_pend;
         let td = state.begin_frame_ticket(root, s_tmp, 1u64, zui_abi.OutputSeq { seq: 600u64 + d_iter }) match {
             Option.Some(tk) => { tk.ticket_id }
             Option.None() => { return 22; }
         };
         if !state.submit_ticket(td) { return 23; }
-        let _ = state.detach_surface(s_tmp);
-        if state.active_slot_count() != 0 || state.in_flight_count() != 0 { return 24; }
+        let disc = state.detach_surface(s_tmp);
+        if disc != 1 { return 24; }
+        if state.active_slot_count() != 1 || state.pending_retire_count() != 1 || state.in_flight_count() != 1 {
+            return 24;
+        }
+        if state.complete_ticket(td) { return 24; }
+        if state.active_slot_count() != 0 || state.pending_retire_count() != 0 || state.in_flight_count() != 0 {
+            return 24;
+        }
         d_iter += 1u64;
     }
     if state.ticket_table_len() > 4 { return 25; }
@@ -735,3 +748,134 @@ pub fn test_bounded_ticket_reclamation_512_frames_and_generation_safety() -> i32
     if state.ticket_table_len() != cap { return 32; }
     return 0;
 }
+
+pub fn test_r6_detached_17_submitted_frames_bounded_ownership_and_backpressure() -> i32 {
+    let dev = zui_abi.DeviceId.new(9u64, 1u64);
+    let root = zui_abi.RootId.new(1u64, 1u64);
+    let s1 = zui_abi.SurfaceId.new(11u64, 1u64);
+    let s2 = zui_abi.SurfaceId.new(22u64, 1u64);
+    let s3 = zui_abi.SurfaceId.new(33u64, 1u64);
+
+    var state = zui_gfx.DeviceState.new(dev);
+    state.attach_surface(s1);
+
+    // 1. GPT-6 Round-5 exact counterexample: submit 17 frames on s1 with none completed yet.
+    var tids_17: Vec<u64> = Vec.new();
+    var i: i64 = 0;
+    while i < 17 {
+        let tk = state.begin_frame_ticket(root, s1, 1u64, zui_abi.OutputSeq { seq: u64(i + 1) }) match {
+            Option.Some(t) => { t.ticket_id }
+            Option.None() => { return 1; }
+        };
+        if !state.submit_ticket(tk) { return 2; }
+        tids_17.push(tk);
+        i += 1;
+    }
+    if state.active_slot_count() != 17 || state.in_flight_count() != 17 || state.pending_retire_count() != 0 {
+        return 3;
+    }
+
+    // Detach s1 while all 17 submitted frames are still in-flight on GPU.
+    // All 17 must transition to DetachedPendingComplete and retain their bounded slots!
+    let discarded = state.detach_surface(s1);
+    if discarded != 0 { return 4; }
+    if state.active_slot_count() != 17 || state.in_flight_count() != 17 || state.pending_retire_count() != 17 {
+        return 5;
+    }
+    if state.count_tickets_in_state(zui_gfx.TicketState.Submitted) != 0 { return 6; }
+    if state.count_tickets_in_state(zui_gfx.TicketState.DetachedPendingComplete) != 17 { return 7; }
+
+    // Complete all 17 tickets one by one: ALL 17 must return false (never published),
+    // total_completed_tickets MUST increase by 17 (NOT 16!), and retired_late_frames == 17!
+    let ts17 = tids_17.as_slice();
+    var c: i64 = 0;
+    while c < 17 {
+        if state.complete_ticket(ts17[c]) { return 8; }
+        c += 1;
+    }
+    if state.total_completed_tickets != 17u64 { return 9; }
+    if state.retired_late_frames != 17u64 { return 10; }
+    if state.active_slot_count() != 0 || state.in_flight_count() != 0 || state.pending_retire_count() != 0 {
+        return 11;
+    }
+    // 16-entry diagnostic rings stay strictly bounded and freely overwrite older entries.
+    if state.recent_completed_tickets.len() != 16 || state.recent_retired.len() != 16 { return 12; }
+
+    // 2. Duplicate replay of ticket #1 (evicted from 16-entry diagnostic ring) and ticket #17 (in ring)
+    //    MUST return false and MUST NOT increment total_completed_tickets or retired_late_frames again!
+    if state.complete_ticket(ts17[0]) { return 13; }
+    if state.complete_ticket(ts17[16]) { return 14; }
+    if state.total_completed_tickets != 17u64 || state.retired_late_frames != 17u64 { return 15; }
+
+    // 3. Re-attaching the same SurfaceId while a detached ticket is pending MUST still retire it as false.
+    state.attach_surface(s1);
+    let t_reattach = state.begin_frame_ticket(root, s1, 2u64, zui_abi.OutputSeq { seq: 100u64 }) match {
+        Option.Some(t) => { t.ticket_id }
+        Option.None() => { return 16; }
+    };
+    if !state.submit_ticket(t_reattach) { return 17; }
+    let _ = state.detach_surface(s1);
+    state.attach_surface(s1);
+    if state.complete_ticket(t_reattach) { return 18; }
+    if state.total_completed_tickets != 18u64 || state.retired_late_frames != 18u64 { return 19; }
+    if state.active_slot_count() != 0 || state.in_flight_count() != 0 { return 20; }
+
+    // 4. Bounded backpressure when 64 uncompleted detached/submitted slots are exhausted:
+    //    40 detached-pending slots on s2 + 24 live submitted slots on s3 = 64 (full capacity).
+    state.attach_surface(s2);
+    var first_s2_tid: u64 = 0u64;
+    var j: i64 = 0;
+    while j < 40 {
+        let tk = state.begin_frame_ticket(root, s2, 3u64, zui_abi.OutputSeq { seq: u64(200 + j) }) match {
+            Option.Some(t) => { t.ticket_id }
+            Option.None() => { return 21; }
+        };
+        if !state.submit_ticket(tk) { return 22; }
+        if j == 0 { first_s2_tid = tk; }
+        j += 1;
+    }
+    if state.detach_surface(s2) != 0 { return 23; }
+    if state.pending_retire_count() != 40 || state.active_slot_count() != 40 { return 24; }
+
+    state.attach_surface(s3);
+    var m: i64 = 0;
+    while m < 24 {
+        let tk = state.begin_frame_ticket(root, s3, 3u64, zui_abi.OutputSeq { seq: u64(300 + m) }) match {
+            Option.Some(t) => { t.ticket_id }
+            Option.None() => { return 25; }
+        };
+        if !state.submit_ticket(tk) { return 26; }
+        m += 1;
+    }
+    if state.active_slot_count() != 64 || state.in_flight_count() != 64 || state.pending_retire_count() != 40 {
+        return 27;
+    }
+
+    // 65th begin_frame_ticket MUST fail gracefully (backpressure!) until a slot completes.
+    state.begin_frame_ticket(root, s3, 3u64, zui_abi.OutputSeq { seq: 999u64 }) match {
+        Option.None() => {}
+        Option.Some(_) => { return 28; }
+    };
+
+    // Completing 1 detached slot from s2 returns false, increments counters, and relieves backpressure!
+    if state.complete_ticket(first_s2_tid) { return 29; }
+    if state.total_completed_tickets != 19u64 || state.retired_late_frames != 19u64 { return 30; }
+    if state.active_slot_count() != 63 || state.pending_retire_count() != 39 { return 31; }
+
+    // Now a fresh begin_frame_ticket succeeds and reuses the reclaimed slot!
+    state.begin_frame_ticket(root, s3, 3u64, zui_abi.OutputSeq { seq: 1000u64 }) match {
+        Option.Some(_) => {}
+        Option.None() => { return 32; }
+    };
+    if state.active_slot_count() != 64 || state.ticket_table_len() != 64 { return 33; }
+
+    // 5. Device loss immediately reclaims all 64 slots (39 DetachedPendingComplete + 24 Submitted + 1 Pending).
+    let lost_retired = state.on_device_lost(dev);
+    if lost_retired != 64 { return 34; }
+    if state.active_slot_count() != 0 || state.in_flight_count() != 0 || state.pending_retire_count() != 0 {
+        return 35;
+    }
+    if state.total_device_lost_tickets != 64u64 { return 36; }
+    return 0;
+}
+
