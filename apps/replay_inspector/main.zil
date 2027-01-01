@@ -603,7 +603,7 @@ impl InspectorApp {
                     self.handle_input_result(r_dn, 1000u64);
                     let r_up = self.core.handle_pointer_event(
                         self.host.driver~,
-                        zui_abi.PointerEvent.mouse(zui_abi.PointerPhase.Up, cpt, erev, 2u64, 2000u64, 0u32),
+                        zui_abi.PointerEvent.mouse(zui_abi.PointerPhase.Up, cpt, erev, 1u64, 2000u64, 0u32),
                     );
                     self.handle_input_result(r_up, 2000u64);
                     handled += 2;

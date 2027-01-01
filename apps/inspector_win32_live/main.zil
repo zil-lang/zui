@@ -766,7 +766,8 @@ pub fn main() -> i32 {
     }
 
     var painted: i64 = 0;
-    var pointer_seq: u64 = 1u64;
+    var pointer_seq: u64 = 0u64;
+    var pointer_down = false;
     var exit_code: i32 = 0;
     var smoke_stage: i32 = 0;
     var smoke_ticks: i32 = 0;
@@ -856,14 +857,28 @@ pub fn main() -> i32 {
                 }
             }
             let ts = time.monotonic_ns();
-            pointer_seq += 1u64;
+            var active_seq: u64 = 0u64;
+            if msg == win32.wm_lbuttondown() || msg == win32.wm_rbuttondown() {
+                if !pointer_down {
+                    pointer_seq += 1u64;
+                    pointer_down = true;
+                }
+                active_seq = pointer_seq;
+            } else if msg == win32.wm_lbuttonup() || msg == win32.wm_rbuttonup() {
+                active_seq = pointer_seq;
+                if (eff_wp & 3) == 0 {
+                    pointer_down = false;
+                }
+            } else if pointer_down {
+                active_seq = pointer_seq;
+            }
             win32.translate_win32_mouse_msg(
                 msg,
                 eff_wp,
                 eff_lp,
                 host.driver.env.scale,
                 host.driver.env.rev,
-                pointer_seq,
+                active_seq,
                 ts,
             ) match {
                 Option.Some(pe) => {
