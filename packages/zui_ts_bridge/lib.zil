@@ -80,6 +80,7 @@ pub enum PortableTag {
     Div,
     Span,
     Button,
+    Switch,
     Input,
     Section,
     Splitter,
@@ -94,6 +95,7 @@ pub fn tag_support_level(tag: PortableTag) -> SupportLevel {
         PortableTag.Div => { return SupportLevel.AsIs; }
         PortableTag.Span => { return SupportLevel.AsIs; }
         PortableTag.Button => { return SupportLevel.AsIs; }
+        PortableTag.Switch => { return SupportLevel.AsIs; }
         PortableTag.Input => { return SupportLevel.AsIs; }
         PortableTag.Section => { return SupportLevel.AsIs; }
         PortableTag.Splitter => { return SupportLevel.Adapted; }
@@ -110,6 +112,7 @@ pub fn tag_semantics_role(tag: PortableTag) -> zui_host.SemanticsRole {
         PortableTag.Div => { return zui_host.SemanticsRole.Panel; }
         PortableTag.Span => { return zui_host.SemanticsRole.Status; }
         PortableTag.Button => { return zui_host.SemanticsRole.Button; }
+        PortableTag.Switch => { return zui_host.SemanticsRole.Checkbox; }
         PortableTag.Input => { return zui_host.SemanticsRole.TextInput; }
         PortableTag.Section => { return zui_host.SemanticsRole.Panel; }
         PortableTag.Splitter => { return zui_host.SemanticsRole.SplitPane; }
@@ -137,6 +140,10 @@ pub enum PropId {
     SplitAxisVertical,
     EditSeqAck,
     TabIndex,
+    Checked,
+    WidthPx,
+    HeightPx,
+    NodeKey,
     DomInnerHtml,
     DomStyleInlineRaw,
     DomGetBoundingClientRectSync,
@@ -160,6 +167,10 @@ pub fn prop_id_code(p: PropId) -> u16 {
         PropId.SplitAxisVertical => { return 14u16; }
         PropId.EditSeqAck => { return 15u16; }
         PropId.TabIndex => { return 16u16; }
+        PropId.Checked => { return 17u16; }
+        PropId.WidthPx => { return 18u16; }
+        PropId.HeightPx => { return 19u16; }
+        PropId.NodeKey => { return 20u16; }
         PropId.DomInnerHtml => { return 900u16; }
         PropId.DomStyleInlineRaw => { return 901u16; }
         PropId.DomGetBoundingClientRectSync => { return 902u16; }
@@ -334,6 +345,34 @@ pub fn lookup_prop_schema(prop: PropId) -> PropSchemaEntry {
                 prop: prop, code: 16u16, expected_kind: PropValueKind.I64,
                 support: SupportLevel.AsIs, default_bool: false, default_i64: -1, default_f64: 0.0,
                 invalidation: zui_style.InvalidationScope.PaintOnly, allows_clear: true, allows_explicit_none: false,
+            };
+        }
+        PropId.Checked => {
+            return PropSchemaEntry {
+                prop: prop, code: 17u16, expected_kind: PropValueKind.Bool,
+                support: SupportLevel.AsIs, default_bool: false, default_i64: 0, default_f64: 0.0,
+                invalidation: zui_style.InvalidationScope.PaintOnly, allows_clear: true, allows_explicit_none: false,
+            };
+        }
+        PropId.WidthPx => {
+            return PropSchemaEntry {
+                prop: prop, code: 18u16, expected_kind: PropValueKind.F64,
+                support: SupportLevel.Adapted, default_bool: false, default_i64: 0, default_f64: 0.0,
+                invalidation: zui_style.InvalidationScope.Layout, allows_clear: true, allows_explicit_none: false,
+            };
+        }
+        PropId.HeightPx => {
+            return PropSchemaEntry {
+                prop: prop, code: 19u16, expected_kind: PropValueKind.F64,
+                support: SupportLevel.Adapted, default_bool: false, default_i64: 0, default_f64: 0.0,
+                invalidation: zui_style.InvalidationScope.Layout, allows_clear: true, allows_explicit_none: false,
+            };
+        }
+        PropId.NodeKey => {
+            return PropSchemaEntry {
+                prop: prop, code: 20u16, expected_kind: PropValueKind.Utf8,
+                support: SupportLevel.AsIs, default_bool: false, default_i64: 0, default_f64: 0.0,
+                invalidation: zui_style.InvalidationScope.None, allows_clear: true, allows_explicit_none: false,
             };
         }
         PropId.DomInnerHtml => {
@@ -707,11 +746,15 @@ pub struct BridgeNode {
     pub value_text: Vec<u8>,
     pub placeholder_text: Vec<u8>,
     pub aria_label: Vec<u8>,
+    pub node_key: Vec<u8>,
     pub disabled: bool,
     pub hidden: bool,
+    pub checked: bool,
     pub aria_expanded: bool,
     pub read_only: bool,
     pub tab_index: i64,
+    pub width_px: f64,
+    pub height_px: f64,
     pub split_ratio: f64,
     pub split_min_first: f64,
     pub split_max_first: f64,
@@ -797,6 +840,18 @@ impl TsBridgeRoot {
         return -1;
     }
 
+    pub fn find_node_by_key(self^, key: [u8]^) -> u64 {
+        let s = self.nodes.as_slice();
+        var i: i64 = 0;
+        while i < s.len() {
+            if bytes_eq(s[i].node_key.as_slice(), key) {
+                return s[i].node_id;
+            }
+            i += 1;
+        }
+        return 0u64;
+    }
+
     pub fn has_node(self^, node_id: u64) -> bool {
         return self.find_node_index(node_id) >= 0;
     }
@@ -805,6 +860,12 @@ impl TsBridgeRoot {
         let idx = self.find_node_index(node_id);
         if idx < 0 { return 0u64; }
         return self.nodes.as_slice()[idx].click_handler_id;
+    }
+
+    pub fn input_handler_of(self^, node_id: u64) -> u64 {
+        let idx = self.find_node_index(node_id);
+        if idx < 0 { return 0u64; }
+        return self.nodes.as_slice()[idx].input_handler_id;
     }
 
     pub fn resolved_style_of(self^, node_id: u64) -> zui_style.ResolvedStyle {
@@ -817,6 +878,18 @@ impl TsBridgeRoot {
         let idx = self.find_node_index(node_id);
         if idx < 0 { return true; }
         return self.nodes.as_slice()[idx].hidden;
+    }
+
+    pub fn is_node_disabled(self^, node_id: u64) -> bool {
+        let idx = self.find_node_index(node_id);
+        if idx < 0 { return true; }
+        return self.nodes.as_slice()[idx].disabled;
+    }
+
+    pub fn is_node_checked(self^, node_id: u64) -> bool {
+        let idx = self.find_node_index(node_id);
+        if idx < 0 { return false; }
+        return self.nodes.as_slice()[idx].checked;
     }
 
     pub fn is_node_aria_expanded(self^, node_id: u64) -> bool {
@@ -883,10 +956,12 @@ impl TsBridgeRoot {
             var flags = zui_host.SemanticsFlags.default_flags();
             flags.enabled = !nd.disabled;
             flags.hidden = nd.hidden;
+            flags.checked = nd.checked;
             flags.expanded = nd.aria_expanded;
             flags.read_only = nd.read_only;
             flags.focusable = nd.tab_index >= 0 || (nd.tag match {
                 PortableTag.Button => { true }
+                PortableTag.Switch => { true }
                 PortableTag.Input => { true }
                 PortableTag.Splitter => { true }
                 _ => { false }
@@ -898,6 +973,9 @@ impl TsBridgeRoot {
             nd.tag match {
                 PortableTag.Button => {
                     act_mask = act_mask | zui_host.act_click() | zui_host.act_expand() | zui_host.act_collapse();
+                }
+                PortableTag.Switch => {
+                    act_mask = act_mask | zui_host.act_click() | zui_host.act_toggle();
                 }
                 PortableTag.Input => {
                     act_mask = act_mask | zui_host.act_set_value();
@@ -1145,11 +1223,15 @@ impl TsBridgeRoot {
                         value_text: Vec.new(),
                         placeholder_text: Vec.new(),
                         aria_label: Vec.new(),
+                        node_key: Vec.new(),
                         disabled: false,
                         hidden: false,
+                        checked: false,
                         aria_expanded: false,
                         read_only: false,
                         tab_index: -1,
+                        width_px: 0.0,
+                        height_px: 0.0,
                         split_ratio: 0.5,
                         split_min_first: 0.0,
                         split_max_first: 0.0,
@@ -1189,11 +1271,15 @@ impl TsBridgeRoot {
                                     value_text: copy_bytes(src.value_text.as_slice()),
                                     placeholder_text: copy_bytes(src.placeholder_text.as_slice()),
                                     aria_label: copy_bytes(src.aria_label.as_slice()),
+                                    node_key: copy_bytes(src.node_key.as_slice()),
                                     disabled: src.disabled,
                                     hidden: src.hidden,
+                                    checked: src.checked,
                                     aria_expanded: src.aria_expanded,
                                     read_only: src.read_only,
                                     tab_index: src.tab_index,
+                                    width_px: src.width_px,
+                                    height_px: src.height_px,
                                     split_ratio: src.split_ratio,
                                     split_min_first: src.split_min_first,
                                     split_max_first: src.split_max_first,
@@ -1320,6 +1406,22 @@ impl TsBridgeRoot {
                                 self.nodes.as_mut_slice()[idx].tab_index = op.value.i64_val;
                                 total_inval = zui_style.combine_invalidation(total_inval, schema.invalidation);
                             }
+                            PropId.Checked => {
+                                self.nodes.as_mut_slice()[idx].checked = op.value.bool_val;
+                                total_inval = zui_style.combine_invalidation(total_inval, schema.invalidation);
+                            }
+                            PropId.WidthPx => {
+                                self.nodes.as_mut_slice()[idx].width_px = zui_abi.f64_max(0.0, op.value.f64_val);
+                                total_inval = zui_style.combine_invalidation(total_inval, schema.invalidation);
+                            }
+                            PropId.HeightPx => {
+                                self.nodes.as_mut_slice()[idx].height_px = zui_abi.f64_max(0.0, op.value.f64_val);
+                                total_inval = zui_style.combine_invalidation(total_inval, schema.invalidation);
+                            }
+                            PropId.NodeKey => {
+                                self.nodes.as_mut_slice()[idx].node_key = copy_bytes(op.value.bytes_val.as_slice());
+                                total_inval = zui_style.combine_invalidation(total_inval, schema.invalidation);
+                            }
                             _ => {}
                         };
                     }
@@ -1347,6 +1449,10 @@ impl TsBridgeRoot {
                             PropId.SplitMinSecond => { self.nodes.as_mut_slice()[idx].split_min_second = 0.0; }
                             PropId.SplitAxisVertical => { self.nodes.as_mut_slice()[idx].split_vertical = false; }
                             PropId.TabIndex => { self.nodes.as_mut_slice()[idx].tab_index = -1; }
+                            PropId.Checked => { self.nodes.as_mut_slice()[idx].checked = false; }
+                            PropId.WidthPx => { self.nodes.as_mut_slice()[idx].width_px = 0.0; }
+                            PropId.HeightPx => { self.nodes.as_mut_slice()[idx].height_px = 0.0; }
+                            PropId.NodeKey => { self.nodes.as_mut_slice()[idx].node_key.truncate(0); }
                             _ => {}
                         };
                         total_inval = zui_style.combine_invalidation(total_inval, schema.invalidation);

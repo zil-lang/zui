@@ -431,3 +431,38 @@ pub fn test_revoked_search_session_and_clamped_scaled_splitter() -> i32 {
     return 0;
 }
 
+pub fn test_switch_checked_size_and_node_key_props() -> i32 {
+    let root_id = zui_abi.RootId.new(7u64, 1u64);
+    let env = zui_abi.LayoutEnv.desktop(640.0, 480.0, 1.0, 1u64);
+    var bridge = ts_bridge.TsBridgeRoot.new(root_id);
+
+    if !ts_bridge.support_level_eq(ts_bridge.tag_support_level(ts_bridge.PortableTag.Switch), ts_bridge.SupportLevel.AsIs) {
+        return 1;
+    }
+    let chk_s = ts_bridge.lookup_prop_schema(ts_bridge.PropId.Checked);
+    let w_s = ts_bridge.lookup_prop_schema(ts_bridge.PropId.WidthPx);
+    let h_s = ts_bridge.lookup_prop_schema(ts_bridge.PropId.HeightPx);
+    let k_s = ts_bridge.lookup_prop_schema(ts_bridge.PropId.NodeKey);
+    if chk_s.code != 17u16 || w_s.code != 18u16 || h_s.code != 19u16 || k_s.code != 20u16 {
+        return 2;
+    }
+
+    var b1 = ts_bridge.TsCommitBatch.new(root_id, 0u64, 1u64, 1u64);
+    b1.push_op(ts_bridge.BridgeOp.create_node(40u64, ts_bridge.PortableTag.Switch, 1u32, 10u32, 1u32));
+    b1.push_op(ts_bridge.BridgeOp.set_prop(40u64, ts_bridge.PropId.NodeKey, ts_bridge.PropValue.utf8_v("high_refresh_switch"), 1u32, 11u32, 1u32));
+    b1.push_op(ts_bridge.BridgeOp.set_prop(40u64, ts_bridge.PropId.AriaLabel, ts_bridge.PropValue.utf8_v("高刷新率 (120Hz)"), 1u32, 12u32, 1u32));
+    b1.push_op(ts_bridge.BridgeOp.set_prop(40u64, ts_bridge.PropId.Checked, ts_bridge.PropValue.bool_v(true), 1u32, 13u32, 1u32));
+    b1.push_op(ts_bridge.BridgeOp.set_prop(40u64, ts_bridge.PropId.WidthPx, ts_bridge.PropValue.f64_v(320.0), 1u32, 14u32, 1u32));
+    b1.push_op(ts_bridge.BridgeOp.set_prop(40u64, ts_bridge.PropId.HeightPx, ts_bridge.PropValue.f64_v(32.0), 1u32, 15u32, 1u32));
+    b1.push_op(ts_bridge.BridgeOp.bind_handler(40u64, ts_bridge.EventKind.Click, 77u64));
+
+    let r1 = bridge.commit_batch(b1^, env^);
+    r1.status match { ts_bridge.BatchStatus.Committed => {} _ => { return 3; } };
+    if bridge.find_node_by_key("high_refresh_switch") != 40u64 { return 4; }
+    if !bridge.is_node_checked(40u64) || bridge.is_node_disabled(40u64) { return 5; }
+    if bridge.semantics.nodes.len() != 1 || !bridge.semantics.nodes.as_slice()[0].flags.checked { return 6; }
+
+    return 0;
+}
+
+
