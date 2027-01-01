@@ -897,6 +897,11 @@ pub struct ResolvedPathIdentity {
     pub parent_dev_or_vol: u64,
     pub parent_id_hi: u64,
     pub parent_id_lo: u64,
+    // Per-directory case sensitivity reported by OS (e.g. Win32 FileCaseSensitiveInfo):
+    //   -1 => unknown / use host PathMatchPolicy default
+    //    0 => case-insensitive directory
+    //    1 => case-sensitive directory
+    pub parent_case_sensitive: i32,
     pub leaf_name: Vec<u8>,
     pub canonical_path: Vec<u8>,
 }
@@ -911,6 +916,7 @@ impl ResolvedPathIdentity {
             parent_dev_or_vol: 0u64,
             parent_id_hi: 0u64,
             parent_id_lo: 0u64,
+            parent_case_sensitive: -1,
             leaf_name: Vec.new(),
             canonical_path: Vec.new(),
         };
@@ -934,6 +940,7 @@ impl ResolvedPathIdentity {
             parent_dev_or_vol: parent_dev_or_vol,
             parent_id_hi: parent_id_hi,
             parent_id_lo: parent_id_lo,
+            parent_case_sensitive: -1,
             leaf_name: leaf_name,
             canonical_path: canonical_path,
         };
@@ -954,6 +961,7 @@ impl ResolvedPathIdentity {
             parent_dev_or_vol: parent_dev_or_vol,
             parent_id_hi: parent_id_hi,
             parent_id_lo: parent_id_lo,
+            parent_case_sensitive: -1,
             leaf_name: leaf_name,
             canonical_path: canonical_path,
         };
@@ -970,6 +978,7 @@ impl ResolvedPathIdentity {
             parent_dev_or_vol: 0u64,
             parent_id_hi: 0u64,
             parent_id_lo: 0u64,
+            parent_case_sensitive: -1,
             leaf_name: leaf_name,
             canonical_path: canonical_path,
         };
@@ -987,9 +996,14 @@ impl ResolvedPathIdentity {
             parent_dev_or_vol: 0u64,
             parent_id_hi: 0u64,
             parent_id_lo: 0u64,
+            parent_case_sensitive: -1,
             leaf_name: Vec.new(),
             canonical_path: canonical_path,
         };
+    }
+
+    pub fn set_parent_case_sensitive(self~, mode: i32) {
+        self.parent_case_sensitive = mode;
     }
 }
 
@@ -1075,21 +1089,13 @@ fn resolve_path_policy_for_set(
     };
 }
 
-// Case-folds ASCII A-Z -> a-z (plus UTF-8 Latin-1 uppercase U+00C0..U+00DE -> lowercase) into `out`.
+// Case-folds ASCII A-Z -> a-z only (no hand-written Unicode folding tables in shared core;
+// non-ASCII Windows case-insensitive comparison is delegated to Win32 CompareStringOrdinal
+// or fails closed when no host OS comparator is injected).
 fn push_win_folded_bytes(out: Vec<u8>~, src: [u8]^) {
     var i: i64 = 0;
     while i < src.len() {
-        let ch = src[i];
-        if ch == 195u8 && i + 1 < src.len() {
-            let b2 = src[i + 1];
-            if (b2 >= 128u8 && b2 <= 150u8) || (b2 >= 152u8 && b2 <= 158u8) {
-                out.push(195u8);
-                out.push(b2 + 32u8);
-                i += 2;
-                continue;
-            }
-        }
-        out.push(ascii_to_lower(ch));
+        out.push(ascii_to_lower(src[i]));
         i += 1;
     }
 }
@@ -1110,6 +1116,11 @@ fn win_trim_component_len(s: [u8]^, st: i64, ln: i64) -> i64 {
         eff -= 1;
     }
     return if eff > 0 { eff } else { ln };
+}
+
+pub fn win_trim_leaf_slice(leaf: [u8]^) -> [u8]^ {
+    let eff = win_trim_component_len(leaf, 0, leaf.len());
+    return leaf[0..eff];
 }
 
 fn normalize_posix_path(cwd: [u8]^, raw_path: [u8]^) -> Vec<u8> {
@@ -1689,7 +1700,70 @@ fn identity_same_parent_id(a: ResolvedPathIdentity^, b: ResolvedPathIdentity^) -
         && a.parent_id_lo == b.parent_id_lo;
 }
 
-fn leaf_names_conflict(a_leaf: [u8]^, b_leaf: [u8]^, policy: PathMatchPolicy) -> bool {
+fn has_non_ascii_byte(s: [u8]^) -> bool {
+    var i: i64 = 0;
+    while i < s.len() {
+        if s[i] >= 128u8 {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// Builds a case-invariant structural skeleton for Windows fallback comparison when no host OS
+// Unicode comparator (`CompareStringOrdinal`) is injected:
+//   - ASCII bytes (0x00..0x7F) -> `ascii_to_lower(b)`
+//   - Valid multi-byte UTF-8 codepoint -> single sentinel byte `0xFFu8`
+// Returns `false` if invalid UTF-8 is encountered so the caller fails closed.
+fn build_win_ascii_skeleton(src: [u8]^, out: Vec<u8>~) -> bool {
+    var i: i64 = 0;
+    while i < src.len() {
+        let b0 = src[i];
+        if b0 < 128u8 {
+            out.push(ascii_to_lower(b0));
+            i += 1;
+        } else if b0 >= 194u8 && b0 <= 223u8 {
+            if i + 1 >= src.len() || (src[i + 1] & 192u8) != 128u8 {
+                return false;
+            }
+            out.push(255u8);
+            i += 2;
+        } else if b0 >= 224u8 && b0 <= 239u8 {
+            if i + 2 >= src.len()
+                || (src[i + 1] & 192u8) != 128u8
+                || (src[i + 2] & 192u8) != 128u8
+            {
+                return false;
+            }
+            out.push(255u8);
+            i += 3;
+        } else if b0 >= 240u8 && b0 <= 244u8 {
+            if i + 3 >= src.len()
+                || (src[i + 1] & 192u8) != 128u8
+                || (src[i + 2] & 192u8) != 128u8
+                || (src[i + 3] & 192u8) != 128u8
+            {
+                return false;
+            }
+            out.push(255u8);
+            i += 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Default leaf-name conflict predicate when no host OS comparator is injected:
+//   - PosixCaseSensitive: exact byte equality.
+//   - WindowsCaseInsensitive (pure ASCII): Windows trailing space/dot trim + ASCII case-folding.
+//   - WindowsCaseInsensitive (non-ASCII UTF-8 without Win32 CompareStringOrdinal): compares
+//     lowercased ASCII skeleton + UTF-8 codepoint counts; provably distinct skeletons (e.g.
+//     `Данные.prefs` vs `Данные.ppm`, `中文A.txt` vs `中文B.txt`) are allowed, while matching
+//     skeletons (e.g. `Данные.prefs` vs `данные.prefs`, `Σ.txt` vs `σ.txt`) FAIL CLOSED (`true`)
+//     because shared core carries ZERO hand-written Unicode folding tables.
+pub fn leaf_names_conflict_default(a_leaf: [u8]^, b_leaf: [u8]^, policy: PathMatchPolicy) -> bool {
     // Same parent directory without valid leaf names -> fail-closed!
     if a_leaf.len() == 0 || b_leaf.len() == 0 {
         return true;
@@ -1697,55 +1771,92 @@ fn leaf_names_conflict(a_leaf: [u8]^, b_leaf: [u8]^, policy: PathMatchPolicy) ->
     if !policy.is_windows() {
         return bytes_eq_ascii(a_leaf, b_leaf);
     }
-    let a_ln = win_trim_component_len(a_leaf, 0, a_leaf.len());
-    let b_ln = win_trim_component_len(b_leaf, 0, b_leaf.len());
-    var fa: Vec<u8> = Vec.new();
-    var fb: Vec<u8> = Vec.new();
-    push_win_folded_bytes(fa~, a_leaf[0..a_ln]);
-    push_win_folded_bytes(fb~, b_leaf[0..b_ln]);
-    return bytes_eq_ascii(fa.as_slice(), fb.as_slice());
+    let sa = win_trim_leaf_slice(a_leaf);
+    let sb = win_trim_leaf_slice(b_leaf);
+    if bytes_eq_ascii(sa, sb) {
+        return true;
+    }
+    if !has_non_ascii_byte(sa) && !has_non_ascii_byte(sb) {
+        if sa.len() != sb.len() {
+            return false;
+        }
+        var i: i64 = 0;
+        while i < sa.len() {
+            if ascii_to_lower(sa[i]) != ascii_to_lower(sb[i]) {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+    var sk_a: Vec<u8> = Vec.new();
+    var sk_b: Vec<u8> = Vec.new();
+    if !build_win_ascii_skeleton(sa, sk_a~) || !build_win_ascii_skeleton(sb, sk_b~) {
+        return true;
+    }
+    return bytes_eq_ascii(sk_a.as_slice(), sk_b.as_slice());
 }
 
-// Compares two non-empty paths using BOTH host-aware lexical normalization AND OS file/parent identities.
+fn effective_leaf_policy(
+    id1: ResolvedPathIdentity^,
+    id2: ResolvedPathIdentity^,
+    policy: PathMatchPolicy,
+) -> PathMatchPolicy {
+    // Only treat a directory as case-sensitive when BOTH resolved identities confirm it (`1`).
+    if id1.parent_case_sensitive == 1 && id2.parent_case_sensitive == 1 {
+        return PathMatchPolicy.PosixCaseSensitive;
+    }
+    if id1.parent_case_sensitive == 0 || id2.parent_case_sensitive == 0 {
+        return PathMatchPolicy.WindowsCaseInsensitive;
+    }
+    return policy;
+}
+
+// Compares two non-empty paths using OS file/parent identities, per-directory case policy,
+// and an injectable host leaf-name comparator (e.g. Win32 `CompareStringOrdinal`).
 // Guarantee:
 //   - Hard links, symlinks, junctions, 8.3 short names, and case-insensitive aliases -> CONFLICT (true).
-//   - Distinct-case files on POSIX (`Clip.zrec` vs `clip.zrec`) -> NO CONFLICT (false).
+//   - Distinct-case files on POSIX or case-sensitive NTFS directories -> NO CONFLICT (false).
+//   - Symlink + `..` parent resolution uses OS parent IDs instead of premature lexical `..` collapse.
 //   - Indeterminate/unqueryable existing file (`Unresolvable` with non-zero file-id sentinel) -> CONFLICT (true).
 //   - Nonexistent-parent output path (`Unresolvable` with all-zero IDs) that is lexically distinct -> NO CONFLICT (false)
 //     so exclusive-create writer reports exit code 6 instead of a false path-conflict exit code 5!
-pub fn resolved_paths_conflict(
+pub fn resolved_paths_conflict_with_leaf_cmp(
     cwd: [u8]^,
     p1: [u8]^,
     id1: ResolvedPathIdentity^,
     p2: [u8]^,
     id2: ResolvedPathIdentity^,
     policy: PathMatchPolicy,
+    leaf_conflict_fn: fn([u8]^, [u8]^, PathMatchPolicy) -> bool,
 ) -> bool {
     if p1.len() == 0 || p2.len() == 0 {
         return false;
     }
     let eff = resolve_path_policy_for_pair(policy, cwd, p1, p2);
-    if paths_lexically_equivalent_with_policy(cwd, p1, p2, eff) {
-        return true;
-    }
-    let c1 = id1.canonical_path.as_slice();
-    let c2 = id2.canonical_path.as_slice();
-    if c1.len() > 0 && c2.len() > 0 && paths_lexically_equivalent_with_policy(cwd, c1, c2, eff) {
-        return true;
-    }
-
     let k1 = id1.kind.tag();
     let k2 = id2.kind.tag();
 
     // Unresolvable handling:
     //   - Non-zero file ID sentinel => existing file or inaccessible parent whose OS identity failed => fail-closed!
-    //   - All-zero IDs => missing parent directory => already checked lexically above; allow through to write-time error 6.
+    //   - All-zero IDs => missing parent directory => fall back to lexical checks so identical missing-parent
+    //     paths still conflict (5), while disjoint missing-parent outputs pass through to write-time error (6).
     if k1 == 3u32 || k2 == 3u32 {
         if (k1 == 3u32 && identity_has_file_id(id1)) || (k2 == 3u32 && identity_has_file_id(id2)) {
             return true;
         }
+        if paths_lexically_equivalent_with_policy(cwd, p1, p2, eff) {
+            return true;
+        }
+        let c1 = id1.canonical_path.as_slice();
+        let c2 = id2.canonical_path.as_slice();
+        if c1.len() > 0 && c2.len() > 0 && paths_lexically_equivalent_with_policy(cwd, c1, c2, eff) {
+            return true;
+        }
         return false;
     }
+
+    let leaf_eff = effective_leaf_policy(id1, id2, eff);
 
     // Both exist on disk: compare exact OS file identity `(dev_or_vol, id_hi, id_lo)`.
     if k1 == 1u32 && k2 == 1u32 {
@@ -1754,7 +1865,7 @@ pub fn resolved_paths_conflict(
         }
         if !identity_has_file_id(id1) || !identity_has_file_id(id2) {
             if identity_same_parent_id(id1, id2) {
-                return leaf_names_conflict(id1.leaf_name.as_slice(), id2.leaf_name.as_slice(), eff);
+                return leaf_conflict_fn(id1.leaf_name.as_slice(), id2.leaf_name.as_slice(), leaf_eff);
             }
             return true;
         }
@@ -1762,14 +1873,43 @@ pub fn resolved_paths_conflict(
     }
 
     // At least one side is `MissingWithParent` (and the other is `ExistingFile` or `MissingWithParent`):
-    // compare parent directory identity + host-policy leaf name.
+    // compare OS parent directory identity + directory-policy leaf name via host/default comparator.
     if identity_same_parent_id(id1, id2) {
-        return leaf_names_conflict(id1.leaf_name.as_slice(), id2.leaf_name.as_slice(), eff);
+        return leaf_conflict_fn(id1.leaf_name.as_slice(), id2.leaf_name.as_slice(), leaf_eff);
     }
-    if k1 == 2u32 && k2 == 2u32 && (!identity_has_parent_id(id1) || !identity_has_parent_id(id2)) {
-        return leaf_names_conflict(id1.leaf_name.as_slice(), id2.leaf_name.as_slice(), eff);
+    if !identity_has_parent_id(id1) || !identity_has_parent_id(id2) {
+        if paths_lexically_equivalent_with_policy(cwd, p1, p2, leaf_eff) {
+            return true;
+        }
+        let c1 = id1.canonical_path.as_slice();
+        let c2 = id2.canonical_path.as_slice();
+        if c1.len() > 0 && c2.len() > 0 && paths_lexically_equivalent_with_policy(cwd, c1, c2, leaf_eff) {
+            return true;
+        }
+        if k1 == 2u32 && k2 == 2u32 {
+            return leaf_conflict_fn(id1.leaf_name.as_slice(), id2.leaf_name.as_slice(), leaf_eff);
+        }
     }
     return false;
+}
+
+pub fn resolved_paths_conflict(
+    cwd: [u8]^,
+    p1: [u8]^,
+    id1: ResolvedPathIdentity^,
+    p2: [u8]^,
+    id2: ResolvedPathIdentity^,
+    policy: PathMatchPolicy,
+) -> bool {
+    return resolved_paths_conflict_with_leaf_cmp(
+        cwd,
+        p1,
+        id1,
+        p2,
+        id2,
+        policy,
+        leaf_names_conflict_default,
+    );
 }
 
 pub struct PathConflictReport {
@@ -1858,7 +1998,58 @@ pub fn check_output_path_conflicts(
     );
 }
 
-// Centralized path-conflict validator combining host-aware lexical normalization + OS file/parent identities.
+// Centralized path-conflict validator combining OS file/parent identities, per-directory case policy,
+// and an injectable host leaf-name comparator (e.g. Win32 `CompareStringOrdinal`).
+pub fn check_output_path_conflicts_resolved_with_leaf_cmp(
+    cwd: [u8]^,
+    policy: PathMatchPolicy,
+    path_a: [u8]^,
+    id_a: ResolvedPathIdentity^,
+    path_b: [u8]^,
+    id_b: ResolvedPathIdentity^,
+    swap_b: [u8]^,
+    id_swap_b: ResolvedPathIdentity^,
+    prefs_path: [u8]^,
+    id_prefs: ResolvedPathIdentity^,
+    ppm_path: [u8]^,
+    id_ppm: ResolvedPathIdentity^,
+    leaf_conflict_fn: fn([u8]^, [u8]^, PathMatchPolicy) -> bool,
+) -> PathConflictReport {
+    let eff = resolve_path_policy_for_set(policy, cwd, path_a, path_b, swap_b, prefs_path, ppm_path);
+    if prefs_path.len() > 0 {
+        if resolved_paths_conflict_with_leaf_cmp(cwd, prefs_path, id_prefs, path_a, id_a, eff, leaf_conflict_fn) {
+            return make_conflict_err("--prefs", prefs_path, "只读录制 --a", path_a);
+        }
+        if resolved_paths_conflict_with_leaf_cmp(cwd, prefs_path, id_prefs, path_b, id_b, eff, leaf_conflict_fn) {
+            return make_conflict_err("--prefs", prefs_path, "只读录制 --b", path_b);
+        }
+        if resolved_paths_conflict_with_leaf_cmp(cwd, prefs_path, id_prefs, swap_b, id_swap_b, eff, leaf_conflict_fn) {
+            return make_conflict_err("--prefs", prefs_path, "只读替换源 --swap-b", swap_b);
+        }
+    }
+    if ppm_path.len() > 0 {
+        if resolved_paths_conflict_with_leaf_cmp(cwd, ppm_path, id_ppm, path_a, id_a, eff, leaf_conflict_fn) {
+            return make_conflict_err("--ppm", ppm_path, "只读录制 --a", path_a);
+        }
+        if resolved_paths_conflict_with_leaf_cmp(cwd, ppm_path, id_ppm, path_b, id_b, eff, leaf_conflict_fn) {
+            return make_conflict_err("--ppm", ppm_path, "只读录制 --b", path_b);
+        }
+        if resolved_paths_conflict_with_leaf_cmp(cwd, ppm_path, id_ppm, swap_b, id_swap_b, eff, leaf_conflict_fn) {
+            return make_conflict_err("--ppm", ppm_path, "只读替换源 --swap-b", swap_b);
+        }
+    }
+    if prefs_path.len() > 0 && ppm_path.len() > 0 {
+        if resolved_paths_conflict_with_leaf_cmp(cwd, prefs_path, id_prefs, ppm_path, id_ppm, eff, leaf_conflict_fn) {
+            return make_conflict_err("--prefs", prefs_path, "截图输出 --ppm", ppm_path);
+        }
+    }
+    return PathConflictReport {
+        ok: true,
+        message: string.empty(),
+    };
+}
+
+// Centralized path-conflict validator combining OS file/parent identities with the default leaf comparator.
 pub fn check_output_path_conflicts_resolved(
     cwd: [u8]^,
     policy: PathMatchPolicy,
@@ -1873,38 +2064,21 @@ pub fn check_output_path_conflicts_resolved(
     ppm_path: [u8]^,
     id_ppm: ResolvedPathIdentity^,
 ) -> PathConflictReport {
-    let eff = resolve_path_policy_for_set(policy, cwd, path_a, path_b, swap_b, prefs_path, ppm_path);
-    if prefs_path.len() > 0 {
-        if resolved_paths_conflict(cwd, prefs_path, id_prefs, path_a, id_a, eff) {
-            return make_conflict_err("--prefs", prefs_path, "只读录制 --a", path_a);
-        }
-        if resolved_paths_conflict(cwd, prefs_path, id_prefs, path_b, id_b, eff) {
-            return make_conflict_err("--prefs", prefs_path, "只读录制 --b", path_b);
-        }
-        if resolved_paths_conflict(cwd, prefs_path, id_prefs, swap_b, id_swap_b, eff) {
-            return make_conflict_err("--prefs", prefs_path, "只读替换源 --swap-b", swap_b);
-        }
-    }
-    if ppm_path.len() > 0 {
-        if resolved_paths_conflict(cwd, ppm_path, id_ppm, path_a, id_a, eff) {
-            return make_conflict_err("--ppm", ppm_path, "只读录制 --a", path_a);
-        }
-        if resolved_paths_conflict(cwd, ppm_path, id_ppm, path_b, id_b, eff) {
-            return make_conflict_err("--ppm", ppm_path, "只读录制 --b", path_b);
-        }
-        if resolved_paths_conflict(cwd, ppm_path, id_ppm, swap_b, id_swap_b, eff) {
-            return make_conflict_err("--ppm", ppm_path, "只读替换源 --swap-b", swap_b);
-        }
-    }
-    if prefs_path.len() > 0 && ppm_path.len() > 0 {
-        if resolved_paths_conflict(cwd, prefs_path, id_prefs, ppm_path, id_ppm, eff) {
-            return make_conflict_err("--prefs", prefs_path, "截图输出 --ppm", ppm_path);
-        }
-    }
-    return PathConflictReport {
-        ok: true,
-        message: string.empty(),
-    };
+    return check_output_path_conflicts_resolved_with_leaf_cmp(
+        cwd,
+        policy,
+        path_a,
+        id_a,
+        path_b,
+        id_b,
+        swap_b,
+        id_swap_b,
+        prefs_path,
+        id_prefs,
+        ppm_path,
+        id_ppm,
+        leaf_names_conflict_default,
+    );
 }
 
 pub struct FrameMetrics {

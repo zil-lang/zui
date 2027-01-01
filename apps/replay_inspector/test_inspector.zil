@@ -20,6 +20,9 @@ import main as inspector;
 extern "C" fn exit(code: i32);
 extern "C" fn link(oldpath: u8^&, newpath: u8^&) -> i32;
 extern "C" fn symlink(target: u8^&, linkpath: u8^&) -> i32;
+extern "C" fn mkdir(path: u8^&, mode: u32) -> i32;
+extern "C" fn rmdir(path: u8^&) -> i32;
+extern "C" fn unlink(path: u8^&) -> i32;
 
 fn fail(code: i32) -> i32 {
     trust { exit(code); }
@@ -686,4 +689,110 @@ pub fn test_ui4_linux_stat_hardlink_symlink_case_sensitivity_and_missing_parent(
     let _ = fs.remove_file(slink);
     return 0;
 }
+
+// Stage 9 (Round 11 P0 · UI-4): Real Linux symlink + `..` parent resolution on missing outputs.
+// Exact GPT-6 counterexample:
+//   `real/dir` + symlink `s -> real/dir` + `--prefs real/out --ppm s/../out`
+// MUST resolve BOTH parents to `real` (same `(st_dev, st_ino)` & canonical `/.../real/out`)
+// and reject as PathConflict (`!ok`), while:
+//   - Control 1: `real/Out` vs `s/../out` on case-sensitive Linux -> ALLOWED (`ok`)
+//   - Control 2: `out` vs `s/../out` (different parent dirs `<cwd>` vs `<cwd>/real`) -> ALLOWED (`ok`)
+//   - Control 3: `/tmp/no_such_dir_ui4_r11/shot.ppm` -> ALLOWED at conflict guard (passes to exit 6)
+pub fn test_ui4_r11_linux_symlink_dotdot_missing_outputs_and_controls() -> i32 {
+    let base = "/tmp/zui_ui4_r11_sym_dotdot";
+    let c_base = "/tmp/zui_ui4_r11_sym_dotdot\0";
+    let c_real = "/tmp/zui_ui4_r11_sym_dotdot/real\0";
+    let c_real_dir = "/tmp/zui_ui4_r11_sym_dotdot/real/dir\0";
+    let c_sym = "/tmp/zui_ui4_r11_sym_dotdot/s\0";
+    let c_sym_target = "real/dir\0";
+
+    // Clean any leftovers from a previous run
+    let _ = fs.remove_file("/tmp/zui_ui4_r11_sym_dotdot/real/out");
+    let _ = fs.remove_file("/tmp/zui_ui4_r11_sym_dotdot/real/Out");
+    let _ = fs.remove_file("/tmp/zui_ui4_r11_sym_dotdot/out");
+    trust {
+        let _ = unlink(c_sym[0].^&);
+        let _ = rmdir(c_real_dir[0].^&);
+        let _ = rmdir(c_real[0].^&);
+        let _ = rmdir(c_base[0].^&);
+    }
+
+    let mk1 = trust { mkdir(c_base[0].^&, 493u32) }; // 0o755
+    if mk1 != 0 { return fail(1); }
+    let mk2 = trust { mkdir(c_real[0].^&, 493u32) };
+    if mk2 != 0 { return fail(2); }
+    let mk3 = trust { mkdir(c_real_dir[0].^&, 493u32) };
+    if mk3 != 0 { return fail(3); }
+    let sym_rc = trust { symlink(c_sym_target[0].^&, c_sym[0].^&) };
+    if sym_rc != 0 { return fail(4); }
+
+    let empty_id = zui_inspector_core.ResolvedPathIdentity.empty();
+    let id_real_out = inspector.resolve_linux_path_identity(base, "real/out");
+    let id_sym_dotdot_out = inspector.resolve_linux_path_identity(base, "s/../out");
+    let id_real_Out = inspector.resolve_linux_path_identity(base, "real/Out");
+    let id_root_out = inspector.resolve_linux_path_identity(base, "out");
+    let id_no_parent = inspector.resolve_linux_path_identity(base, "/tmp/no_such_dir_ui4_r11/shot.ppm");
+
+    // Verify OS parent identity of `real/out` and `s/../out` are identical MissingWithParent!
+    if !id_real_out.kind.eq(zui_inspector_core.PathIdentityKind.MissingWithParent) { return fail(5); }
+    if !id_sym_dotdot_out.kind.eq(zui_inspector_core.PathIdentityKind.MissingWithParent) { return fail(6); }
+    if id_real_out.parent_dev_or_vol != id_sym_dotdot_out.parent_dev_or_vol
+        || id_real_out.parent_id_lo != id_sym_dotdot_out.parent_id_lo
+        || id_real_out.parent_id_lo == 0u64
+    {
+        return fail(7);
+    }
+    if !bytes_eq(id_real_out.canonical_path.as_slice(), id_sym_dotdot_out.canonical_path.as_slice()) {
+        return fail(8);
+    }
+
+    // 1. Exact GPT-6 counterexample: `--prefs real/out --ppm s/../out` MUST conflict!
+    let r_conflict = zui_inspector_core.check_output_path_conflicts_resolved(
+        base,
+        zui_inspector_core.PathMatchPolicy.PosixCaseSensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "real/out", id_real_out^,
+        "s/../out", id_sym_dotdot_out^,
+    );
+    if r_conflict.ok { return fail(9); }
+
+    // 2. Control 1: `--prefs real/Out --ppm s/../out` on case-sensitive Linux MUST be allowed!
+    let r_diff_case = zui_inspector_core.check_output_path_conflicts_resolved(
+        base,
+        zui_inspector_core.PathMatchPolicy.PosixCaseSensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "real/Out", id_real_Out^,
+        "s/../out", id_sym_dotdot_out^,
+    );
+    if !r_diff_case.ok { return fail(10); }
+
+    // 3. Control 2: `--prefs out --ppm s/../out` (different real parent dirs `<base>` vs `<base>/real`) MUST be allowed!
+    let r_diff_parent = zui_inspector_core.check_output_path_conflicts_resolved(
+        base,
+        zui_inspector_core.PathMatchPolicy.PosixCaseSensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "out", id_root_out^,
+        "s/../out", id_sym_dotdot_out^,
+    );
+    if !r_diff_parent.ok { return fail(11); }
+
+    // 4. Control 3: `--ppm /tmp/no_such_dir_ui4_r11/shot.ppm` MUST pass through to exit 6!
+    let r_no_parent = zui_inspector_core.check_output_path_conflicts_resolved(
+        base,
+        zui_inspector_core.PathMatchPolicy.PosixCaseSensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "real/out", id_real_out^,
+        "/tmp/no_such_dir_ui4_r11/shot.ppm", id_no_parent^,
+    );
+    if !r_no_parent.ok { return fail(12); }
+
+    trust {
+        let _ = unlink(c_sym[0].^&);
+        let _ = rmdir(c_real_dir[0].^&);
+        let _ = rmdir(c_real[0].^&);
+        let _ = rmdir(c_base[0].^&);
+    }
+    return 0;
+}
+
 

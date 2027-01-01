@@ -325,7 +325,8 @@ jobs:
             function Invoke-ConflictCase {
               param(
                 [string]$CaseName,
-                [string[]]$CliArgs
+                [string[]]$CliArgs,
+                [string[]]$AllowedNames = @("Clip.zrec", "CandB.zrec")
               )
               $out = (& $exe @CliArgs 2>&1 | Out-String)
               $rc = $LASTEXITCODE
@@ -333,7 +334,7 @@ jobs:
               if ($rc -ne 5) {
                 throw "FAIL [$CaseName]: expected exit code 5 (PathConflict), got $rc"
               }
-              Assert-NoTempLeaksAndInputsIntact -CaseName $CaseName -AllowedNames @("Clip.zrec", "CandB.zrec")
+              Assert-NoTempLeaksAndInputsIntact -CaseName $CaseName -AllowedNames $AllowedNames
             }
 
             Push-Location $tmp
@@ -369,10 +370,70 @@ jobs:
                 throw "FAIL [case-6-control]: safe.ppm was not created or is empty"
               }
               Assert-NoTempLeaksAndInputsIntact -CaseName "case-6-control" -AllowedNames @("Clip.zrec", "CandB.zrec", "safe.prefs", "safe.ppm")
+              Remove-Item -Force (Join-Path $tmp "safe.prefs"), (Join-Path $tmp "safe.ppm")
+
+              # 7. Missing non-ASCII Cyrillic outputs conflict via Win32 CompareStringOrdinal:
+              #    `Данные.prefs` vs `данные.prefs` -> exit 5, 0 output/temp files created!
+              $cyrUpperPrefs = "`u{0414}`u{0430}`u{043D}`u{043D}`u{044B}`u{0435}.prefs"
+              $cyrLowerPrefs = "`u{0434}`u{0430}`u{043D}`u{043D}`u{044B}`u{0435}.prefs"
+              Invoke-ConflictCase -CaseName "case-7-unicode-cyrillic-missing-conflict" -CliArgs @("--a", "Clip.zrec", "--prefs", $cyrUpperPrefs, "--ppm", $cyrLowerPrefs, "--smoke")
+
+              # 8. Missing non-ASCII Greek outputs conflict via Win32 CompareStringOrdinal:
+              #    `Σ.txt` vs `σ.txt` -> exit 5, 0 output/temp files created!
+              $grkUpperTxt = "`u{03A3}.txt"
+              $grkLowerTxt = "`u{03C3}.txt"
+              Invoke-ConflictCase -CaseName "case-8-unicode-greek-missing-conflict" -CliArgs @("--a", "Clip.zrec", "--prefs", $grkUpperTxt, "--ppm", $grkLowerTxt, "--smoke")
+
+              # 9. Missing output with `sub\..\out.prefs` vs `OUT.PREFS` (with `sub` directory present) -> exit 5, 0 output/temp files!
+              $subDir = Join-Path $tmp "sub"
+              New-Item -ItemType Directory -Path $subDir -Force | Out-Null
+              Invoke-ConflictCase -CaseName "case-9-sub-dotdot-vs-upper" -CliArgs @("--a", "Clip.zrec", "--prefs", "sub\..\out.prefs", "--ppm", "OUT.PREFS", "--smoke") -AllowedNames @("Clip.zrec", "CandB.zrec", "sub")
+              $subChildren = @(Get-ChildItem -Force -Path $subDir)
+              if ($subChildren.Count -ne 0) {
+                throw "FAIL [case-9-sub-dotdot-vs-upper]: unexpected files created inside sub/"
+              }
+              Remove-Item -Force $subDir
+
+              # 10. Unicode control: distinct Cyrillic outputs (`Данные.prefs` vs `Другое.ppm`) succeed cleanly (exit 0), BOTH created!
+              $cyrOtherPpm = "`u{0414}`u{0440}`u{0443}`u{0433}`u{043E}`u{0435}.ppm"
+              $env:ZUI_WIN32_SMOKE = "1"
+              $uCtrlOut = (& $exe --a Clip.zrec --prefs $cyrUpperPrefs --ppm $cyrOtherPpm --smoke 2>&1 | Out-String)
+              $uCtrlRc = $LASTEXITCODE
+              Write-Host "[case-10-unicode-control] exit=$uCtrlRc"
+              Write-Host $uCtrlOut
+              if ($uCtrlRc -ne 0) {
+                throw "FAIL [case-10-unicode-control]: expected exit code 0, got $uCtrlRc"
+              }
+              if (-not (Test-Path (Join-Path $tmp $cyrUpperPrefs)) -or (Get-Item (Join-Path $tmp $cyrUpperPrefs)).Length -le 0) {
+                throw "FAIL [case-10-unicode-control]: $cyrUpperPrefs was not created or is empty"
+              }
+              if (-not (Test-Path (Join-Path $tmp $cyrOtherPpm)) -or (Get-Item (Join-Path $tmp $cyrOtherPpm)).Length -le 0) {
+                throw "FAIL [case-10-unicode-control]: $cyrOtherPpm was not created or is empty"
+              }
+              Assert-NoTempLeaksAndInputsIntact -CaseName "case-10-unicode-control" -AllowedNames @("Clip.zrec", "CandB.zrec", $cyrUpperPrefs, $cyrOtherPpm)
+              Remove-Item -Force (Join-Path $tmp $cyrUpperPrefs), (Join-Path $tmp $cyrOtherPpm)
+
+              # 10b. Same-length distinct Cyrillic control (`Данные.prefs` vs `Другое.prefs`): proves real CompareStringOrdinal distinguishes different words!
+              $cyrOtherPrefs = "`u{0414}`u{0440}`u{0443}`u{0433}`u{043E}`u{0435}.prefs"
+              $env:ZUI_WIN32_SMOKE = "1"
+              $uSameLenOut = (& $exe --a Clip.zrec --prefs $cyrUpperPrefs --ppm $cyrOtherPrefs --smoke 2>&1 | Out-String)
+              $uSameLenRc = $LASTEXITCODE
+              Write-Host "[case-10b-unicode-same-len-distinct] exit=$uSameLenRc"
+              Write-Host $uSameLenOut
+              if ($uSameLenRc -ne 0) {
+                throw "FAIL [case-10b-unicode-same-len-distinct]: expected exit code 0, got $uSameLenRc"
+              }
+              if (-not (Test-Path (Join-Path $tmp $cyrUpperPrefs)) -or (Get-Item (Join-Path $tmp $cyrUpperPrefs)).Length -le 0) {
+                throw "FAIL [case-10b-unicode-same-len-distinct]: $cyrUpperPrefs was not created or is empty"
+              }
+              if (-not (Test-Path (Join-Path $tmp $cyrOtherPrefs)) -or (Get-Item (Join-Path $tmp $cyrOtherPrefs)).Length -le 0) {
+                throw "FAIL [case-10b-unicode-same-len-distinct]: $cyrOtherPrefs was not created or is empty"
+              }
+              Assert-NoTempLeaksAndInputsIntact -CaseName "case-10b-unicode-same-len-distinct" -AllowedNames @("Clip.zrec", "CandB.zrec", $cyrUpperPrefs, $cyrOtherPrefs)
             } finally {
               Pop-Location
             }
           } finally {
             Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
           }
-          Write-Host "PASS: All 6 Windows x64 UI-4 output path conflict protection tests verified."
+          Write-Host "PASS: All 11 Windows x64 UI-4 output path conflict protection tests verified."

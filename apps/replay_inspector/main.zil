@@ -165,90 +165,188 @@ fn try_realpath_bytes(raw: [u8]^) -> Option<Vec<u8>> {
     return Option.Some(res);
 }
 
-fn canonicalize_linux_path(cwd: [u8]^, raw: [u8]^) -> Vec<u8> {
+fn join_linux_cwd_raw(cwd: [u8]^, raw: [u8]^) -> Vec<u8> {
+    var out: Vec<u8> = Vec.new();
     if raw.len() == 0 {
-        return Vec.new();
+        return out;
     }
-    try_realpath_bytes(raw) match {
-        Option.Some(p) => { return p; },
-        Option.None() => {},
-    };
-    let norm = zui_inspector_core.normalize_path_lexical_with_policy(
-        cwd,
-        raw,
-        zui_inspector_core.PathMatchPolicy.PosixCaseSensitive,
-    );
-    let ns = norm.as_slice();
+    if raw[0] == 47u8 || cwd.len() == 0 {
+        zui_inspector_core.push_bytes(out~, raw);
+        return out;
+    }
+    zui_inspector_core.push_bytes(out~, cwd);
+    if cwd[cwd.len() - 1] != 47u8 {
+        out.push(47u8);
+    }
+    zui_inspector_core.push_bytes(out~, raw);
+    return out;
+}
+
+fn is_dot_or_dotdot(s: [u8]^) -> bool {
+    if s.len() == 1 && s[0] == 46u8 {
+        return true;
+    }
+    if s.len() == 2 && s[0] == 46u8 && s[1] == 46u8 {
+        return true;
+    }
+    return false;
+}
+
+// Splits a raw POSIX path into `(raw_parent, raw_leaf)` WITHOUT collapsing `..` or `.`.
+// Preserves symlinks before `..` (e.g. `s/../out` -> `("s/..", "out")`) so the OS kernel resolves them.
+fn split_linux_raw_parent_and_leaf(path: [u8]^) -> (Vec<u8>, Vec<u8>) {
+    var parent: Vec<u8> = Vec.new();
+    var leaf: Vec<u8> = Vec.new();
+    if path.len() == 0 {
+        return (parent, leaf);
+    }
+    var end = path.len();
+    while end > 1 && path[end - 1] == 47u8 {
+        end -= 1;
+    }
+    if end == 1 && path[0] == 47u8 {
+        parent.push(47u8);
+        return (parent, leaf);
+    }
     var last_slash: i64 = -1;
     var i: i64 = 0;
-    while i < ns.len() {
-        if ns[i] == 47u8 {
+    while i < end {
+        if path[i] == 47u8 {
             last_slash = i;
         }
         i += 1;
     }
-    if last_slash > 0 && last_slash + 1 < ns.len() {
-        let parent = ns[0..last_slash];
-        let base = ns[(last_slash + 1)..ns.len()];
-        try_realpath_bytes(parent) match {
+    if last_slash < 0 {
+        parent.push(46u8); // "."
+        zui_inspector_core.push_bytes(leaf~, path[0..end]);
+        return (parent, leaf);
+    }
+    if last_slash == 0 {
+        parent.push(47u8);
+    } else {
+        var p_end = last_slash;
+        while p_end > 1 && path[p_end - 1] == 47u8 {
+            p_end -= 1;
+        }
+        zui_inspector_core.push_bytes(parent~, path[0..p_end]);
+    }
+    if last_slash + 1 < end {
+        zui_inspector_core.push_bytes(leaf~, path[(last_slash + 1)..end]);
+    }
+    return (parent, leaf);
+}
+
+fn join_parent_and_leaf_posix(parent: [u8]^, leaf: [u8]^) -> Vec<u8> {
+    var joined: Vec<u8> = Vec.new();
+    zui_inspector_core.push_bytes(joined~, parent);
+    if joined.len() == 0 || joined.as_slice()[joined.len() - 1] != 47u8 {
+        joined.push(47u8);
+    }
+    zui_inspector_core.push_bytes(joined~, leaf);
+    return joined;
+}
+
+fn canonicalize_linux_path(cwd: [u8]^, raw: [u8]^) -> Vec<u8> {
+    if raw.len() == 0 {
+        return Vec.new();
+    }
+    let os_raw = join_linux_cwd_raw(cwd, raw);
+    try_realpath_bytes(os_raw.as_slice()) match {
+        Option.Some(p) => { return p; },
+        Option.None() => {},
+    };
+    let (raw_parent, raw_leaf) = split_linux_raw_parent_and_leaf(os_raw.as_slice());
+    if raw_leaf.len() > 0 && !is_dot_or_dotdot(raw_leaf.as_slice()) {
+        try_realpath_bytes(raw_parent.as_slice()) match {
             Option.Some(rp) => {
-                var joined: Vec<u8> = Vec.new();
-                zui_inspector_core.push_bytes(joined~, rp.as_slice());
-                if joined.len() == 0 || joined.as_slice()[joined.len() - 1] != 47u8 {
-                    joined.push(47u8);
-                }
-                zui_inspector_core.push_bytes(joined~, base);
-                return joined;
+                return join_parent_and_leaf_posix(rp.as_slice(), raw_leaf.as_slice());
             },
             Option.None() => {},
         };
     }
-    return norm;
+    return zui_inspector_core.normalize_path_lexical_with_policy(
+        cwd,
+        raw,
+        zui_inspector_core.PathMatchPolicy.PosixCaseSensitive,
+    );
 }
 
 pub fn resolve_linux_path_identity(cwd: [u8]^, raw: [u8]^) -> zui_inspector_core.ResolvedPathIdentity {
     if raw.len() == 0 {
         return zui_inspector_core.ResolvedPathIdentity.empty();
     }
-    let canonical = canonicalize_linux_path(cwd, raw);
-    let (parent_dir, leaf_name) = zui_inspector_core.split_parent_and_leaf(
-        canonical.as_slice(),
-        zui_inspector_core.PathMatchPolicy.PosixCaseSensitive,
-    );
-    let (p_rc, p_dev, p_ino) = if parent_dir.len() > 0 {
-        linux_stat_dev_ino(parent_dir.as_slice())
-    } else {
-        (1, 0u64, 0u64)
-    };
-    let (f_rc, f_dev, f_ino) = linux_stat_dev_ino(raw);
+    let os_raw = join_linux_cwd_raw(cwd, raw);
+    let (f_rc, f_dev, f_ino) = linux_stat_dev_ino(os_raw.as_slice());
     if f_rc == 0 {
+        let canonical = try_realpath_bytes(os_raw.as_slice()) match {
+            Option.Some(rp) => rp,
+            Option.None() => zui_inspector_core.normalize_path_lexical_with_policy(
+                cwd,
+                raw,
+                zui_inspector_core.PathMatchPolicy.PosixCaseSensitive,
+            ),
+        };
+        let (parent_dir, leaf_name) = zui_inspector_core.split_parent_and_leaf(
+            canonical.as_slice(),
+            zui_inspector_core.PathMatchPolicy.PosixCaseSensitive,
+        );
+        let (p_rc, p_dev, p_ino) = if parent_dir.len() > 0 {
+            linux_stat_dev_ino(parent_dir.as_slice())
+        } else {
+            (1, 0u64, 0u64)
+        };
+        let eff_p_dev = if p_rc == 0 { p_dev } else { 0u64 };
+        let eff_p_ino = if p_rc == 0 { p_ino } else { 0u64 };
         return zui_inspector_core.ResolvedPathIdentity.existing(
             f_dev,
             0u64,
             f_ino,
-            p_dev,
+            eff_p_dev,
             0u64,
-            p_ino,
+            eff_p_ino,
             leaf_name,
             canonical,
         );
     }
     if f_rc == 2 {
-        return zui_inspector_core.ResolvedPathIdentity.unresolvable_indeterminate(canonical);
+        return zui_inspector_core.ResolvedPathIdentity.unresolvable_indeterminate(os_raw);
     }
+
+    // Target does not exist (ENOENT/ENOTDIR): split WITHOUT collapsing `..` first so the kernel
+    // resolves symlinks before `..` (e.g. `s/../out` where `s -> real/dir` -> parent `real`).
+    let (raw_parent, raw_leaf) = split_linux_raw_parent_and_leaf(os_raw.as_slice());
+    if raw_leaf.len() == 0 || is_dot_or_dotdot(raw_leaf.as_slice()) {
+        let fallback = zui_inspector_core.normalize_path_lexical_with_policy(
+            cwd,
+            raw,
+            zui_inspector_core.PathMatchPolicy.PosixCaseSensitive,
+        );
+        return zui_inspector_core.ResolvedPathIdentity.missing_parent(raw_leaf, fallback);
+    }
+
+    let (p_rc, p_dev, p_ino) = linux_stat_dev_ino(raw_parent.as_slice());
     if p_rc == 0 {
+        let canonical = try_realpath_bytes(raw_parent.as_slice()) match {
+            Option.Some(rp) => join_parent_and_leaf_posix(rp.as_slice(), raw_leaf.as_slice()),
+            Option.None() => join_parent_and_leaf_posix(raw_parent.as_slice(), raw_leaf.as_slice()),
+        };
         return zui_inspector_core.ResolvedPathIdentity.missing_with_parent(
             p_dev,
             0u64,
             p_ino,
-            leaf_name,
+            raw_leaf,
             canonical,
         );
     }
     if p_rc == 2 {
-        return zui_inspector_core.ResolvedPathIdentity.unresolvable_indeterminate(canonical);
+        return zui_inspector_core.ResolvedPathIdentity.unresolvable_indeterminate(os_raw);
     }
-    return zui_inspector_core.ResolvedPathIdentity.missing_parent(leaf_name, canonical);
+    let fallback = zui_inspector_core.normalize_path_lexical_with_policy(
+        cwd,
+        raw,
+        zui_inspector_core.PathMatchPolicy.PosixCaseSensitive,
+    );
+    return zui_inspector_core.ResolvedPathIdentity.missing_parent(raw_leaf, fallback);
 }
 
 // ============================================================================

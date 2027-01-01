@@ -1341,6 +1341,199 @@ pub fn test_ui4_windows_and_posix_path_conflicts_and_os_identity() -> i32 {
     return 0;
 }
 
+fn mock_win32_unicode_leaf_cmp(a: [u8]^, b: [u8]^, policy: core_mod.PathMatchPolicy) -> bool {
+    if !policy.is_windows() {
+        return bytes_eq(a, b);
+    }
+    if bytes_eq(a, b) {
+        return true;
+    }
+    if (bytes_eq(a, "Данные.prefs") && bytes_eq(b, "данные.prefs"))
+        || (bytes_eq(a, "данные.prefs") && bytes_eq(b, "Данные.prefs"))
+    {
+        return true;
+    }
+    if (bytes_eq(a, "Σ.txt") && bytes_eq(b, "σ.txt"))
+        || (bytes_eq(a, "σ.txt") && bytes_eq(b, "Σ.txt"))
+    {
+        return true;
+    }
+    return false;
+}
+
+// Stage 17 (Round 11 P0 · UI-4): Non-ASCII Unicode missing-output protection,
+// per-directory case sensitivity policy, and injectable Win32 host comparator.
+pub fn test_17_ui4_r11_unicode_non_ascii_dir_policy_and_host_leaf_cmp() -> i32 {
+    let empty_id = core_mod.ResolvedPathIdentity.empty();
+
+    let id_cyr_upper = core_mod.ResolvedPathIdentity.missing_with_parent(
+        99u64, 1u64, 777u64,
+        vec_from_bytes("Данные.prefs"),
+        vec_from_bytes("C:\\work\\Данные.prefs"),
+    );
+    let id_cyr_lower = core_mod.ResolvedPathIdentity.missing_with_parent(
+        99u64, 1u64, 777u64,
+        vec_from_bytes("данные.prefs"),
+        vec_from_bytes("C:\\work\\данные.prefs"),
+    );
+    let id_cyr_other_ext = core_mod.ResolvedPathIdentity.missing_with_parent(
+        99u64, 1u64, 777u64,
+        vec_from_bytes("Данные.ppm"),
+        vec_from_bytes("C:\\work\\Данные.ppm"),
+    );
+    let id_cyr_same_len_other = core_mod.ResolvedPathIdentity.missing_with_parent(
+        99u64, 1u64, 777u64,
+        vec_from_bytes("Другое.prefs"),
+        vec_from_bytes("C:\\work\\Другое.prefs"),
+    );
+    let id_grk_upper = core_mod.ResolvedPathIdentity.missing_with_parent(
+        99u64, 1u64, 777u64,
+        vec_from_bytes("Σ.txt"),
+        vec_from_bytes("C:\\work\\Σ.txt"),
+    );
+    let id_grk_lower = core_mod.ResolvedPathIdentity.missing_with_parent(
+        99u64, 1u64, 777u64,
+        vec_from_bytes("σ.txt"),
+        vec_from_bytes("C:\\work\\σ.txt"),
+    );
+    let id_cjk_a = core_mod.ResolvedPathIdentity.missing_with_parent(
+        99u64, 1u64, 777u64,
+        vec_from_bytes("中文A.txt"),
+        vec_from_bytes("C:\\work\\中文A.txt"),
+    );
+    let id_cjk_b = core_mod.ResolvedPathIdentity.missing_with_parent(
+        99u64, 1u64, 777u64,
+        vec_from_bytes("中文B.txt"),
+        vec_from_bytes("C:\\work\\中文B.txt"),
+    );
+
+    // 1. Default shared check under WindowsCaseInsensitive (without OS Unicode table):
+    //    `Данные.prefs` vs `данные.prefs` and `Σ.txt` vs `σ.txt` MUST be rejected (fail-closed)!
+    let r_cyr_win = core_mod.check_output_path_conflicts_resolved(
+        "C:\\work",
+        core_mod.PathMatchPolicy.WindowsCaseInsensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "Данные.prefs", id_cyr_upper^,
+        "данные.prefs", id_cyr_lower^,
+    );
+    if r_cyr_win.ok { return fail(1); }
+
+    let r_grk_win = core_mod.check_output_path_conflicts_resolved(
+        "C:\\work",
+        core_mod.PathMatchPolicy.WindowsCaseInsensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "Σ.txt", id_grk_upper^,
+        "σ.txt", id_grk_lower^,
+    );
+    if r_grk_win.ok { return fail(2); }
+
+    // 2. Provably distinct ASCII skeletons under WindowsCaseInsensitive MUST be allowed!
+    let r_cyr_ext = core_mod.check_output_path_conflicts_resolved(
+        "C:\\work",
+        core_mod.PathMatchPolicy.WindowsCaseInsensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "Данные.prefs", id_cyr_upper^,
+        "Данные.ppm", id_cyr_other_ext^,
+    );
+    if !r_cyr_ext.ok { return fail(3); }
+
+    let r_cjk_ab = core_mod.check_output_path_conflicts_resolved(
+        "C:\\work",
+        core_mod.PathMatchPolicy.WindowsCaseInsensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "中文A.txt", id_cjk_a^,
+        "中文B.txt", id_cjk_b^,
+    );
+    if !r_cjk_ab.ok { return fail(4); }
+
+    // 3. Under PosixCaseSensitive, `Данные.prefs` vs `данные.prefs` and `Σ.txt` vs `σ.txt` MUST be allowed!
+    let r_cyr_pos = core_mod.check_output_path_conflicts_resolved(
+        "/tmp/work",
+        core_mod.PathMatchPolicy.PosixCaseSensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "Данные.prefs", id_cyr_upper^,
+        "данные.prefs", id_cyr_lower^,
+    );
+    if !r_cyr_pos.ok { return fail(5); }
+
+    let r_grk_pos = core_mod.check_output_path_conflicts_resolved(
+        "/tmp/work",
+        core_mod.PathMatchPolicy.PosixCaseSensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "Σ.txt", id_grk_upper^,
+        "σ.txt", id_grk_lower^,
+    );
+    if !r_grk_pos.ok { return fail(6); }
+
+    // 4. Per-directory case-sensitive policy (`parent_case_sensitive = 1` on both) under WindowsCaseInsensitive:
+    //    distinct-case outputs are allowed, while exact identical names still conflict!
+    var id_cs_upper = core_mod.ResolvedPathIdentity.missing_with_parent(
+        99u64, 1u64, 888u64,
+        vec_from_bytes("Out.prefs"),
+        vec_from_bytes("C:\\cs_dir\\Out.prefs"),
+    );
+    id_cs_upper.set_parent_case_sensitive(1);
+    var id_cs_lower = core_mod.ResolvedPathIdentity.missing_with_parent(
+        99u64, 1u64, 888u64,
+        vec_from_bytes("out.prefs"),
+        vec_from_bytes("C:\\cs_dir\\out.prefs"),
+    );
+    id_cs_lower.set_parent_case_sensitive(1);
+    let r_cs_diff = core_mod.check_output_path_conflicts_resolved(
+        "C:\\cs_dir",
+        core_mod.PathMatchPolicy.WindowsCaseInsensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "Out.prefs", id_cs_upper^,
+        "out.prefs", id_cs_lower^,
+    );
+    if !r_cs_diff.ok { return fail(7); }
+
+    let r_cs_same = core_mod.check_output_path_conflicts_resolved(
+        "C:\\cs_dir",
+        core_mod.PathMatchPolicy.WindowsCaseInsensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "Out.prefs", id_cs_upper^,
+        "Out.prefs", id_cs_upper^,
+    );
+    if r_cs_same.ok { return fail(8); }
+
+    // 5. Injectable host comparator (simulating Win32 `CompareStringOrdinal`):
+    //    `Данные.prefs` vs `данные.prefs` and `Σ.txt` vs `σ.txt` REJECTED,
+    //    while same-length distinct Cyrillic `Данные.prefs` vs `Другое.prefs` is ALLOWED!
+    let r_host_cyr_eq = core_mod.check_output_path_conflicts_resolved_with_leaf_cmp(
+        "C:\\work",
+        core_mod.PathMatchPolicy.WindowsCaseInsensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "Данные.prefs", id_cyr_upper^,
+        "данные.prefs", id_cyr_lower^,
+        mock_win32_unicode_leaf_cmp,
+    );
+    if r_host_cyr_eq.ok { return fail(9); }
+
+    let r_host_grk_eq = core_mod.check_output_path_conflicts_resolved_with_leaf_cmp(
+        "C:\\work",
+        core_mod.PathMatchPolicy.WindowsCaseInsensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "Σ.txt", id_grk_upper^,
+        "σ.txt", id_grk_lower^,
+        mock_win32_unicode_leaf_cmp,
+    );
+    if r_host_grk_eq.ok { return fail(10); }
+
+    let r_host_cyr_distinct = core_mod.check_output_path_conflicts_resolved_with_leaf_cmp(
+        "C:\\work",
+        core_mod.PathMatchPolicy.WindowsCaseInsensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "Данные.prefs", id_cyr_upper^,
+        "Другое.prefs", id_cyr_same_len_other^,
+        mock_win32_unicode_leaf_cmp,
+    );
+    if !r_host_cyr_distinct.ok { return fail(11); }
+
+    return 0;
+}
+
+
 
 
 
