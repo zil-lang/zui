@@ -942,6 +942,287 @@ pub fn test_r8_win32_native_window_interface_blit_desc_and_honest_probe() -> i32
     return 0;
 }
 
+// Round-9 GPT-6 UI-3 P1 Counterexamples:
+// 1. `A = prepare_software_surface() -> mark_paint_dirty() -> B = prepare_software_surface()`:
+//    confirms seqs are 1, 2; `A -> B` both succeed; `B -> A` accepts ONLY B!
+// 2. `red A (seq 11) + cand B (seq 12)` rejected at BOTH `package_dib_checked` AND `present_dib_packet`
+//    (including forged `present_software_to_dib_with_candidate(A, cand_B)`!), leaving
+//    `dirty_paint == true`, `pending_wake == true`, `frames_presented` untouched ->
+//    then real blue `B (seq 12)` SUCCEEDS!
+pub fn test_r9_win32_seq_reservation_and_pixel_credential_integrity() -> i32 {
+    var dl_red = zui_2d.DrawList.new();
+    dl_red.fill_rect(
+        zui_abi.RectF.new(0.0, 0.0, 96.0, 72.0),
+        zui_abi.CornerRadiiF.zero(),
+        zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(220u8, 40u8, 40u8)),
+    );
+    var dl_blue = zui_2d.DrawList.new();
+    dl_blue.fill_rect(
+        zui_abi.RectF.new(0.0, 0.0, 96.0, 72.0),
+        zui_abi.CornerRadiiF.zero(),
+        zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(40u8, 90u8, 225u8)),
+    );
+
+    // --- Counterexample 1a: A -> B both succeed (seqs 1, 2) ---
+    var h1 = win32.Win32Host.new(1u64, 96.0, 72.0, 96u32);
+    var a1 = h1.prepare_software_surface(96, 72);
+    a1.surface.rasterize(dl_red^);
+    h1.driver.mark_paint_dirty();
+    var b1 = h1.prepare_software_surface(96, 72);
+    b1.surface.rasterize(dl_blue^);
+
+    if a1.candidate.output_seq != 1u64 || a1.surface.credential.output_seq != 1u64 { return 1; }
+    if b1.candidate.output_seq != 2u64 || b1.surface.credential.output_seq != 2u64 { return 2; }
+    let red_csum = a1.surface.checksum_u64();
+    let blue_csum = b1.surface.checksum_u64();
+    if red_csum == blue_csum { return 3; }
+
+    let res_a1 = h1.present_frame_checked(a1.candidate, a1.surface^);
+    if !res_a1.0.is_accepted() || h1.frames_presented != 1 || h1.last_dib_checksum != red_csum { return 4; }
+    if !h1.driver.dirty_paint || !h1.driver.pending_wake { return 5; }
+
+    let res_b1 = h1.present_frame_checked(b1.candidate, b1.surface^);
+    if !res_b1.0.is_accepted() || h1.frames_presented != 2 || h1.last_dib_checksum != blue_csum { return 6; }
+    if h1.driver.dirty_layout || h1.driver.dirty_paint || h1.driver.pending_wake { return 7; }
+
+    // --- Counterexample 1b: B -> A accepts ONLY B ---
+    var h2 = win32.Win32Host.new(2u64, 96.0, 72.0, 96u32);
+    var a2 = h2.prepare_software_surface(96, 72);
+    a2.surface.rasterize(dl_red^);
+    h2.driver.mark_paint_dirty();
+    var b2 = h2.prepare_software_surface(96, 72);
+    b2.surface.rasterize(dl_blue^);
+
+    if a2.candidate.output_seq != 1u64 || b2.candidate.output_seq != 2u64 { return 8; }
+    let res_b2 = h2.present_frame_checked(b2.candidate, b2.surface^);
+    if !res_b2.0.is_accepted() || h2.frames_presented != 1 || h2.last_dib_checksum != blue_csum { return 9; }
+    if h2.driver.dirty_layout || h2.driver.dirty_paint || h2.driver.pending_wake { return 10; }
+
+    let res_a2 = h2.present_frame_checked(a2.candidate, a2.surface^);
+    if !res_a2.0.eq(zui_host.PresentOutcome.RejectedStaleEnv) { return 11; }
+    res_a2.1 match { Option.None() => {} Option.Some(_) => { return 12; } };
+    if h2.frames_presented != 1 || h2.last_dib_checksum != blue_csum { return 13; }
+    if h2.driver.dirty_layout || h2.driver.dirty_paint || h2.driver.pending_wake { return 14; }
+
+    // --- Counterexample 2: red A (seq 11) + cand B (seq 12) rejected at BOTH package_dib_checked AND present_dib_packet ---
+    var h3 = win32.Win32Host.new(3u64, 96.0, 72.0, 96u32);
+    var k: i64 = 0;
+    while k < 10 {
+        let _ = h3.allocate_output_seq();
+        k += 1;
+    }
+    var red_a = h3.prepare_software_surface(96, 72);
+    red_a.surface.rasterize(dl_red^);
+    h3.driver.mark_paint_dirty();
+    var blue_b = h3.prepare_software_surface(96, 72);
+    blue_b.surface.rasterize(dl_blue^);
+
+    if red_a.candidate.output_seq != 11u64 || red_a.surface.credential.output_seq != 11u64 { return 15; }
+    if blue_b.candidate.output_seq != 12u64 || blue_b.surface.credential.output_seq != 12u64 { return 16; }
+
+    // 2a. Reject red A + cand B at `package_dib_checked`
+    let bad_pkg = h3.package_dib_checked(blue_b.candidate, red_a.surface^);
+    if !bad_pkg.0.eq(zui_host.PresentOutcome.RejectedStaleEnv) { return 17; }
+    bad_pkg.1 match { Option.None() => {} Option.Some(_) => { return 18; } };
+    if !h3.driver.dirty_paint || !h3.driver.pending_wake || h3.frames_presented != 0 { return 19; }
+
+    // 2b. Reject legitimately packaged red A submitted with cand B at `present_dib_packet`
+    let pkg_red = h3.package_dib_checked(red_a.candidate, red_a.surface^);
+    if !pkg_red.0.is_accepted() { return 20; }
+    let pkt_red = pkg_red.1 match { Option.Some(p) => p, Option.None() => { return 21; } };
+    let bad_commit1 = h3.present_dib_packet(blue_b.candidate, pkt_red);
+    if !bad_commit1.eq(zui_host.PresentOutcome.RejectedStaleEnv) { return 22; }
+    if !h3.driver.dirty_paint || !h3.driver.pending_wake || h3.frames_presented != 0 { return 23; }
+
+    // 2c. Reject forged Win32DibPacket (red A pixels relabeled with cand B via present_software_to_dib_with_candidate)
+    let pkt_forged = win32.present_software_to_dib_with_candidate(red_a.surface^, blue_b.candidate);
+    let bad_commit2 = h3.present_dib_packet(blue_b.candidate, pkt_forged);
+    if !bad_commit2.eq(zui_host.PresentOutcome.RejectedStaleEnv) { return 24; }
+    if !h3.driver.dirty_paint || !h3.driver.pending_wake || h3.frames_presented != 0 { return 25; }
+
+    let pkt_forged2 = win32.present_software_to_dib_with_candidate(red_a.surface^, blue_b.candidate);
+    let bad_commit3 = h3.present_packaged_dib(pkt_forged2);
+    if !bad_commit3.eq(zui_host.PresentOutcome.RejectedStaleEnv) { return 26; }
+    if !h3.driver.dirty_paint || !h3.driver.pending_wake || h3.frames_presented != 0 { return 27; }
+
+    // 2d. Also verify same-dirty-rev seq mismatch (NO mark_paint_dirty between frames) is rejected!
+    var h4 = win32.Win32Host.new(4u64, 96.0, 72.0, 96u32);
+    var s_a = h4.prepare_software_surface(96, 72);
+    s_a.surface.rasterize(dl_red^);
+    var s_b = h4.prepare_software_surface(96, 72);
+    s_b.surface.rasterize(dl_blue^);
+    let bad_same_rev = h4.package_dib_checked(s_b.candidate, s_a.surface^);
+    if !bad_same_rev.0.eq(zui_host.PresentOutcome.RejectedStaleEnv) { return 28; }
+
+    // 2e. Now real blue B (seq 12) SUCCEEDS cleanly and clears dirty_paint & pending_wake!
+    let ok_pkg = h3.package_dib_checked(blue_b.candidate, blue_b.surface^);
+    if !ok_pkg.0.is_accepted() { return 29; }
+    let pkt_blue = ok_pkg.1 match { Option.Some(p) => p, Option.None() => { return 30; } };
+    let ok_commit = h3.present_dib_packet(blue_b.candidate, pkt_blue);
+    if !ok_commit.is_accepted() { return 31; }
+    if h3.frames_presented != 1 || h3.last_dib_checksum != blue_csum { return 32; }
+    if h3.driver.dirty_layout || h3.driver.dirty_paint || h3.driver.pending_wake { return 33; }
+    return 0;
+}
+
+// Round-9 OS-Agnostic Win32 Message Translator Unit Test.
+pub fn test_r9_win32_message_translator() -> i32 {
+    // 1. Mouse messages (WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP) with fractional DPI (1.5x) & modifiers
+    let lp_pos = win32.win32_pack_lparam(150, 90);
+    let pe_move = win32.translate_win32_mouse_msg(512, 12, lp_pos, 1.5, 3u64, 10u64, 1000u64) match {
+        Option.Some(p) => p,
+        Option.None() => { return 1; }
+    };
+    let move_ok = pe_move.phase match { zui_abi.PointerPhase.Move => true, _ => false };
+    if !move_ok || zui_abi.f64_abs(pe_move.pos.x - 100.0) > 0.01 || zui_abi.f64_abs(pe_move.pos.y - 60.0) > 0.01 {
+        return 2;
+    }
+    if !pe_move.modifiers.shift || !pe_move.modifiers.ctrl || pe_move.env_rev != 3u64 || pe_move.seq_gen != 10u64 {
+        return 3;
+    }
+
+    let pe_down = win32.translate_win32_mouse_msg(513, 1, lp_pos, 1.0, 3u64, 11u64, 1001u64) match {
+        Option.Some(p) => p,
+        Option.None() => { return 4; }
+    };
+    let down_ok = pe_down.phase match { zui_abi.PointerPhase.Down => true, _ => false };
+    if !down_ok || pe_down.button_bits != 1u32 || pe_down.pos.x != 150.0 || pe_down.pos.y != 90.0 {
+        return 5;
+    }
+
+    let pe_up = win32.translate_win32_mouse_msg(514, 0, lp_pos, 1.0, 3u64, 12u64, 1002u64) match {
+        Option.Some(p) => p,
+        Option.None() => { return 6; }
+    };
+    let up_ok = pe_up.phase match { zui_abi.PointerPhase.Up => true, _ => false };
+    if !up_ok || pe_up.button_bits != 0u32 { return 7; }
+
+    // Non-mouse message returns None
+    win32.translate_win32_mouse_msg(256, 0, 0, 1.0, 1u64, 1u64, 0u64) match {
+        Option.None() => {}
+        Option.Some(_) => { return 8; }
+    };
+
+    // 2. Mouse wheel (WM_MOUSEWHEEL=522): -120 (65416 << 16) -> scroll down (+60.0), +120 -> scroll up (-60.0)
+    let wh_down = win32.translate_win32_wheel_msg(522, 65416 << 16, lp_pos, 1.0, 3u64, 1003u64) match {
+        Option.Some(w) => w,
+        Option.None() => { return 9; }
+    };
+    if zui_abi.f64_abs(wh_down.delta_y - 60.0) > 0.01 { return 10; }
+    let wh_up = win32.translate_win32_wheel_msg(522, 120 << 16, lp_pos, 1.0, 3u64, 1004u64) match {
+        Option.Some(w) => w,
+        Option.None() => { return 11; }
+    };
+    if zui_abi.f64_abs(wh_up.delta_y - (-60.0)) > 0.01 { return 12; }
+
+    // 3. Keyboard navigation & command keys (WM_KEYDOWN=256)
+    let none_mod = zui_abi.Modifiers.none();
+    let shift_mod = zui_abi.Modifiers.new(true, false, false, false);
+    let ctrl_mod = zui_abi.Modifiers.new(false, true, false, false);
+
+    let k_esc = win32.translate_win32_key_msg(256, 27, 0, none_mod, 1u64) match { Option.Some(k) => k, Option.None() => { return 13; } };
+    if !(k_esc.key.intent match { zui_abi.KeyIntent.Cancel => true, _ => false }) || !k_esc.key.pressed { return 14; }
+
+    let k_ret = win32.translate_win32_key_msg(256, 13, 0, none_mod, 2u64) match { Option.Some(k) => k, Option.None() => { return 15; } };
+    if !(k_ret.key.intent match { zui_abi.KeyIntent.Confirm => true, _ => false }) { return 16; }
+
+    let k_spc = win32.translate_win32_key_msg(256, 32, 0, none_mod, 3u64) match { Option.Some(k) => k, Option.None() => { return 17; } };
+    if !(k_spc.key.intent match { zui_abi.KeyIntent.Space => true, _ => false }) { return 18; }
+
+    let k_bk = win32.translate_win32_key_msg(256, 8, 0, none_mod, 4u64) match { Option.Some(k) => k, Option.None() => { return 19; } };
+    if !(k_bk.key.intent match { zui_abi.KeyIntent.Backspace => true, _ => false }) { return 20; }
+
+    let k_tab = win32.translate_win32_key_msg(256, 9, 0, none_mod, 5u64) match { Option.Some(k) => k, Option.None() => { return 21; } };
+    if !(k_tab.key.intent match { zui_abi.KeyIntent.TabNext => true, _ => false }) { return 22; }
+
+    let k_stab = win32.translate_win32_key_msg(256, 9, 0, shift_mod, 6u64) match { Option.Some(k) => k, Option.None() => { return 23; } };
+    if !(k_stab.key.intent match { zui_abi.KeyIntent.TabPrev => true, _ => false }) { return 24; }
+
+    let k_up = win32.translate_win32_key_msg(256, 38, 0, none_mod, 7u64) match { Option.Some(k) => k, Option.None() => { return 25; } };
+    if !(k_up.key.intent match { zui_abi.KeyIntent.ArrowUp => true, _ => false }) { return 26; }
+
+    let k_dn = win32.translate_win32_key_msg(256, 40, 0, none_mod, 8u64) match { Option.Some(k) => k, Option.None() => { return 27; } };
+    if !(k_dn.key.intent match { zui_abi.KeyIntent.ArrowDown => true, _ => false }) { return 28; }
+
+    let k_lt = win32.translate_win32_key_msg(256, 37, 0, none_mod, 9u64) match { Option.Some(k) => k, Option.None() => { return 29; } };
+    if !(k_lt.key.intent match { zui_abi.KeyIntent.ArrowLeft => true, _ => false }) { return 30; }
+
+    let k_rt = win32.translate_win32_key_msg(256, 39, 0, none_mod, 10u64) match { Option.Some(k) => k, Option.None() => { return 31; } };
+    if !(k_rt.key.intent match { zui_abi.KeyIntent.ArrowRight => true, _ => false }) { return 32; }
+
+    // Ctrl+F -> KeyIntent.Find; Ctrl+B -> keysym=98 with ctrl=true
+    let k_cf = win32.translate_win32_key_msg(256, 70, 0, ctrl_mod, 11u64) match { Option.Some(k) => k, Option.None() => { return 33; } };
+    if !(k_cf.key.intent match { zui_abi.KeyIntent.Find => true, _ => false }) || !k_cf.key.modifiers.ctrl { return 34; }
+
+    let k_cb = win32.translate_win32_key_msg(256, 66, 0, ctrl_mod, 12u64) match { Option.Some(k) => k, Option.None() => { return 35; } };
+    if k_cb.keysym != 98u64 || !k_cb.key.modifiers.ctrl { return 36; }
+
+    // 4. WM_CHAR=258 -> UTF-8 text (ASCII + Chinese '中' U+4E2D) & control char filtering
+    let ch_zh = win32.translate_win32_key_msg(258, 20013, 0, none_mod, 13u64) match { Option.Some(k) => k, Option.None() => { return 37; } };
+    if !bytes_eq_local(ch_zh.text_utf8.as_slice(), "中") { return 38; }
+
+    win32.translate_win32_key_msg(258, 13, 0, none_mod, 14u64) match {
+        Option.None() => {}
+        Option.Some(_) => { return 39; }
+    };
+
+    // 5. Window messages (WM_SIZE=5, WM_CLOSE=16, WM_PAINT=15)
+    let lp_sz = win32.win32_pack_lparam(960, 540);
+    let sz_ok = win32.translate_win32_window_msg(5, 0, lp_sz) match {
+        win32.Win32WindowMsg.Resized(w, h) => w == 960 && h == 540,
+        _ => false,
+    };
+    if !sz_ok { return 40; }
+    let cl_ok = win32.translate_win32_window_msg(16, 0, 0) match {
+        win32.Win32WindowMsg.CloseRequested => true,
+        _ => false,
+    };
+    if !cl_ok { return 41; }
+    return 0;
+}
+
+// Round-9 Win32 UTF-16LE Encoder Unit Test (ASCII, CJK titles, Unicode paths, surrogate pairs).
+pub fn test_r9_win32_utf16_le_encoder() -> i32 {
+    // 1. Empty string -> 2-byte NUL
+    let empty_w = win32.encode_utf16_le_nul("");
+    if empty_w.len() != 2 || empty_w.as_slice()[0] != 0u8 || empty_w.as_slice()[1] != 0u8 { return 1; }
+
+    // 2. Chinese window title: "ZUI 中文回放检查器 v0.6.2" (18 BMP code units + NUL = 38 bytes)
+    let title_w = win32.encode_utf16_le_nul("ZUI 中文回放检查器 v0.6.2");
+    let ts = title_w.as_slice();
+    if ts.len() != 38 { return 2; }
+    // 'Z' (0x005A)
+    if ts[0] != 90u8 || ts[1] != 0u8 { return 3; }
+    // '中' (U+4E2D -> 0x2D, 0x4E at unit index 4 -> byte offset 8)
+    if ts[8] != 45u8 || ts[9] != 78u8 { return 4; }
+    // '文' (U+6587 -> 0x87, 0x65 at byte offset 10)
+    if ts[10] != 135u8 || ts[11] != 101u8 { return 5; }
+    // '器' (U+5668 -> 0x68, 0x56 at unit index 10 -> byte offset 20)
+    if ts[20] != 104u8 || ts[21] != 86u8 { return 6; }
+    // '2' (0x0032 at unit index 17 -> byte offset 34) + NUL (36, 37)
+    if ts[34] != 50u8 || ts[35] != 0u8 || ts[36] != 0u8 || ts[37] != 0u8 { return 7; }
+
+    // 3. Unicode Windows file path: "C:\\测试\\回放.zrec" (13 BMP code units + NUL = 28 bytes)
+    let path_w = win32.encode_utf16_le_nul("C:\\测试\\回放.zrec");
+    let ps = path_w.as_slice();
+    if ps.len() != 28 { return 8; }
+    // 'C' (0x43, 0x00), ':' (0x3A, 0x00), '\\' (0x5C, 0x00)
+    if ps[0] != 67u8 || ps[1] != 0u8 || ps[4] != 92u8 || ps[5] != 0u8 { return 9; }
+    // '测' (U+6D4B -> 0x4B, 0x6D at byte offset 6)
+    if ps[6] != 75u8 || ps[7] != 109u8 { return 10; }
+    if ps[26] != 0u8 || ps[27] != 0u8 { return 11; }
+
+    // 4. Supplementary-plane emoji "😀" (U+1F600 -> 0xD83D, 0xDE00 + NUL = 6 bytes)
+    let emoji_w = win32.encode_utf16_le_nul("😀");
+    let es = emoji_w.as_slice();
+    if es.len() != 6 { return 12; }
+    if es[0] != 61u8 || es[1] != 216u8 || es[2] != 0u8 || es[3] != 222u8 || es[4] != 0u8 || es[5] != 0u8 {
+        return 13;
+    }
+    return 0;
+}
+
+
 
 
 
