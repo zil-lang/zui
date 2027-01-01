@@ -789,5 +789,64 @@ pub fn test_compact_and_regular_toolbar_metrics_and_style_tokens() -> i32 {
     return 0;
 }
 
+pub fn test_selection_and_accent_wcag_aa_contrast() -> i32 {
+    let dark = zui_style.Theme.dark();
+    let light = zui_style.Theme.light();
+    let hc_dark = zui_style.Theme.high_contrast_dark();
+    let hc_light = zui_style.Theme.high_contrast_light();
+
+    // 1. Semantic selection tokens exceed WCAG AA (>= 4.5:1; >= 6.0:1 on standard dark/light, >= 7.0:1 on HC).
+    if dark.selected_contrast() < 6.0 { return 1; }
+    if light.selected_contrast() < 6.0 { return 2; }
+    if hc_dark.selected_contrast() < 7.0 { return 3; }
+    if hc_light.selected_contrast() < 7.0 { return 4; }
+
+    // 2. Semantic accent foreground tokens also exceed WCAG AA (>= 4.5:1) across all 4 built-in themes.
+    if dark.accent_contrast() < 4.5 { return 5; }
+    if light.accent_contrast() < 4.5 { return 6; }
+    if hc_dark.accent_contrast() < 7.0 { return 7; }
+    if hc_light.accent_contrast() < 7.0 { return 8; }
+
+    // 3. Theme.verify_wcag_aa() enforces ink/muted AND selected/accent contrast on all 4 themes.
+    if !dark.verify_wcag_aa() { return 9; }
+    if !light.verify_wcag_aa() { return 10; }
+    if !hc_dark.verify_wcag_aa() { return 11; }
+    if !hc_light.verify_wcag_aa() { return 12; }
+
+    // 4. Built-in button & tab recipes (Act, Sec, TabAct, TabIdle) all pass >= 4.5:1 in dark, light, and HC themes.
+    var reg = zui_style.StyleRegistry.new();
+    let empty_ov = zui_style.DynamicOverrides.new();
+    let st_dark = zui_style.StyleState.normal(true, false);
+    let st_light = zui_style.StyleState.normal(false, false);
+    let st_hc_dark = zui_style.StyleState.normal(true, true);
+    let st_hc_light = zui_style.StyleState.normal(false, true);
+
+    let act_d = reg.resolve_tokens("Act", dark^, 16.0, st_dark, empty_ov^);
+    let act_l = reg.resolve_tokens("Act", light^, 16.0, st_light, empty_ov^);
+    let act_hcd = reg.resolve_tokens("Act", hc_dark^, 16.0, st_hc_dark, empty_ov^);
+    let act_hcl = reg.resolve_tokens("Act", hc_light^, 16.0, st_hc_light, empty_ov^);
+    if zui_abi.contrast_ratio(act_d.text_color, act_d.bg_color) < 4.5 { return 13; }
+    if zui_abi.contrast_ratio(act_l.text_color, act_l.bg_color) < 4.5 { return 14; }
+    if zui_abi.contrast_ratio(act_hcd.text_color, act_hcd.bg_color) < 7.0 { return 15; }
+    if zui_abi.contrast_ratio(act_hcl.text_color, act_hcl.bg_color) < 7.0 { return 16; }
+
+    let sec_l = reg.resolve_tokens("Sec", light^, 16.0, st_light, empty_ov^);
+    let tab_act_l = reg.resolve_tokens("TabAct", light^, 16.0, st_light, empty_ov^);
+    let tab_idle_l = reg.resolve_tokens("TabIdle", light^, 16.0, st_light, empty_ov^);
+    if zui_abi.contrast_ratio(sec_l.text_color, sec_l.bg_color) < 4.5 { return 17; }
+    if zui_abi.contrast_ratio(tab_act_l.text_color, tab_act_l.bg_color) < 4.5 { return 18; }
+    if zui_abi.contrast_ratio(tab_idle_l.text_color, tab_idle_l.bg_color) < 4.5 { return 19; }
+
+    // 5. ResolvedStyle accurately tracks explicit bg/text overrides (`has_bg_color`, `has_text_color`).
+    let plain_ev = reg.resolve_tokens("Event py-2", light^, 16.0, st_light, empty_ov^);
+    if plain_ev.has_bg_color || plain_ev.has_text_color { return 20; }
+    let explicit_tx = reg.resolve_tokens("Event tx-warn", light^, 16.0, st_light, empty_ov^);
+    if explicit_tx.has_bg_color || !explicit_tx.has_text_color { return 21; }
+    if !act_l.has_bg_color || !act_l.has_text_color { return 22; }
+
+    return 0;
+}
+
+
 
 

@@ -281,7 +281,7 @@ impl Theme {
             line: generate_oklch_ramp(zui_abi.Oklch.new(0.32, 0.020, 255.0, 1.0), true),
             back: generate_oklch_ramp(zui_abi.Oklch.new(0.16, 0.018, 260.0, 1.0), true),
             fore: generate_oklch_ramp(zui_abi.Oklch.new(0.22, 0.020, 260.0, 1.0), true),
-            main: generate_oklch_ramp(zui_abi.Oklch.new(0.60, 0.19, 255.0, 1.0), true),
+            main: generate_oklch_ramp(zui_abi.Oklch.new(0.53, 0.19, 255.0, 1.0), true),
             ok: generate_oklch_ramp(zui_abi.Oklch.new(0.64, 0.17, 150.0, 1.0), true),
             warn: generate_oklch_ramp(zui_abi.Oklch.new(0.75, 0.16, 80.0, 1.0), true),
             err: generate_oklch_ramp(zui_abi.Oklch.new(0.60, 0.21, 25.0, 1.0), true),
@@ -432,12 +432,55 @@ impl Theme {
         return zui_abi.contrast_ratio(self.muted.default_shade(), self.fore.default_shade());
     }
 
-    // WCAG 2.x AA contrast check (>= 4.5 for primary ink and secondary muted ink on Back and Fore).
+    // Pick a perceptually crisp OKLCH-derived foreground (near-white or near-black;
+    // pure white/black under Forced HighContrast) maximizing WCAG contrast on `bg`.
+    pub fn contrast_fg_for(self^, bg: zui_abi.LinearRgba) -> zui_abi.LinearRgba {
+        let forced = high_contrast_is_forced(self.high_contrast);
+        let light_fg = if forced {
+            zui_abi.Oklch.new(1.0, 0.0, 0.0, 1.0).to_linear_rgba()
+        } else {
+            zui_abi.Oklch.new(0.992, 0.004, 250.0, 1.0).to_linear_rgba()
+        };
+        let dark_fg = if forced {
+            zui_abi.Oklch.new(0.0, 0.0, 0.0, 1.0).to_linear_rgba()
+        } else {
+            zui_abi.Oklch.new(0.08, 0.012, 255.0, 1.0).to_linear_rgba()
+        };
+        let c_light = zui_abi.contrast_ratio(light_fg, bg);
+        let c_dark = zui_abi.contrast_ratio(dark_fg, bg);
+        return if c_light >= c_dark { light_fg } else { dark_fg };
+    }
+
+    // Semantic selection surface & contrasting foreground tokens (selected list rows, selected controls).
+    pub fn selected_bg_color(self^) -> zui_abi.LinearRgba {
+        return self.main.hover_shade();
+    }
+
+    pub fn selected_fg_color(self^) -> zui_abi.LinearRgba {
+        return self.contrast_fg_for(self.selected_bg_color());
+    }
+
+    pub fn selected_contrast(self^) -> f64 {
+        return zui_abi.contrast_ratio(self.selected_fg_color(), self.selected_bg_color());
+    }
+
+    // Semantic contrasting foreground token on primary accent (`main.default_shade()`).
+    pub fn accent_fg_color(self^) -> zui_abi.LinearRgba {
+        return self.contrast_fg_for(self.main.default_shade());
+    }
+
+    pub fn accent_contrast(self^) -> f64 {
+        return zui_abi.contrast_ratio(self.accent_fg_color(), self.main.default_shade());
+    }
+
+    // WCAG 2.x AA contrast check (>= 4.5 for primary ink, muted ink on Back/Fore, selected, and accent).
     pub fn verify_wcag_aa(self^) -> bool {
         return self.ink_on_back_contrast() >= 4.5
             && self.ink_on_fore_contrast() >= 4.5
             && self.muted_on_back_contrast() >= 4.5
-            && self.muted_on_fore_contrast() >= 4.5;
+            && self.muted_on_fore_contrast() >= 4.5
+            && self.selected_contrast() >= 4.5
+            && self.accent_contrast() >= 4.5;
     }
 }
 
@@ -1096,6 +1139,8 @@ pub struct ResolvedStyle {
     pub truncate: bool,
     pub bg_color: zui_abi.LinearRgba,
     pub text_color: zui_abi.LinearRgba,
+    pub has_bg_color: bool,
+    pub has_text_color: bool,
     pub border_color: zui_abi.LinearRgba,
     pub border_width: f64,
     pub radius: zui_abi.CornerRadiiF,
@@ -1134,6 +1179,8 @@ impl ResolvedStyle {
             truncate: false,
             bg_color: zui_abi.LinearRgba.transparent(),
             text_color: theme.ink.default_shade(),
+            has_bg_color: false,
+            has_text_color: false,
             border_color: zui_abi.LinearRgba.transparent(),
             border_width: 0.0,
             radius: zui_abi.CornerRadiiF.zero(),
@@ -1776,7 +1823,7 @@ impl StyleRegistry {
             cache_misses: 0u64,
         };
         // Built-in v0.6.2 §4.1–§4.2 standard recipes (non-recursive).
-        let _ = reg.define_recipe("Act", "tone-main px-12 py-8 r-6 bg-tone tx-back dk:tx-ink hov:bg-tone-600 act:bg-tone-700 dis:bg-mut dis:op-50");
+        let _ = reg.define_recipe("Act", "tone-main px-12 py-8 r-6 bg-tone tx-back dk:tx-ink dk:hc:tx-back hov:bg-tone-600 act:bg-tone-700 dis:bg-mut dis:op-50");
         let _ = reg.define_recipe("Sec", "bg-fore bd-line bw-1 tx-ink hov:bg-line act:bg-line-700 dis:bg-mut dis:op-50 r-6 px-12 py-6");
         let _ = reg.define_recipe("TabAct", "bg-fore tx-ink bd-main bw-2 hov:bg-fore-600 dis:op-50 r-6 px-12 py-6");
         let _ = reg.define_recipe("TabIdle", "bg-back tx-mut bd-line bw-1 hov:bg-fore hov:tx-ink dis:op-50 r-6 px-12 py-6");
@@ -2409,9 +2456,15 @@ pub fn resolve_style(
 
     // Step 5: Visual & Typography
     let w_bg = resolve_prop(pack, StyleProp.BgColor, state, overrides);
-    if w_bg.found { out.bg_color = winner_to_color(w_bg, theme, local_tone); }
+    if w_bg.found {
+        out.bg_color = winner_to_color(w_bg, theme, local_tone);
+        out.has_bg_color = true;
+    }
     let w_tx = resolve_prop(pack, StyleProp.TextColor, state, overrides);
-    if w_tx.found { out.text_color = winner_to_color(w_tx, theme, local_tone); }
+    if w_tx.found {
+        out.text_color = winner_to_color(w_tx, theme, local_tone);
+        out.has_text_color = true;
+    }
     let w_bd = resolve_prop(pack, StyleProp.BorderColor, state, overrides);
     if w_bd.found { out.border_color = winner_to_color(w_bd, theme, local_tone); }
     let w_bw = resolve_prop(pack, StyleProp.BorderWidth, state, overrides);

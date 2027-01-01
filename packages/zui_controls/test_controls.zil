@@ -1977,3 +1977,135 @@ pub fn test_compact_640x400_resize_updates_controls_in_place_without_clipping() 
     return 0;
 }
 
+// Test 22 (R8-W2): Selected ListItem rows, primary/selected buttons, and tabs resolve WCAG AA (>= 4.5:1)
+// foreground/background contrast in BOTH Light and Dark themes (and >= 7.0:1 in HighContrast themes),
+// fixing the Light-theme `#11161E` on `#005BB4` (2.73:1) regression while respecting explicit `tx-*` overrides.
+pub fn test_selected_list_item_and_controls_wcag_aa_contrast_light_and_dark() -> i32 {
+    let root = zui_abi.RootId.new(1u64, 1u64);
+    var u = zui_controls.UiBuilder.begin(root, 1u64);
+
+    let key0 = zui_abi.ItemKey.new(1u64, 1u64, 100u64, 1u64);
+    let key1 = zui_abi.ItemKey.new(1u64, 1u64, 101u64, 1u64);
+    let key2 = zui_abi.ItemKey.new(1u64, 1u64, 102u64, 1u64);
+    let key3 = zui_abi.ItemKey.new(1u64, 1u64, 103u64, 1u64);
+
+    let sel_row = u.list_item("Event py-2 w-240 h-28", key0, true, "帧 #42 首个差异", 2201u32);
+    let idle_row = u.list_item("Event py-2 w-240 h-28", key1, false, "帧 #43 正常事件", 2202u32);
+    let custom_tx_row = u.list_item("Event tx-warn py-2 w-240 h-28", key2, true, "自定义前景色行", 2203u32);
+    let bg_main_row = u.list_item("bg-main py-2 w-240 h-28", key3, true, "显式主色背景行", 2204u32);
+
+    let cta_btn = u.btn("Act w-96 h-32", "定位首差", 2205u32);
+    let sec_btn = u.btn("Sec w-96 h-32", "复制位置", 2206u32);
+    let plain_sel_btn = u.btn("w-96 h-32", "选中按钮", 2207u32);
+    let tab_act = u.tab_btn("w-96 h-28", "概览页签", true, 2208u32);
+    let tab_idle = u.tab_btn("w-96 h-28", "差异页签", false, 2209u32);
+
+    let rows_col = u.col4("Panel p-6 gap-4", sel_row, idle_row, custom_tx_row, bg_main_row);
+    let btns_row = u.row4("gap-6", cta_btn, sec_btn, plain_sel_btn, tab_act);
+    let root_el = u.col3("p-8 gap-8", rows_col, btns_row, tab_idle);
+
+    var tree = u.finish_build(root_el) match {
+        .ok(t) => t,
+        .err(_) => { return 1; }
+    };
+    let _ = tree.set_node_selected(plain_sel_btn.node_id, true);
+
+    let i_sel = tree.find_index_by_node_id(sel_row.node_id);
+    let i_idle = tree.find_index_by_node_id(idle_row.node_id);
+    let i_custom = tree.find_index_by_node_id(custom_tx_row.node_id);
+    let i_bgmain = tree.find_index_by_node_id(bg_main_row.node_id);
+    let i_cta = tree.find_index_by_node_id(cta_btn.node_id);
+    let i_sec = tree.find_index_by_node_id(sec_btn.node_id);
+    let i_psel = tree.find_index_by_node_id(plain_sel_btn.node_id);
+    let i_tact = tree.find_index_by_node_id(tab_act.node_id);
+    let i_tidle = tree.find_index_by_node_id(tab_idle.node_id);
+    if i_sel < 0 || i_idle < 0 || i_custom < 0 || i_bgmain < 0 || i_cta < 0 || i_sec < 0 || i_psel < 0 || i_tact < 0 || i_tidle < 0 {
+        return 2;
+    }
+
+    let env = zui_abi.LayoutEnv.desktop(600.0, 320.0, 1.0, 1u64);
+    var styles = zui_style.StyleRegistry.new();
+    var fonts = zui_text.FontRegistry.with_default_linux_fonts();
+    let provider = zui_text.UnicodeProvider.builtin();
+
+    // 1. Light theme resolution via `layout_controls`:
+    let light = zui_style.Theme.light();
+    zui_controls.layout_controls(tree~, env^, styles~, light^, fonts~, provider^);
+
+    let rs_sel_l = tree.nodes.as_slice()[i_sel].resolved_style;
+    if !zui_style.linear_rgba_approx_eq(rs_sel_l.bg_color, light.selected_bg_color(), 0.001) { return 3; }
+    if !zui_style.linear_rgba_approx_eq(rs_sel_l.text_color, light.selected_fg_color(), 0.001) { return 4; }
+    if zui_abi.contrast_ratio(rs_sel_l.text_color, rs_sel_l.bg_color) < 6.0 { return 5; }
+
+    // Unselected row keeps standard `ink` foreground (and transparent bg on panel surface).
+    let rs_idle_l = tree.nodes.as_slice()[i_idle].resolved_style;
+    if !zui_style.linear_rgba_approx_eq(rs_idle_l.text_color, light.ink.default_shade(), 0.001) { return 6; }
+
+    // Explicit `tx-warn` on selected row is preserved rather than clobbered.
+    let rs_custom_l = tree.nodes.as_slice()[i_custom].resolved_style;
+    if !zui_style.linear_rgba_approx_eq(rs_custom_l.bg_color, light.selected_bg_color(), 0.001) { return 7; }
+    if !zui_style.linear_rgba_approx_eq(rs_custom_l.text_color, light.warn.default_shade(), 0.001) { return 8; }
+
+    // Explicit `bg-main` without `tx-*` automatically gets contrasting foreground >= 4.5:1.
+    let rs_bgmain_l = tree.nodes.as_slice()[i_bgmain].resolved_style;
+    if zui_abi.contrast_ratio(rs_bgmain_l.text_color, rs_bgmain_l.bg_color) < 4.5 { return 9; }
+
+    // Primary CTA, Secondary button, selected fallback button, and active/inactive tabs all pass >= 4.5:1 in Light theme.
+    let rs_cta_l = tree.nodes.as_slice()[i_cta].resolved_style;
+    let rs_sec_l = tree.nodes.as_slice()[i_sec].resolved_style;
+    let rs_psel_l = tree.nodes.as_slice()[i_psel].resolved_style;
+    let rs_tact_l = tree.nodes.as_slice()[i_tact].resolved_style;
+    let rs_tidle_l = tree.nodes.as_slice()[i_tidle].resolved_style;
+    if zui_abi.contrast_ratio(rs_cta_l.text_color, rs_cta_l.bg_color) < 4.5 { return 10; }
+    if zui_abi.contrast_ratio(rs_sec_l.text_color, rs_sec_l.bg_color) < 4.5 { return 11; }
+    if zui_abi.contrast_ratio(rs_psel_l.text_color, rs_psel_l.bg_color) < 6.0 { return 12; }
+    if zui_abi.contrast_ratio(rs_tact_l.text_color, rs_tact_l.bg_color) < 4.5 { return 13; }
+    if zui_abi.contrast_ratio(rs_tidle_l.text_color, rs_tidle_l.bg_color) < 4.5 { return 14; }
+
+    // 2. Dark theme resolution via in-place `update_styles_for_paint`:
+    let dark = zui_style.Theme.dark();
+    zui_controls.update_styles_for_paint(tree~, env^, styles~, dark^);
+
+    let rs_sel_d = tree.nodes.as_slice()[i_sel].resolved_style;
+    if !zui_style.linear_rgba_approx_eq(rs_sel_d.bg_color, dark.selected_bg_color(), 0.001) { return 15; }
+    if !zui_style.linear_rgba_approx_eq(rs_sel_d.text_color, dark.selected_fg_color(), 0.001) { return 16; }
+    if zui_abi.contrast_ratio(rs_sel_d.text_color, rs_sel_d.bg_color) < 6.0 { return 17; }
+
+    let rs_custom_d = tree.nodes.as_slice()[i_custom].resolved_style;
+    if !zui_style.linear_rgba_approx_eq(rs_custom_d.text_color, dark.warn.default_shade(), 0.001) { return 18; }
+
+    let rs_bgmain_d = tree.nodes.as_slice()[i_bgmain].resolved_style;
+    if zui_abi.contrast_ratio(rs_bgmain_d.text_color, rs_bgmain_d.bg_color) < 4.5 { return 19; }
+
+    let rs_cta_d = tree.nodes.as_slice()[i_cta].resolved_style;
+    let rs_sec_d = tree.nodes.as_slice()[i_sec].resolved_style;
+    let rs_psel_d = tree.nodes.as_slice()[i_psel].resolved_style;
+    let rs_tact_d = tree.nodes.as_slice()[i_tact].resolved_style;
+    let rs_tidle_d = tree.nodes.as_slice()[i_tidle].resolved_style;
+    if zui_abi.contrast_ratio(rs_cta_d.text_color, rs_cta_d.bg_color) < 4.5 { return 20; }
+    if zui_abi.contrast_ratio(rs_sec_d.text_color, rs_sec_d.bg_color) < 4.5 { return 21; }
+    if zui_abi.contrast_ratio(rs_psel_d.text_color, rs_psel_d.bg_color) < 6.0 { return 22; }
+    if zui_abi.contrast_ratio(rs_tact_d.text_color, rs_tact_d.bg_color) < 4.5 { return 23; }
+    if zui_abi.contrast_ratio(rs_tidle_d.text_color, rs_tidle_d.bg_color) < 4.5 { return 24; }
+
+    // 3. Forced HighContrast Dark & Light themes achieve >= 7.0:1 on selected rows and CTA buttons.
+    var env_hc = env;
+    env_hc.high_contrast = zui_abi.HighContrast.Forced;
+    let hc_dark = zui_style.Theme.high_contrast_dark();
+    zui_controls.update_styles_for_paint(tree~, env_hc^, styles~, hc_dark^);
+    let rs_sel_hcd = tree.nodes.as_slice()[i_sel].resolved_style;
+    let rs_cta_hcd = tree.nodes.as_slice()[i_cta].resolved_style;
+    if zui_abi.contrast_ratio(rs_sel_hcd.text_color, rs_sel_hcd.bg_color) < 7.0 { return 25; }
+    if zui_abi.contrast_ratio(rs_cta_hcd.text_color, rs_cta_hcd.bg_color) < 7.0 { return 26; }
+
+    let hc_light = zui_style.Theme.high_contrast_light();
+    zui_controls.update_styles_for_paint(tree~, env_hc^, styles~, hc_light^);
+    let rs_sel_hcl = tree.nodes.as_slice()[i_sel].resolved_style;
+    let rs_cta_hcl = tree.nodes.as_slice()[i_cta].resolved_style;
+    if zui_abi.contrast_ratio(rs_sel_hcl.text_color, rs_sel_hcl.bg_color) < 7.0 { return 27; }
+    if zui_abi.contrast_ratio(rs_cta_hcl.text_color, rs_cta_hcl.bg_color) < 7.0 { return 28; }
+
+    return 0;
+}
+
+
