@@ -189,29 +189,31 @@ verify_win64_target() {
       exit 1
     fi
 
-    local all_syms=""
-    local ll_file obj_file sym_table leaked_syms
+    local all_syms_file="$win64_tmpdir/all_syms.txt"
+    : > "$all_syms_file"
+    local ll_file obj_file sym_file leaked_syms
     for ll_file in "${win64_ll_files[@]}"; do
       obj_file="${ll_file%.ll}.obj"
+      sym_file="${ll_file%.ll}.syms"
       clang -c -target x86_64-pc-windows-msvc "$ll_file" -o "$obj_file"
-      sym_table="$("$NM_BIN" "$obj_file")"
-      if [[ -z "$sym_table" ]]; then
+      "$NM_BIN" "$obj_file" > "$sym_file"
+      if [[ ! -s "$sym_file" ]]; then
         echo "FAIL: $NM_BIN returned empty symbol table for $(basename "$obj_file")!" >&2
         exit 1
       fi
-      leaked_syms="$(printf '%s\n' "$sym_table" | grep -E '(^|[^A-Za-z0-9_])(__imp_)?(dlopen|dlsym|dlclose)($|[^A-Za-z0-9_])' || true)"
+      leaked_syms="$(grep -E '(^|[^A-Za-z0-9_])(__imp_)?(dlopen|dlsym|dlclose)($|[^A-Za-z0-9_])' "$sym_file" || true)"
       if [[ -n "$leaked_syms" ]]; then
         echo "FAIL: Forbidden Linux dlopen/dlsym/dlclose symbol(s) leaked into Win64 COFF object $(basename "$obj_file"):" >&2
         printf '%s\n' "$leaked_syms" >&2
         exit 1
       fi
-      all_syms+="${sym_table}"$'\n'
+      cat "$sym_file" >> "$all_syms_file"
     done
 
     if [[ ${#required_syms[@]} -gt 0 ]]; then
       local req_sym
       for req_sym in "${required_syms[@]}"; do
-        if ! printf '%s\n' "$all_syms" | grep -Eq "[[:space:]]U[[:space:]]+(__imp_)?${req_sym}([[:space:]]|\$)"; then
+        if ! grep -Eq "[[:space:]]U[[:space:]]+(__imp_)?${req_sym}([[:space:]]|\$)" "$all_syms_file"; then
           echo "FAIL: Required Win32 COFF symbol '$req_sym' not found in $target_rel!" >&2
           exit 1
         fi
