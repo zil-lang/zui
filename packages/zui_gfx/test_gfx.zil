@@ -879,3 +879,91 @@ pub fn test_r6_detached_17_submitted_frames_bounded_ownership_and_backpressure()
     return 0;
 }
 
+pub fn test_gpu_packed_instance_abi_and_manifest_verification() -> i32 {
+    // 1. Verify packed layout constants & manifests for RectInstanceV1 and GlyphInstanceV1.
+    if zui_gfx.gpu_rect_instance_stride() != 64u32 || zui_gfx.gpu_rect_instance_align() != 16u32 {
+        return 1;
+    }
+    if zui_gfx.gpu_glyph_instance_stride() != 64u32 || zui_gfx.gpu_glyph_instance_align() != 16u32 {
+        return 2;
+    }
+    let m_rect = zui_gfx.manifest_rect_sdf();
+    let m_glyph = zui_gfx.manifest_glyph_quad();
+    zui_gfx.verify_packed_layout_against_manifest(zui_gfx.VertexLayoutKind.RectInstanceV1, m_rect^) match {
+        .ok(_) => {}
+        .err(_) => { return 3; }
+    };
+    zui_gfx.verify_packed_layout_against_manifest(zui_gfx.VertexLayoutKind.GlyphInstanceV1, m_glyph^) match {
+        .ok(_) => {}
+        .err(_) => { return 4; }
+    };
+
+    // Cross-layout mismatch MUST be rejected!
+    zui_gfx.verify_packed_layout_against_manifest(zui_gfx.VertexLayoutKind.RectInstanceV1, m_glyph^) match {
+        .ok(_) => { return 5; }
+        .err(_) => {}
+    };
+
+    // Wrong stride (48 instead of 64) MUST be rejected!
+    var bad_stride = zui_gfx.manifest_rect_sdf();
+    bad_stride.stride = 48u32;
+    zui_gfx.verify_packed_layout_against_manifest(zui_gfx.VertexLayoutKind.RectInstanceV1, bad_stride^) match {
+        .ok(_) => { return 6; }
+        .err(_) => {}
+    };
+
+    // 2. Verify exact 64-byte serialization offsets (0, 16, 32, 48, 52) & premultiplied alpha packing for RectInstanceV1.
+    let semi_red = zui_abi.LinearRgba.from_straight(1.0f32, 0.25f32, 0.5f32, 0.5f32);
+    let rinst = zui_gfx.GpuRectInstanceV1.from_rect(
+        zui_abi.RectF.new(12.5, 24.0, 120.0, 60.0),
+        zui_abi.CornerRadiiF { tl: 4.0, tr: 6.0, br: 8.0, bl: 10.0 },
+        semi_red,
+        2.5f32,
+        7u32
+    );
+    var rbytes: Vec<u8> = Vec.new();
+    zui_gfx.pack_rect_instance_bytes(rinst, rbytes~);
+    if rbytes.len() != 64 { return 7; }
+    let rs = rbytes.as_slice();
+    // offset 0: bounds (x=12.5, y=24.0, w=120.0, h=60.0)
+    if zui_gfx.read_packed_f32_le(rs, 0) != 12.5f32 { return 8; }
+    if zui_gfx.read_packed_f32_le(rs, 4) != 24.0f32 { return 9; }
+    if zui_gfx.read_packed_f32_le(rs, 8) != 120.0f32 { return 10; }
+    if zui_gfx.read_packed_f32_le(rs, 12) != 60.0f32 { return 11; }
+    // offset 16: radii (tl=4, tr=6, br=8, bl=10)
+    if zui_gfx.read_packed_f32_le(rs, 16) != 4.0f32 { return 12; }
+    if zui_gfx.read_packed_f32_le(rs, 20) != 6.0f32 { return 13; }
+    if zui_gfx.read_packed_f32_le(rs, 24) != 8.0f32 { return 14; }
+    if zui_gfx.read_packed_f32_le(rs, 28) != 10.0f32 { return 15; }
+    // offset 32: premultiplied color (0.5, 0.125, 0.25, 0.5)
+    if zui_gfx.read_packed_f32_le(rs, 32) != 0.5f32 { return 16; }
+    if zui_gfx.read_packed_f32_le(rs, 36) != 0.125f32 { return 17; }
+    if zui_gfx.read_packed_f32_le(rs, 40) != 0.25f32 { return 18; }
+    if zui_gfx.read_packed_f32_le(rs, 44) != 0.5f32 { return 19; }
+    // offset 48: stroke_width (2.5), offset 52: flags (7), offsets 56/60: pad (0)
+    if zui_gfx.read_packed_f32_le(rs, 48) != 2.5f32 { return 20; }
+    if zui_gfx.read_packed_u32_le(rs, 52) != 7u32 { return 21; }
+    if zui_gfx.read_packed_u32_le(rs, 56) != 0u32 || zui_gfx.read_packed_u32_le(rs, 60) != 0u32 { return 22; }
+
+    // 3. Verify exact 64-byte serialization offsets (0, 16, 32, 48) for GlyphInstanceV1 + degraded fallback.
+    let tint = zui_abi.LinearRgba.from_straight(0.8f32, 1.0f32, 0.4f32, 0.5f32);
+    let ginst = zui_gfx.GpuGlyphInstanceV1.new(
+        zui_abi.RectF.new(30.0, 40.0, 14.0, 18.0),
+        0.125f32, 0.25f32, 0.375f32, 0.5f32,
+        tint,
+        2u32,
+        0u32
+    );
+    var gbytes: Vec<u8> = Vec.new();
+    zui_gfx.pack_glyph_instance_bytes(ginst, gbytes~);
+    if gbytes.len() != 64 { return 23; }
+    let gs = gbytes.as_slice();
+    if zui_gfx.read_packed_f32_le(gs, 0) != 30.0f32 || zui_gfx.read_packed_f32_le(gs, 12) != 18.0f32 { return 24; }
+    if zui_gfx.read_packed_f32_le(gs, 16) != 0.125f32 || zui_gfx.read_packed_f32_le(gs, 28) != 0.5f32 { return 25; }
+    if zui_gfx.read_packed_f32_le(gs, 32) != 0.4f32 || zui_gfx.read_packed_f32_le(gs, 44) != 0.5f32 { return 26; }
+    if zui_gfx.read_packed_u32_le(gs, 48) != 2u32 { return 27; }
+
+    let fallback = zui_gfx.GpuGlyphInstanceV1.degraded_fallback(zui_abi.RectF.new(10.0, 20.0, 12.0, 16.0), tint);
+    if fallback.atlas_page != zui_gfx.gpu_glyph_degraded_atlas_page() { return 28; }
+    return 0;
+}

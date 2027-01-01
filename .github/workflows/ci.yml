@@ -41,7 +41,7 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Install Linux runtime, font, compiler, and Wayland/Weston dependencies
+      - name: Install Linux runtime, font, compiler, Vulkan Lavapipe, and Wayland/Weston dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -53,6 +53,10 @@ jobs:
             libharfbuzz0b \
             libx11-6 \
             libwayland-client0 \
+            libvulkan1 \
+            mesa-vulkan-drivers \
+            glslang-tools \
+            spirv-tools \
             weston \
             xvfb \
             jq \
@@ -83,6 +87,35 @@ jobs:
         working-directory: zui
         run: |
           ZIL="$GITHUB_WORKSPACE/zil/target/release/zil" ./tools/ci.sh
+
+      - name: Verify single-source SPIR-V shaders & run live Vulkan 1.3 batch draw + 3D HUD host on Lavapipe
+        working-directory: zui
+        run: |
+          set -euo pipefail
+          ZIL="$GITHUB_WORKSPACE/zil/target/release/zil"
+
+          ./tools/compile_shaders.sh --check
+
+          "$ZIL" lock packages/zui_vulkan_backend
+          XDG_RUNTIME_DIR="$RUNNER_TEMP" "$ZIL" test packages/zui_vulkan_backend --json
+
+          "$ZIL" lock apps/vulkan_hud_host
+          XDG_RUNTIME_DIR="$RUNNER_TEMP" "$ZIL" test apps/vulkan_hud_host --json
+
+          HUD_BIN="$RUNNER_TEMP/vulkan_hud_host"
+          "$ZIL" build apps/vulkan_hud_host --opt O2 -o "$HUD_BIN"
+          test -x "$HUD_BIN"
+
+          XDG_RUNTIME_DIR="$RUNNER_TEMP" "$HUD_BIN" \
+            --out-batch-ppm "$RUNNER_TEMP/w2_batch.ppm" \
+            --out-hud-ppm "$RUNNER_TEMP/w2_hud.ppm" \
+            | tee "$RUNNER_TEMP/vulkan_hud.log"
+
+          grep -Fq "ZUI_W2_VULKAN_GPU_AND_3D_HUD_PASS" "$RUNNER_TEMP/vulkan_hud.log"
+          test -s "$RUNNER_TEMP/w2_batch.ppm"
+          test -s "$RUNNER_TEMP/w2_hud.ppm"
+          rm -f "$RUNNER_TEMP/w2_batch.ppm" "$RUNNER_TEMP/w2_hud.ppm" "$RUNNER_TEMP/vulkan_hud.log"
+          echo "PASS: Native Vulkan 1.3 GPU batch draw & same-device 3D host borrowed-pass HUD verified live on Lavapipe."
 
       - name: Build O2 replay_inspector and run headless Weston Wayland live window smoke
         working-directory: zui

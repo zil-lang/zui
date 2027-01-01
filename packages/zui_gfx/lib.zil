@@ -2110,3 +2110,245 @@ pub fn verify_manifest_compatibility(
     }
     return ();
 }
+
+// ============================================================================
+// Part 5: Shared GPU Packed Instance ABI (RectInstanceV1 & GlyphInstanceV1 = 64B)
+// Matches `manifest_rect_sdf()` and `manifest_glyph_quad()` byte-for-byte.
+// ============================================================================
+
+pub fn gpu_rect_instance_stride() -> u32 { return 64u32; }
+pub fn gpu_rect_instance_align() -> u32 { return 16u32; }
+pub fn gpu_glyph_instance_stride() -> u32 { return 64u32; }
+pub fn gpu_glyph_instance_align() -> u32 { return 16u32; }
+pub fn gpu_glyph_degraded_atlas_page() -> u32 { return 4294967295u32; } // 0xFFFFFFFFu
+
+pub fn f32_to_le_bits(v: f32) -> u32 {
+    var x = v;
+    trust {
+        return (x.^&.cast.<u32>()).*;
+    }
+}
+
+pub fn f32_from_le_bits(bits: u32) -> f32 {
+    var b = bits;
+    trust {
+        return (b.^&.cast.<f32>()).*;
+    }
+}
+
+fn push_u32_le(out: Vec<u8>~, v: u32) {
+    out.push(u8(v & 255u32));
+    out.push(u8((v >> 8u32) & 255u32));
+    out.push(u8((v >> 16u32) & 255u32));
+    out.push(u8((v >> 24u32) & 255u32));
+}
+
+fn push_f32_le(out: Vec<u8>~, v: f32) {
+    push_u32_le(out, f32_to_le_bits(v));
+}
+
+pub fn read_packed_u32_le(buf: [u8]^, off: i64) -> u32 {
+    return u32(buf[off])
+        | (u32(buf[off + 1]) << 8u32)
+        | (u32(buf[off + 2]) << 16u32)
+        | (u32(buf[off + 3]) << 24u32);
+}
+
+pub fn read_packed_f32_le(buf: [u8]^, off: i64) -> f32 {
+    return f32_from_le_bits(read_packed_u32_le(buf, off));
+}
+
+// 64-byte packed GPU instance matching `manifest_rect_sdf()`:
+//   offset  0 (16B): vec4  bounds       (x, y, w, h in physical px)
+//   offset 16 (16B): vec4  radii        (tl, tr, br, bl in physical px)
+//   offset 32 (16B): vec4  color        (premultiplied RGBA)
+//   offset 48 ( 4B): float stroke_width (0 = fill, >0 = stroke px)
+//   offset 52 ( 4B): uint  flags
+//   offset 56 ( 8B): padding (u32 _pad0, u32 _pad1)
+pub struct GpuRectInstanceV1 {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub radius_tl: f32,
+    pub radius_tr: f32,
+    pub radius_br: f32,
+    pub radius_bl: f32,
+    pub color_r: f32,
+    pub color_g: f32,
+    pub color_b: f32,
+    pub color_a: f32,
+    pub stroke_width: f32,
+    pub flags: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+}
+
+impl GpuRectInstanceV1 {
+    pub fn from_rect(
+        rect_px: zui_abi.RectF,
+        radii_px: zui_abi.CornerRadiiF,
+        premul_color: zui_abi.LinearRgba,
+        stroke_width_px: f32,
+        flags: u32
+    ) -> GpuRectInstanceV1 {
+        return GpuRectInstanceV1 {
+            x: f32(rect_px.x),
+            y: f32(rect_px.y),
+            w: f32(rect_px.w),
+            h: f32(rect_px.h),
+            radius_tl: f32(radii_px.tl),
+            radius_tr: f32(radii_px.tr),
+            radius_br: f32(radii_px.br),
+            radius_bl: f32(radii_px.bl),
+            color_r: premul_color.r,
+            color_g: premul_color.g,
+            color_b: premul_color.b,
+            color_a: premul_color.a,
+            stroke_width: stroke_width_px,
+            flags: flags,
+            _pad0: 0u32,
+            _pad1: 0u32,
+        };
+    }
+
+    pub fn packed_manifest() -> ShaderManifest {
+        return manifest_rect_sdf();
+    }
+}
+
+// 64-byte packed GPU instance matching `manifest_glyph_quad()`:
+//   offset  0 (16B): vec4 dst_rect   (x, y, w, h in physical px)
+//   offset 16 (16B): vec4 uv_rect    (u0, v0, u1, v1)
+//   offset 32 (16B): vec4 color      (premultiplied tint RGBA)
+//   offset 48 ( 4B): uint atlas_page (page index; 0xFFFFFFFFu = degraded fallback box)
+//   offset 52 ( 4B): uint flags      (coverage/fallback mode)
+//   offset 56 ( 8B): padding (u32 _pad0, u32 _pad1)
+pub struct GpuGlyphInstanceV1 {
+    pub dst_x: f32,
+    pub dst_y: f32,
+    pub dst_w: f32,
+    pub dst_h: f32,
+    pub uv_x0: f32,
+    pub uv_y0: f32,
+    pub uv_x1: f32,
+    pub uv_y1: f32,
+    pub color_r: f32,
+    pub color_g: f32,
+    pub color_b: f32,
+    pub color_a: f32,
+    pub atlas_page: u32,
+    pub flags: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+}
+
+impl GpuGlyphInstanceV1 {
+    pub fn new(
+        dst_rect_px: zui_abi.RectF,
+        uv_x0: f32,
+        uv_y0: f32,
+        uv_x1: f32,
+        uv_y1: f32,
+        premul_color: zui_abi.LinearRgba,
+        atlas_page: u32,
+        flags: u32
+    ) -> GpuGlyphInstanceV1 {
+        return GpuGlyphInstanceV1 {
+            dst_x: f32(dst_rect_px.x),
+            dst_y: f32(dst_rect_px.y),
+            dst_w: f32(dst_rect_px.w),
+            dst_h: f32(dst_rect_px.h),
+            uv_x0: uv_x0,
+            uv_y0: uv_y0,
+            uv_x1: uv_x1,
+            uv_y1: uv_y1,
+            color_r: premul_color.r,
+            color_g: premul_color.g,
+            color_b: premul_color.b,
+            color_a: premul_color.a,
+            atlas_page: atlas_page,
+            flags: flags,
+            _pad0: 0u32,
+            _pad1: 0u32,
+        };
+    }
+
+    pub fn degraded_fallback(dst_rect_px: zui_abi.RectF, premul_color: zui_abi.LinearRgba) -> GpuGlyphInstanceV1 {
+        return GpuGlyphInstanceV1.new(
+            dst_rect_px,
+            0.0f32, 0.0f32, 1.0f32, 1.0f32,
+            premul_color,
+            gpu_glyph_degraded_atlas_page(),
+            1u32,
+        );
+    }
+
+    pub fn packed_manifest() -> ShaderManifest {
+        return manifest_glyph_quad();
+    }
+}
+
+pub fn pack_rect_instance_bytes(inst: GpuRectInstanceV1, out: Vec<u8>~) {
+    let _ = out.reserve(64);
+    // offset 0: bounds (16B)
+    push_f32_le(out, inst.x);
+    push_f32_le(out, inst.y);
+    push_f32_le(out, inst.w);
+    push_f32_le(out, inst.h);
+    // offset 16: radii (16B)
+    push_f32_le(out, inst.radius_tl);
+    push_f32_le(out, inst.radius_tr);
+    push_f32_le(out, inst.radius_br);
+    push_f32_le(out, inst.radius_bl);
+    // offset 32: color (16B, premultiplied)
+    push_f32_le(out, inst.color_r);
+    push_f32_le(out, inst.color_g);
+    push_f32_le(out, inst.color_b);
+    push_f32_le(out, inst.color_a);
+    // offset 48: stroke_width (4B) + flags (4B) + pad (8B)
+    push_f32_le(out, inst.stroke_width);
+    push_u32_le(out, inst.flags);
+    push_u32_le(out, inst._pad0);
+    push_u32_le(out, inst._pad1);
+}
+
+pub fn pack_glyph_instance_bytes(inst: GpuGlyphInstanceV1, out: Vec<u8>~) {
+    let _ = out.reserve(64);
+    // offset 0: dst_rect (16B)
+    push_f32_le(out, inst.dst_x);
+    push_f32_le(out, inst.dst_y);
+    push_f32_le(out, inst.dst_w);
+    push_f32_le(out, inst.dst_h);
+    // offset 16: uv_rect (16B)
+    push_f32_le(out, inst.uv_x0);
+    push_f32_le(out, inst.uv_y0);
+    push_f32_le(out, inst.uv_x1);
+    push_f32_le(out, inst.uv_y1);
+    // offset 32: color (16B, premultiplied)
+    push_f32_le(out, inst.color_r);
+    push_f32_le(out, inst.color_g);
+    push_f32_le(out, inst.color_b);
+    push_f32_le(out, inst.color_a);
+    // offset 48: atlas_page (4B) + flags (4B) + pad (8B)
+    push_u32_le(out, inst.atlas_page);
+    push_u32_le(out, inst.flags);
+    push_u32_le(out, inst._pad0);
+    push_u32_le(out, inst._pad1);
+}
+
+// Verifies that the packed CPU serializer layout for `layout` matches `candidate` manifest
+// (entry, 64B stride, 16B align, field binding slots, locations, semantic names, types, offsets, sizes).
+pub fn verify_packed_layout_against_manifest(
+    layout: VertexLayoutKind,
+    candidate: ShaderManifest^
+) -> ()!ManifestMismatch {
+    let expected = layout match {
+        VertexLayoutKind.RectInstanceV1 => { manifest_rect_sdf() }
+        VertexLayoutKind.GlyphInstanceV1 => { manifest_glyph_quad() }
+        VertexLayoutKind.ImageInstanceV1 => { manifest_image_quad() }
+        VertexLayoutKind.CompositeQuadV1 => { manifest_composite_group() }
+    };
+    return verify_manifest_compatibility(expected^, candidate);
+}
+
