@@ -1222,6 +1222,7 @@ pub struct ResourceLease {
 pub enum TicketState {
     Pending,
     Submitted,
+    DetachedPendingComplete,
     Completed,
     Discarded,
     DeviceLost,
@@ -1234,6 +1235,7 @@ pub fn ticket_state_tag(s: TicketState) -> u32 {
         TicketState.Completed => { return 3u32; }
         TicketState.Discarded => { return 4u32; }
         TicketState.DeviceLost => { return 5u32; }
+        TicketState.DetachedPendingComplete => { return 6u32; }
     };
 }
 
@@ -1300,6 +1302,7 @@ pub struct DeviceState {
     pub total_completed_tickets: u64,
     pub total_discarded_tickets: u64,
     pub total_device_lost_tickets: u64,
+    pub retired_late_frames: u64,
     pub next_resource_id: u64,
     pub next_ticket_id: u64,
 }
@@ -1320,6 +1323,7 @@ impl DeviceState {
             total_completed_tickets: 0u64,
             total_discarded_tickets: 0u64,
             total_device_lost_tickets: 0u64,
+            retired_late_frames: 0u64,
             next_resource_id: 1u64,
             next_ticket_id: 1u64,
         };
@@ -1530,9 +1534,13 @@ impl DeviceState {
     }
 
     // O(1) indexed ticket completion with immediate slot reclamation.
-    // Returns true ONLY if the ticket belongs to an alive device and still-attached surface
-    // (safe to publish spatial hit-testing); returns false on late/stale/duplicate/retired
-    // receipts without ever disturbing any newer frame that reused the same slot (§6.5).
+    // Ownership of submitted GPU work (including detached-surface work in DetachedPendingComplete)
+    // lives strictly in the bounded TicketSlot table (<= 64), completely decoupled from the 16-entry
+    // diagnostic rings (recent_completed_tickets / recent_retired may overwrite freely).
+    // Returns true ONLY if the ticket is live Submitted on an alive device and attached surface
+    // (safe to publish spatial hit-testing); returns false on DetachedPendingComplete late retirement
+    // (still accounting total_completed_tickets & retired_late_frames and freeing its slot) or on
+    // duplicate/stale/unknown receipts without touching any live frame or double-counting (§6.5).
     pub fn complete_ticket(self~, ticket_id: u64) -> bool {
         let slot_idx = decode_ticket_slot(ticket_id);
         if slot_idx < 0 || slot_idx >= self.ticket_slots.len() {
@@ -1540,15 +1548,13 @@ impl DeviceState {
         }
         let req_gen = decode_ticket_gen(ticket_id);
         let slot_copy = self.ticket_slots.as_slice()[slot_idx];
-        if slot_copy.occupied
-            && slot_copy.slot_gen == req_gen
-            && slot_copy.ticket.ticket_id == ticket_id
+        if !slot_copy.occupied
+            || slot_copy.slot_gen != req_gen
+            || slot_copy.ticket.ticket_id != ticket_id
         {
-            if !ticket_state_eq(slot_copy.ticket.state, TicketState.Submitted) {
-                let mut_slots = self.ticket_slots.as_mut_slice();
-                mut_slots[slot_idx].ticket.is_late_receipt = true;
-                return false;
-            }
+            return false;
+        }
+        if ticket_state_eq(slot_copy.ticket.state, TicketState.Submitted) {
             let still_live = self.alive
                 && slot_copy.ticket.device.eq(self.device)
                 && self.is_surface_attached(slot_copy.ticket.surface);
@@ -1556,6 +1562,7 @@ impl DeviceState {
             finished.state = TicketState.Completed;
             if !still_live {
                 finished.is_late_receipt = true;
+                self.retired_late_frames += 1u64;
             }
             self.reclaim_slot(slot_idx);
             self.record_recent_completed(ticket_id);
@@ -1563,34 +1570,27 @@ impl DeviceState {
             self.total_completed_tickets += 1u64;
             return still_live;
         }
-
-        // Slow/miss path (bounded <= 16 entries): retire a previously detached Submitted ticket
-        // cleanly as a late completion without touching any active slot.
-        let rlen = self.recent_retired.len();
-        var k: i64 = 0;
-        var matched_submitted = false;
-        while k < rlen {
-            let rs = self.recent_retired.as_mut_slice();
-            if rs[k].ticket_id == ticket_id {
-                if ticket_state_eq(rs[k].state, TicketState.Submitted) {
-                    rs[k].state = TicketState.Completed;
-                    rs[k].is_late_receipt = true;
-                    matched_submitted = true;
-                }
-                break;
-            }
-            k += 1;
-        }
-        if matched_submitted {
+        if ticket_state_eq(slot_copy.ticket.state, TicketState.DetachedPendingComplete) {
+            var finished = slot_copy.ticket;
+            finished.state = TicketState.Completed;
+            finished.is_late_receipt = true;
+            self.reclaim_slot(slot_idx);
             self.record_recent_completed(ticket_id);
+            self.record_recent_retired(finished);
             self.total_completed_tickets += 1u64;
+            self.retired_late_frames += 1u64;
+            return false;
         }
+        // Unsubmitted Pending ticket cannot complete as GPU work.
+        let mut_slots = self.ticket_slots.as_mut_slice();
+        mut_slots[slot_idx].ticket.is_late_receipt = true;
         return false;
     }
 
-    // v0.6.2 §6.5: Revoke acquisition for `surface`, discard unsubmitted candidates,
-    // and reclaim slots for detached-surface tickets while keeping all OTHER surfaces
-    // and their resources alive. Scans only the bounded active slot table (<= 64).
+    // v0.6.2 §6.5: Revoke acquisition for `surface`, immediately discard and reclaim unsubmitted
+    // Pending candidates, and transition already-Submitted GPU work into DetachedPendingComplete
+    // so it NEVER publishes to the surface yet retains bounded GPU slot ownership (enforcing
+    // backpressure up to max_ticket_slots()) until complete_ticket() or on_device_lost() arrives.
     pub fn detach_surface(self~, surface: zui_abi.SurfaceId) -> i64 {
         let ss = self.surfaces.as_mut_slice();
         var i: i64 = 0;
@@ -1613,13 +1613,9 @@ impl DeviceState {
                     self.total_discarded_tickets += 1u64;
                     discarded += 1;
                 } else if ticket_state_eq(slot_copy.ticket.state, TicketState.Submitted) {
-                    // Reclaim active slot immediately so detached surfaces leak zero slots even
-                    // if the GPU never delivers a late completion callback; keep a bounded
-                    // diagnostic record so late complete_ticket() still retires cleanly as false.
-                    var retired_t = slot_copy.ticket;
-                    retired_t.is_late_receipt = true;
-                    self.reclaim_slot(j);
-                    self.record_recent_retired(retired_t);
+                    let mut_slots = self.ticket_slots.as_mut_slice();
+                    mut_slots[j].ticket.state = TicketState.DetachedPendingComplete;
+                    mut_slots[j].ticket.is_late_receipt = true;
                 }
             }
             j += 1;
@@ -1628,7 +1624,8 @@ impl DeviceState {
     }
 
     // v0.6.2 §6.5: Immediately invalidate all resources/pipelines/atlas pages and in-flight
-    // tickets for `lost_device` WITHOUT waiting for GPU completion fences, reclaiming all slots.
+    // (Pending, Submitted, and DetachedPendingComplete) tickets for `lost_device` WITHOUT
+    // waiting for GPU completion fences, reclaiming all bounded slots.
     pub fn on_device_lost(self~, lost_device: zui_abi.DeviceId) -> i64 {
         if !self.device.eq(lost_device) {
             return 0;
@@ -1650,6 +1647,7 @@ impl DeviceState {
             if slot_copy.occupied {
                 if ticket_state_eq(slot_copy.ticket.state, TicketState.Pending)
                     || ticket_state_eq(slot_copy.ticket.state, TicketState.Submitted)
+                    || ticket_state_eq(slot_copy.ticket.state, TicketState.DetachedPendingComplete)
                 {
                     var retired_t = slot_copy.ticket;
                     retired_t.state = TicketState.DeviceLost;
@@ -1692,7 +1690,22 @@ impl DeviceState {
         return self.ticket_slots.len();
     }
 
-    // Number of currently live in-flight (Pending or Submitted) tickets.
+    // Number of detached-surface submitted tickets still retaining bounded GPU ownership slots
+    // while awaiting late GPU completion or device loss.
+    pub fn pending_retire_count(self^) -> i64 {
+        let slots = self.ticket_slots.as_slice();
+        var n: i64 = 0;
+        var i: i64 = 0;
+        while i < slots.len() {
+            if slots[i].occupied && ticket_state_eq(slots[i].ticket.state, TicketState.DetachedPendingComplete) {
+                n += 1;
+            }
+            i += 1;
+        }
+        return n;
+    }
+
+    // Number of currently live in-flight (Pending, Submitted, or DetachedPendingComplete) tickets.
     pub fn in_flight_count(self^) -> i64 {
         let slots = self.ticket_slots.as_slice();
         var n: i64 = 0;
@@ -1701,6 +1714,7 @@ impl DeviceState {
             if slots[i].occupied {
                 if ticket_state_eq(slots[i].ticket.state, TicketState.Pending)
                     || ticket_state_eq(slots[i].ticket.state, TicketState.Submitted)
+                    || ticket_state_eq(slots[i].ticket.state, TicketState.DetachedPendingComplete)
                 {
                     n += 1;
                 }
@@ -1736,6 +1750,7 @@ impl DeviceState {
                 }
                 n
             }
+            TicketState.DetachedPendingComplete => { self.pending_retire_count() }
             TicketState.Completed => { i64(self.total_completed_tickets) }
             TicketState.Discarded => { i64(self.total_discarded_tickets) }
             TicketState.DeviceLost => { i64(self.total_device_lost_tickets) }
