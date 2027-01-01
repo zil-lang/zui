@@ -744,14 +744,27 @@ impl D3D12Backend {
     }
 
     // Complete an in-flight submitted ticket: returns true ONLY for live current-surface
-    // completion; returns false and increments retired_late_frames for late pre-detach or
-    // pre-device-lost receipts (§6.5).
+    // completion (immediately reclaiming its bounded slot); returns false and increments
+    // retired_late_frames for duplicate, stale-generation, late pre-detach, or pre-device-lost
+    // receipts without disturbing any active frame reusing that slot (§6.5).
     pub fn complete_submitted_ticket(self~, ticket_id: u64) -> bool {
         if self.device_state.complete_ticket(ticket_id) {
             return true;
         }
         self.retired_late_frames += 1u64;
         return false;
+    }
+
+    pub fn active_slot_count(self^) -> i64 {
+        return self.device_state.active_slot_count();
+    }
+
+    pub fn ticket_table_len(self^) -> i64 {
+        return self.device_state.ticket_table_len();
+    }
+
+    pub fn in_flight_count(self^) -> i64 {
+        return self.device_state.in_flight_count();
     }
 
     // DXGI_ERROR_DEVICE_REMOVED / DXGI_ERROR_DEVICE_RESET -> immediate DeviceState retirement (§6.5).
@@ -767,7 +780,7 @@ impl D3D12Backend {
     }
 
     // Recover from device loss by minting a fresh DeviceId generation and binding a new SurfaceId.
-    // Preserves monotonic ticket IDs so late completions from the lost device never collide.
+    // Preserves monotonic ticket slot generations so late completions from the lost device never collide.
     pub fn recover_device(self~, new_surface: zui_abi.SurfaceId) -> zui_abi.DeviceId {
         if self.device_state.alive {
             let _ = self.device_state.on_device_lost(self.device_state.device);
