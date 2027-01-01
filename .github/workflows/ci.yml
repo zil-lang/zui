@@ -97,10 +97,10 @@ jobs:
           ./tools/compile_shaders.sh --check
 
           "$ZIL" lock packages/zui_vulkan_backend
-          XDG_RUNTIME_DIR="$RUNNER_TEMP" "$ZIL" test packages/zui_vulkan_backend --json
+          LP_NUM_THREADS=2 XDG_RUNTIME_DIR="$RUNNER_TEMP" "$ZIL" test packages/zui_vulkan_backend --test-timeout-ms 30000 --json
 
           "$ZIL" lock apps/vulkan_hud_host
-          XDG_RUNTIME_DIR="$RUNNER_TEMP" "$ZIL" test apps/vulkan_hud_host --json
+          LP_NUM_THREADS=2 XDG_RUNTIME_DIR="$RUNNER_TEMP" "$ZIL" test apps/vulkan_hud_host --test-timeout-ms 30000 --json
 
           HUD_BIN="$RUNNER_TEMP/vulkan_hud_host"
           "$ZIL" build apps/vulkan_hud_host --opt O2 -o "$HUD_BIN"
