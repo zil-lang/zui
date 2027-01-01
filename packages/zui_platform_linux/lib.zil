@@ -28,6 +28,7 @@ extern "C" fn memcpy(dst: c_handle, src: u8^&, n: usize) -> c_handle;
 extern "C" fn poll(fds: u8~&, nfds: u64, timeout: i32) -> i32;
 extern "C" fn clock_gettime(clk_id: i32, tp: i64~&) -> i32;
 extern "C" fn socket(domain: i32, sock_type: i32, protocol: i32) -> i32;
+extern "C" fn socketpair(domain: i32, sock_type: i32, protocol: i32, sv: i32~&) -> i32;
 extern "C" fn connect(sockfd: i32, addr: u8^&, addrlen: u32) -> i32;
 extern "C" fn close(fd: i32) -> i32;
 extern "C" fn sendmsg(sockfd: i32, msg: u64^&, flags: i32) -> i64;
@@ -3884,6 +3885,46 @@ fn wl_push_header(buf: Vec<u8>~, obj_id: u32, size: u32, opcode: u32) {
     wl_push_u32_le(buf, (size << 16u32) | (opcode & 65535u32));
 }
 
+pub fn wl_encode_wire_header(buf: Vec<u8>~, obj_id: u32, size: u32, opcode: u32) {
+    wl_push_header(buf, obj_id, size, opcode);
+}
+
+pub fn wl_encode_u32_le(buf: Vec<u8>~, v: u32) {
+    wl_push_u32_le(buf, v);
+}
+
+pub fn wl_create_unix_socketpair() -> (i32, i32) {
+    var fds: [i32; 2] = [-1, -1];
+    var rc: i32 = -1;
+    // AF_UNIX = 1, SOCK_STREAM | SOCK_CLOEXEC = 524289
+    trust { rc = socketpair(1, 524289, 0, fds[0].~&); }
+    if rc != 0 {
+        return (-1, -1);
+    }
+    return (fds[0], fds[1]);
+}
+
+pub fn wl_send_wire_packet(fd: i32, packet: [u8]^) -> bool {
+    if fd < 0 || packet.len() <= 0 {
+        return false;
+    }
+    var sent_total: i64 = 0;
+    while sent_total < packet.len() {
+        let n = wl_send_raw(fd, packet, sent_total, packet.len() - sent_total, -1);
+        if n <= 0 {
+            return false;
+        }
+        sent_total += n;
+    }
+    return true;
+}
+
+pub fn wl_close_fd(fd: i32) {
+    if fd >= 0 {
+        trust { let _ = close(fd); }
+    }
+}
+
 fn wl_str_wire_len(s: [u8]^) -> i64 {
     let n = s.len() + 1;
     let rem = n % 4;
@@ -4256,6 +4297,7 @@ pub struct WaylandLiveWindow {
     pub height: i64,
     pub is_open: bool,
     pub close_requested: bool,
+    pub compositor_close_events_count: u64,
     pub configure_acks_count: u64,
     pub frames_committed_count: u64,
     pub buffers_released_count: u64,
@@ -4339,6 +4381,7 @@ impl WaylandLiveWindow {
                     let _ = wl_poll_fd(self.sock_fd, 4u16, 10, self.poll_buf.as_mut_slice());
                 } else {
                     self.send_buf.clear();
+                    self.is_open = false;
                     return false;
                 }
             }
@@ -4530,6 +4573,7 @@ impl WaylandLiveWindow {
                                 self.pending_configure_h = ch;
                             }
                         } else if opcode == 1u32 {
+                            self.compositor_close_events_count += 1u64;
                             self.close_requested = true;
                             self.enqueue_event(WaylandOsEvent.CloseRequested);
                         }
@@ -4767,7 +4811,7 @@ impl WaylandLiveWindow {
             self.recv_pos = 0;
         }
 
-        if did_reply && self.send_buf.len() > 0 {
+        if self.is_open && did_reply && self.send_buf.len() > 0 {
             let _ = self.flush_send_buf();
         }
     }
@@ -4776,10 +4820,12 @@ impl WaylandLiveWindow {
     // Returns false if the compositor closed the connection or a fatal socket error occurred.
     fn read_and_dispatch_nonblocking(self~) -> bool {
         if self.sock_fd < 0 {
+            self.is_open = false;
             return false;
         }
         var reads: i32 = 0;
         var keep_reading = true;
+        var saw_eof = false;
         while keep_reading && reads < 64 {
             let n = wl_recv_nonblocking(self.sock_fd, self.recv_tmp.as_mut_slice(), self.sym_errno);
             if n > 0 {
@@ -4793,18 +4839,22 @@ impl WaylandLiveWindow {
             } else if n == 0 {
                 keep_reading = false;
             } else {
-                // EOF or fatal error
+                // EOF or fatal error: still dispatch any packets already read into recv_buf!
                 self.is_open = false;
-                return false;
+                saw_eof = true;
+                keep_reading = false;
             }
         }
         self.dispatch_parsed_messages();
+        if saw_eof {
+            return false;
+        }
         return true;
     }
 
     // Synchronize with the compositor using wl_display.sync(new_id) and wait for wl_callback.done.
     pub fn roundtrip(self~) -> bool {
-        if self.sock_fd < 0 {
+        if !self.is_open || self.sock_fd < 0 {
             return false;
         }
         let cb_id = self.alloc_id();
@@ -5054,6 +5104,7 @@ impl WaylandLiveWindow {
             height: eff_h,
             is_open: true,
             close_requested: false,
+            compositor_close_events_count: 0u64,
             configure_acks_count: 0u64,
             frames_committed_count: 0u64,
             buffers_released_count: 0u64,
@@ -5166,10 +5217,126 @@ impl WaylandLiveWindow {
         return self.sock_fd;
     }
 
+    pub fn is_connected(self^) -> bool {
+        return self.is_open && self.sock_fd >= 0;
+    }
+
+    pub fn flush(self~) -> bool {
+        if !self.is_connected() {
+            return false;
+        }
+        if self.send_buf.len() == 0 {
+            return true;
+        }
+        return self.flush_send_buf();
+    }
+
+    pub fn xdg_toplevel_object_id(self^) -> u32 {
+        return self.xdg_toplevel_id;
+    }
+
+    // Configure buffer object IDs for deterministic socketpair wl_buffer.release unit tests.
+    pub fn set_test_buffer_ids(self~, buf0_id: u32, buf1_id: u32) {
+        self.buf_ids[0] = buf0_id;
+        self.buf_ids[1] = buf1_id;
+    }
+
+    // Bind a WaylandLiveWindow to an already-connected AF_UNIX socket fd (e.g. from socketpair)
+    // for deterministic wire-protocol unit testing (xdg_toplevel.close, EOF, wl_display.error).
+    pub fn attach_connected_socket_for_wire_test(
+        sock_fd: i32,
+        shm_id: u32,
+        surface_id: u32,
+        xdg_surface_id: u32,
+        xdg_toplevel_id: u32,
+        width: i64,
+        height: i64,
+    ) -> WaylandLiveWindow {
+        let eff_w = zui_abi.i64_max(1, width);
+        let eff_h = zui_abi.i64_max(1, height);
+        var recv_tmp: Vec<u8> = Vec.new();
+        let _ = recv_tmp.reserve(4096);
+        var i: i64 = 0;
+        while i < 4096 {
+            recv_tmp.push(0u8);
+            i += 1;
+        }
+        var poll_buf: Vec<u8> = Vec.new();
+        let _ = poll_buf.reserve(8);
+        i = 0;
+        while i < 8 {
+            poll_buf.push(0u8);
+            i += 1;
+        }
+        return WaylandLiveWindow {
+            sock_fd: sock_fd,
+            sym_errno: wl_resolve_errno_sym(),
+            next_obj_id: 10u32,
+            compositor_id: 3u32,
+            shm_id: shm_id,
+            xdg_wm_base_id: 0u32,
+            seat_id: 0u32,
+            seat_version: 0u32,
+            surface_id: surface_id,
+            xdg_surface_id: xdg_surface_id,
+            xdg_toplevel_id: xdg_toplevel_id,
+            pointer_id: 0u32,
+            keyboard_id: 0u32,
+            shm_pool_id: 0u32,
+            buf_ids: [0u32, 0u32],
+            shm_fd: -1,
+            shm_addr: 0u64,
+            shm_slot_bytes: 0,
+            shm_pool_bytes: 0,
+            pool_width: 0,
+            pool_height: 0,
+            width: eff_w,
+            height: eff_h,
+            is_open: sock_fd >= 0,
+            close_requested: false,
+            compositor_close_events_count: 0u64,
+            configure_acks_count: 1u64,
+            frames_committed_count: 0u64,
+            buffers_released_count: 0u64,
+            protocol_errors_count: 0u64,
+            last_error_object_id: 0u32,
+            last_error_code: 0u32,
+            slot_busy: [false, false],
+            pointer_tracker: X11PointerTracker.new(),
+            pending_configure_w: 0,
+            pending_configure_h: 0,
+            pointer_x: 0.0,
+            pointer_y: 0.0,
+            pointer_buttons: 0u32,
+            modifiers: zui_abi.Modifiers.none(),
+            current_env_rev: 1u64,
+            sync_cb_id: 0u32,
+            sync_done: false,
+            init_complete: true,
+            send_buf: Vec.new(),
+            recv_buf: Vec.new(),
+            recv_pos: 0,
+            recv_tmp: recv_tmp,
+            poll_buf: poll_buf,
+            in_events: Vec.new(),
+            out_events: Vec.new(),
+        };
+    }
+
+    // Feed raw Wayland wire bytes directly into the protocol dispatcher (useful for deterministic parser tests).
+    pub fn feed_wire_bytes(self~, data: [u8]^) {
+        var i: i64 = 0;
+        while i < data.len() {
+            self.recv_buf.push(data[i]);
+            i += 1;
+        }
+        self.dispatch_parsed_messages();
+    }
+
     // Present a zui_2d SoftwareSurface into a double-buffered wl_shm pool with strict
     // wl_buffer.release tracking: NEVER overwrites a buffer still held by the compositor!
     pub fn present_surface_checked(self~, surf: zui_2d.SoftwareSurface^) -> zui_host.PresentOutcome {
-        if !self.is_open || self.sock_fd < 0 || self.surface_id == 0u32 {
+        if !self.is_open || self.sock_fd < 0 || self.surface_id == 0u32 || self.protocol_errors_count > 0u64 {
             return zui_host.PresentOutcome.RejectedStaleSurface;
         }
         if surf.width <= 0 || surf.height <= 0
@@ -5179,7 +5346,7 @@ impl WaylandLiveWindow {
         }
 
         // Process any already-pending wl_buffer.release / ping / configure events first.
-        if !self.read_and_dispatch_nonblocking() {
+        if !self.read_and_dispatch_nonblocking() || self.protocol_errors_count > 0u64 {
             return zui_host.PresentOutcome.RejectedStaleSurface;
         }
 
@@ -5295,24 +5462,33 @@ impl WaylandLiveWindow {
     }
 
     // Kernel-level idle wait on the Wayland Unix socket via poll(2) -> 0% idle CPU.
+    // When the socket becomes readable, immediately drains & dispatches incoming wire packets
+    // (including wl_buffer.release, wl_display.error, xdg_toplevel.close, and peer EOF).
     pub fn wait_for_event(self~, timeout_ms: i32) -> bool {
-        if !self.is_open || self.sock_fd < 0 {
-            return false;
-        }
         if self.has_queued_events() {
             return true;
+        }
+        if !self.is_open || self.sock_fd < 0 {
+            return false;
         }
         if self.send_buf.len() > 0 {
             let _ = self.flush_send_buf();
         }
         if !self.read_and_dispatch_nonblocking() {
-            return false;
+            return self.has_queued_events();
         }
         if self.has_queued_events() {
             return true;
         }
         let rc = wl_poll_fd(self.sock_fd, 1u16, timeout_ms, self.poll_buf.as_mut_slice());
-        return rc > 0;
+        if rc > 0 {
+            let ok = self.read_and_dispatch_nonblocking();
+            if self.has_queued_events() {
+                return true;
+            }
+            return ok;
+        }
+        return false;
     }
 
     pub fn wait_for_event_deadline(
@@ -5321,6 +5497,9 @@ impl WaylandLiveWindow {
         earliest_deadline_ns: u64,
         max_wait_ms: i32
     ) -> bool {
+        if self.has_queued_events() {
+            return true;
+        }
         if !self.is_open || self.sock_fd < 0 {
             return false;
         }
@@ -5345,6 +5524,69 @@ impl WaylandLiveWindow {
             timeout_ms = max_wait_ms;
         }
         return self.wait_for_event(timeout_ms);
+    }
+
+    // Bounded event-dispatch loop waiting until `buffers_released_count >= min_releases`
+    // (0% CPU kernel poll(2), no fixed sleep). Stops IMMEDIATELY on the first of:
+    //   1) `buffers_released_count >= min_releases`
+    //   2) `protocol_errors_count > 0`
+    //   3) `close_requested` (e.g. xdg_toplevel.close) or compositor disconnect / socket EOF
+    //   4) monotonic `timeout_ns` deadline elapsed.
+    pub fn wait_for_buffer_release_bounded(
+        self~,
+        min_releases: u64,
+        timeout_ns: u64,
+        env_rev: u64,
+    ) -> bool {
+        let start_ns = monotonic_now_ns();
+        let deadline_ns = start_ns +% timeout_ns;
+        let _ = self.flush();
+        while true {
+            if self.buffers_released_count >= min_releases
+                || self.protocol_errors_count > 0u64
+                || self.close_requested
+                || !self.is_connected()
+            {
+                break;
+            }
+            // Pump socket reads and drain any queued OS events before sleeping.
+            let _ = self.read_and_dispatch_nonblocking();
+            var drained: i32 = 0;
+            while drained < 16 {
+                let ev = self.poll_next_event(env_rev);
+                let stop_drain = ev match {
+                    WaylandOsEvent.None => true,
+                    WaylandOsEvent.CloseRequested => {
+                        self.close_requested = true;
+                        true
+                    }
+                    _ => false,
+                };
+                if stop_drain {
+                    break;
+                }
+                drained += 1;
+            }
+            if self.buffers_released_count >= min_releases
+                || self.protocol_errors_count > 0u64
+                || self.close_requested
+                || !self.is_connected()
+            {
+                break;
+            }
+            let now_ns = monotonic_now_ns();
+            if now_ns >= deadline_ns {
+                break;
+            }
+            let rem_ns = deadline_ns - now_ns;
+            var rem_ms_u64 = (rem_ns + 999999u64) / 1000000u64;
+            if rem_ms_u64 > 2147483647u64 {
+                rem_ms_u64 = 2147483647u64;
+            }
+            let rem_ms = i32(rem_ms_u64);
+            let _ = self.wait_for_event_deadline(now_ns, deadline_ns, rem_ms);
+        }
+        return self.buffers_released_count >= min_releases && self.protocol_errors_count == 0u64;
     }
 
     pub fn request_close(self~) {
