@@ -2449,11 +2449,19 @@ impl EventSeverity {
         };
     }
 
+    pub fn from_code_checked(code: u32) -> Option<EventSeverity> {
+        if code == 0u32 { return Option.<EventSeverity>.Some(EventSeverity.Info); }
+        if code == 1u32 { return Option.<EventSeverity>.Some(EventSeverity.Warn); }
+        if code == 2u32 { return Option.<EventSeverity>.Some(EventSeverity.Error); }
+        if code == 3u32 { return Option.<EventSeverity>.Some(EventSeverity.Diff); }
+        return Option.<EventSeverity>.None();
+    }
+
     pub fn from_code(code: u32) -> EventSeverity {
-        if code == 1u32 { return EventSeverity.Warn; }
-        if code == 2u32 { return EventSeverity.Error; }
-        if code == 3u32 { return EventSeverity.Diff; }
-        return EventSeverity.Info;
+        return EventSeverity.from_code_checked(code) match {
+            Option.Some(v) => v,
+            Option.None() => EventSeverity.Info,
+        };
     }
 }
 
@@ -2500,18 +2508,27 @@ impl EventCategory {
         return self.code() == other.code();
     }
 
+    pub fn from_code_checked(code: u32) -> Option<EventCategory> {
+        if code == 0u32 { return Option.<EventCategory>.Some(EventCategory.Input); }
+        if code == 1u32 { return Option.<EventCategory>.Some(EventCategory.Layout); }
+        if code == 2u32 { return Option.<EventCategory>.Some(EventCategory.Render); }
+        if code == 3u32 { return Option.<EventCategory>.Some(EventCategory.Network); }
+        if code == 4u32 { return Option.<EventCategory>.Some(EventCategory.Audio); }
+        if code == 5u32 { return Option.<EventCategory>.Some(EventCategory.State); }
+        return Option.<EventCategory>.None();
+    }
+
     pub fn from_code(code: u32) -> EventCategory {
-        if code == 1u32 { return EventCategory.Layout; }
-        if code == 2u32 { return EventCategory.Render; }
-        if code == 3u32 { return EventCategory.Network; }
-        if code == 4u32 { return EventCategory.Audio; }
-        if code == 5u32 { return EventCategory.State; }
-        return EventCategory.Input;
+        return EventCategory.from_code_checked(code) match {
+            Option.Some(v) => v,
+            Option.None() => EventCategory.Input,
+        };
     }
 }
 
 pub struct ReplayEvent {
     pub item_key: zui_abi.ItemKey,
+    pub occurrence: u32,
     pub step_index: i64,
     pub timestamp_us: i64,
     pub category: EventCategory,
@@ -2528,6 +2545,7 @@ impl ReplayEvent {
     pub fn clone(self^) -> ReplayEvent {
         return ReplayEvent {
             item_key: self.item_key,
+            occurrence: self.occurrence,
             step_index: self.step_index,
             timestamp_us: self.timestamp_us,
             category: self.category,
@@ -2621,6 +2639,57 @@ pub fn utf8_contains_fold(haystack: [u8]^, needle: [u8]^) -> bool {
     return false;
 }
 
+// Local O(N) open-addressed table counting occurrences per exact ItemKey in original recording order.
+struct ItemKeyCountTable {
+    keys: Vec<zui_abi.ItemKey>,
+    counts: Vec<u32>, // 0 means empty bucket; >= 1 stores total occurrences seen so far
+    mask: u64,
+}
+
+impl ItemKeyCountTable {
+    fn with_expected(expected: i64) -> ItemKeyCountTable {
+        let cap = next_pow2_min(expected * 2 + 4, 16);
+        var keys: Vec<zui_abi.ItemKey> = Vec.new();
+        var counts: Vec<u32> = Vec.new();
+        let _ = keys.reserve(cap);
+        let _ = counts.reserve(cap);
+        let empty_k = zui_abi.ItemKey.invalid();
+        var i: i64 = 0;
+        while i < cap {
+            keys.push(empty_k);
+            counts.push(0u32);
+            i += 1;
+        }
+        return ItemKeyCountTable { keys: keys, counts: counts, mask: u64(cap - 1) };
+    }
+
+    fn next_occurrence(self~, key: zui_abi.ItemKey) -> u32 {
+        let cap = self.counts.len();
+        var idx = i64(key.hash_u64() & self.mask);
+        let ks = self.keys.as_mut_slice();
+        let cs = self.counts.as_mut_slice();
+        var probes: i64 = 0;
+        while probes < cap {
+            let c = cs[idx];
+            if c == 0u32 {
+                ks[idx] = key;
+                cs[idx] = 1u32;
+                return 0u32;
+            }
+            if ks[idx].eq(key) {
+                cs[idx] = c + 1u32;
+                return c;
+            }
+            idx += 1;
+            if idx == cap {
+                idx = 0;
+            }
+            probes += 1;
+        }
+        return 0u32;
+    }
+}
+
 pub struct ReplayDocument {
     pub events: Vec<ReplayEvent>,
     pub source_id: u64,
@@ -2662,8 +2731,63 @@ impl ReplayDocument {
     }
 
     pub fn push_event(self~, ev: ReplayEvent) {
+        let n = self.events.len();
+        var occ: u32 = 0u32;
+        var i: i64 = 0;
+        while i < n {
+            if self.events.at(i).item_key.eq(ev.item_key) {
+                occ += 1u32;
+            }
+            i += 1;
+        }
         self.events.push(ev);
+        self.events.at_mut(n).occurrence = occ;
         self.doc_rev += 1u64;
+    }
+
+    // Assign stable 0-based `occurrence` values ONCE from original recording order so duplicate
+    // business keys (`ItemKey`) receive distinct, filter-invariant instance identities (v0.6.2 §3.2).
+    pub fn assign_stable_occurrences(self~) {
+        let n = self.events.len();
+        if n <= 0 {
+            return;
+        }
+        if n == 1 {
+            self.events.at_mut(0).occurrence = 0u32;
+            return;
+        }
+
+        // Fast path: strictly increasing item_id guarantees all keys are unique -> occurrence = 0u32.
+        var strictly_inc = true;
+        var prev_id = self.events.at(0).item_key.item_id;
+        var i: i64 = 1;
+        while i < n {
+            let cur_id = self.events.at(i).item_key.item_id;
+            if cur_id <= prev_id {
+                strictly_inc = false;
+                break;
+            }
+            prev_id = cur_id;
+            i += 1;
+        }
+        if strictly_inc {
+            i = 0;
+            while i < n {
+                self.events.at_mut(i).occurrence = 0u32;
+                i += 1;
+            }
+            return;
+        }
+
+        // General O(N) path: count occurrences per exact ItemKey in original recording order.
+        var counts = ItemKeyCountTable.with_expected(n);
+        i = 0;
+        while i < n {
+            let key = self.events.at(i).item_key;
+            let occ = counts.next_occurrence(key);
+            self.events.at_mut(i).occurrence = occ;
+            i += 1;
+        }
     }
 
     pub fn clone(self^) -> ReplayDocument {
@@ -2685,6 +2809,14 @@ impl ReplayDocument {
         return out;
     }
 
+    pub fn event_instance_key(self^, step: i64, list_slot: u32, projection_id: u64) -> zui_abi.InstanceKey {
+        if step < 0 || step >= self.events.len() {
+            return zui_abi.InstanceKey.invalid();
+        }
+        let ev = self.events.at(step);
+        return zui_abi.InstanceKey.new(list_slot, projection_id, ev.item_key, ev.occurrence);
+    }
+
     pub fn collect_instance_keys(self^, list_slot: u32, projection_id: u64) -> Vec<zui_abi.InstanceKey> {
         let n = self.events.len();
         var keys: Vec<zui_abi.InstanceKey> = Vec.new();
@@ -2692,7 +2824,7 @@ impl ReplayDocument {
         var i: i64 = 0;
         while i < n {
             let ev = self.events.at(i);
-            keys.push(zui_abi.InstanceKey.new(list_slot, projection_id, ev.item_key, 0u32));
+            keys.push(zui_abi.InstanceKey.new(list_slot, projection_id, ev.item_key, ev.occurrence));
             i += 1;
         }
         return keys;
@@ -2720,6 +2852,23 @@ impl ReplayDocument {
             i += 1;
         }
         return -1;
+    }
+
+    pub fn find_index_by_instance(self^, item: zui_abi.ItemKey, occurrence: u32) -> i64 {
+        let n = self.events.len();
+        var i: i64 = 0;
+        while i < n {
+            let ev = self.events.at(i);
+            if ev.item_key.eq(item) && ev.occurrence == occurrence {
+                return i;
+            }
+            i += 1;
+        }
+        return -1;
+    }
+
+    pub fn find_step_by_instance(self^, item: zui_abi.ItemKey, occurrence: u32) -> i64 {
+        return self.find_index_by_instance(item, occurrence);
     }
 
     // Deterministic rich Chinese replay dataset builder (supports 500+ realistic Chinese replay events).
@@ -2856,6 +3005,7 @@ impl ReplayDocument {
             let key = zui_abi.ItemKey.new(source_id, source_gen, u64(i + 1), 1u64);
             doc.events.push(ReplayEvent {
                 item_key: key,
+                occurrence: 0u32,
                 step_index: i,
                 timestamp_us: i * 16667,
                 category: category,
@@ -2869,6 +3019,7 @@ impl ReplayDocument {
             });
             i += 1;
         }
+        doc.assign_stable_occurrences();
         doc.doc_rev += 1u64;
         return doc;
     }
@@ -3346,6 +3497,8 @@ pub struct VisibleRowEntry {
     pub has_a: bool,
     pub has_b: bool,
     pub item_key: zui_abi.ItemKey,
+    pub occurrence: u32,
+    pub instance_key: zui_abi.InstanceKey,
     pub is_diff: bool,
 }
 
@@ -3356,6 +3509,11 @@ pub struct PairFilterResult {
     pub total_scanned: i64,
     pub diff_count: i64,
     pub failed_count: i64,
+}
+
+pub fn bilateral_projection_id(source_a_gen: u64, source_b_gen: u64) -> u64 {
+    let h = (source_a_gen *% 1315423911u64) |^ (source_b_gen + 1u64);
+    return if h == 0u64 { 1u64 } else { h };
 }
 
 fn event_matches_query(ev: ReplayEvent^, needle: [u8]^) -> bool {
@@ -3370,7 +3528,9 @@ fn event_matches_query(ev: ReplayEvent^, needle: [u8]^) -> bool {
 
 // Unified bilateral filter across (doc_a, doc_b) up to max(len_a, len_b) when doc_b is present.
 // Preserves candidate-only and baseline-only extra steps with a valid non-zero present ItemKey,
-// and matches search/failed/category/recorded_flag predicates across whichever side(s) exist.
+// carries each event's original recording-order `occurrence` into a stable `InstanceKey`
+// (never renumbered by filtering), and matches search/failed/category/recorded_flag predicates
+// across whichever side(s) exist.
 pub fn filter_replay_pair_bilateral(
     doc_a: ReplayDocument^,
     doc_b: ReplayDocument^,
@@ -3389,6 +3549,7 @@ pub fn filter_replay_pair_bilateral(
     let len_a = if a_present { doc_a.len() } else { 0 };
     let len_b = if b_present { doc_b.len() } else { 0 };
     let total = if b_present { zui_abi.i64_max(len_a, len_b) } else { len_a };
+    let projection_id = bilateral_projection_id(doc_a.source_gen, doc_b.source_gen);
     let use_compare_diff_count = report.diffs.len() > 0 || (report.status match {
         DiffStatus.FirstDiffAt(_) => true,
         DiffStatus.NoDiff() => true,
@@ -3409,6 +3570,12 @@ pub fn filter_replay_pair_bilateral(
         } else {
             doc_b.events.at(i).item_key
         };
+        let present_occ = if has_a {
+            doc_a.events.at(i).occurrence
+        } else {
+            doc_b.events.at(i).occurrence
+        };
+        let present_inst = zui_abi.InstanceKey.new(1u32, projection_id, present_key, present_occ);
         let is_cmp_diff = diff_report_has_step(report, i);
         let has_rec_flag = (if has_a { doc_a.events.at(i).has_diff } else { false })
             || (if has_b { doc_b.events.at(i).has_diff } else { false });
@@ -3446,6 +3613,8 @@ pub fn filter_replay_pair_bilateral(
                 has_a: has_a,
                 has_b: has_b,
                 item_key: present_key,
+                occurrence: present_occ,
+                instance_key: present_inst,
                 is_diff: is_cmp_diff,
             });
             matched.push(i);
@@ -3903,12 +4072,20 @@ pub fn decode_recording_v1_checked(bytes: [u8]^, source_id: u64, source_gen: u64
             return malformed_row_result(line_no, 3);
         }
         let cat_opt = parse_u32_range(bytes, tabs[2] + 1, tabs[3]);
-        let cat_ok = cat_opt match { Option.Some(_) => true, Option.None() => false };
+        let cat_val_opt = cat_opt match {
+            Option.Some(c) => EventCategory.from_code_checked(c),
+            Option.None() => Option.<EventCategory>.None(),
+        };
+        let cat_ok = cat_val_opt match { Option.Some(_) => true, Option.None() => false };
         if !cat_ok {
             return malformed_row_result(line_no, 4);
         }
         let sev_opt = parse_u32_range(bytes, tabs[3] + 1, tabs[4]);
-        let sev_ok = sev_opt match { Option.Some(_) => true, Option.None() => false };
+        let sev_val_opt = sev_opt match {
+            Option.Some(s) => EventSeverity.from_code_checked(s),
+            Option.None() => Option.<EventSeverity>.None(),
+        };
+        let sev_ok = sev_val_opt match { Option.Some(_) => true, Option.None() => false };
         if !sev_ok {
             return malformed_row_result(line_no, 5);
         }
@@ -3926,8 +4103,8 @@ pub fn decode_recording_v1_checked(bytes: [u8]^, source_id: u64, source_gen: u64
         let step_index = step_opt match { Option.Some(v) => v, Option.None() => 0 };
         let item_id = item_opt match { Option.Some(v) => v, Option.None() => 0u64 };
         let timestamp_us = ts_opt match { Option.Some(v) => v, Option.None() => 0 };
-        let cat_id = cat_opt match { Option.Some(v) => v, Option.None() => 0u32 };
-        let sev_id = sev_opt match { Option.Some(v) => v, Option.None() => 0u32 };
+        let category = cat_val_opt match { Option.Some(v) => v, Option.None() => EventCategory.Input };
+        let severity = sev_val_opt match { Option.Some(v) => v, Option.None() => EventSeverity.Info };
         let state_hash = hash_opt match { Option.Some(v) => v, Option.None() => 0u64 };
         let has_diff = diff_opt match { Option.Some(v) => v, Option.None() => false };
 
@@ -3938,10 +4115,11 @@ pub fn decode_recording_v1_checked(bytes: [u8]^, source_id: u64, source_gen: u64
         let key = zui_abi.ItemKey.new(source_id, source_gen, item_id, 1u64);
         doc.events.push(ReplayEvent {
             item_key: key,
+            occurrence: 0u32,
             step_index: step_index,
             timestamp_us: timestamp_us,
-            category: EventCategory.from_code(cat_id),
-            severity: EventSeverity.from_code(sev_id),
+            category: category,
+            severity: severity,
             title: title_s,
             detail: detail_s,
             hit_target: target_s,
@@ -3951,6 +4129,7 @@ pub fn decode_recording_v1_checked(bytes: [u8]^, source_id: u64, source_gen: u64
         });
     }
 
+    doc.assign_stable_occurrences();
     doc.doc_rev += 1u64;
     return LoadRecordingResult {
         status: LoadRecordingStatus.Ok,

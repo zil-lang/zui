@@ -735,6 +735,7 @@ pub fn test_zrec_format_sanitization_comments_crlf_and_unrecognized_header() -> 
     var doc = zui_data.ReplayDocument.new(1u64, 1u64, zui_data.replay_format_v1(), "带制表符\t换行\n名称");
     doc.push_event(zui_data.ReplayEvent {
         item_key: zui_abi.ItemKey.new(1u64, 1u64, 1001u64, 1u64),
+        occurrence: 0u32,
         step_index: 0,
         timestamp_us: 123456,
         category: zui_data.EventCategory.Audio,
@@ -1257,6 +1258,173 @@ pub fn test_vlist_screen_bounds_exclude_overscan_at_bottom() -> i32 {
     if !(519 >= vvar.screen_start && 519 < vvar.screen_end) { return fail(11); }
     if s_vbot.screen_start != vvar.screen_start || s_vbot.screen_end != vvar.screen_end { return fail(12); }
     if !(vvar.visible_start < vvar.screen_start) || vvar.visible_end_exclusive != 520 { return fail(13); }
+    return 0;
+}
+
+pub fn test_zrec_v1_category_and_severity_domain_validation() -> i32 {
+    // 1. Checked enum code helpers accept ONLY valid v1 domain codes (category 0..=5, severity 0..=3).
+    var c: u32 = 0u32;
+    while c <= 5u32 {
+        let ok_c = zui_data.EventCategory.from_code_checked(c) match {
+            Option.Some(v) => v.code() == c,
+            Option.None() => false,
+        };
+        if !ok_c { return fail(1); }
+        c += 1u32;
+    }
+    let bad_c6 = zui_data.EventCategory.from_code_checked(6u32) match { Option.None() => true, _ => false };
+    let bad_c99 = zui_data.EventCategory.from_code_checked(99u32) match { Option.None() => true, _ => false };
+    if !bad_c6 || !bad_c99 { return fail(2); }
+
+    var s: u32 = 0u32;
+    while s <= 3u32 {
+        let ok_s = zui_data.EventSeverity.from_code_checked(s) match {
+            Option.Some(v) => v.code() == s,
+            Option.None() => false,
+        };
+        if !ok_s { return fail(3); }
+        s += 1u32;
+    }
+    let bad_s4 = zui_data.EventSeverity.from_code_checked(4u32) match { Option.None() => true, _ => false };
+    let bad_s99 = zui_data.EventSeverity.from_code_checked(99u32) match { Option.None() => true, _ => false };
+    if !bad_s4 || !bad_s99 { return fail(4); }
+
+    // 2. Round-4 P0 #1 counterexample: line 1 = header, line 2 = `# name=...`, line 3 = event 0.
+    //    Changing line 3 field 4 (category_id) from `0` to `99` MUST fail with MalformedRow(line=3, field=4),
+    //    NEVER Ok or NoDiff!
+    let base_raw = "ZUI_REPLAY_V1\n# name=域校验基准\n0\t1\t0\t0\t0\t12345\t0\t事件零\t详情零\ttarget/0\n";
+    let r_base = zui_data.decode_recording_v1_checked(base_raw, 1u64, 1u64);
+    if !r_base.status.is_ok() || r_base.doc.len() != 1 { return fail(5); }
+
+    let bad_cat_raw = "ZUI_REPLAY_V1\n# name=域校验坏分类\n0\t1\t0\t99\t0\t12345\t0\t事件零\t详情零\ttarget/0\n";
+    let r_bad_cat = zui_data.decode_recording_v1_checked(bad_cat_raw, 2u64, 1u64);
+    if r_bad_cat.status.is_ok() || !r_bad_cat.status.eq(zui_data.LoadRecordingStatus.MalformedRow) { return fail(6); }
+    if r_bad_cat.error_line != 3 || r_bad_cat.error_field != 4 { return fail(7); }
+    if r_bad_cat.doc.is_present() || r_bad_cat.doc.len() != 0 { return fail(8); }
+    // Comparing baseline against rejected doc MUST NOT produce NoDiff!
+    let cmp_bad_cat = zui_data.compare_recordings(r_base.doc^, r_bad_cat.doc^);
+    if cmp_bad_cat.is_no_diff() { return fail(9); }
+
+    // Boundary category_id == 6u32 on line 3 -> MalformedRow(line=3, field=4).
+    let bad_cat6_raw = "ZUI_REPLAY_V1\n# name=边界分类\n0\t1\t0\t6\t0\t12345\t0\t事件零\t详情零\ttarget/0\n";
+    let r_bad_cat6 = zui_data.decode_recording_v1_checked(bad_cat6_raw, 2u64, 1u64);
+    if !r_bad_cat6.status.eq(zui_data.LoadRecordingStatus.MalformedRow) || r_bad_cat6.error_line != 3 || r_bad_cat6.error_field != 4 {
+        return fail(10);
+    }
+
+    // 3. Round-4 P0 #1 counterexample: changing line 3 field 5 (severity_id) from `0` to `99`
+    //    MUST fail with MalformedRow(line=3, field=5), NEVER Ok or NoDiff!
+    let bad_sev_raw = "ZUI_REPLAY_V1\n# name=域校验坏级别\n0\t1\t0\t0\t99\t12345\t0\t事件零\t详情零\ttarget/0\n";
+    let r_bad_sev = zui_data.decode_recording_v1_checked(bad_sev_raw, 3u64, 1u64);
+    if r_bad_sev.status.is_ok() || !r_bad_sev.status.eq(zui_data.LoadRecordingStatus.MalformedRow) { return fail(11); }
+    if r_bad_sev.error_line != 3 || r_bad_sev.error_field != 5 { return fail(12); }
+    if r_bad_sev.doc.is_present() || r_bad_sev.doc.len() != 0 { return fail(13); }
+    let cmp_bad_sev = zui_data.compare_recordings(r_base.doc^, r_bad_sev.doc^);
+    if cmp_bad_sev.is_no_diff() { return fail(14); }
+
+    // Boundary severity_id == 4u32 on line 3 -> MalformedRow(line=3, field=5).
+    let bad_sev4_raw = "ZUI_REPLAY_V1\n# name=边界级别\n0\t1\t0\t0\t4\t12345\t0\t事件零\t详情零\ttarget/0\n";
+    let r_bad_sev4 = zui_data.decode_recording_v1_checked(bad_sev4_raw, 3u64, 1u64);
+    if !r_bad_sev4.status.eq(zui_data.LoadRecordingStatus.MalformedRow) || r_bad_sev4.error_line != 3 || r_bad_sev4.error_field != 5 {
+        return fail(15);
+    }
+
+    // 4. All valid category codes (0..5) and severity codes (0..3) decode cleanly with exact values.
+    let valid_all = "ZUI_REPLAY_V1\n# name=全合法枚举\n0\t1\t0\t0\t0\t10\t0\ta\tb\tc\n1\t2\t1\t1\t1\t11\t0\ta\tb\tc\n2\t3\t2\t2\t2\t12\t0\ta\tb\tc\n3\t4\t3\t3\t3\t13\t1\ta\tb\tc\n4\t5\t4\t4\t0\t14\t0\ta\tb\tc\n5\t6\t5\t5\t1\t15\t0\ta\tb\tc\n";
+    let r_all = zui_data.decode_recording_v1_checked(valid_all, 4u64, 1u64);
+    if !r_all.status.is_ok() || r_all.doc.len() != 6 { return fail(16); }
+    if !r_all.doc.events.at(5).category.eq(zui_data.EventCategory.State) { return fail(17); }
+    if !r_all.doc.events.at(3).severity.eq(zui_data.EventSeverity.Diff) { return fail(18); }
+    return 0;
+}
+
+pub fn test_stable_event_instance_identity_duplicate_keys_and_fast_path() -> i32 {
+    // 1. Duplicate business key `item_id == 1` at step #0 and step #1 (plus another dup at step #3).
+    let dup_a_raw = "ZUI_REPLAY_V1\n# name=重复业务键A\n0\t1\t100\t0\t0\t111\t0\t首条输入事件\t仅步0独有\ttarget/0\n1\t1\t200\t2\t1\t222\t0\t次条渲染事件\t仅步1筛选命中\ttarget/1\n2\t2\t300\t1\t0\t333\t0\t独立布局事件\t步2\ttarget/2\n3\t1\t400\t5\t2\t444\t0\t第三条重复键\t步3\ttarget/3\n";
+    let res_a = zui_data.decode_recording_v1_checked(dup_a_raw, 1u64, 7u64);
+    if !res_a.status.is_ok() || res_a.doc.len() != 4 { return fail(1); }
+    let doc_a = res_a.doc;
+
+    if doc_a.events.at(0).occurrence != 0u32 { return fail(2); }
+    if doc_a.events.at(1).occurrence != 1u32 { return fail(3); }
+    if doc_a.events.at(2).occurrence != 0u32 { return fail(4); }
+    if doc_a.events.at(3).occurrence != 2u32 { return fail(5); }
+
+    let key1 = doc_a.events.at(0).item_key;
+    if !doc_a.events.at(1).item_key.eq(key1) || !doc_a.events.at(3).item_key.eq(key1) { return fail(6); }
+
+    // 2. Exact instance lookup distinguishes duplicate ItemKeys by occurrence!
+    if doc_a.find_index_by_instance(key1, 0u32) != 0 { return fail(7); }
+    if doc_a.find_index_by_instance(key1, 1u32) != 1 { return fail(8); }
+    if doc_a.find_index_by_instance(key1, 2u32) != 3 { return fail(9); }
+    if doc_a.find_index_by_instance(key1, 3u32) != -1 { return fail(10); }
+    // Backwards-compatible `find_step_by_key` still returns first match (0).
+    if doc_a.find_step_by_key(key1) != 0 { return fail(11); }
+
+    // 3. `event_instance_key` and `collect_instance_keys` produce distinct InstanceKeys for duplicate ItemKeys.
+    let ik0 = doc_a.event_instance_key(0, 1u32, 99u64);
+    let ik1 = doc_a.event_instance_key(1, 1u32, 99u64);
+    let ik3 = doc_a.event_instance_key(3, 1u32, 99u64);
+    if ik0.eq(ik1) || ik1.eq(ik3) || ik0.occurrence != 0u32 || ik1.occurrence != 1u32 || ik3.occurrence != 2u32 {
+        return fail(12);
+    }
+    if doc_a.event_instance_key(-1, 1u32, 99u64).is_valid() || doc_a.event_instance_key(4, 1u32, 99u64).is_valid() {
+        return fail(13);
+    }
+    let collected = doc_a.collect_instance_keys(1u32, 99u64);
+    if collected.len() != 4 || !collected.as_slice()[1].eq(ik1) || !collected.as_slice()[3].eq(ik3) {
+        return fail(14);
+    }
+
+    // 4. Bilateral filter preserves step #1's original `occurrence == 1u32` and `instance_key`
+    //    even when step #0 is filtered OUT! (NEVER renumbered to 0!)
+    //    Also include B-only trailing rows with duplicate item_id == 9 to verify B-only occurrence preservation.
+    let dup_b_raw = "ZUI_REPLAY_V1\n# name=重复业务键B\n0\t1\t100\t0\t0\t111\t0\t首条输入事件\t仅步0独有\ttarget/0\n1\t1\t200\t2\t1\t222\t0\t次条渲染事件\t仅步1筛选命中\ttarget/1\n2\t2\t300\t1\t0\t333\t0\t独立布局事件\t步2\ttarget/2\n3\t1\t400\t5\t2\t444\t0\t第三条重复键\t步3\ttarget/3\n4\t9\t500\t0\t0\t555\t0\t仅B尾部首条\t尾部A\ttarget/4\n5\t9\t600\t0\t0\t666\t0\t仅B尾部重复\t尾部命中B\ttarget/5\n";
+    let res_b = zui_data.decode_recording_v1_checked(dup_b_raw, 2u64, 11u64);
+    if !res_b.status.is_ok() || res_b.doc.len() != 6 { return fail(15); }
+    let doc_b = res_b.doc;
+    if doc_b.events.at(4).occurrence != 0u32 || doc_b.events.at(5).occurrence != 1u32 { return fail(16); }
+
+    let rep_ab = zui_data.compare_recordings(doc_a^, doc_b^);
+    let opts_all = zui_data.PairFilterOptions.from_bytes("", false, false, false, zui_data.category_mask_all());
+    let f_all = zui_data.filter_replay_pair_bilateral(doc_a^, doc_b^, rep_ab^, opts_all^, 1u64);
+    if f_all.rows.len() != 6 { return fail(17); }
+    let row0_unfiltered = f_all.rows.as_slice()[0];
+    let row1_unfiltered = f_all.rows.as_slice()[1];
+    let row5_unfiltered = f_all.rows.as_slice()[5];
+    if row0_unfiltered.occurrence != 0u32 || row1_unfiltered.occurrence != 1u32 { return fail(18); }
+    if row0_unfiltered.instance_key.eq(row1_unfiltered.instance_key) { return fail(19); }
+    if row5_unfiltered.has_a || !row5_unfiltered.has_b || row5_unfiltered.occurrence != 1u32 { return fail(20); }
+    if row5_unfiltered.instance_key.occurrence != 1u32 || !row5_unfiltered.instance_key.item.eq(doc_b.events.at(5).item_key) {
+        return fail(21);
+    }
+
+    // Filter OUT step #0 so only step #1 matches: step #1 MUST keep occurrence == 1u32 and exact same InstanceKey!
+    let opts_only_step1 = zui_data.PairFilterOptions.from_bytes("仅步1筛选命中", false, false, false, zui_data.category_mask_all());
+    let f_step1 = zui_data.filter_replay_pair_bilateral(doc_a^, doc_b^, rep_ab^, opts_only_step1^, 2u64);
+    if f_step1.rows.len() != 1 { return fail(22); }
+    let filtered_row1 = f_step1.rows.as_slice()[0];
+    if filtered_row1.step_index != 1 || filtered_row1.occurrence != 1u32 { return fail(23); }
+    if !filtered_row1.instance_key.eq(row1_unfiltered.instance_key) { return fail(24); }
+
+    // Filter OUT B-only step #4 so only B-only step #5 matches: step #5 MUST keep occurrence == 1u32 and exact same InstanceKey!
+    let opts_only_step5 = zui_data.PairFilterOptions.from_bytes("尾部命中B", false, false, false, zui_data.category_mask_all());
+    let f_step5 = zui_data.filter_replay_pair_bilateral(doc_a^, doc_b^, rep_ab^, opts_only_step5^, 3u64);
+    if f_step5.rows.len() != 1 { return fail(25); }
+    let filtered_row5 = f_step5.rows.as_slice()[0];
+    if filtered_row5.step_index != 5 || filtered_row5.occurrence != 1u32 { return fail(26); }
+    if !filtered_row5.instance_key.eq(row5_unfiltered.instance_key) { return fail(27); }
+
+    // 5. Unique-key fast path: every event in `build_chinese_demo(1, 1, 520)` has `occurrence == 0u32`.
+    let demo = zui_data.ReplayDocument.build_chinese_demo(1u64, 1u64, 520);
+    if demo.len() != 520 { return fail(28); }
+    var i: i64 = 0;
+    while i < demo.len() {
+        if demo.events.at(i).occurrence != 0u32 { return fail(29); }
+        i += 1;
+    }
+    if demo.find_index_by_instance(demo.events.at(42).item_key, 0u32) != 42 { return fail(30); }
+    if demo.find_index_by_instance(demo.events.at(42).item_key, 1u32) != -1 { return fail(31); }
     return 0;
 }
 
