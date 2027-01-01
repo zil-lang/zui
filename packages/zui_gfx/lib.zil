@@ -1998,6 +1998,7 @@ pub fn manifest_glyph_quad() -> ShaderManifest {
     fields.push(ShaderBindingField.new(0u32, 1u32, "uv_rect", WgslFieldType.Vec4F, 16u32, 16u32, 16u32));
     fields.push(ShaderBindingField.new(0u32, 2u32, "color", WgslFieldType.Vec4F, 32u32, 16u32, 16u32));
     fields.push(ShaderBindingField.new(0u32, 3u32, "atlas_page", WgslFieldType.U32, 48u32, 4u32, 4u32));
+    fields.push(ShaderBindingField.new(0u32, 4u32, "flags", WgslFieldType.U32, 52u32, 4u32, 4u32));
     return ShaderManifest {
         entry: ShaderEntry.GlyphQuad,
         stride: 64u32,
@@ -2110,3 +2111,605 @@ pub fn verify_manifest_compatibility(
     }
     return ();
 }
+
+// ============================================================================
+// Part 5: Shared GPU Packed Instance ABI (RectInstanceV1 & GlyphInstanceV1 = 64B)
+// Matches `manifest_rect_sdf()` and `manifest_glyph_quad()` byte-for-byte.
+// ============================================================================
+
+pub fn gpu_rect_instance_stride() -> u32 { return 64u32; }
+pub fn gpu_rect_instance_align() -> u32 { return 16u32; }
+pub fn gpu_glyph_instance_stride() -> u32 { return 64u32; }
+pub fn gpu_glyph_instance_align() -> u32 { return 16u32; }
+pub fn gpu_glyph_degraded_atlas_page() -> u32 { return 4294967295u32; } // 0xFFFFFFFFu
+
+pub fn f32_to_le_bits(v: f32) -> u32 {
+    var x = v;
+    trust {
+        return (x.^&.cast.<u32>()).*;
+    }
+}
+
+pub fn f32_from_le_bits(bits: u32) -> f32 {
+    var b = bits;
+    trust {
+        return (b.^&.cast.<f32>()).*;
+    }
+}
+
+fn push_u32_le(out: Vec<u8>~, v: u32) {
+    out.push(u8(v & 255u32));
+    out.push(u8((v >> 8u32) & 255u32));
+    out.push(u8((v >> 16u32) & 255u32));
+    out.push(u8((v >> 24u32) & 255u32));
+}
+
+fn push_f32_le(out: Vec<u8>~, v: f32) {
+    push_u32_le(out, f32_to_le_bits(v));
+}
+
+pub fn read_packed_u32_le(buf: [u8]^, off: i64) -> u32 {
+    return u32(buf[off])
+        | (u32(buf[off + 1]) << 8u32)
+        | (u32(buf[off + 2]) << 16u32)
+        | (u32(buf[off + 3]) << 24u32);
+}
+
+pub fn read_packed_f32_le(buf: [u8]^, off: i64) -> f32 {
+    return f32_from_le_bits(read_packed_u32_le(buf, off));
+}
+
+// 64-byte packed GPU instance matching `manifest_rect_sdf()`:
+//   offset  0 (16B): vec4  bounds       (x, y, w, h in physical px)
+//   offset 16 (16B): vec4  radii        (tl, tr, br, bl in physical px)
+//   offset 32 (16B): vec4  color        (premultiplied RGBA)
+//   offset 48 ( 4B): float stroke_width (0 = fill, >0 = stroke px)
+//   offset 52 ( 4B): uint  flags
+//   offset 56 ( 8B): padding (u32 _pad0, u32 _pad1)
+pub struct GpuRectInstanceV1 {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub radius_tl: f32,
+    pub radius_tr: f32,
+    pub radius_br: f32,
+    pub radius_bl: f32,
+    pub color_r: f32,
+    pub color_g: f32,
+    pub color_b: f32,
+    pub color_a: f32,
+    pub stroke_width: f32,
+    pub flags: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+}
+
+impl GpuRectInstanceV1 {
+    pub fn from_rect(
+        rect_px: zui_abi.RectF,
+        radii_px: zui_abi.CornerRadiiF,
+        premul_color: zui_abi.LinearRgba,
+        stroke_width_px: f32,
+        flags: u32
+    ) -> GpuRectInstanceV1 {
+        return GpuRectInstanceV1 {
+            x: f32(rect_px.x),
+            y: f32(rect_px.y),
+            w: f32(rect_px.w),
+            h: f32(rect_px.h),
+            radius_tl: f32(radii_px.tl),
+            radius_tr: f32(radii_px.tr),
+            radius_br: f32(radii_px.br),
+            radius_bl: f32(radii_px.bl),
+            color_r: premul_color.r,
+            color_g: premul_color.g,
+            color_b: premul_color.b,
+            color_a: premul_color.a,
+            stroke_width: stroke_width_px,
+            flags: flags,
+            _pad0: 0u32,
+            _pad1: 0u32,
+        };
+    }
+
+    pub fn packed_manifest() -> ShaderManifest {
+        return manifest_rect_sdf();
+    }
+}
+
+// 64-byte packed GPU instance matching `manifest_glyph_quad()` & `shaders/zui_glyph_quad.vert` byte-for-byte:
+//   location 0, offset  0 (16B): vec4 dst_rect   (x, y, w, h in physical px)
+//   location 1, offset 16 (16B): vec4 uv_rect    (u0, v0, u1, v1 in atlas UV)
+//   location 2, offset 32 (16B): vec4 color      (premultiplied tint RGBA)
+//   location 3, offset 48 ( 4B): uint atlas_page (page index; 0xFFFFFFFFu = degraded fallback box)
+//   location 4, offset 52 ( 4B): uint flags      (bit 0 = degraded fallback box)
+//   padding,    offset 56 ( 8B): u32 _pad0, u32 _pad1 (64B total GPU stride, 16B WGSL struct align)
+//
+// Alignment note (#344): ZIL host struct layout may differ from GPU 16B-aligned 64B vertex-input stride;
+// therefore GPU upload buffers MUST ALWAYS be populated via `pack_glyph_instance_bytes()` /
+// `pack_rect_instance_bytes()` rather than raw pointer casts of host structs.
+pub struct GpuGlyphInstanceV1 {
+    pub dst_x: f32,
+    pub dst_y: f32,
+    pub dst_w: f32,
+    pub dst_h: f32,
+    pub uv_x0: f32,
+    pub uv_y0: f32,
+    pub uv_x1: f32,
+    pub uv_y1: f32,
+    pub color_r: f32,
+    pub color_g: f32,
+    pub color_b: f32,
+    pub color_a: f32,
+    pub atlas_page: u32,
+    pub flags: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+}
+
+impl GpuGlyphInstanceV1 {
+    pub fn new(
+        dst_rect_px: zui_abi.RectF,
+        uv_x0: f32,
+        uv_y0: f32,
+        uv_x1: f32,
+        uv_y1: f32,
+        premul_color: zui_abi.LinearRgba,
+        atlas_page: u32,
+        flags: u32
+    ) -> GpuGlyphInstanceV1 {
+        return GpuGlyphInstanceV1 {
+            dst_x: f32(dst_rect_px.x),
+            dst_y: f32(dst_rect_px.y),
+            dst_w: f32(dst_rect_px.w),
+            dst_h: f32(dst_rect_px.h),
+            uv_x0: uv_x0,
+            uv_y0: uv_y0,
+            uv_x1: uv_x1,
+            uv_y1: uv_y1,
+            color_r: premul_color.r,
+            color_g: premul_color.g,
+            color_b: premul_color.b,
+            color_a: premul_color.a,
+            atlas_page: atlas_page,
+            flags: flags,
+            _pad0: 0u32,
+            _pad1: 0u32,
+        };
+    }
+
+    pub fn degraded_fallback(dst_rect_px: zui_abi.RectF, premul_color: zui_abi.LinearRgba) -> GpuGlyphInstanceV1 {
+        return GpuGlyphInstanceV1.new(
+            dst_rect_px,
+            0.0f32, 0.0f32, 1.0f32, 1.0f32,
+            premul_color,
+            gpu_glyph_degraded_atlas_page(),
+            1u32,
+        );
+    }
+
+    pub fn packed_manifest() -> ShaderManifest {
+        return manifest_glyph_quad();
+    }
+}
+
+pub fn pack_rect_instance_bytes(inst: GpuRectInstanceV1, out: Vec<u8>~) {
+    let _ = out.reserve(64);
+    // offset 0: bounds (16B)
+    push_f32_le(out, inst.x);
+    push_f32_le(out, inst.y);
+    push_f32_le(out, inst.w);
+    push_f32_le(out, inst.h);
+    // offset 16: radii (16B)
+    push_f32_le(out, inst.radius_tl);
+    push_f32_le(out, inst.radius_tr);
+    push_f32_le(out, inst.radius_br);
+    push_f32_le(out, inst.radius_bl);
+    // offset 32: color (16B, premultiplied)
+    push_f32_le(out, inst.color_r);
+    push_f32_le(out, inst.color_g);
+    push_f32_le(out, inst.color_b);
+    push_f32_le(out, inst.color_a);
+    // offset 48: stroke_width (4B) + flags (4B) + pad (8B)
+    push_f32_le(out, inst.stroke_width);
+    push_u32_le(out, inst.flags);
+    push_u32_le(out, inst._pad0);
+    push_u32_le(out, inst._pad1);
+}
+
+pub fn pack_glyph_instance_bytes(inst: GpuGlyphInstanceV1, out: Vec<u8>~) {
+    let _ = out.reserve(64);
+    // offset 0: dst_rect (16B)
+    push_f32_le(out, inst.dst_x);
+    push_f32_le(out, inst.dst_y);
+    push_f32_le(out, inst.dst_w);
+    push_f32_le(out, inst.dst_h);
+    // offset 16: uv_rect (16B)
+    push_f32_le(out, inst.uv_x0);
+    push_f32_le(out, inst.uv_y0);
+    push_f32_le(out, inst.uv_x1);
+    push_f32_le(out, inst.uv_y1);
+    // offset 32: color (16B, premultiplied)
+    push_f32_le(out, inst.color_r);
+    push_f32_le(out, inst.color_g);
+    push_f32_le(out, inst.color_b);
+    push_f32_le(out, inst.color_a);
+    // offset 48: atlas_page (4B) + offset 52: flags (4B) + offset 56..64: pad (8B)
+    push_u32_le(out, inst.atlas_page);
+    push_u32_le(out, inst.flags);
+    push_u32_le(out, inst._pad0);
+    push_u32_le(out, inst._pad1);
+}
+
+// Verifies that the packed CPU serializer layout for `layout` matches `candidate` manifest
+// (entry, 64B stride, 16B align, field binding slots, locations, semantic names, types, offsets, sizes).
+pub fn verify_packed_layout_against_manifest(
+    layout: VertexLayoutKind,
+    candidate: ShaderManifest^
+) -> ()!ManifestMismatch {
+    let expected = layout match {
+        VertexLayoutKind.RectInstanceV1 => { manifest_rect_sdf() }
+        VertexLayoutKind.GlyphInstanceV1 => { manifest_glyph_quad() }
+        VertexLayoutKind.ImageInstanceV1 => { manifest_image_quad() }
+        VertexLayoutKind.CompositeQuadV1 => { manifest_composite_group() }
+    };
+    return verify_manifest_compatibility(expected^, candidate);
+}
+
+// ============================================================================
+// Part 6: Single-Authority GPU Batching, Clipping & Ordering (`PreparedGpuBatches`)
+//   ALL GPU backends (Vulkan, WebGPU, D3D12, Metal) consume `PreparedGpuBatches`
+//   produced here instead of independently re-traversing `zui_2d.DrawList`!
+//   Enforces fail-closed capacity validation for BOTH rects and glyphs BEFORE any
+//   backend upload slot or ticket resource is occupied.
+// ============================================================================
+
+pub enum GpuPrepareStatus {
+    Ready,
+    CapacityExceeded,
+    NeedsUpload,
+    StagingBusy,
+    DuplicateActiveTicket,
+    NoFreeSlot,
+    InvalidState,
+    RendererClosing,
+}
+
+pub fn gpu_prepare_status_tag(s: GpuPrepareStatus) -> u32 {
+    s match {
+        GpuPrepareStatus.Ready => { return 1u32; }
+        GpuPrepareStatus.CapacityExceeded => { return 2u32; }
+        GpuPrepareStatus.NeedsUpload => { return 3u32; }
+        GpuPrepareStatus.StagingBusy => { return 4u32; }
+        GpuPrepareStatus.DuplicateActiveTicket => { return 5u32; }
+        GpuPrepareStatus.NoFreeSlot => { return 6u32; }
+        GpuPrepareStatus.InvalidState => { return 7u32; }
+        GpuPrepareStatus.RendererClosing => { return 8u32; }
+    };
+}
+
+pub fn gpu_prepare_status_eq(a: GpuPrepareStatus, b: GpuPrepareStatus) -> bool {
+    return gpu_prepare_status_tag(a) == gpu_prepare_status_tag(b);
+}
+
+pub enum GpuBatchShaderKind {
+    RectSdf,
+    GlyphQuad,
+}
+
+pub fn gpu_batch_shader_kind_eq(a: GpuBatchShaderKind, b: GpuBatchShaderKind) -> bool {
+    let ta = a match {
+        GpuBatchShaderKind.RectSdf => { 1u32 }
+        GpuBatchShaderKind.GlyphQuad => { 2u32 }
+    };
+    let tb = b match {
+        GpuBatchShaderKind.RectSdf => { 1u32 }
+        GpuBatchShaderKind.GlyphQuad => { 2u32 }
+    };
+    return ta == tb;
+}
+
+pub struct GpuBatchSlice {
+    pub shader: GpuBatchShaderKind,
+    pub clip_px: zui_abi.RectI,
+    pub first_instance: u32,
+    pub instance_count: u32,
+}
+
+pub struct GpuGlyphRequest {
+    pub font: zui_abi.FontFaceId,
+    pub glyph_id: u32,
+    pub codepoint: u32,
+    pub baseline_x_px: f64,
+    pub baseline_y_px: f64,
+    pub font_size_px: f64,
+    pub pixel_size_q4: u32,
+    pub color: zui_abi.LinearRgba,
+}
+
+pub struct PreparedGpuBatches {
+    pub status: GpuPrepareStatus,
+    pub valid: bool,
+    pub viewport_w: f64,
+    pub viewport_h: f64,
+    pub scale: f64,
+    pub max_rect_instances: u64,
+    pub max_glyph_instances: u64,
+    pub required_rect_instances: u64,
+    pub required_glyph_instances: u64,
+    pub rect_instances: Vec<GpuRectInstanceV1>,
+    pub glyph_requests: Vec<GpuGlyphRequest>,
+    pub batches: Vec<GpuBatchSlice>,
+    pub culled_ops: i64,
+    pub total_draw_ops: i64,
+}
+
+fn append_or_merge_gpu_batch_slice(
+    batches: Vec<GpuBatchSlice>~,
+    barrier_since_last: bool,
+    shader: GpuBatchShaderKind,
+    clip_px: zui_abi.RectI,
+    first_instance: u32,
+    count: u32
+) {
+    if !barrier_since_last && batches.len() > 0 {
+        let last_idx = batches.len() - 1;
+        let bs = batches.as_mut_slice();
+        if gpu_batch_shader_kind_eq(bs[last_idx].shader, shader)
+            && rect_i_eq(bs[last_idx].clip_px, clip_px)
+            && bs[last_idx].first_instance + bs[last_idx].instance_count == first_instance
+        {
+            bs[last_idx].instance_count += count;
+            return;
+        }
+    }
+    batches.push(GpuBatchSlice {
+        shader: shader,
+        clip_px: clip_px,
+        first_instance: first_instance,
+        instance_count: count,
+    });
+}
+
+// Single authoritative `DrawList` -> ordered GPU batch slices + clipped instances/glyph requests.
+// Enforces painter's order, scissor clipping, transform stack, isolation barriers, and strict
+// fail-closed capacity bounds for BOTH rects and glyphs (never silently truncates!).
+pub fn prepare_gpu_batches_from_draw_list(
+    list: zui_2d.DrawList^,
+    viewport_w: f64,
+    viewport_h: f64,
+    scale: f64,
+    max_rect_instances: u64,
+    max_glyph_instances: u64
+) -> PreparedGpuBatches {
+    if viewport_w <= 0.0 || viewport_h <= 0.0 {
+        return PreparedGpuBatches {
+            status: GpuPrepareStatus.InvalidState,
+            valid: false,
+            viewport_w: viewport_w,
+            viewport_h: viewport_h,
+            scale: scale,
+            max_rect_instances: max_rect_instances,
+            max_glyph_instances: max_glyph_instances,
+            required_rect_instances: 0u64,
+            required_glyph_instances: 0u64,
+            rect_instances: Vec.new(),
+            glyph_requests: Vec.new(),
+            batches: Vec.new(),
+            culled_ops: 0,
+            total_draw_ops: 0,
+        };
+    }
+
+    let eff_scale = if scale > 0.0 { scale } else { 1.0 };
+    let vp_world = zui_abi.RectF.new(0.0, 0.0, viewport_w, viewport_h);
+    let vp_px = zui_abi.snap_rect_physical(vp_world, eff_scale);
+
+    var clip_world_stack: Vec<zui_abi.RectF> = Vec.new();
+    clip_world_stack.push(vp_world);
+    var clip_px_stack: Vec<zui_abi.RectI> = Vec.new();
+    clip_px_stack.push(vp_px);
+    var tx_stack: Vec<zui_abi.Transform2D> = Vec.new();
+    tx_stack.push(zui_abi.Transform2D.identity());
+
+    var rect_instances: Vec<GpuRectInstanceV1> = Vec.new();
+    var glyph_requests: Vec<GpuGlyphRequest> = Vec.new();
+    var batches: Vec<GpuBatchSlice> = Vec.new();
+
+    var required_rects: u64 = 0u64;
+    var required_glyphs: u64 = 0u64;
+    var rect_count: u32 = 0u32;
+    var glyph_count: u32 = 0u32;
+    var culled_ops: i64 = 0;
+    var total_draw_ops: i64 = 0;
+    var barrier_since_last = false;
+    var overflow = false;
+
+    let ops = list.ops.as_slice();
+    let glyphs = list.glyphs.as_slice();
+    var i: i64 = 0;
+    while i < ops.len() {
+        let active_clip_world = clip_world_stack.as_slice()[clip_world_stack.len() - 1];
+        let active_clip_px = clip_px_stack.as_slice()[clip_px_stack.len() - 1];
+        let active_tx = tx_stack.as_slice()[tx_stack.len() - 1];
+        let op = ops[i];
+
+        op match {
+            zui_2d.DrawOp.FillRect(fop) => {
+                total_draw_ops += 1;
+                let wb = active_tx.apply_rect_bounds(fop.rect);
+                if wb.intersect(active_clip_world).is_empty() || active_clip_px.is_empty() {
+                    culled_ops += 1;
+                } else {
+                    required_rects += 1u64;
+                    if required_rects > max_rect_instances {
+                        overflow = true;
+                    } else if !overflow {
+                        let px_r = zui_abi.RectF.new(
+                            wb.x * eff_scale, wb.y * eff_scale, wb.w * eff_scale, wb.h * eff_scale
+                        );
+                        let px_rad = zui_abi.CornerRadiiF {
+                            tl: fop.radii.tl * eff_scale,
+                            tr: fop.radii.tr * eff_scale,
+                            br: fop.radii.br * eff_scale,
+                            bl: fop.radii.bl * eff_scale,
+                        };
+                        let inst = GpuRectInstanceV1.from_rect(px_r, px_rad, fop.color, 0.0f32, 0u32);
+                        rect_instances.push(inst);
+                        append_or_merge_gpu_batch_slice(
+                            batches~, barrier_since_last, GpuBatchShaderKind.RectSdf, active_clip_px, rect_count, 1u32
+                        );
+                        rect_count += 1u32;
+                        barrier_since_last = false;
+                    }
+                }
+            }
+            zui_2d.DrawOp.StrokeRect(sop) => {
+                total_draw_ops += 1;
+                let wb = active_tx.apply_rect_bounds(sop.rect);
+                if wb.intersect(active_clip_world).is_empty() || active_clip_px.is_empty() {
+                    culled_ops += 1;
+                } else {
+                    required_rects += 1u64;
+                    if required_rects > max_rect_instances {
+                        overflow = true;
+                    } else if !overflow {
+                        let px_r = zui_abi.RectF.new(
+                            wb.x * eff_scale, wb.y * eff_scale, wb.w * eff_scale, wb.h * eff_scale
+                        );
+                        let px_rad = zui_abi.CornerRadiiF {
+                            tl: sop.radii.tl * eff_scale,
+                            tr: sop.radii.tr * eff_scale,
+                            br: sop.radii.br * eff_scale,
+                            bl: sop.radii.bl * eff_scale,
+                        };
+                        let sw = f32(zui_abi.f64_max(1.0, sop.width * eff_scale));
+                        let inst = GpuRectInstanceV1.from_rect(px_r, px_rad, sop.color, sw, 1u32);
+                        rect_instances.push(inst);
+                        append_or_merge_gpu_batch_slice(
+                            batches~, barrier_since_last, GpuBatchShaderKind.RectSdf, active_clip_px, rect_count, 1u32
+                        );
+                        rect_count += 1u32;
+                        barrier_since_last = false;
+                    }
+                }
+            }
+            zui_2d.DrawOp.GlyphRun(gop) => {
+                total_draw_ops += 1;
+                let start = zui_abi.i64_max(0, gop.glyph_start);
+                let end = zui_abi.i64_min(glyphs.len(), gop.glyph_start + gop.glyph_count);
+                let wb = glyph_run_world_bounds(list, gop, active_tx);
+                if start >= end || active_clip_px.is_empty() || wb.intersect(active_clip_world).is_empty() {
+                    culled_ops += 1;
+                } else {
+                    let batch_first = glyph_count;
+                    var added: u32 = 0u32;
+                    var gi = start;
+                    while gi < end {
+                        let pg = glyphs[gi];
+                        // Skip pure whitespace scalars
+                        if pg.codepoint != 32u32 && pg.codepoint != 9u32 && pg.codepoint != 10u32 && pg.codepoint != 13u32 {
+                            required_glyphs += 1u64;
+                            if required_glyphs > max_glyph_instances {
+                                overflow = true;
+                            } else if !overflow {
+                                let base_pt = active_tx.apply_point(zui_abi.PointF.new(
+                                    gop.origin.x + pg.x, gop.origin.y + pg.y
+                                ));
+                                let eff_font_px = zui_abi.effective_glyph_pixel_size(pg.font_size_px, eff_scale, active_tx);
+                                let eff_px_q4 = zui_abi.quantize_glyph_pixel_size_q4(eff_font_px);
+                                glyph_requests.push(GpuGlyphRequest {
+                                    font: pg.font,
+                                    glyph_id: pg.glyph_id,
+                                    codepoint: pg.codepoint,
+                                    baseline_x_px: base_pt.x * eff_scale,
+                                    baseline_y_px: base_pt.y * eff_scale,
+                                    font_size_px: eff_font_px,
+                                    pixel_size_q4: eff_px_q4,
+                                    color: gop.color,
+                                });
+                                glyph_count += 1u32;
+                                added += 1u32;
+                            }
+                        }
+                        gi += 1;
+                    }
+                    if !overflow && added > 0u32 {
+                        append_or_merge_gpu_batch_slice(
+                            batches~, barrier_since_last, GpuBatchShaderKind.GlyphQuad, active_clip_px, batch_first, added
+                        );
+                        barrier_since_last = false;
+                    }
+                }
+            }
+            zui_2d.DrawOp.PushClip(cop) => {
+                let wc = active_tx.apply_rect_bounds(cop.rect);
+                let next_w = active_clip_world.intersect(wc);
+                let next_px = active_clip_px.intersect(zui_abi.snap_rect_physical(wc, eff_scale));
+                clip_world_stack.push(next_w);
+                clip_px_stack.push(next_px);
+            }
+            zui_2d.DrawOp.PopClip() => {
+                if clip_world_stack.len() > 1 {
+                    let _ = clip_world_stack.pop();
+                    let _ = clip_px_stack.pop();
+                }
+            }
+            zui_2d.DrawOp.PushTransform(t) => {
+                tx_stack.push(active_tx.mul(t));
+            }
+            zui_2d.DrawOp.PopTransform() => {
+                if tx_stack.len() > 1 {
+                    let _ = tx_stack.pop();
+                }
+            }
+            zui_2d.DrawOp.PushOpacityGroup(_) => {
+                barrier_since_last = true;
+            }
+            zui_2d.DrawOp.PopOpacityGroup() => {
+                barrier_since_last = true;
+            }
+            _ => {}
+        };
+        i += 1;
+    }
+
+    if overflow || required_rects > max_rect_instances || required_glyphs > max_glyph_instances {
+        return PreparedGpuBatches {
+            status: GpuPrepareStatus.CapacityExceeded,
+            valid: false,
+            viewport_w: viewport_w,
+            viewport_h: viewport_h,
+            scale: eff_scale,
+            max_rect_instances: max_rect_instances,
+            max_glyph_instances: max_glyph_instances,
+            required_rect_instances: required_rects,
+            required_glyph_instances: required_glyphs,
+            rect_instances: Vec.new(),
+            glyph_requests: Vec.new(),
+            batches: Vec.new(),
+            culled_ops: culled_ops,
+            total_draw_ops: total_draw_ops,
+        };
+    }
+
+    return PreparedGpuBatches {
+        status: GpuPrepareStatus.Ready,
+        valid: true,
+        viewport_w: viewport_w,
+        viewport_h: viewport_h,
+        scale: eff_scale,
+        max_rect_instances: max_rect_instances,
+        max_glyph_instances: max_glyph_instances,
+        required_rect_instances: required_rects,
+        required_glyph_instances: required_glyphs,
+        rect_instances: rect_instances,
+        glyph_requests: glyph_requests,
+        batches: batches,
+        culled_ops: culled_ops,
+        total_draw_ops: total_draw_ops,
+    };
+}
+
+

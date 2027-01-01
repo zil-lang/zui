@@ -255,6 +255,12 @@ impl Transform2D {
         let max_y = f64_max(f64_max(p0.y, p1.y), f64_max(p2.y, p3.y));
         return RectF.from_ltrb(min_x, min_y, max_x, max_y);
     }
+    pub fn effective_raster_scale(self^) -> f64 {
+        let sx = f64_sqrt(self.m00 * self.m00 + self.m10 * self.m10);
+        let sy = f64_sqrt(self.m01 * self.m01 + self.m11 * self.m11);
+        let s = f64_max(sx, sy);
+        return if s > 0.0001 { s } else { 1.0 };
+    }
     pub fn is_translation_only(self^) -> bool {
         return self.m00 == 1.0 && self.m01 == 0.0 && self.m10 == 0.0 && self.m11 == 1.0;
     }
@@ -1335,11 +1341,52 @@ pub struct PlacedGlyph {
     pub font_size_px: f32,
 }
 
+// Canonical quantized effective raster pixel size (Q4 fixed-point: 1/16 px, matching `zui_text.GlyphCacheKey`).
+// Shared across `zui_abi.GlyphMask`, `zui_text.GlyphCacheKey`, `zui_2d.DrawList`, `zui_gfx.GpuGlyphRequest`,
+// and `zui_vulkan_backend.GlyphAtlasCpu` so every layer uses the exact same key equality rule.
+pub fn quantize_glyph_pixel_size_q4(pixel_size_px: f64) -> u32 {
+    let q = i64_clamp(i64(f64_round(pixel_size_px * 16.0)), 16, 65535);
+    return u32(q);
+}
+
+pub fn glyph_raster_key_eq(
+    font_a: FontFaceId,
+    glyph_a: u32,
+    px_q4_a: u32,
+    font_b: FontFaceId,
+    glyph_b: u32,
+    px_q4_b: u32
+) -> bool {
+    return font_a.eq(font_b) && glyph_a == glyph_b && px_q4_a == px_q4_b;
+}
+
+// Single-source-of-truth physical glyph raster pixel size (logical_font_size_px * surface_scale * tx_scale).
+// Shared by DrawList glyph demand collection (`zui_2d`), software rasterization (`zui_2d`),
+// GPU batch preparation (`zui_gfx`), and Vulkan glyph atlas lookups (`zui_vulkan_backend`).
+pub fn effective_glyph_pixel_size(logical_font_size_px: f32, surface_scale: f64, tx: Transform2D) -> f64 {
+    let s = if surface_scale > 0.0 { surface_scale } else { 1.0 };
+    return f64(logical_font_size_px) * s * tx.effective_raster_scale();
+}
+
+pub fn effective_glyph_pixel_size_q4(logical_font_size_px: f32, surface_scale: f64, tx: Transform2D) -> u32 {
+    return quantize_glyph_pixel_size_q4(effective_glyph_pixel_size(logical_font_size_px, surface_scale, tx));
+}
+
+// Physical raster demand extracted from a logical `DrawList` for a specific surface scale & transform stack.
+pub struct GlyphRasterDemand {
+    pub font: FontFaceId,
+    pub glyph_id: u32,
+    pub codepoint: u32,
+    pub pixel_size_px: f64,
+    pub pixel_size_q4: u32,
+}
+
 // Rasterized single-channel grayscale coverage bitmap (alpha 0..255) produced by `zui_text`
 // and consumed by `zui_2d` software renderer or `zui_gfx` atlas uploader.
 pub struct GlyphMask {
     pub font: FontFaceId,
     pub glyph_id: u32,
+    pub pixel_size_q4: u32,
     pub width: i64,
     pub height: i64,
     pub bearing_x: i64,
@@ -1352,6 +1399,20 @@ impl GlyphMask {
         return GlyphMask {
             font: font,
             glyph_id: glyph_id,
+            pixel_size_q4: 0u32,
+            width: 0,
+            height: 0,
+            bearing_x: 0,
+            bearing_y: 0,
+            pixels: Vec.new(),
+        };
+    }
+
+    pub fn empty_sized(font: FontFaceId, glyph_id: u32, pixel_size_q4: u32) -> GlyphMask {
+        return GlyphMask {
+            font: font,
+            glyph_id: glyph_id,
+            pixel_size_q4: pixel_size_q4,
             width: 0,
             height: 0,
             bearing_x: 0,
