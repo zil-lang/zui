@@ -23,6 +23,11 @@ extern "C" fn symlink(target: u8^&, linkpath: u8^&) -> i32;
 extern "C" fn mkdir(path: u8^&, mode: u32) -> i32;
 extern "C" fn rmdir(path: u8^&) -> i32;
 extern "C" fn unlink(path: u8^&) -> i32;
+extern "C" fn fork() -> i32;
+extern "C" fn _exit(status: i32);
+extern "C" fn waitpid(pid: i32, status: i32~&, options: i32) -> i32;
+extern "C" fn usleep(usec: u32) -> i32;
+extern "C" fn read(fd: i32, buf: u8~&, count: usize) -> i64;
 
 fn fail(code: i32) -> i32 {
     trust { exit(code); }
@@ -795,4 +800,205 @@ pub fn test_ui4_r11_linux_symlink_dotdot_missing_outputs_and_controls() -> i32 {
     return 0;
 }
 
+// Stage 8 (Round 10 UI-5):
+// Verify run_live_wayland_window fails closed with exit code 8 when initial frame commit
+// fails due to compositor disconnect (EOF) or protocol error (wl_display.error).
+pub fn test_r10_wayland_first_frame_failure_returns_exit_8() -> i32 {
+    // 1. Compositor disconnects before initial frame commit -> MUST return exit code 8!
+    let (c_fd1, s_fd1) = zui_platform_linux.wl_create_unix_socketpair();
+    if c_fd1 < 0 || s_fd1 < 0 { return fail(1); }
+    zui_platform_linux.wl_close_fd(s_fd1);
 
+    let win1 = zui_platform_linux.WaylandLiveWindow.attach_connected_socket_for_wire_test(
+        c_fd1,
+        4u32,
+        5u32,
+        6u32,
+        7u32,
+        320,
+        240,
+    );
+    var app1 = inspector.InspectorApp.new(320.0, 240.0, 1.0);
+    let rc1 = app1.run_live_wayland_window(win1, 0, "", false);
+    if rc1 != 8 { return fail(2); }
+
+    // 2. Compositor injects wl_display.error before initial frame commit -> MUST return exit code 8!
+    let (c_fd2, s_fd2) = zui_platform_linux.wl_create_unix_socketpair();
+    if c_fd2 < 0 || s_fd2 < 0 { return fail(3); }
+    var err_pkt: Vec<u8> = Vec.new();
+    zui_platform_linux.wl_encode_wire_header(err_pkt~, 1u32, 20u32, 0u32);
+    zui_platform_linux.wl_encode_u32_le(err_pkt~, 5u32);
+    zui_platform_linux.wl_encode_u32_le(err_pkt~, 1u32);
+    zui_platform_linux.wl_encode_u32_le(err_pkt~, 1u32);
+    zui_platform_linux.wl_encode_u32_le(err_pkt~, 0u32);
+    if !zui_platform_linux.wl_send_wire_packet(s_fd2, err_pkt.as_slice()) {
+        zui_platform_linux.wl_close_fd(c_fd2);
+        zui_platform_linux.wl_close_fd(s_fd2);
+        return fail(4);
+    }
+    let win2 = zui_platform_linux.WaylandLiveWindow.attach_connected_socket_for_wire_test(
+        c_fd2,
+        4u32,
+        5u32,
+        6u32,
+        7u32,
+        320,
+        240,
+    );
+    var app2 = inspector.InspectorApp.new(320.0, 240.0, 1.0);
+    let rc2 = app2.run_live_wayland_window(win2, 0, "", false);
+    zui_platform_linux.wl_close_fd(s_fd2);
+    if rc2 != 8 { return fail(5); }
+    return 0;
+}
+
+fn read_exact_bytes(fd: i32, out: [u8]~, count: i64) -> bool {
+    var got: i64 = 0;
+    while got < count {
+        var n: i64 = -1;
+        trust {
+            n = read(fd, out[got].~&, usize(count - got));
+        }
+        if n <= 0 {
+            return false;
+        }
+        got += n;
+    }
+    return true;
+}
+
+fn read_u32_le_slice(b: [u8]^, off: i64) -> u32 {
+    return u32(b[off])
+        | (u32(b[off + 1]) << 8u32)
+        | (u32(b[off + 2]) << 16u32)
+        | (u32(b[off + 3]) << 24u32);
+}
+
+fn run_mock_wayland_smoke_peer(server_fd: i32, fail_on_frame2: bool) {
+    var hdr: Vec<u8> = Vec.new();
+    var h_i: i64 = 0;
+    while h_i < 8 {
+        hdr.push(0u8);
+        h_i += 1;
+    }
+    var payload: Vec<u8> = Vec.new();
+    var i: i64 = 0;
+    while i < 256 {
+        payload.push(0u8);
+        i += 1;
+    }
+    var sync_count: i32 = 0;
+    while true {
+        if !read_exact_bytes(server_fd, hdr.as_mut_slice(), 8) {
+            break;
+        }
+        let obj_id = read_u32_le_slice(hdr.as_slice(), 0);
+        let word1 = read_u32_le_slice(hdr.as_slice(), 4);
+        let msg_size = i64((word1 >> 16u32) & 65535u32);
+        let opcode = word1 & 65535u32;
+        let payload_len = msg_size - 8;
+        if payload_len < 0 || payload_len > 256 {
+            break;
+        }
+        if payload_len > 0 {
+            if !read_exact_bytes(server_fd, payload.as_mut_slice(), payload_len) {
+                break;
+            }
+        }
+        // wl_display(1).sync(cb_id) -> opcode 0
+        if obj_id == 1u32 && opcode == 0u32 && payload_len >= 4 {
+            let cb_id = read_u32_le_slice(payload.as_slice(), 0);
+            sync_count += 1;
+            if sync_count == 2 && fail_on_frame2 {
+                // Inject wl_display.error on frame 2 roundtrip and disconnect!
+                var err_pkt: Vec<u8> = Vec.new();
+                zui_platform_linux.wl_encode_wire_header(err_pkt~, 1u32, 20u32, 0u32);
+                zui_platform_linux.wl_encode_u32_le(err_pkt~, 5u32);
+                zui_platform_linux.wl_encode_u32_le(err_pkt~, 1u32);
+                zui_platform_linux.wl_encode_u32_le(err_pkt~, 1u32);
+                zui_platform_linux.wl_encode_u32_le(err_pkt~, 0u32);
+                let _ = zui_platform_linux.wl_send_wire_packet(server_fd, err_pkt.as_slice());
+                break;
+            }
+            // Reply wl_callback(cb_id).done(0)
+            var done_pkt: Vec<u8> = Vec.new();
+            zui_platform_linux.wl_encode_wire_header(done_pkt~, cb_id, 12u32, 0u32);
+            zui_platform_linux.wl_encode_u32_le(done_pkt~, 0u32);
+            if !zui_platform_linux.wl_send_wire_packet(server_fd, done_pkt.as_slice()) {
+                break;
+            }
+            if sync_count == 2 && !fail_on_frame2 {
+                // Simulate Weston 14 async wl_buffer.release arriving 15ms AFTER frame 2 roundtrip!
+                trust { let _ = usleep(15000u32); }
+                var rel_pkt: Vec<u8> = Vec.new();
+                // attach_connected_socket_for_wire_test allocates pool=10, buf0=11, buf1=12
+                zui_platform_linux.wl_encode_wire_header(rel_pkt~, 11u32, 8u32, 0u32);
+                if !zui_platform_linux.wl_send_wire_packet(server_fd, rel_pkt.as_slice()) {
+                    break;
+                }
+            }
+        }
+    }
+    zui_platform_linux.wl_close_fd(server_fd);
+}
+
+// Stage 9 (Round 11 UI-5):
+// 1. In --wayland-smoke, if frame 2 fails (protocol error / disconnect), return exit code 8!
+// 2. In --wayland-smoke, when wl_buffer.release arrives asynchronously ~15ms after frame 2 roundtrip,
+//    bounded wait captures the release and exits cleanly with exit code 0 without waiting 500ms!
+pub fn test_r11_wayland_smoke_frame2_failure_and_delayed_release() -> i32 {
+    // 1. Frame 2 failure -> MUST return exit code 8!
+    let (c_fd1, s_fd1) = zui_platform_linux.wl_create_unix_socketpair();
+    if c_fd1 < 0 || s_fd1 < 0 { return fail(1); }
+    var pid1: i32 = -1;
+    trust { pid1 = fork(); }
+    if pid1 < 0 {
+        zui_platform_linux.wl_close_fd(c_fd1);
+        zui_platform_linux.wl_close_fd(s_fd1);
+        return fail(2);
+    }
+    if pid1 == 0 {
+        zui_platform_linux.wl_close_fd(c_fd1);
+        run_mock_wayland_smoke_peer(s_fd1, true);
+        trust { _exit(0); }
+    }
+    zui_platform_linux.wl_close_fd(s_fd1);
+    let win1 = zui_platform_linux.WaylandLiveWindow.attach_connected_socket_for_wire_test(
+        c_fd1, 4u32, 5u32, 6u32, 7u32, 320, 240,
+    );
+    var app1 = inspector.InspectorApp.new(320.0, 240.0, 1.0);
+    let rc1 = app1.run_live_wayland_window(win1, 0, "", true);
+    var st1: i32 = 0;
+    trust { let _ = waitpid(pid1, st1.~&, 0); }
+    if rc1 != 8 { return fail(3); }
+
+    // 2. Delayed async wl_buffer.release (~15ms after frame 2 roundtrip) -> MUST exit 0 immediately (< 350ms)!
+    let (c_fd2, s_fd2) = zui_platform_linux.wl_create_unix_socketpair();
+    if c_fd2 < 0 || s_fd2 < 0 { return fail(4); }
+    var pid2: i32 = -1;
+    trust { pid2 = fork(); }
+    if pid2 < 0 {
+        zui_platform_linux.wl_close_fd(c_fd2);
+        zui_platform_linux.wl_close_fd(s_fd2);
+        return fail(5);
+    }
+    if pid2 == 0 {
+        zui_platform_linux.wl_close_fd(c_fd2);
+        run_mock_wayland_smoke_peer(s_fd2, false);
+        trust { _exit(0); }
+    }
+    zui_platform_linux.wl_close_fd(s_fd2);
+    let win2 = zui_platform_linux.WaylandLiveWindow.attach_connected_socket_for_wire_test(
+        c_fd2, 4u32, 5u32, 6u32, 7u32, 320, 240,
+    );
+    var app2 = inspector.InspectorApp.new(320.0, 240.0, 1.0);
+    let t_start = zui_platform_linux.monotonic_now_ns();
+    let rc2 = app2.run_live_wayland_window(win2, 0, "", true);
+    let t_elapsed = zui_platform_linux.monotonic_now_ns() - t_start;
+    var st2: i32 = 0;
+    trust { let _ = waitpid(pid2, st2.~&, 0); }
+    if rc2 != 0 { return fail(6); }
+    // Note: elapsed includes rendering two 320x240 frames + ~15ms wait, should finish well below 450ms!
+    if t_elapsed >= 450000000u64 { return fail(7); }
+    return 0;
+}
