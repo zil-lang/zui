@@ -1126,4 +1126,193 @@ pub fn test_dirty_log_o_k_dedup_and_batch_coalescing_512() -> i32 {
     return 0;
 }
 
+// ---- Test 18: Outer batch survives inner tx abort (disjoint, overlapping, post-abort write, standalone, nested, commit, interleaved) ----
 
+pub fn test_outer_batch_survives_inner_tx_abort_disjoint_and_overlapping() -> i32 {
+    var g = zui_core.ReactiveGraph.new(78u64);
+    let sig_a = g.create_sig_bool(false) match { .ok(h) => h, .err(_) => { return 1; } };
+    let sig_b = g.create_sig_bool(false) match { .ok(h) => h, .err(_) => { return 2; } };
+    let sig_c = g.create_sig_bool(false) match { .ok(h) => h, .err(_) => { return 3; } };
+    let sig_x = g.create_sig_i64(0) match { .ok(h) => h, .err(_) => { return 4; } };
+    let sig_y = g.create_sig_i64(0) match { .ok(h) => h, .err(_) => { return 5; } };
+
+    // Case 1 (disjoint): begin_batch -> A=true -> begin_tx(33) -> B=true -> abort_tx(33) -> end_batch
+    let cur0 = g.dirty_log_cursor();
+    g.begin_batch() match { .ok(_) => {}, .err(_) => { return 10; } };
+    let _ = g.set_bool(sig_a, true) match { .ok(b) => b, .err(_) => { return 11; } };
+    g.begin_tx(33u64) match { .ok(_) => {}, .err(_) => { return 12; } };
+    let _ = g.set_bool(sig_b, true) match { .ok(b) => b, .err(_) => { return 13; } };
+    g.abort_tx(33u64) match { .ok(_) => {}, .err(_) => { return 14; } };
+    if g.dirty_log_cursor() != cur0 { return 15; }
+    g.end_batch() match { .ok(_) => {}, .err(_) => { return 16; } };
+
+    let a1 = g.get_bool(sig_a) match { .ok(v) => v, .err(_) => { return 17; } };
+    let b1 = g.get_bool(sig_b) match { .ok(v) => v, .err(_) => { return 18; } };
+    if !a1 || b1 { return 19; }
+    if g.dirty_log_cursor() != cur0 + 1u64 { return 20; }
+    if (g.sig_notify_count(sig_a) match { .ok(n) => n, .err(_) => 99u64 }) != 1u64 { return 21; }
+    if (g.sig_notify_count(sig_b) match { .ok(n) => n, .err(_) => 99u64 }) != 0u64 { return 22; }
+    let batch1 = g.collect_dirty_signals_since(cur0);
+    if batch1.full_resync_required
+        || batch1.signals.len() != 1
+        || !batch_contains_sig(batch1^, sig_a)
+        || batch_contains_sig(batch1^, sig_b)
+    {
+        return 23;
+    }
+    let cur1 = batch1.next_cursor;
+
+    // Verify B's queued_in_batch flag was cleared cleanly by mutating B in a fresh batch
+    g.begin_batch() match { .ok(_) => {}, .err(_) => { return 24; } };
+    let _ = g.set_bool(sig_b, true) match { .ok(b) => b, .err(_) => { return 25; } };
+    g.end_batch() match { .ok(_) => {}, .err(_) => { return 26; } };
+    let batch1b = g.collect_dirty_signals_since(cur1);
+    if batch1b.full_resync_required || batch1b.signals.len() != 1 || !batch_contains_sig(batch1b^, sig_b) {
+        return 27;
+    }
+    if (g.sig_notify_count(sig_b) match { .ok(n) => n, .err(_) => 99u64 }) != 1u64 { return 28; }
+    // Reset B back to false for subsequent cases
+    let _ = g.set_bool(sig_b, false) match { .ok(b) => b, .err(_) => { return 29; } };
+    let cur2 = g.dirty_log_cursor();
+    let a_notifies_before_2 = g.sig_notify_count(sig_a) match { .ok(n) => n, .err(_) => { return 30; } };
+
+    // Case 2 (overlapping same signal A):
+    // begin_batch -> A=false -> begin_tx(34) -> A=true -> abort_tx(34) -> end_batch
+    g.begin_batch() match { .ok(_) => {}, .err(_) => { return 31; } };
+    let _ = g.set_bool(sig_a, false) match { .ok(b) => b, .err(_) => { return 32; } };
+    g.begin_tx(34u64) match { .ok(_) => {}, .err(_) => { return 33; } };
+    let _ = g.set_bool(sig_a, true) match { .ok(b) => b, .err(_) => { return 34; } };
+    g.abort_tx(34u64) match { .ok(_) => {}, .err(_) => { return 35; } };
+    if g.dirty_log_cursor() != cur2 { return 36; }
+    g.end_batch() match { .ok(_) => {}, .err(_) => { return 37; } };
+
+    let a2 = g.get_bool(sig_a) match { .ok(v) => v, .err(_) => { return 38; } };
+    if a2 { return 39; }
+    if g.dirty_log_cursor() != cur2 + 1u64 { return 40; }
+    if (g.sig_notify_count(sig_a) match { .ok(n) => n, .err(_) => 99u64 }) != a_notifies_before_2 + 1u64 { return 41; }
+    let batch2 = g.collect_dirty_signals_since(cur2);
+    if batch2.full_resync_required || batch2.signals.len() != 1 || !batch_contains_sig(batch2^, sig_a) {
+        return 42;
+    }
+    let cur3 = batch2.next_cursor;
+
+    // Case 3 (overlapping same signal written again AFTER abort_tx before end_batch -> ZERO duplicate publish!):
+    // begin_batch -> X=10 -> begin_tx(35) -> X=99 -> abort_tx(35) -> X=20 -> end_batch
+    g.begin_batch() match { .ok(_) => {}, .err(_) => { return 43; } };
+    let _ = g.set_i64(sig_x, 10) match { .ok(b) => b, .err(_) => { return 44; } };
+    g.begin_tx(35u64) match { .ok(_) => {}, .err(_) => { return 45; } };
+    let _ = g.set_i64(sig_x, 99) match { .ok(b) => b, .err(_) => { return 46; } };
+    g.abort_tx(35u64) match { .ok(_) => {}, .err(_) => { return 47; } };
+    if (g.get_i64(sig_x) match { .ok(v) => v, .err(_) => -1 }) != 10 { return 48; }
+    let _ = g.set_i64(sig_x, 20) match { .ok(b) => b, .err(_) => { return 49; } };
+    g.end_batch() match { .ok(_) => {}, .err(_) => { return 50; } };
+
+    if (g.get_i64(sig_x) match { .ok(v) => v, .err(_) => -1 }) != 20 { return 51; }
+    if g.dirty_log_cursor() != cur3 + 1u64 { return 52; }
+    if (g.sig_notify_count(sig_x) match { .ok(n) => n, .err(_) => 99u64 }) != 1u64 { return 53; }
+    let batch3 = g.collect_dirty_signals_since(cur3);
+    if batch3.full_resync_required || batch3.signals.len() != 1 || !batch_contains_sig(batch3^, sig_x) {
+        return 54;
+    }
+    let cur4 = batch3.next_cursor;
+
+    // Case 4 (standalone begin_tx -> B=true -> abort_tx with NO outer batch):
+    let b_notifies_before_4 = g.sig_notify_count(sig_b) match { .ok(n) => n, .err(_) => { return 55; } };
+    g.begin_tx(36u64) match { .ok(_) => {}, .err(_) => { return 56; } };
+    let _ = g.set_bool(sig_b, true) match { .ok(b) => b, .err(_) => { return 57; } };
+    g.abort_tx(36u64) match { .ok(_) => {}, .err(_) => { return 58; } };
+    if (g.get_bool(sig_b) match { .ok(v) => v, .err(_) => true }) { return 59; }
+    if g.dirty_log_cursor() != cur4 { return 60; }
+    if (g.sig_notify_count(sig_b) match { .ok(n) => n, .err(_) => 99u64 }) != b_notifies_before_4 { return 61; }
+    // Verify B has zero stale queued_in_batch flag after standalone tx abort
+    g.begin_batch() match { .ok(_) => {}, .err(_) => { return 62; } };
+    let _ = g.set_bool(sig_b, true) match { .ok(b) => b, .err(_) => { return 63; } };
+    g.end_batch() match { .ok(_) => {}, .err(_) => { return 64; } };
+    if g.dirty_log_cursor() != cur4 + 1u64 { return 65; }
+    let _ = g.set_bool(sig_b, false) match { .ok(b) => b, .err(_) => { return 66; } };
+    let cur5 = g.dirty_log_cursor();
+
+    // Case 5 (nested tx abort poisons outer tx while preserving outer batch):
+    // begin_batch -> A=true -> begin_tx(37) -> B=true -> begin_tx(37) -> C=true -> abort_tx(37) -> commit_tx(37) [Err] -> end_batch
+    let a_notifies_before_5 = g.sig_notify_count(sig_a) match { .ok(n) => n, .err(_) => { return 67; } };
+    let b_notifies_before_5 = g.sig_notify_count(sig_b) match { .ok(n) => n, .err(_) => { return 68; } };
+    g.begin_batch() match { .ok(_) => {}, .err(_) => { return 69; } };
+    let _ = g.set_bool(sig_a, true) match { .ok(b) => b, .err(_) => { return 70; } };
+    g.begin_tx(37u64) match { .ok(_) => {}, .err(_) => { return 71; } };
+    let _ = g.set_bool(sig_b, true) match { .ok(b) => b, .err(_) => { return 72; } };
+    g.begin_tx(37u64) match { .ok(_) => {}, .err(_) => { return 73; } };
+    let _ = g.set_bool(sig_c, true) match { .ok(b) => b, .err(_) => { return 74; } };
+    g.abort_tx(37u64) match { .ok(_) => {}, .err(_) => { return 75; } };
+    g.commit_tx(37u64) match {
+        .ok(_) => { return 76; }
+        .err(_) => {}
+    };
+    if g.dirty_log_cursor() != cur5 { return 77; }
+    g.end_batch() match { .ok(_) => {}, .err(_) => { return 78; } };
+
+    if !(g.get_bool(sig_a) match { .ok(v) => v, .err(_) => false }) { return 79; }
+    if (g.get_bool(sig_b) match { .ok(v) => v, .err(_) => true }) { return 80; }
+    if (g.get_bool(sig_c) match { .ok(v) => v, .err(_) => true }) { return 81; }
+    if g.dirty_log_cursor() != cur5 + 1u64 { return 82; }
+    if (g.sig_notify_count(sig_a) match { .ok(n) => n, .err(_) => 99u64 }) != a_notifies_before_5 + 1u64 { return 83; }
+    if (g.sig_notify_count(sig_b) match { .ok(n) => n, .err(_) => 99u64 }) != b_notifies_before_5 { return 84; }
+    if (g.sig_notify_count(sig_c) match { .ok(n) => n, .err(_) => 99u64 }) != 0u64 { return 85; }
+    let batch5 = g.collect_dirty_signals_since(cur5);
+    if batch5.full_resync_required || batch5.signals.len() != 1 || !batch_contains_sig(batch5^, sig_a) {
+        return 86;
+    }
+    let cur6 = batch5.next_cursor;
+
+    // Case 6 (outer writes A=false, inner tx commits B=true, outer end_batch -> BOTH publish ONCE each!):
+    let a_notifies_before_6 = g.sig_notify_count(sig_a) match { .ok(n) => n, .err(_) => { return 87; } };
+    let b_notifies_before_6 = g.sig_notify_count(sig_b) match { .ok(n) => n, .err(_) => { return 88; } };
+    g.begin_batch() match { .ok(_) => {}, .err(_) => { return 89; } };
+    let _ = g.set_bool(sig_a, false) match { .ok(b) => b, .err(_) => { return 90; } };
+    g.begin_tx(38u64) match { .ok(_) => {}, .err(_) => { return 91; } };
+    let _ = g.set_bool(sig_b, true) match { .ok(b) => b, .err(_) => { return 92; } };
+    let _ = g.commit_tx(38u64) match { .ok(r) => r, .err(_) => { return 93; } };
+    // Outer batch is still open, so nothing published yet
+    if g.dirty_log_cursor() != cur6 { return 94; }
+    g.end_batch() match { .ok(_) => {}, .err(_) => { return 95; } };
+
+    if (g.get_bool(sig_a) match { .ok(v) => v, .err(_) => true }) { return 96; }
+    if !(g.get_bool(sig_b) match { .ok(v) => v, .err(_) => false }) { return 97; }
+    if g.dirty_log_cursor() != cur6 + 2u64 { return 98; }
+    if (g.sig_notify_count(sig_a) match { .ok(n) => n, .err(_) => 99u64 }) != a_notifies_before_6 + 1u64 { return 99; }
+    if (g.sig_notify_count(sig_b) match { .ok(n) => n, .err(_) => 99u64 }) != b_notifies_before_6 + 1u64 { return 100; }
+    let batch6 = g.collect_dirty_signals_since(cur6);
+    if batch6.full_resync_required
+        || batch6.signals.len() != 2
+        || !batch_contains_sig(batch6^, sig_a)
+        || !batch_contains_sig(batch6^, sig_b)
+    {
+        return 101;
+    }
+    let cur7 = batch6.next_cursor;
+
+    // Case 7 (interleaved: begin_batch -> X=30 -> begin_tx(39) -> Y=40 -> end_batch -> abort_tx(39)):
+    // Outer batch ended before tx aborted; abort_tx must flush outer X=30 (not strand it) and roll back Y=0!
+    let x_notifies_before_7 = g.sig_notify_count(sig_x) match { .ok(n) => n, .err(_) => { return 102; } };
+    g.begin_batch() match { .ok(_) => {}, .err(_) => { return 103; } };
+    let _ = g.set_i64(sig_x, 30) match { .ok(b) => b, .err(_) => { return 104; } };
+    g.begin_tx(39u64) match { .ok(_) => {}, .err(_) => { return 105; } };
+    let _ = g.set_i64(sig_y, 40) match { .ok(b) => b, .err(_) => { return 106; } };
+    g.end_batch() match { .ok(_) => {}, .err(_) => { return 107; } };
+    if g.dirty_log_cursor() != cur7 { return 108; }
+    g.abort_tx(39u64) match { .ok(_) => {}, .err(_) => { return 109; } };
+
+    if (g.get_i64(sig_x) match { .ok(v) => v, .err(_) => -1 }) != 30 { return 110; }
+    if (g.get_i64(sig_y) match { .ok(v) => v, .err(_) => -1 }) != 0 { return 111; }
+    if g.dirty_log_cursor() != cur7 + 1u64 { return 112; }
+    if (g.sig_notify_count(sig_x) match { .ok(n) => n, .err(_) => 99u64 }) != x_notifies_before_7 + 1u64 { return 113; }
+    if (g.sig_notify_count(sig_y) match { .ok(n) => n, .err(_) => 99u64 }) != 0u64 { return 114; }
+    let batch7 = g.collect_dirty_signals_since(cur7);
+    if batch7.full_resync_required
+        || batch7.signals.len() != 1
+        || !batch_contains_sig(batch7^, sig_x)
+        || batch_contains_sig(batch7^, sig_y)
+    {
+        return 115;
+    }
+    return 0;
+}

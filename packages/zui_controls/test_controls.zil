@@ -2775,7 +2775,109 @@ pub fn test_w1_live_binding_count_and_o1_unrelated_signal_skip() -> i32 {
     return 0;
 }
 
+// 26. W1 Regression (GPT-6 Round-16): Outer batch dirty signals survive inner tx abort for declarative sync
+//     (both disjoint A/B writes and overlapping A/A writes) and update button text immediately on first sync!
+pub fn test_w1_outer_batch_survives_inner_tx_abort_declarative_sync() -> i32 {
+    let root_id = zui_abi.RootId.new(108u64, 1u64);
+    var core_root = zui_core.Root.new(108u64, 1u64);
+    let scope = core_root.create_scope(core_root.root_scope()) match { .ok(s) => s, .err(_) => { return 1; } };
+    var graph = zui_core.ReactiveGraph.new(108u64);
 
+    let sig_a = graph.create_sig_bool(false) match { .ok(h) => h, .err(_) => { return 2; } };
+    let sig_b = graph.create_sig_bool(false) match { .ok(h) => h, .err(_) => { return 3; } };
 
+    let empty_kids: Vec<zui_controls.El> = Vec.new();
+    var u = zui_controls.UiBuilder.begin(root_id, 1u64);
+    let r = u.col("Panel", empty_kids.as_slice());
+    var tree = u.finish_build(r) match { .ok(t) => t, .err(_) => { return 4; } };
 
+    // Button depends ONLY on sig_a (initial false -> "切换深色", true -> "切换浅色")
+    let btn_id = zui_controls.declare_bound_button(
+        tree~, graph^, scope, r.node_id,
+        zui_controls.TextSource.derived1(sig_a, w1_test_theme_label_resolver),
+        zui_controls.TextSource.same_as_label(),
+        zui_controls.BoolSource.constant(false),
+        "Sec", zui_controls.ZssBinding.none(), 4001u32,
+    );
+    let bidx = tree.find_index_by_node_id(btn_id);
+    if bidx < 0 { return 5; }
 
+    let theme = zui_style.Theme.dark();
+    let _ = zui_controls.sync_declarative_bindings(tree~, graph^, zui_core.SigHandle.invalid(), theme^);
+    if !bytes_match(tree.nodes.as_slice()[bidx].text.as_slice(), "切换深色") { return 6; }
+    if !bytes_match(tree.nodes.as_slice()[bidx].a11y_name.as_slice(), "切换深色") { return 7; }
+
+    // 1. Disjoint A/B (exact GPT-6 Round-16 counterexample):
+    //    begin_batch() -> set_bool(A, true) -> begin_tx(33) -> set_bool(B, true) -> abort_tx(33) -> end_batch()
+    graph.begin_batch() match { .ok(_) => {}, .err(_) => { return 8; } };
+    let _ = graph.set_bool(sig_a, true) match { .ok(v) => v, .err(_) => { return 9; } };
+    graph.begin_tx(33u64) match { .ok(_) => {}, .err(_) => { return 10; } };
+    let _ = graph.set_bool(sig_b, true) match { .ok(v) => v, .err(_) => { return 11; } };
+    graph.abort_tx(33u64) match { .ok(_) => {}, .err(_) => { return 12; } };
+    graph.end_batch() match { .ok(_) => {}, .err(_) => { return 13; } };
+
+    if !(graph.get_bool(sig_a) match { .ok(v) => v, .err(_) => false }) { return 14; }
+    if (graph.get_bool(sig_b) match { .ok(v) => v, .err(_) => true }) { return 15; }
+
+    let rep1 = zui_controls.sync_declarative_bindings(tree~, graph^, zui_core.SigHandle.invalid(), theme^);
+    if !rep1.used_incremental_dirty_path
+        || rep1.dirty_signals_count != 1
+        || rep1.buckets_scanned != 1
+        || rep1.bindings_scanned != 1
+        || rep1.bindings_evaluated != 1
+    {
+        return 16;
+    }
+    if !bytes_match(tree.nodes.as_slice()[bidx].text.as_slice(), "切换浅色") { return 17; }
+    if !bytes_match(tree.nodes.as_slice()[bidx].a11y_name.as_slice(), "切换浅色") { return 18; }
+
+    let rep1_idle = zui_controls.sync_declarative_bindings(tree~, graph^, zui_core.SigHandle.invalid(), theme^);
+    if !rep1_idle.used_incremental_dirty_path
+        || rep1_idle.dirty_signals_count != 0
+        || rep1_idle.buckets_scanned != 0
+        || rep1_idle.bindings_scanned != 0
+        || rep1_idle.bindings_evaluated != 0
+    {
+        return 19;
+    }
+    if !bytes_match(tree.nodes.as_slice()[bidx].text.as_slice(), "切换浅色") { return 20; }
+
+    // 2. Overlapping A/A write: reset A to false ("切换深色"), then:
+    //    begin_batch() -> set_bool(A, true) -> begin_tx(34) -> set_bool(A, false) -> abort_tx(34) -> end_batch()
+    let _ = graph.set_bool(sig_a, false) match { .ok(v) => v, .err(_) => { return 21; } };
+    let _ = zui_controls.sync_declarative_bindings(tree~, graph^, zui_core.SigHandle.invalid(), theme^);
+    if !bytes_match(tree.nodes.as_slice()[bidx].text.as_slice(), "切换深色") { return 22; }
+
+    graph.begin_batch() match { .ok(_) => {}, .err(_) => { return 23; } };
+    let _ = graph.set_bool(sig_a, true) match { .ok(v) => v, .err(_) => { return 24; } };
+    graph.begin_tx(34u64) match { .ok(_) => {}, .err(_) => { return 25; } };
+    let _ = graph.set_bool(sig_a, false) match { .ok(v) => v, .err(_) => { return 26; } };
+    graph.abort_tx(34u64) match { .ok(_) => {}, .err(_) => { return 27; } };
+    graph.end_batch() match { .ok(_) => {}, .err(_) => { return 28; } };
+
+    if !(graph.get_bool(sig_a) match { .ok(v) => v, .err(_) => false }) { return 29; }
+
+    let rep2 = zui_controls.sync_declarative_bindings(tree~, graph^, zui_core.SigHandle.invalid(), theme^);
+    if !rep2.used_incremental_dirty_path
+        || rep2.dirty_signals_count != 1
+        || rep2.buckets_scanned != 1
+        || rep2.bindings_scanned != 1
+        || rep2.bindings_evaluated != 1
+    {
+        return 30;
+    }
+    if !bytes_match(tree.nodes.as_slice()[bidx].text.as_slice(), "切换浅色") { return 31; }
+    if !bytes_match(tree.nodes.as_slice()[bidx].a11y_name.as_slice(), "切换浅色") { return 32; }
+
+    let rep2_idle = zui_controls.sync_declarative_bindings(tree~, graph^, zui_core.SigHandle.invalid(), theme^);
+    if !rep2_idle.used_incremental_dirty_path
+        || rep2_idle.dirty_signals_count != 0
+        || rep2_idle.buckets_scanned != 0
+        || rep2_idle.bindings_scanned != 0
+        || rep2_idle.bindings_evaluated != 0
+    {
+        return 33;
+    }
+    if !bytes_match(tree.nodes.as_slice()[bidx].text.as_slice(), "切换浅色") { return 34; }
+    return 0;
+}

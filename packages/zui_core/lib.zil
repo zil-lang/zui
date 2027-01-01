@@ -1214,6 +1214,7 @@ pub struct ReactiveGraph {
     tx_owner: u64,
     tx_poisoned: bool,
     tx_saved_model_rev: u64,
+    tx_saved_deferred_len: i64,
     tx_journal: Vec<TxUndoEntry>,
     deferred_dirty_sigs: Vec<SigHandle>,
     total_notifications_flushed: u64,
@@ -1239,6 +1240,7 @@ impl ReactiveGraph {
             tx_owner: 0u64,
             tx_poisoned: false,
             tx_saved_model_rev: 1u64,
+            tx_saved_deferred_len: 0,
             tx_journal: Vec.new(),
             deferred_dirty_sigs: Vec.new(),
             total_notifications_flushed: 0u64,
@@ -1783,6 +1785,7 @@ impl ReactiveGraph {
             self.tx_depth = 1;
             self.tx_poisoned = false;
             self.tx_saved_model_rev = self.model_rev;
+            self.tx_saved_deferred_len = self.deferred_dirty_sigs.len();
             self.clear_tx_journal_flags();
             return ();
         }
@@ -1812,7 +1815,14 @@ impl ReactiveGraph {
             };
         }
         self.model_rev = self.tx_saved_model_rev;
-        var di: i64 = 0;
+        let saved_len = if self.tx_saved_deferred_len < 0 {
+            0
+        } else if self.tx_saved_deferred_len > self.deferred_dirty_sigs.len() {
+            self.deferred_dirty_sigs.len()
+        } else {
+            self.tx_saved_deferred_len
+        };
+        var di: i64 = saved_len;
         while di < self.deferred_dirty_sigs.len() {
             let sh = self.deferred_dirty_sigs.at(di).*;
             self.sigs.get_mut(sh.handle) match {
@@ -1821,10 +1831,24 @@ impl ReactiveGraph {
             };
             di += 1;
         }
-        self.deferred_dirty_sigs.truncate(0);
+        self.deferred_dirty_sigs.truncate(saved_len);
+        self.tx_saved_deferred_len = 0;
         self.tx_depth = 0;
         self.tx_owner = 0u64;
         self.tx_poisoned = false;
+        if self.batch_depth == 0 && self.deferred_dirty_sigs.len() > 0 {
+            self.model_rev += 1u64;
+            var fi: i64 = 0;
+            while fi < self.deferred_dirty_sigs.len() {
+                let sh = self.deferred_dirty_sigs.at(fi).*;
+                self.sigs.get_mut(sh.handle) match {
+                    .ok(node) => { node.rev = self.model_rev; }
+                    .err(_) => {}
+                };
+                fi += 1;
+            }
+            self.flush_deferred_notifications();
+        }
     }
 
     // Inner or outer failure rolls back the entire transaction atomically.
@@ -1874,6 +1898,7 @@ impl ReactiveGraph {
         self.tx_depth -= 1;
         if self.tx_depth == 0 {
             self.clear_tx_journal_flags();
+            self.tx_saved_deferred_len = 0;
             self.tx_owner = 0u64;
             if self.batch_depth == 0 && self.deferred_dirty_sigs.len() > 0 {
                 self.model_rev += 1u64;
