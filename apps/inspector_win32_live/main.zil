@@ -146,7 +146,23 @@ extern "C" fn SetTimer(window: c_handle, id: usize, elapse_ms: u32, timer_func: 
 extern "C" fn KillTimer(window: c_handle, id: usize) -> i32;
 extern "C" fn GetKeyState(vkey: i32) -> i16;
 
-// kernel32.dll (kernel-atomic exclusive temp-file creation for prefs & PPM exports)
+// kernel32.dll (kernel-atomic exclusive temp-file creation & OS file-identity resolution)
+struct WinByHandleFileInfo {
+    file_attributes: u32,      // offset 0
+    creation_low: u32,         // offset 4
+    creation_high: u32,        // offset 8
+    last_access_low: u32,      // offset 12
+    last_access_high: u32,     // offset 16
+    last_write_low: u32,       // offset 20
+    last_write_high: u32,      // offset 24
+    volume_serial_number: u32, // offset 28
+    file_size_high: u32,       // offset 32
+    file_size_low: u32,        // offset 36
+    number_of_links: u32,      // offset 40
+    file_index_high: u32,      // offset 44
+    file_index_low: u32,       // offset 48
+} // exact 52 bytes, 4-byte aligned
+
 extern "C" fn CreateFileW(
     file_name: u8^&,
     desired_access: u32,
@@ -166,6 +182,371 @@ extern "C" fn WriteFile(
 extern "C" fn CloseHandle(handle: i64) -> i32;
 extern "C" fn DeleteFileW(file_name: u8^&) -> i32;
 extern "C" fn GetLastError() -> u32;
+extern "C" fn GetCurrentDirectoryW(buffer_len: u32, buffer: u8~&) -> u32;
+extern "C" fn GetFullPathNameW(
+    file_name: u8^&,
+    buffer_len: u32,
+    buffer: u8~&,
+    file_part: c_handle,
+) -> u32;
+extern "C" fn GetFileInformationByHandle(
+    file: i64,
+    info: WinByHandleFileInfo~&,
+) -> i32;
+extern "C" fn GetFileInformationByHandleEx(
+    file: i64,
+    info_class: i32,
+    file_info: u8~&,
+    buffer_size: u32,
+) -> i32;
+extern "C" fn CompareStringOrdinal(
+    lp_string1: u8^&,
+    cch_count1: i32,
+    lp_string2: u8^&,
+    cch_count2: i32,
+    b_ignore_case: i32,
+) -> i32;
+extern "C" fn GetFileAttributesW(file_name: u8^&) -> u32;
+
+// Real Win32 OS leaf-name equivalence comparator using kernel32 `CompareStringOrdinal`
+// (handles full NTFS/Unicode case-folding including Cyrillic, Greek, etc., while respecting
+// per-directory case sensitivity via `policy`).
+// Fail-closed (`true`) if UTF-16 encoding or `CompareStringOrdinal` reports an error (`0`).
+pub fn win32_leaf_names_conflict(
+    a_leaf: [u8]^,
+    b_leaf: [u8]^,
+    policy: zui_inspector_core.PathMatchPolicy,
+) -> bool {
+    if a_leaf.len() == 0 || b_leaf.len() == 0 {
+        return true;
+    }
+    let sa = if policy.is_windows() {
+        zui_inspector_core.win_trim_leaf_slice(a_leaf)
+    } else {
+        a_leaf
+    };
+    let sb = if policy.is_windows() {
+        zui_inspector_core.win_trim_leaf_slice(b_leaf)
+    } else {
+        b_leaf
+    };
+    let wa = win32.encode_utf16_le_nul(sa);
+    let wb = win32.encode_utf16_le_nul(sb);
+    let was = wa.as_slice();
+    let wbs = wb.as_slice();
+    if was.len() < 2 || wbs.len() < 2 {
+        return true;
+    }
+    let cch_a = i32((was.len() / 2) - 1);
+    let cch_b = i32((wbs.len() / 2) - 1);
+    let ignore_case: i32 = if policy.is_windows() { 1 } else { 0 };
+    let cmp = trust {
+        CompareStringOrdinal(was[0]^, cch_a, wbs[0]^, cch_b, ignore_case)
+    };
+    if cmp == 0 {
+        return true;
+    }
+    return cmp == 2; // CSTR_EQUAL = 2
+}
+
+fn win32_current_working_dir_utf8() -> Vec<u8> {
+    var wbuf: [u8; 8192] = [0u8; 8192];
+    var n: u32 = 0u32;
+    trust {
+        n = GetCurrentDirectoryW(4096u32, wbuf[0]~);
+    }
+    if n > 0u32 && n < 4096u32 {
+        return win32.decode_utf16_le_units(wbuf[0..8192], i64(n));
+    }
+    if n >= 4096u32 {
+        let cap_units = i64(n) + 1;
+        var dyn_buf: Vec<u8> = Vec.new();
+        let _ = dyn_buf.reserve(cap_units * 2);
+        var z: i64 = 0;
+        while z < cap_units * 2 {
+            dyn_buf.push(0u8);
+            z += 1;
+        }
+        let m = dyn_buf.as_mut_slice();
+        var n2: u32 = 0u32;
+        trust {
+            n2 = GetCurrentDirectoryW(u32(cap_units), m[0]~);
+        }
+        if n2 > 0u32 && i64(n2) < cap_units {
+            return win32.decode_utf16_le_units(dyn_buf.as_slice(), i64(n2));
+        }
+    }
+    return zui_inspector_core.current_working_dir_bytes();
+}
+
+fn win32_full_path_utf8(raw_path: [u8]^) -> Option<Vec<u8>> {
+    if raw_path.len() == 0 {
+        return Option.None();
+    }
+    let wpath = win32.encode_utf16_le_nul(raw_path);
+    let wslice = wpath.as_slice();
+    if wslice.len() < 2 {
+        return Option.None();
+    }
+    var wbuf: [u8; 8192] = [0u8; 8192];
+    var n: u32 = 0u32;
+    trust {
+        n = GetFullPathNameW(wslice[0]^, 4096u32, wbuf[0]~, c_null());
+    }
+    if n > 0u32 && n < 4096u32 {
+        return Option.Some(win32.decode_utf16_le_units(wbuf[0..8192], i64(n)));
+    }
+    if n >= 4096u32 {
+        let cap_units = i64(n) + 1;
+        var dyn_buf: Vec<u8> = Vec.new();
+        let _ = dyn_buf.reserve(cap_units * 2);
+        var z: i64 = 0;
+        while z < cap_units * 2 {
+            dyn_buf.push(0u8);
+            z += 1;
+        }
+        let m = dyn_buf.as_mut_slice();
+        var n2: u32 = 0u32;
+        trust {
+            n2 = GetFullPathNameW(wslice[0]^, u32(cap_units), m[0]~, c_null());
+        }
+        if n2 > 0u32 && i64(n2) < cap_units {
+            return Option.Some(win32.decode_utf16_le_units(dyn_buf.as_slice(), i64(n2)));
+        }
+    }
+    return Option.None();
+}
+
+fn is_win_dot_or_dotdot(s: [u8]^) -> bool {
+    if s.len() == 1 && s[0] == 46u8 {
+        return true;
+    }
+    if s.len() == 2 && s[0] == 46u8 && s[1] == 46u8 {
+        return true;
+    }
+    return false;
+}
+
+// Queries Win32 file/directory identity via `CreateFileW(..., SHARE_ALL, OPEN_EXISTING,
+// FILE_FLAG_BACKUP_SEMANTICS)` + `GetFileInformationByHandle` and optional per-directory
+// `GetFileInformationByHandleEx(FileCaseSensitiveInfo = 23)`.
+// Returns `(status, vol_serial, index_hi, index_lo, dir_case_sensitive)`:
+//   status = 0 => exists and identity queried
+//   status = 1 => does not exist (ERROR_FILE_NOT_FOUND / ERROR_PATH_NOT_FOUND / ERROR_INVALID_NAME / ERROR_DIRECTORY)
+//   status = 2 => exists or access/sharing error (indeterminate -> fail-closed!)
+//   dir_case_sensitive = 1 only when FileCaseSensitiveInfo explicitly reports FILE_CS_FLAG_CASE_SENSITIVE_DIR (1);
+//   0 on standard case-insensitive directories or fallback (NEVER misclassifies case-insensitive dirs as sensitive!).
+fn win32_query_handle_identity(path: [u8]^, query_case_sens: bool) -> (i32, u64, u64, u64, i32) {
+    if path.len() == 0 {
+        return (1, 0u64, 0u64, 0u64, -1);
+    }
+    let wpath = win32.encode_utf16_le_nul(path);
+    let wslice = wpath.as_slice();
+    if wslice.len() < 2 {
+        return (2, 0u64, 0u64, 0u64, -1);
+    }
+    var handle: i64 = -1;
+    var err: u32 = 0u32;
+    let first_access: u32 = if query_case_sens { 128u32 } else { 0u32 }; // FILE_READ_ATTRIBUTES=0x80 or 0
+    trust {
+        // share=7 (READ|WRITE|DELETE), creation=3 (OPEN_EXISTING), flags=0x02000000 (FILE_FLAG_BACKUP_SEMANTICS)
+        handle = CreateFileW(wslice[0]^, first_access, 7u32, c_null(), 3u32, 33554432u32, c_null());
+        if handle == -1 || handle == 0 {
+            err = GetLastError();
+            if query_case_sens && err != 2u32 && err != 3u32 && err != 123u32 && err != 267u32 {
+                handle = CreateFileW(wslice[0]^, 0u32, 7u32, c_null(), 3u32, 33554432u32, c_null());
+                if handle == -1 || handle == 0 {
+                    err = GetLastError();
+                }
+            }
+        }
+    }
+    if handle == -1 || handle == 0 {
+        if err == 2u32 || err == 3u32 || err == 123u32 || err == 267u32 {
+            // Distinguish a dangling symlink / reparse point from a genuinely missing file:
+            // CreateFileW(OPEN_EXISTING) follows reparse points and reports not-found when the
+            // target is missing, whereas GetFileAttributesW inspects the link entry itself.
+            // INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF (4294967295u32),
+            // FILE_ATTRIBUTE_REPARSE_POINT = 0x0400 (1024u32).
+            var attrs: u32 = 4294967295u32;
+            trust {
+                attrs = GetFileAttributesW(wslice[0]^);
+            }
+            if attrs != 4294967295u32 && (attrs & 1024u32) != 0u32 {
+                return (2, 0u64, 0u64, 0u64, -1);
+            }
+            return (1, 0u64, 0u64, 0u64, -1);
+        }
+        return (2, 0u64, 0u64, 0u64, -1);
+    }
+    var info = WinByHandleFileInfo {
+        file_attributes: 0u32,
+        creation_low: 0u32,
+        creation_high: 0u32,
+        last_access_low: 0u32,
+        last_access_high: 0u32,
+        last_write_low: 0u32,
+        last_write_high: 0u32,
+        volume_serial_number: 0u32,
+        file_size_high: 0u32,
+        file_size_low: 0u32,
+        number_of_links: 0u32,
+        file_index_high: 0u32,
+        file_index_low: 0u32,
+    };
+    var ok_info: i32 = 0;
+    var cs_mode: i32 = -1;
+    var cs_buf: [u8; 4] = [0u8; 4];
+    trust {
+        ok_info = GetFileInformationByHandle(handle, info~);
+        if ok_info != 0 && query_case_sens {
+            // FileCaseSensitiveInfo = 23, FILE_CASE_SENSITIVE_INFO = 4-byte ULONG Flags
+            let ok_cs = GetFileInformationByHandleEx(handle, 23, cs_buf[0]~, 4u32);
+            if ok_cs != 0 && (cs_buf[0] & 1u8) != 0u8 {
+                cs_mode = 1;
+            } else {
+                cs_mode = 0;
+            }
+        }
+        let _ = CloseHandle(handle);
+    }
+    if ok_info == 0 {
+        return (2, 0u64, 0u64, 0u64, -1);
+    }
+    return (
+        0,
+        u64(info.volume_serial_number),
+        u64(info.file_index_high),
+        u64(info.file_index_low),
+        cs_mode,
+    );
+}
+
+fn resolve_win32_path_identity(cwd: [u8]^, raw_path: [u8]^) -> zui_inspector_core.ResolvedPathIdentity {
+    if raw_path.len() == 0 {
+        return zui_inspector_core.ResolvedPathIdentity.empty();
+    }
+    let full_path = win32_full_path_utf8(raw_path) match {
+        Option.Some(fp) => fp,
+        Option.None() => zui_inspector_core.normalize_path_lexical_with_policy(
+            cwd,
+            raw_path,
+            zui_inspector_core.PathMatchPolicy.WindowsCaseInsensitive,
+        ),
+    };
+    let (full_parent, full_leaf) = zui_inspector_core.split_parent_and_leaf(
+        full_path.as_slice(),
+        zui_inspector_core.PathMatchPolicy.WindowsCaseInsensitive,
+    );
+
+    // Query raw_path directly through the OS first (before any string splitting).
+    let (f_rc, f_vol, f_hi, f_lo, _) = win32_query_handle_identity(raw_path, false);
+    if f_rc == 0 {
+        let (p_rc, p_vol, p_hi, p_lo, p_cs) = if full_parent.len() > 0 {
+            win32_query_handle_identity(full_parent.as_slice(), true)
+        } else {
+            (1, 0u64, 0u64, 0u64, -1)
+        };
+        let eff_p_vol = if p_rc == 0 { p_vol } else { 0u64 };
+        let eff_p_hi = if p_rc == 0 { p_hi } else { 0u64 };
+        let eff_p_lo = if p_rc == 0 { p_lo } else { 0u64 };
+        var id = zui_inspector_core.ResolvedPathIdentity.existing(
+            f_vol,
+            f_hi,
+            f_lo,
+            eff_p_vol,
+            eff_p_hi,
+            eff_p_lo,
+            full_leaf,
+            full_path,
+        );
+        if p_rc == 0 {
+            id.set_parent_case_sensitive(p_cs);
+        }
+        return id;
+    }
+    if f_rc == 2 {
+        return zui_inspector_core.ResolvedPathIdentity.unresolvable_indeterminate(full_path);
+    }
+
+    // Target does not exist: split raw_path into `(raw_parent, raw_leaf)` WITHOUT collapsing `..`
+    // in user code first so junctions/symlinks before `..` are queried through Win32 CreateFileW.
+    let (raw_parent, raw_leaf) = zui_inspector_core.split_parent_and_leaf(
+        raw_path,
+        zui_inspector_core.PathMatchPolicy.WindowsCaseInsensitive,
+    );
+    if raw_leaf.len() == 0 || is_win_dot_or_dotdot(raw_leaf.as_slice()) {
+        let (fp_rc, fp_vol, fp_hi, fp_lo, _) = win32_query_handle_identity(full_path.as_slice(), false);
+        if fp_rc == 0 {
+            return zui_inspector_core.ResolvedPathIdentity.existing(
+                fp_vol,
+                fp_hi,
+                fp_lo,
+                0u64,
+                0u64,
+                0u64,
+                full_leaf,
+                full_path,
+            );
+        }
+        if fp_rc == 2 {
+            return zui_inspector_core.ResolvedPathIdentity.unresolvable_indeterminate(full_path);
+        }
+        return zui_inspector_core.ResolvedPathIdentity.missing_parent(full_leaf, full_path);
+    }
+
+    var p_rc: i32 = 1;
+    var p_vol: u64 = 0u64;
+    var p_hi: u64 = 0u64;
+    var p_lo: u64 = 0u64;
+    var p_cs: i32 = -1;
+    if raw_parent.len() > 0 {
+        let (r1, v1, h1, l1, c1) = win32_query_handle_identity(raw_parent.as_slice(), true);
+        p_rc = r1;
+        p_vol = v1;
+        p_hi = h1;
+        p_lo = l1;
+        p_cs = c1;
+        if p_rc == 1 && full_parent.len() > 0 {
+            let (r2, v2, h2, l2, c2) = win32_query_handle_identity(full_parent.as_slice(), true);
+            p_rc = r2;
+            p_vol = v2;
+            p_hi = h2;
+            p_lo = l2;
+            p_cs = c2;
+        }
+    } else if full_parent.len() > 0 {
+        let (r2, v2, h2, l2, c2) = win32_query_handle_identity(full_parent.as_slice(), true);
+        p_rc = r2;
+        p_vol = v2;
+        p_hi = h2;
+        p_lo = l2;
+        p_cs = c2;
+    } else {
+        let (r3, v3, h3, l3, c3) = win32_query_handle_identity(".", true);
+        p_rc = r3;
+        p_vol = v3;
+        p_hi = h3;
+        p_lo = l3;
+        p_cs = c3;
+    }
+
+    if p_rc == 0 {
+        var id = zui_inspector_core.ResolvedPathIdentity.missing_with_parent(
+            p_vol,
+            p_hi,
+            p_lo,
+            raw_leaf,
+            full_path,
+        );
+        id.set_parent_case_sensitive(p_cs);
+        return id;
+    }
+    if p_rc == 2 {
+        return zui_inspector_core.ResolvedPathIdentity.unresolvable_indeterminate(full_path);
+    }
+    return zui_inspector_core.ResolvedPathIdentity.missing_parent(raw_leaf, full_path);
+}
 
 // ===== 2. Kernel-Atomic Win32 Exclusive Temp-File Creator (`CREATE_NEW = 1u32`) =====
 // Contract matches `zui_inspector_core.write_file_atomic_exclusive_with`:
@@ -626,14 +1007,26 @@ pub fn main() -> i32 {
         return 4;
     }
 
-    let cwd = zui_inspector_core.current_working_dir_bytes();
-    let conflict = zui_inspector_core.check_output_path_conflicts(
+    let cwd = win32_current_working_dir_utf8();
+    let empty_id = zui_inspector_core.ResolvedPathIdentity.empty();
+    let id_a = resolve_win32_path_identity(cwd.as_slice(), path_a.as_slice());
+    let id_b = resolve_win32_path_identity(cwd.as_slice(), path_b.as_slice());
+    let id_prefs = resolve_win32_path_identity(cwd.as_slice(), prefs_arg.as_slice());
+    let id_ppm = resolve_win32_path_identity(cwd.as_slice(), ppm_arg.as_slice());
+    let conflict = zui_inspector_core.check_output_path_conflicts_resolved_with_leaf_cmp(
         cwd.as_slice(),
+        zui_inspector_core.PathMatchPolicy.WindowsCaseInsensitive,
         path_a.as_slice(),
+        id_a^,
         path_b.as_slice(),
+        id_b^,
         "",
+        empty_id^,
         prefs_arg.as_slice(),
+        id_prefs^,
         ppm_arg.as_slice(),
+        id_ppm^,
+        win32_leaf_names_conflict,
     );
     if !conflict.ok {
         let _ = io.println(string.as_bytes(conflict.message^));
@@ -723,7 +1116,11 @@ pub fn main() -> i32 {
         host.driver~,
         win32.create_win32_font_registry(),
     );
-    core.set_protected_output_paths(prefs_arg.as_slice(), ppm_arg.as_slice());
+    core.set_path_match_policy(zui_inspector_core.PathMatchPolicy.WindowsCaseInsensitive);
+    core.set_protected_output_paths(
+        id_prefs.canonical_path.as_slice(),
+        id_ppm.canonical_path.as_slice(),
+    );
 
     if path_a.len() > 0 && path_b.len() > 0 {
         let lout = core.load_external_pair(host.driver~, path_a.as_slice(), path_b.as_slice());
@@ -979,6 +1376,35 @@ pub fn main() -> i32 {
     if timer_active {
         trust {
             let _ = KillTimer(window.raw, 1usize);
+        }
+    }
+
+    // Re-verify Win32 OS file-identity conflict guard before writing PPM or prefs (protects after interactive swap-B).
+    if exit_code == 0 && (ppm_arg.len() > 0 || prefs_arg.len() > 0) {
+        let cur_a = string.as_bytes(core.path_a^);
+        let cur_b = string.as_bytes(core.path_b^);
+        let post_id_a = resolve_win32_path_identity(cwd.as_slice(), cur_a);
+        let post_id_b = resolve_win32_path_identity(cwd.as_slice(), cur_b);
+        let post_id_prefs = resolve_win32_path_identity(cwd.as_slice(), prefs_arg.as_slice());
+        let post_id_ppm = resolve_win32_path_identity(cwd.as_slice(), ppm_arg.as_slice());
+        let post_conf = zui_inspector_core.check_output_path_conflicts_resolved_with_leaf_cmp(
+            cwd.as_slice(),
+            zui_inspector_core.PathMatchPolicy.WindowsCaseInsensitive,
+            cur_a,
+            post_id_a^,
+            cur_b,
+            post_id_b^,
+            "",
+            empty_id^,
+            prefs_arg.as_slice(),
+            post_id_prefs^,
+            ppm_arg.as_slice(),
+            post_id_ppm^,
+            win32_leaf_names_conflict,
+        );
+        if !post_conf.ok {
+            let _ = io.println(string.as_bytes(post_conf.message^));
+            exit_code = 5;
         }
     }
 

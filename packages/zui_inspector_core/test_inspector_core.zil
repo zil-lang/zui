@@ -1084,6 +1084,542 @@ pub fn test_r8_p0_exclusive_temp_preserves_preexisting_tmp_and_ppm_error() -> i3
     return 0;
 }
 
+fn vec_from_bytes(s: [u8]^) -> Vec<u8> {
+    var out: Vec<u8> = Vec.new();
+    core_mod.push_bytes(out~, s);
+    return out;
+}
+
+// Test 16 (Round 10 P0 · UI-4): Windows & Cross-Platform Output Path Conflict Protection.
+// Verifies:
+// 1. All 3 exact GPT-6 Round-9 Windows cases via `check_output_path_conflicts` (Auto policy).
+// 2. Mixed slash/case/dotdot, drive-root-relative `\work\clip.zrec`, same-drive `C:clip.zrec`,
+//    unanchored drive-relative `D:...` fail-closed, `\\?\C:\...`, UNC `\\?\UNC\...`, trailing dot/space.
+// 3. Case-sensitive POSIX strictly preserved (`Clip.zrec` != `clip.zrec` on `/tmp/work`).
+// 4. OS file/parent identity (`ResolvedPathIdentity`): hard-link `(dev, hi, lo)` conflict,
+//    same-parent + case-folded leaf under Windows vs distinct under POSIX, symlinked-parent match,
+//    missing-parent non-matching output ALLOW (preserves write-time exit 6!), and indeterminate fail-closed!
+pub fn test_ui4_windows_and_posix_path_conflicts_and_os_identity() -> i32 {
+    // 16a. Exact 3 GPT-6 Round-9 Windows cases (`Auto` detects Windows paths cleanly on Linux & Windows!)
+    if core_mod.check_output_path_conflicts("C:/work", "Clip.zrec", "", "", "", "./Clip.zrec").ok {
+        return fail(1);
+    }
+    if core_mod.check_output_path_conflicts("C:/work", "Clip.zrec", "", "", "", "clip.zrec").ok {
+        return fail(2);
+    }
+    if core_mod.check_output_path_conflicts("C:\\work", "Clip.zrec", "", "", "", "C:\\work\\Clip.zrec").ok {
+        return fail(3);
+    }
+
+    // 16b. Mixed slash/case/dotdot, drive-relative, extended prefix, UNC, trailing dot/space
+    if core_mod.check_output_path_conflicts("C:\\work", "Clip.zrec", "", "", "", "c:/WORK/sub/../CLIP.ZREC").ok {
+        return fail(4);
+    }
+    if core_mod.check_output_path_conflicts("C:\\work", "Clip.zrec", "", "", "", "\\work\\clip.zrec").ok {
+        return fail(5);
+    }
+    if core_mod.check_output_path_conflicts("C:\\work", "Clip.zrec", "", "", "", "C:clip.zrec").ok {
+        return fail(6);
+    }
+    if core_mod.check_output_path_conflicts("C:\\work", "Clip.zrec", "", "", "", "\\\\?\\C:\\work\\Clip.zrec").ok {
+        return fail(7);
+    }
+    if core_mod.check_output_path_conflicts(
+        "\\\\server\\share\\work",
+        "Clip.zrec",
+        "",
+        "",
+        "",
+        "\\\\?\\UNC\\SERVER\\Share\\work\\clip.zrec",
+    ).ok {
+        return fail(8);
+    }
+    // Windows trailing dots & spaces alias the same file component
+    if core_mod.check_output_path_conflicts("C:\\work", "Clip.zrec", "", "", "", "Clip.zrec.").ok {
+        return fail(9);
+    }
+    if core_mod.check_output_path_conflicts("C:\\work", "Clip.zrec", "", "", "", "clip.zrec   ").ok {
+        return fail(10);
+    }
+    // Unanchored drive-relative `D:foo.zrec` when cwd is on `C:` fails closed against same drive `D:`,
+    // while cleanly allowing a different drive `E:`.
+    if core_mod.check_output_path_conflicts("C:\\work", "D:\\other\\a.zrec", "", "", "", "D:foo.zrec").ok {
+        return fail(11);
+    }
+    if !core_mod.check_output_path_conflicts("C:\\work", "E:\\other\\a.zrec", "", "", "", "D:foo.zrec").ok {
+        return fail(12);
+    }
+    // Output-vs-output case collision on Windows (`out.prefs` vs `OUT.PREFS`)
+    if core_mod.check_output_path_conflicts("C:\\work", "Clip.zrec", "", "", "out.prefs", "OUT.PREFS").ok {
+        return fail(13);
+    }
+    // Distinct Windows filenames MUST be allowed!
+    if !core_mod.check_output_path_conflicts("C:\\work", "Clip.zrec", "CandB.zrec", "", "safe.prefs", "safe.ppm").ok {
+        return fail(14);
+    }
+
+    // 16c. Case-sensitive POSIX MUST remain strictly case-sensitive!
+    if !core_mod.check_output_path_conflicts("/tmp/work", "Clip.zrec", "", "", "", "clip.zrec").ok {
+        return fail(15);
+    }
+    if !core_mod.check_output_path_conflicts_with_policy(
+        "/tmp/work",
+        core_mod.PathMatchPolicy.PosixCaseSensitive,
+        "Clip.zrec",
+        "",
+        "",
+        "",
+        "clip.zrec",
+    ).ok {
+        return fail(16);
+    }
+    if core_mod.check_output_path_conflicts("/tmp/work", "Clip.zrec", "", "", "", "/tmp/work/./Clip.zrec").ok {
+        return fail(17);
+    }
+    // On POSIX, trailing dot is a distinct filename (`Clip.zrec.` != `Clip.zrec`).
+    if !core_mod.check_output_path_conflicts("/tmp/work", "Clip.zrec", "", "", "", "Clip.zrec.").ok {
+        return fail(18);
+    }
+
+    // 16d. Resolved OS file identity tests (`check_output_path_conflicts_resolved`)
+    let empty_id = core_mod.ResolvedPathIdentity.empty();
+
+    // Hard link in different directories: lexically distinct, SAME `(dev, hi, lo)` -> REJECT!
+    let id_hl_a = core_mod.ResolvedPathIdentity.existing(
+        7u64, 0u64, 4242u64,
+        7u64, 0u64, 100u64,
+        vec_from_bytes("Clip.zrec"),
+        vec_from_bytes("/tmp/dir_a/Clip.zrec"),
+    );
+    let id_hl_ppm = core_mod.ResolvedPathIdentity.existing(
+        7u64, 0u64, 4242u64,
+        7u64, 0u64, 200u64,
+        vec_from_bytes("different_hardlink.ppm"),
+        vec_from_bytes("/tmp/dir_b/different_hardlink.ppm"),
+    );
+    let r_hl = core_mod.check_output_path_conflicts_resolved(
+        "/tmp",
+        core_mod.PathMatchPolicy.PosixCaseSensitive,
+        "/tmp/dir_a/Clip.zrec",
+        id_hl_a^,
+        "",
+        empty_id^,
+        "",
+        empty_id^,
+        "",
+        empty_id^,
+        "/tmp/dir_b/different_hardlink.ppm",
+        id_hl_ppm^,
+    );
+    if r_hl.ok { return fail(19); }
+
+    // Same parent directory (e.g. via junction/symlink with distinct lexical paths!) + case-folded leaf:
+    // Windows policy -> REJECT; POSIX policy -> ALLOW!
+    let id_win_a = core_mod.ResolvedPathIdentity.existing(
+        99u64, 1u64, 500u64,
+        99u64, 1u64, 10u64,
+        vec_from_bytes("Clip.zrec"),
+        vec_from_bytes("C:\\real\\Clip.zrec"),
+    );
+    let id_win_ppm_miss = core_mod.ResolvedPathIdentity.missing_with_parent(
+        99u64, 1u64, 10u64,
+        vec_from_bytes("clip.zrec"),
+        vec_from_bytes("C:\\junction\\clip.zrec"),
+    );
+    let r_win_parent = core_mod.check_output_path_conflicts_resolved(
+        "C:\\work",
+        core_mod.PathMatchPolicy.WindowsCaseInsensitive,
+        "C:\\real\\Clip.zrec",
+        id_win_a^,
+        "",
+        empty_id^,
+        "",
+        empty_id^,
+        "",
+        empty_id^,
+        "C:\\junction\\clip.zrec",
+        id_win_ppm_miss^,
+    );
+    if r_win_parent.ok { return fail(20); }
+
+    let id_pos_a = core_mod.ResolvedPathIdentity.existing(
+        7u64, 0u64, 500u64,
+        7u64, 0u64, 10u64,
+        vec_from_bytes("Clip.zrec"),
+        vec_from_bytes("/tmp/real/Clip.zrec"),
+    );
+    let id_pos_ppm_diffcase = core_mod.ResolvedPathIdentity.missing_with_parent(
+        7u64, 0u64, 10u64,
+        vec_from_bytes("clip.zrec"),
+        vec_from_bytes("/tmp/symlink_dir/clip.zrec"),
+    );
+    let r_pos_diffcase = core_mod.check_output_path_conflicts_resolved(
+        "/tmp",
+        core_mod.PathMatchPolicy.PosixCaseSensitive,
+        "/tmp/real/Clip.zrec",
+        id_pos_a^,
+        "",
+        empty_id^,
+        "",
+        empty_id^,
+        "",
+        empty_id^,
+        "/tmp/symlink_dir/clip.zrec",
+        id_pos_ppm_diffcase^,
+    );
+    if !r_pos_diffcase.ok { return fail(21); }
+
+    // Same parent (via symlinked dir) + EXACT same leaf name under POSIX -> REJECT!
+    let id_pos_ppm_samecase = core_mod.ResolvedPathIdentity.missing_with_parent(
+        7u64, 0u64, 10u64,
+        vec_from_bytes("Clip.zrec"),
+        vec_from_bytes("/tmp/symlink_dir/Clip.zrec"),
+    );
+    let r_pos_samecase = core_mod.check_output_path_conflicts_resolved(
+        "/tmp",
+        core_mod.PathMatchPolicy.PosixCaseSensitive,
+        "/tmp/real/Clip.zrec",
+        id_pos_a^,
+        "",
+        empty_id^,
+        "",
+        empty_id^,
+        "",
+        empty_id^,
+        "/tmp/symlink_dir/Clip.zrec",
+        id_pos_ppm_samecase^,
+    );
+    if r_pos_samecase.ok { return fail(22); }
+
+    // Missing parent dir for non-matching output (`Unresolvable` all-zero IDs) MUST ALLOW through
+    // so exclusive-create writer reports exit code 6 (NEVER false conflict 5)!
+    let id_missing_parent_ppm = core_mod.ResolvedPathIdentity.missing_parent(
+        vec_from_bytes("shot.ppm"),
+        vec_from_bytes("/tmp/zui_r8_definitely_no_parent_dir_xyz/shot.ppm"),
+    );
+    let r_missing_parent = core_mod.check_output_path_conflicts_resolved(
+        "/tmp",
+        core_mod.PathMatchPolicy.PosixCaseSensitive,
+        "/tmp/real/Clip.zrec",
+        id_pos_a^,
+        "",
+        empty_id^,
+        "",
+        empty_id^,
+        "",
+        empty_id^,
+        "/tmp/zui_r8_definitely_no_parent_dir_xyz/shot.ppm",
+        id_missing_parent_ppm^,
+    );
+    if !r_missing_parent.ok { return fail(23); }
+
+    // Indeterminate existing/inaccessible file (`unresolvable_indeterminate`) MUST FAIL CLOSED (conflict 5)!
+    let id_indet = core_mod.ResolvedPathIdentity.unresolvable_indeterminate(
+        vec_from_bytes("/tmp/restricted/output.ppm"),
+    );
+    let r_indet = core_mod.check_output_path_conflicts_resolved(
+        "/tmp",
+        core_mod.PathMatchPolicy.PosixCaseSensitive,
+        "/tmp/real/Clip.zrec",
+        id_pos_a^,
+        "",
+        empty_id^,
+        "",
+        empty_id^,
+        "",
+        empty_id^,
+        "/tmp/restricted/output.ppm",
+        id_indet^,
+    );
+    if r_indet.ok { return fail(24); }
+
+    // 16e. Verify `split_parent_and_leaf` across POSIX & Windows roots
+    let (p_win, l_win) = core_mod.split_parent_and_leaf("C:\\Clip.zrec", core_mod.PathMatchPolicy.WindowsCaseInsensitive);
+    if !bytes_eq(p_win.as_slice(), "C:\\") || !bytes_eq(l_win.as_slice(), "Clip.zrec") { return fail(25); }
+    let (p_unc, l_unc) = core_mod.split_parent_and_leaf("\\\\srv\\shr\\Clip.zrec", core_mod.PathMatchPolicy.WindowsCaseInsensitive);
+    if !bytes_eq(p_unc.as_slice(), "\\\\srv\\shr") || !bytes_eq(l_unc.as_slice(), "Clip.zrec") { return fail(26); }
+    let (p_pos, l_pos) = core_mod.split_parent_and_leaf("/tmp/work/Clip.zrec", core_mod.PathMatchPolicy.PosixCaseSensitive);
+    if !bytes_eq(p_pos.as_slice(), "/tmp/work") || !bytes_eq(l_pos.as_slice(), "Clip.zrec") { return fail(27); }
+    return 0;
+}
+
+fn mock_win32_unicode_leaf_cmp(a: [u8]^, b: [u8]^, policy: core_mod.PathMatchPolicy) -> bool {
+    if !policy.is_windows() {
+        return bytes_eq(a, b);
+    }
+    if bytes_eq(a, b) {
+        return true;
+    }
+    if (bytes_eq(a, "Данные.prefs") && bytes_eq(b, "данные.prefs"))
+        || (bytes_eq(a, "данные.prefs") && bytes_eq(b, "Данные.prefs"))
+    {
+        return true;
+    }
+    if (bytes_eq(a, "Σ.txt") && bytes_eq(b, "σ.txt"))
+        || (bytes_eq(a, "σ.txt") && bytes_eq(b, "Σ.txt"))
+    {
+        return true;
+    }
+    return false;
+}
+
+// Stage 17 (Round 11 P0 · UI-4): Non-ASCII Unicode missing-output protection,
+// per-directory case sensitivity policy, and injectable Win32 host comparator.
+pub fn test_17_ui4_r11_unicode_non_ascii_dir_policy_and_host_leaf_cmp() -> i32 {
+    let empty_id = core_mod.ResolvedPathIdentity.empty();
+
+    let id_cyr_upper = core_mod.ResolvedPathIdentity.missing_with_parent(
+        99u64, 1u64, 777u64,
+        vec_from_bytes("Данные.prefs"),
+        vec_from_bytes("C:\\work\\Данные.prefs"),
+    );
+    let id_cyr_lower = core_mod.ResolvedPathIdentity.missing_with_parent(
+        99u64, 1u64, 777u64,
+        vec_from_bytes("данные.prefs"),
+        vec_from_bytes("C:\\work\\данные.prefs"),
+    );
+    let id_cyr_other_ext = core_mod.ResolvedPathIdentity.missing_with_parent(
+        99u64, 1u64, 777u64,
+        vec_from_bytes("Данные.ppm"),
+        vec_from_bytes("C:\\work\\Данные.ppm"),
+    );
+    let id_cyr_same_len_other = core_mod.ResolvedPathIdentity.missing_with_parent(
+        99u64, 1u64, 777u64,
+        vec_from_bytes("Другое.prefs"),
+        vec_from_bytes("C:\\work\\Другое.prefs"),
+    );
+    let id_grk_upper = core_mod.ResolvedPathIdentity.missing_with_parent(
+        99u64, 1u64, 777u64,
+        vec_from_bytes("Σ.txt"),
+        vec_from_bytes("C:\\work\\Σ.txt"),
+    );
+    let id_grk_lower = core_mod.ResolvedPathIdentity.missing_with_parent(
+        99u64, 1u64, 777u64,
+        vec_from_bytes("σ.txt"),
+        vec_from_bytes("C:\\work\\σ.txt"),
+    );
+    let id_cjk_a = core_mod.ResolvedPathIdentity.missing_with_parent(
+        99u64, 1u64, 777u64,
+        vec_from_bytes("中文A.txt"),
+        vec_from_bytes("C:\\work\\中文A.txt"),
+    );
+    let id_cjk_b = core_mod.ResolvedPathIdentity.missing_with_parent(
+        99u64, 1u64, 777u64,
+        vec_from_bytes("中文B.txt"),
+        vec_from_bytes("C:\\work\\中文B.txt"),
+    );
+
+    // 1. Default shared check under WindowsCaseInsensitive (without OS Unicode table):
+    //    `Данные.prefs` vs `данные.prefs` and `Σ.txt` vs `σ.txt` MUST be rejected (fail-closed)!
+    let r_cyr_win = core_mod.check_output_path_conflicts_resolved(
+        "C:\\work",
+        core_mod.PathMatchPolicy.WindowsCaseInsensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "Данные.prefs", id_cyr_upper^,
+        "данные.prefs", id_cyr_lower^,
+    );
+    if r_cyr_win.ok { return fail(1); }
+
+    let r_grk_win = core_mod.check_output_path_conflicts_resolved(
+        "C:\\work",
+        core_mod.PathMatchPolicy.WindowsCaseInsensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "Σ.txt", id_grk_upper^,
+        "σ.txt", id_grk_lower^,
+    );
+    if r_grk_win.ok { return fail(2); }
+
+    // 2. Provably distinct ASCII skeletons under WindowsCaseInsensitive MUST be allowed!
+    let r_cyr_ext = core_mod.check_output_path_conflicts_resolved(
+        "C:\\work",
+        core_mod.PathMatchPolicy.WindowsCaseInsensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "Данные.prefs", id_cyr_upper^,
+        "Данные.ppm", id_cyr_other_ext^,
+    );
+    if !r_cyr_ext.ok { return fail(3); }
+
+    let r_cjk_ab = core_mod.check_output_path_conflicts_resolved(
+        "C:\\work",
+        core_mod.PathMatchPolicy.WindowsCaseInsensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "中文A.txt", id_cjk_a^,
+        "中文B.txt", id_cjk_b^,
+    );
+    if !r_cjk_ab.ok { return fail(4); }
+
+    // 3. Under PosixCaseSensitive, `Данные.prefs` vs `данные.prefs` and `Σ.txt` vs `σ.txt` MUST be allowed!
+    let r_cyr_pos = core_mod.check_output_path_conflicts_resolved(
+        "/tmp/work",
+        core_mod.PathMatchPolicy.PosixCaseSensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "Данные.prefs", id_cyr_upper^,
+        "данные.prefs", id_cyr_lower^,
+    );
+    if !r_cyr_pos.ok { return fail(5); }
+
+    let r_grk_pos = core_mod.check_output_path_conflicts_resolved(
+        "/tmp/work",
+        core_mod.PathMatchPolicy.PosixCaseSensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "Σ.txt", id_grk_upper^,
+        "σ.txt", id_grk_lower^,
+    );
+    if !r_grk_pos.ok { return fail(6); }
+
+    // 4. Per-directory case-sensitive policy (`parent_case_sensitive = 1` on both) under WindowsCaseInsensitive:
+    //    distinct-case outputs are allowed, while exact identical names still conflict!
+    var id_cs_upper = core_mod.ResolvedPathIdentity.missing_with_parent(
+        99u64, 1u64, 888u64,
+        vec_from_bytes("Out.prefs"),
+        vec_from_bytes("C:\\cs_dir\\Out.prefs"),
+    );
+    id_cs_upper.set_parent_case_sensitive(1);
+    var id_cs_lower = core_mod.ResolvedPathIdentity.missing_with_parent(
+        99u64, 1u64, 888u64,
+        vec_from_bytes("out.prefs"),
+        vec_from_bytes("C:\\cs_dir\\out.prefs"),
+    );
+    id_cs_lower.set_parent_case_sensitive(1);
+    let r_cs_diff = core_mod.check_output_path_conflicts_resolved(
+        "C:\\cs_dir",
+        core_mod.PathMatchPolicy.WindowsCaseInsensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "Out.prefs", id_cs_upper^,
+        "out.prefs", id_cs_lower^,
+    );
+    if !r_cs_diff.ok { return fail(7); }
+
+    let r_cs_same = core_mod.check_output_path_conflicts_resolved(
+        "C:\\cs_dir",
+        core_mod.PathMatchPolicy.WindowsCaseInsensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "Out.prefs", id_cs_upper^,
+        "Out.prefs", id_cs_upper^,
+    );
+    if r_cs_same.ok { return fail(8); }
+
+    // 5. Injectable host comparator (simulating Win32 `CompareStringOrdinal`):
+    //    `Данные.prefs` vs `данные.prefs` and `Σ.txt` vs `σ.txt` REJECTED,
+    //    while same-length distinct Cyrillic `Данные.prefs` vs `Другое.prefs` is ALLOWED!
+    let r_host_cyr_eq = core_mod.check_output_path_conflicts_resolved_with_leaf_cmp(
+        "C:\\work",
+        core_mod.PathMatchPolicy.WindowsCaseInsensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "Данные.prefs", id_cyr_upper^,
+        "данные.prefs", id_cyr_lower^,
+        mock_win32_unicode_leaf_cmp,
+    );
+    if r_host_cyr_eq.ok { return fail(9); }
+
+    let r_host_grk_eq = core_mod.check_output_path_conflicts_resolved_with_leaf_cmp(
+        "C:\\work",
+        core_mod.PathMatchPolicy.WindowsCaseInsensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "Σ.txt", id_grk_upper^,
+        "σ.txt", id_grk_lower^,
+        mock_win32_unicode_leaf_cmp,
+    );
+    if r_host_grk_eq.ok { return fail(10); }
+
+    let r_host_cyr_distinct = core_mod.check_output_path_conflicts_resolved_with_leaf_cmp(
+        "C:\\work",
+        core_mod.PathMatchPolicy.WindowsCaseInsensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "Данные.prefs", id_cyr_upper^,
+        "Другое.prefs", id_cyr_same_len_other^,
+        mock_win32_unicode_leaf_cmp,
+    );
+    if !r_host_cyr_distinct.ok { return fail(11); }
+
+    return 0;
+}
+
+// 18. UI-4 Round-12: Dangling symlink / reparse point fail-closed semantics vs plain MissingParent.
+pub fn test_ui4_r12_dangling_symlink_and_indeterminate_fail_closed() -> i32 {
+    let empty_id = core_mod.ResolvedPathIdentity.empty();
+    let id_rec = core_mod.ResolvedPathIdentity.existing(
+        100u64, 0u64, 9001u64,
+        100u64, 0u64, 500u64,
+        vec_from_bytes("rec.zrec"),
+        vec_from_bytes("/tmp/work/rec.zrec"),
+    );
+    let id_out = core_mod.ResolvedPathIdentity.missing_with_parent(
+        100u64, 0u64, 500u64,
+        vec_from_bytes("out"),
+        vec_from_bytes("/tmp/work/out"),
+    );
+    // Dangling symlink `alias -> out` resolved to `(parent=500, leaf="out")`
+    let id_alias_to_out = core_mod.ResolvedPathIdentity.missing_with_parent(
+        100u64, 0u64, 500u64,
+        vec_from_bytes("out"),
+        vec_from_bytes("/tmp/work/out"),
+    );
+    // Unresolvable dangling symlink / reparse point / symlink loop (`indeterminate`, id_lo == 1)
+    let id_indet = core_mod.ResolvedPathIdentity.unresolvable_indeterminate(
+        vec_from_bytes("/tmp/work/dangling_link"),
+    );
+    // Plain nonexistent parent (`missing_parent`, id_lo == 0)
+    let id_no_parent = core_mod.ResolvedPathIdentity.missing_parent(
+        vec_from_bytes("shot.ppm"),
+        vec_from_bytes("/tmp/no_such_dir_r12/shot.ppm"),
+    );
+
+    // 1. `--prefs alias --ppm out` and reverse `--prefs out --ppm alias` MUST BOTH conflict!
+    if core_mod.check_output_path_conflicts_resolved(
+        "/tmp/work", core_mod.PathMatchPolicy.PosixCaseSensitive,
+        "rec.zrec", id_rec^, "", empty_id^, "", empty_id^,
+        "alias", id_alias_to_out^, "out", id_out^,
+    ).ok { return fail(1); }
+
+    if core_mod.check_output_path_conflicts_resolved(
+        "/tmp/work", core_mod.PathMatchPolicy.PosixCaseSensitive,
+        "rec.zrec", id_rec^, "", empty_id^, "", empty_id^,
+        "out", id_out^, "alias", id_alias_to_out^,
+    ).ok { return fail(2); }
+
+    // 2. Indeterminate output (e.g. Win32 dangling reparse point or Linux symlink loop) MUST fail closed
+    //    both when paired with another output AND when passed standalone!
+    if core_mod.check_output_path_conflicts_resolved(
+        "/tmp/work", core_mod.PathMatchPolicy.PosixCaseSensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "dangling_link", id_indet^, "out", id_out^,
+    ).ok { return fail(3); }
+
+    if core_mod.check_output_path_conflicts_resolved(
+        "/tmp/work", core_mod.PathMatchPolicy.PosixCaseSensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "out", id_out^, "dangling_link", id_indet^,
+    ).ok { return fail(4); }
+
+    if core_mod.check_output_path_conflicts_resolved(
+        "C:\\work", core_mod.PathMatchPolicy.WindowsCaseInsensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "", empty_id^, "dangling_link", id_indet^,
+    ).ok { return fail(5); }
+
+    if core_mod.check_output_path_conflicts_resolved(
+        "C:\\work", core_mod.PathMatchPolicy.WindowsCaseInsensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "dangling_link", id_indet^, "", empty_id^,
+    ).ok { return fail(6); }
+
+    // 3. Control: Plain missing parent (`id_lo == 0`) MUST still pass through to exit 6!
+    if !core_mod.check_output_path_conflicts_resolved(
+        "/tmp/work", core_mod.PathMatchPolicy.PosixCaseSensitive,
+        "rec.zrec", id_rec^, "", empty_id^, "", empty_id^,
+        "out", id_out^, "/tmp/no_such_dir_r12/shot.ppm", id_no_parent^,
+    ).ok { return fail(7); }
+
+    if !core_mod.check_output_path_conflicts_resolved(
+        "/tmp/work", core_mod.PathMatchPolicy.PosixCaseSensitive,
+        "", empty_id^, "", empty_id^, "", empty_id^,
+        "", empty_id^, "/tmp/no_such_dir_r12/shot.ppm", id_no_parent^,
+    ).ok { return fail(8); }
+
+    return 0;
+}
+
 fn pair_filter_results_equal(a: zui_data.PairFilterResult^, b: zui_data.PairFilterResult^) -> bool {
     if a.rows.len() != b.rows.len() || a.matched_indices.len() != b.matched_indices.len() {
         return false;

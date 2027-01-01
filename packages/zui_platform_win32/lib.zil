@@ -1583,6 +1583,66 @@ pub fn encode_utf16_le_nul(utf8_bytes: [u8]^) -> Vec<u8> {
     return out;
 }
 
+fn push_utf8_scalar(out: Vec<u8>~, cp: u32) {
+    if cp <= 127u32 {
+        out.push(u8(cp));
+    } else if cp <= 2047u32 {
+        out.push(u8(192u32 | (cp >> 6u32)));
+        out.push(u8(128u32 | (cp & 63u32)));
+    } else if cp <= 65535u32 {
+        out.push(u8(224u32 | (cp >> 12u32)));
+        out.push(u8(128u32 | ((cp >> 6u32) & 63u32)));
+        out.push(u8(128u32 | (cp & 63u32)));
+    } else if cp <= 1114111u32 {
+        out.push(u8(240u32 | (cp >> 18u32)));
+        out.push(u8(128u32 | ((cp >> 12u32) & 63u32)));
+        out.push(u8(128u32 | ((cp >> 6u32) & 63u32)));
+        out.push(u8(128u32 | (cp & 63u32)));
+    } else {
+        // U+FFFD
+        out.push(239u8);
+        out.push(191u8);
+        out.push(189u8);
+    }
+}
+
+pub fn decode_utf16_le_units(utf16_bytes: [u8]^, code_units: i64) -> Vec<u8> {
+    var out: Vec<u8> = Vec.new();
+    let max_units = utf16_bytes.len() / 2;
+    let limit = if code_units < 0 || code_units > max_units { max_units } else { code_units };
+    var idx: i64 = 0;
+    while idx < limit {
+        let lo = u32(utf16_bytes[idx * 2]);
+        let hi = u32(utf16_bytes[idx * 2 + 1]);
+        let u = lo | (hi << 8u32);
+        if u == 0u32 {
+            break;
+        }
+        if u >= 55296u32 && u <= 56319u32 {
+            if idx + 1 < limit {
+                let lo2 = u32(utf16_bytes[(idx + 1) * 2]);
+                let hi2 = u32(utf16_bytes[(idx + 1) * 2 + 1]);
+                let u2 = lo2 | (hi2 << 8u32);
+                if u2 >= 56320u32 && u2 <= 57343u32 {
+                    let cp = 65536u32 + (((u - 55296u32) << 10u32) | (u2 - 56320u32));
+                    push_utf8_scalar(out~, cp);
+                    idx += 2;
+                    continue;
+                }
+            }
+            push_utf8_scalar(out~, 65533u32);
+            idx += 1;
+        } else if u >= 56320u32 && u <= 57343u32 {
+            push_utf8_scalar(out~, 65533u32);
+            idx += 1;
+        } else {
+            push_utf8_scalar(out~, u);
+            idx += 1;
+        }
+    }
+    return out;
+}
+
 // ===== 9. OS-Agnostic Win32 Message Translator (100% Linkable on Linux Tests & Win64) =====
 
 pub fn wm_size() -> i32 { return 5; }
