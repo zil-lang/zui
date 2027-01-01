@@ -13,4 +13,6 @@ zui_host = { path = "../../packages/zui_host" }
 zui_data = { path = "../../packages/zui_data" }
 zui_controls = { path = "../../packages/zui_controls" }
 zui_timeline = { path = "../../packages/zui_timeline" }
+zui_devtools = { path = "../../packages/zui_devtools" }
+zui_inspector_core = { path = "../../packages/zui_inspector_core" }
 zui_platform_win32 = { path = "../../packages/zui_platform_win32" }

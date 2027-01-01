@@ -1,24 +1,25 @@
-// Verification test suite for `apps/inspector_win32` (Windows Dual-Host Consumer of Chinese Replay Inspector).
+// Verification test suite for `apps/inspector_win32` (Windows Dual-Host Consumer of shared `zui_inspector_core`).
 
 import std.string;
 import zui_abi;
-import zui_style;
-import zui_text;
 import zui_2d;
 import zui_gfx;
 import zui_host;
 import zui_data;
 import zui_controls;
 import zui_timeline;
+import zui_inspector_core;
 import zui_platform_win32 as win32;
 import main as app;
 
-// Test 1: Full end-to-end Win32 dual-host verification summary passes every invariant.
+// Test 1: Full end-to-end Win32 dual-host verification summary passes every invariant on shared `zui_inspector_core`.
 pub fn test_win32_dual_host_full_pipeline() -> i32 {
     let s = app.run_win32_dual_host_verification();
     if s.error_code != 0 { return s.error_code; }
     if s.event_count != 520 { return 101; }
-    if s.first_diff_step != 11 { return 102; }
+    if s.first_diff_step != 42 { return 102; }
+    if s.selected_step != 42 { return 112; }
+    if s.tree_rebuilds != 1u64 { return 113; }
     if s.diff_filter_matches <= 0 { return 103; }
     if s.dib_125_checksum == 0u64 || s.dib_150_checksum == 0u64 { return 104; }
     if s.dib_150_bi_height >= 0 { return 105; }
@@ -33,42 +34,33 @@ pub fn test_win32_dual_host_full_pipeline() -> i32 {
     return 0;
 }
 
-// Test 2: Per-Monitor V2 DPI 125% -> 150% DIB top-down BGRA parity & checksum match with zui_2d.
+// Test 2: Per-Monitor V2 DPI 125% -> 150% DIB top-down BGRA parity & persistent tree (1 rebuild) on `InspectorCore`.
 pub fn test_win32_dpi_transition_and_dib_packet() -> i32 {
-    let doc = zui_data.ReplayDocument.build_chinese_demo(1u64, 1u64, 60);
     var host = win32.Win32Host.new(1u64, 960.0, 540.0, 120u32);
     if host.dpi.scale_factor() != 1.25 { return 1; }
 
-    var built = app.build_inspector_ui(host.driver.root, 1u64, doc^, "差异", true, 2, false) match {
-        .ok(b) => b,
-        .err(_) => { return 2; }
-    };
+    var core = zui_inspector_core.InspectorCore.new(host.driver~);
+    core.set_search_query(host.driver~, "差异");
 
-    var styles = zui_style.StyleRegistry.new();
-    let theme = zui_style.Theme.dark();
-    var fonts = zui_text.FontRegistry.with_default_linux_fonts();
-    let provider = zui_text.UnicodeProvider.builtin();
-    var cache = zui_text.GlyphRasterCache.new(1048576);
+    let b1 = core.render_frame_bundle(host.driver~, "");
+    let p1 = host.present_frame(b1.surface^);
+    if p1.header.bi_height != (0 - i32(b1.surface.height)) || p1.checksum != b1.surface.checksum_u64() || p1.checksum == 0u64 {
+        return 3;
+    }
 
-    zui_controls.layout_controls(built.tree~, host.driver.env^, styles~, theme^, fonts~, provider^);
-    var dl1 = zui_2d.DrawList.new();
-    zui_controls.paint_controls(built.tree^, styles^, theme^, fonts~, cache~, dl1~);
-    var s1 = zui_2d.SoftwareSurface.new(320, 180, 1.25, host.driver.surface);
-    s1.rasterize(dl1^);
-    let p1 = host.present_frame(s1^);
-    if p1.header.bi_height != -180 || p1.checksum != s1.checksum_u64() { return 3; }
-
-    // Transition to 150% DPI (144)
+    // Transition to 150% DPI (144) — persistent ControlTree MUST NOT rebuild!
     host.on_dpi_changed(144u32, 960.0, 540.0);
     if host.dpi.scale_factor() != 1.5 { return 4; }
-    zui_controls.layout_controls(built.tree~, host.driver.env^, styles~, theme^, fonts~, provider^);
-    var dl2 = zui_2d.DrawList.new();
-    zui_controls.paint_controls(built.tree^, styles^, theme^, fonts~, cache~, dl2~);
-    var s2 = zui_2d.SoftwareSurface.new(360, 204, 1.5, host.driver.surface);
-    s2.rasterize(dl2^);
-    let p2 = host.present_frame(s2^);
-    if p2.header.bi_height != -204 || p2.bgra_bytes.len() != 360 * 204 * 4 { return 5; }
+    core.mark_layout_dirty(host.driver~);
+    let b2 = core.render_frame_bundle(host.driver~, "");
+    let p2 = host.present_frame(b2.surface^);
+    if p2.header.bi_height != (0 - i32(b2.surface.height))
+        || p2.checksum != b2.surface.checksum_u64()
+        || p2.bgra_bytes.len() != b2.surface.width * b2.surface.height * 4 {
+        return 5;
+    }
     if host.frames_presented != 2 { return 6; }
+    if core.tree_rebuilds != 1u64 { return 7; }
     return 0;
 }
 
@@ -99,37 +91,42 @@ pub fn test_tsf_chinese_ime_and_surface_detach_preservation() -> i32 {
     return 0;
 }
 
-// Test 4: UIA sync from `zui_controls.sync_semantics`, "定位首差" invoke, and stale BindingId rejection.
+// Test 4: UIA sync from shared `core.a11y_tree`, "定位首差" invoke (step 42, action 1005), and stale BindingId rejection.
 pub fn test_uia_sync_jump_first_diff_and_stale_rejection() -> i32 {
-    let doc = zui_data.ReplayDocument.build_chinese_demo(1u64, 1u64, 30);
-    let root = zui_abi.RootId.new(3u64, 1u64);
-    var built = app.build_inspector_ui(root, 1u64, doc^, "", false, 0, false) match {
-        .ok(b) => b,
-        .err(_) => { return 1; }
-    };
-    var focus = zui_controls.FocusManager.new();
-    let _ = focus.focus_node(built.tree~, built.jump_btn_el.node_id);
+    var host = win32.Win32Host.new(3u64, 960.0, 540.0, 120u32);
+    var core = zui_inspector_core.InspectorCore.new(host.driver~);
 
-    var a11y = zui_host.SemanticsTree.new(root);
-    let _ = zui_controls.sync_semantics(built.tree^, a11y~);
+    let _ = core.focus.focus_node(core.tree~, core.locate_diff_el.node_id);
+    let _ = zui_controls.sync_semantics(core.tree^, core.a11y_tree~);
 
-    var uia = win32.UiaBridge.new(root);
-    uia.sync_from_semantics(a11y^);
+    var uia = win32.UiaBridge.new(host.driver.root);
+    uia.sync_from_semantics(core.a11y_tree^);
     if uia.focus_events_raised != 1 { return 2; }
 
-    let acc = uia.invoke_node(a11y^, built.jump_btn_el.node_id, built.jump_btn_el.binding) match {
+    let acc = uia.invoke_node(core.a11y_tree^, core.locate_diff_el.node_id, core.locate_diff_el.binding) match {
         zui_host.SemanticsActionOutcome.Accepted => true,
         _ => false,
     };
     if !acc { return 3; }
 
-    // Rebind button -> old BindingId MUST be rejected after re-sync!
-    let old_b = built.jump_btn_el.binding;
-    let _ = built.tree.rebind_node(built.jump_btn_el.node_id);
-    let _ = zui_controls.sync_semantics(built.tree^, a11y~);
-    uia.sync_from_semantics(a11y^);
+    let req = zui_host.SemanticsActionRequest {
+        root: host.driver.root,
+        tree_gen: core.a11y_tree.tree_gen,
+        node_id: core.locate_diff_el.node_id,
+        binding: core.locate_diff_el.binding,
+        action_bit: zui_host.act_click(),
+        item_key: zui_abi.ItemKey.invalid(),
+    };
+    let res = core.handle_semantics_action(host.driver~, req, 500u64);
+    if !res.handled || res.activated_action_id != 1005u32 || core.selected_step != 42 { return 5; }
 
-    let rej = uia.invoke_node(a11y^, built.jump_btn_el.node_id, old_b) match {
+    // Rebind button -> old BindingId MUST be rejected after re-sync!
+    let old_b = core.locate_diff_el.binding;
+    let _ = core.tree.rebind_node(core.locate_diff_el.node_id);
+    let _ = zui_controls.sync_semantics(core.tree^, core.a11y_tree~);
+    uia.sync_from_semantics(core.a11y_tree^);
+
+    let rej = uia.invoke_node(core.a11y_tree^, core.locate_diff_el.node_id, old_b) match {
         zui_host.SemanticsActionOutcome.RejectedRevokedNode => true,
         _ => false,
     };
@@ -154,7 +151,7 @@ pub fn test_win32_popup_clipboard_and_d3d12_dual_mode() -> i32 {
 
     // GM #2 async clipboard write + read
     let tok = host.driver.mint_gesture_token(77u64);
-    let _ = host.driver.services.submit_request(zui_host.ServiceKind.ClipboardWriteText, tok, 1u64, 2u32, 1u64, "step#11");
+    let _ = host.driver.services.submit_request(zui_host.ServiceKind.ClipboardWriteText, tok, 1u64, 2u32, 1u64, "step#42");
     if host.pump_clipboard_requests() != 1 { return 2; }
     let rd = host.driver.services.submit_request(zui_host.ServiceKind.ClipboardReadText, tok, 1u64, 2u32, 1u64, "");
     if host.pump_clipboard_requests() != 1 { return 3; }
@@ -185,5 +182,28 @@ pub fn test_win32_popup_clipboard_and_d3d12_dual_mode() -> i32 {
 
     d3d.on_dxgi_device_removed();
     if d3d.device_removed_count != 1 || d3d.root_signature_bound { return 7; }
+    return 0;
+}
+
+// Test 6: Canonical Action ID parity between `apps/inspector_win32` and shared `zui_inspector_core`.
+pub fn test_shared_action_id_parity_with_inspector_core() -> i32 {
+    if app.act_search_submit() != 1001u32 || app.act_search_submit() != zui_inspector_core.act_search_submit() {
+        return 1;
+    }
+    if app.act_toggle_only_diff() != 1003u32 || app.act_toggle_only_diff() != zui_inspector_core.act_toggle_only_diff() {
+        return 2;
+    }
+    if app.act_locate_first_diff() != 1005u32 || app.act_locate_first_diff() != zui_inspector_core.act_locate_first_diff() {
+        return 3;
+    }
+    if app.act_jump_first_diff() != 1005u32 || app.act_jump_first_diff() != zui_inspector_core.act_locate_first_diff() {
+        return 4;
+    }
+    if app.act_copy_location() != 1006u32 || app.act_copy_location() != zui_inspector_core.act_copy_location() {
+        return 5;
+    }
+    if app.act_select_event() != 1009u32 || app.act_select_event() != zui_inspector_core.act_select_event() {
+        return 6;
+    }
     return 0;
 }

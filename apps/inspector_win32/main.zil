@@ -1,12 +1,14 @@
 // ZUI Windows Dual-Host Consumer: Chinese Replay Inspector on `zui_platform_win32` (v0.6.2).
-// Demonstrates the exact same shared `zui_controls` / `zui_style` / `zui_text` / `zui_2d` /
-// `zui_data` / `zui_timeline` / `zui_gfx` inspector running cleanly through `zui_platform_win32`:
+// Consumes the EXACT SAME shared `zui_inspector_core` package (state, canonical Action IDs,
+// persistent ControlTree, KeySel, TimelineView, and single-path `render_frame_bundle`) as Linux,
+// running cleanly through `zui_platform_win32`:
 //   - Per-Monitor V2 fractional DPI (125% -> 150%) + Top-Down 32-bit BGRA DIB Presenter
+//   - Persistent ControlTree verification (zero unnecessary rebuild across DPI changes)
 //   - TSF (`TsfTextStoreAdapter`) UTF-16 ACP Chinese IME + `TS_E_NOLAYOUT` on surface detach
-//   - UIA (`UiaBridge`) syncing from `zui_controls.sync_semantics` + `"定位首差"` invoke & stale rejection
-//   - GM Rule #1 `resolve_win32_popup` monitor work-area flip/slide
+//   - UIA (`UiaBridge`) syncing from `core.a11y_tree` + `"定位首差"` invoke & stale rejection
+//   - GM Rule #1 `resolve_win32_popup` monitor work-area flip/slide from `core.popup_el`
 //   - GM Rule #2 `Win32Host.pump_clipboard_requests()` async `"复制位置"` round-trip
-//   - D3D12Backend Independent SwapChain + Borrowed CommandList HUD + `DXGI_ERROR_DEVICE_REMOVED` recovery
+//   - D3D12Backend Independent SwapChain (`b150.prepared`) + Borrowed CommandList HUD (`core.timeline`) + `DXGI_ERROR_DEVICE_REMOVED` recovery
 //
 // NOTE: Executing on Linux verifies full protocol/layout/shaping/DIB/D3D12-plan parity.
 // Live HWND creation, StretchDIBits, OS-TSF, OS-UIA, and real D3D12 GPU submission require a Windows x64 host.
@@ -14,135 +16,30 @@
 import std.io;
 import std.string;
 import zui_abi;
-import zui_core;
-import zui_style;
-import zui_text;
 import zui_2d;
 import zui_gfx;
 import zui_host;
-import zui_data;
-import zui_controls;
 import zui_timeline;
+import zui_inspector_core;
 import zui_platform_win32 as win32;
 
-pub fn act_search() -> u32 { return 1000u32; }
-pub fn act_jump_first_diff() -> u32 { return 1001u32; }
-pub fn act_copy_location() -> u32 { return 1002u32; }
-pub fn act_toggle_only_diff() -> u32 { return 1003u32; }
-pub fn act_select_event() -> u32 { return 1004u32; }
-
-pub struct BuiltInspector {
-    pub tree: zui_controls.ControlTree,
-    pub search_el: zui_controls.El,
-    pub jump_btn_el: zui_controls.El,
-    pub copy_btn_el: zui_controls.El,
-    pub only_diff_chk_el: zui_controls.El,
-    pub detail_popup_el: zui_controls.El,
-}
-
-// Mount the shared Chinese Replay Inspector UI using plain ZIL `zui_controls.UiBuilder`.
-pub fn build_inspector_ui(
-    root: zui_abi.RootId,
-    round: u64,
-    doc: zui_data.ReplayDocument^,
-    query_utf8: [u8]^,
-    only_diff: bool,
-    selected_step: i64,
-    popup_open: bool,
-) -> BuiltInspector!zui_controls.BuildError {
-    var u = zui_controls.UiBuilder.begin(root, round);
-
-    let title = u.txt("w:420 h:26", "ZUI 中文事件回放检查器 · Win32 双宿主");
-    let search_raw = u.inp("w:260 h:32", query_utf8, "搜索事件（支持中文 IME）", act_search());
-    let search_el = u.name(search_raw, "搜索事件输入框");
-
-    let jump_raw = u.btn("w:110 h:32", "定位首差", act_jump_first_diff());
-    let jump_btn_el = u.name(jump_raw, "定位首差");
-
-    let copy_raw = u.btn("w:110 h:32", "复制位置", act_copy_location());
-    let copy_btn_el = u.name(copy_raw, "复制位置");
-
-    let chk_raw = u.check("w:130 h:32", "仅显示差异", only_diff, act_toggle_only_diff());
-    let only_diff_chk_el = u.name(chk_raw, "仅显示差异");
-
-    let toolbar = u.row4("gap:8", search_el, jump_btn_el, copy_btn_el, only_diff_chk_el);
-
-    // Mount top visible replay event rows from `ReplayDocument`
-    var row_els: Vec<zui_controls.El> = Vec.new();
-    let max_rows = zui_abi.i64_min(doc.len(), 6);
-    var i: i64 = 0;
-    while i < max_rows {
-        let ev = doc.events.at(i);
-        let row_title = string.as_bytes(ev.title^);
-        let row_el = u.list_item(
-            "w:360 h:26",
-            ev.item_key,
-            i == selected_step,
-            row_title,
-            act_select_event(),
-        );
-        row_els.push(row_el);
-        i += 1;
-    }
-    let event_list = u.col("p:6 gap:4", row_els.as_slice());
-
-    // Right-hand detail pane showing selected event metadata
-    let sel_idx = zui_abi.i64_clamp(selected_step, 0, zui_abi.i64_max(0, doc.len() - 1));
-    let detail_title = if doc.len() > 0 {
-        string.as_bytes(doc.events.at(sel_idx).title^)
-    } else {
-        "无事件"
-    };
-    let detail_body = if doc.len() > 0 {
-        string.as_bytes(doc.events.at(sel_idx).detail^)
-    } else {
-        ""
-    };
-    let d_hdr = u.txt("w:300 h:24", detail_title);
-    let d_txt = u.txt("w:300 h:48", detail_body);
-    let detail_pane = u.col2("p:8 gap:6", d_hdr, d_txt);
-
-    let main_split = u.split("gap:6", 0.55, 220.0, 200.0, event_list, detail_pane);
-
-    // GM Rule #1 parent-surface-relative detail popup
-    let pop_txt = u.txt("w:200 h:24", "事件详情浮层 · 差异快照");
-    let pop_anchor = zui_abi.PopupAnchor.below(zui_abi.RectF.new(680.0, 440.0, 110.0, 32.0));
-    let detail_popup_el = u.popup("w:240 h:90", jump_btn_el.node_id, pop_anchor, false, pop_txt);
-    let pop_slot = u.show(popup_open, detail_popup_el);
-
-    let body_col = u.col3("p:10 gap:8", title, toolbar, main_split);
-    let root_el = u.stack2("", body_col, pop_slot);
-
-    let tree = u.finish_build(root_el)!;
-    return BuiltInspector {
-        tree: tree,
-        search_el: search_el,
-        jump_btn_el: jump_btn_el,
-        copy_btn_el: copy_btn_el,
-        only_diff_chk_el: only_diff_chk_el,
-        detail_popup_el: detail_popup_el,
-    };
-}
-
-pub fn build_comparison_pair(count: i64) -> (zui_data.ReplayDocument, zui_data.ReplayDocument) {
-    let doc_a = zui_data.ReplayDocument.build_chinese_demo(1u64, 1u64, count);
-    var doc_b = doc_a.clone();
-    // Introduce a deterministic state hash divergence at step 11 so "定位首差" locates step 11!
-    if doc_b.len() > 11 {
-        let prev_hash = doc_b.events.as_slice()[11].state_hash;
-        doc_b.events.as_mut_slice()[11].state_hash = prev_hash |^ 0x5Au64;
-        doc_b.events.as_mut_slice()[11].has_diff = true;
-    }
-    return (doc_a, doc_b);
-}
+// Canonical Action IDs re-exported directly from shared `zui_inspector_core` (identical to Linux).
+pub fn act_search_submit() -> u32 { return zui_inspector_core.act_search_submit(); }
+pub fn act_toggle_only_diff() -> u32 { return zui_inspector_core.act_toggle_only_diff(); }
+pub fn act_locate_first_diff() -> u32 { return zui_inspector_core.act_locate_first_diff(); }
+pub fn act_jump_first_diff() -> u32 { return zui_inspector_core.act_locate_first_diff(); }
+pub fn act_copy_location() -> u32 { return zui_inspector_core.act_copy_location(); }
+pub fn act_select_event() -> u32 { return zui_inspector_core.act_select_event(); }
 
 pub struct VerificationSummary {
     pub event_count: i64,
     pub first_diff_step: i64,
+    pub selected_step: i64,
     pub diff_filter_matches: i64,
     pub dib_125_checksum: u64,
     pub dib_150_checksum: u64,
     pub dib_150_bi_height: i32,
+    pub tree_rebuilds: u64,
     pub tsf_nolayout_verified: bool,
     pub uia_node_count: i64,
     pub uia_invoke_accepted: bool,
@@ -161,10 +58,12 @@ fn empty_summary(code: i32) -> VerificationSummary {
     return VerificationSummary {
         event_count: 0,
         first_diff_step: -1,
+        selected_step: -1,
         diff_filter_matches: 0,
         dib_125_checksum: 0u64,
         dib_150_checksum: 0u64,
         dib_150_bi_height: 0,
+        tree_rebuilds: 0u64,
         tsf_nolayout_verified: false,
         uia_node_count: 0,
         uia_invoke_accepted: false,
@@ -190,75 +89,54 @@ fn bytes_equal(a: [u8]^, b: [u8]^) -> bool {
     return true;
 }
 
-// End-to-end verification of the Chinese Replay Inspector running on `zui_platform_win32`.
+// End-to-end verification of the shared Chinese Replay Inspector (`zui_inspector_core`) on `zui_platform_win32`.
 pub fn run_win32_dual_host_verification() -> VerificationSummary {
-    // 1. Build 520-event Chinese replay dataset + comparison recording
-    let pair = build_comparison_pair(520);
-    let doc = pair.0;
-    let doc_b = pair.1;
-    let diff_report = zui_data.compare_recordings(doc^, doc_b^);
-    let first_diff = diff_report.first_diff_step();
-    if doc.len() != 520 || first_diff != 11 {
-        return empty_summary(1);
-    }
-
-    // 2. Initialize Win32Host at 125% Per-Monitor V2 DPI (120 DPI) on 960x540 logical viewport
+    // 1. Initialize Win32Host at 125% Per-Monitor V2 DPI (120 DPI) on 960x540 logical viewport
     var host = win32.Win32Host.new(1u64, 960.0, 540.0, 120u32);
     if host.dpi.scale_factor() != 1.25 {
         return empty_summary(2);
     }
 
-    // 3. Build shared Chinese Replay Inspector UI with `zui_controls.UiBuilder`
-    var built = build_inspector_ui(host.driver.root, 1u64, doc^, "事件", false, 0, true) match {
-        .ok(b) => b,
-        .err(_) => { return empty_summary(3); }
-    };
+    // 2. Instantiate shared cross-platform InspectorCore (520 Chinese demo events, offline first diff @ step 42)
+    var core = zui_inspector_core.InspectorCore.new(host.driver~);
+    let first_diff = core.diff_report.first_diff_step();
+    if core.doc_a.len() != 520 || first_diff != 42 {
+        return empty_summary(1);
+    }
 
-    var focus = zui_controls.FocusManager.new();
-    let _ = focus.focus_node(built.tree~, built.search_el.node_id);
-
-    var styles = zui_style.StyleRegistry.new();
-    let theme = zui_style.Theme.dark();
-    var fonts = zui_text.FontRegistry.with_default_linux_fonts();
-    let provider = zui_text.UnicodeProvider.builtin();
-    var raster_cache = zui_text.GlyphRasterCache.new(2097152);
-
-    // 4. Layout + Paint + SoftwareSurface -> Top-Down 32-bit BGRA Win32 DIB @ 125% DPI
-    zui_controls.layout_controls(built.tree~, host.driver.env^, styles~, theme^, fonts~, provider^);
-    var dl_125 = zui_2d.DrawList.new();
-    zui_controls.paint_controls(built.tree^, styles^, theme^, fonts~, raster_cache~, dl_125~);
-
-    var surf_125 = zui_2d.SoftwareSurface.new(480, 270, host.dpi.scale_factor(), host.driver.surface);
-    let bg = zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(18u8, 20u8, 24u8));
-    surf_125.clear(bg);
-    surf_125.rasterize(dl_125^);
-    let dib_125 = host.present_frame(surf_125^);
-    if dib_125.header.bi_height != -270 || dib_125.checksum != surf_125.checksum_u64() || dib_125.checksum == 0u64 {
+    // 3. Render @ 125% DPI via single-path `render_frame_bundle` -> Top-Down 32-bit BGRA Win32 DIB
+    let b125 = core.render_frame_bundle(host.driver~, "");
+    let dib_125 = host.present_frame(b125.surface^);
+    if dib_125.header.bi_height != (0 - i32(b125.surface.height))
+        || dib_125.checksum != b125.surface.checksum_u64()
+        || dib_125.checksum == 0u64
+        || dib_125.bgra_bytes.len() != b125.surface.width * b125.surface.height * 4 {
         return empty_summary(4);
     }
 
-    // 5. Dynamic WM_DPICHANGED: 125% (120 DPI) -> 150% (144 DPI)
+    // 4. Dynamic WM_DPICHANGED: 125% (120 DPI) -> 150% (144 DPI) with ZERO ControlTree rebuild!
     host.on_dpi_changed(144u32, 960.0, 540.0);
     if host.dpi.scale_factor() != 1.5 {
         return empty_summary(5);
     }
-    zui_controls.layout_controls(built.tree~, host.driver.env^, styles~, theme^, fonts~, provider^);
-    var dl_150 = zui_2d.DrawList.new();
-    zui_controls.paint_controls(built.tree^, styles^, theme^, fonts~, raster_cache~, dl_150~);
-    let glyph_cnt = dl_150.glyph_count();
-    let mask_cnt = dl_150.mask_count();
-
-    var surf_150 = zui_2d.SoftwareSurface.new(540, 304, host.dpi.scale_factor(), host.driver.surface);
-    surf_150.clear(bg);
-    surf_150.rasterize(dl_150^);
-    let dib_150 = host.present_frame(surf_150^);
-    if dib_150.header.bi_height != -304 || dib_150.checksum != surf_150.checksum_u64() || dib_150.bgra_bytes.len() != 540 * 304 * 4 {
+    core.mark_layout_dirty(host.driver~);
+    let b150 = core.render_frame_bundle(host.driver~, "");
+    let glyph_cnt = b150.metrics.glyph_count;
+    let mask_cnt = b150.metrics.mask_count;
+    let dib_150 = host.present_frame(b150.surface^);
+    if dib_150.header.bi_height != (0 - i32(b150.surface.height))
+        || dib_150.checksum != b150.surface.checksum_u64()
+        || dib_150.checksum == 0u64
+        || dib_150.bgra_bytes.len() != b150.surface.width * b150.surface.height * 4 {
         return empty_summary(6);
     }
+    if core.tree_rebuilds != 1u64 {
+        return empty_summary(27);
+    }
 
-    // 6. TSF (`TsfTextStoreAdapter`) UTF-16 ACP Chinese IME lock + "差异" edit + TS_E_NOLAYOUT on surface detach
-    let sess_id = host.driver.mint_text_session_id(built.search_el.slot);
-    var ts = zui_host.TextSession.open(sess_id, built.search_el.binding, "搜索", 1u64, false);
+    // 5. TSF (`TsfTextStoreAdapter`) UTF-16 ACP Chinese IME lock + "差异" edit + TS_E_NOLAYOUT on surface detach
+    let sess_id = host.driver.mint_text_session_id(core.search_el.slot);
+    var ts = zui_host.TextSession.open(sess_id, core.search_el.binding, "搜索", 1u64, false);
     ts.update_caret_geometry(zui_abi.RectF.new(28.0, 44.0, 1.5, 18.0), host.driver.env.rev);
     var tsf = win32.TsfTextStoreAdapter.new(sess_id, zui_abi.PointF.new(120.0, 80.0), host.dpi.scale_factor());
 
@@ -288,58 +166,76 @@ pub fn run_win32_dual_host_verification() -> VerificationSummary {
     tsf.release_lock();
     if !nolayout_ok { return empty_summary(15); }
 
-    // Re-attach surface cleanly
+    // Re-attach surface cleanly and apply committed query "差异" to shared InspectorCore
     let _ = host.driver.attach_surface(960.0, 540.0, host.dpi.scale_factor());
+    core.set_search_query(host.driver~, ts.committed_bytes());
+    let diff_matches = core.filtered_indices.len();
+    if diff_matches <= 0 { return empty_summary(16); }
 
-    // Filter ReplayDocument using the TSF-committed Chinese query "差异"
-    var qf = zui_data.QueryFilter.empty();
-    qf.query_text = zui_data.string_from_bytes_lossless(ts.committed_bytes());
-    let filt = zui_data.filter_replay_document(doc^, qf^, 2u64);
-    if filt.matched_indices.len() == 0 { return empty_summary(16); }
-
-    // 7. UIA (`UiaBridge`) sync from `zui_controls.sync_semantics` + "定位首差" invoke + stale rejection
-    var a11y = zui_host.SemanticsTree.new(host.driver.root);
-    let _ = zui_controls.sync_semantics(built.tree^, a11y~);
+    // 6. UIA (`UiaBridge`) syncing from `core.a11y_tree^` + "定位首差" invoke (1005) + stale rejection
+    core.sync_ui_if_needed(host.driver~);
     var uia = win32.UiaBridge.new(host.driver.root);
-    uia.sync_from_semantics(a11y^);
+    uia.sync_from_semantics(core.a11y_tree^);
     if uia.nodes.len() < 8 { return empty_summary(17); }
 
-    let uia_ok = uia.invoke_node(a11y^, built.jump_btn_el.node_id, built.jump_btn_el.binding) match {
+    let uia_ok = uia.invoke_node(core.a11y_tree^, core.locate_diff_el.node_id, core.locate_diff_el.binding) match {
         zui_host.SemanticsActionOutcome.Accepted => true,
         _ => false,
     };
-    let stale_binding = zui_abi.BindingId.new(host.driver.root, built.jump_btn_el.slot, built.jump_btn_el.binding.node_gen, 999u64);
-    let uia_stale_rej = uia.invoke_node(a11y^, built.jump_btn_el.node_id, stale_binding) match {
+    let stale_binding = zui_abi.BindingId.new(
+        host.driver.root,
+        core.locate_diff_el.slot,
+        core.locate_diff_el.binding.node_gen,
+        999u64,
+    );
+    let uia_stale_rej = uia.invoke_node(core.a11y_tree^, core.locate_diff_el.node_id, stale_binding) match {
         zui_host.SemanticsActionOutcome.RejectedRevokedNode => true,
         _ => false,
     };
     if !uia_ok || !uia_stale_rej { return empty_summary(18); }
 
-    // Route verified UIA invocation through shared ActionRouter
-    var router = zui_controls.ActionRouter.new();
+    // Route verified UIA invocation directly through shared `core.handle_semantics_action`
     let req_jump = zui_host.SemanticsActionRequest {
         root: host.driver.root,
-        tree_gen: a11y.tree_gen,
-        node_id: built.jump_btn_el.node_id,
-        binding: built.jump_btn_el.binding,
+        tree_gen: core.a11y_tree.tree_gen,
+        node_id: core.locate_diff_el.node_id,
+        binding: core.locate_diff_el.binding,
         action_bit: zui_host.act_click(),
         item_key: zui_abi.ItemKey.invalid(),
     };
-    let jump_act = router.dispatch_semantics_action(built.tree~, focus~, a11y^, req_jump);
-    if !zui_controls.action_status_is_ok(jump_act.status) || jump_act.action_id != act_jump_first_diff() {
+    let jump_res = core.handle_semantics_action(host.driver~, req_jump, 1000u64);
+    if !jump_res.handled || jump_res.activated_action_id != act_locate_first_diff() || core.selected_step != 42 {
         return empty_summary(19);
     }
 
-    // 8. GM Rule #1: Win32 monitor work-area parent-relative popup flip/slide
-    let pop_idx = built.tree.find_index_by_node_id(built.detail_popup_el.node_id);
-    let pop_anchor = built.tree.nodes.as_slice()[pop_idx].popup_anchor;
+    // Verify stale binding is also rejected when dispatched through `core.handle_semantics_action`
+    let req_stale = zui_host.SemanticsActionRequest {
+        root: host.driver.root,
+        tree_gen: core.a11y_tree.tree_gen,
+        node_id: core.locate_diff_el.node_id,
+        binding: stale_binding,
+        action_bit: zui_host.act_click(),
+        item_key: zui_abi.ItemKey.invalid(),
+    };
+    let stale_res = core.handle_semantics_action(host.driver~, req_stale, 1001u64);
+    if stale_res.handled {
+        return empty_summary(28);
+    }
+
+    // 7. GM Rule #1: Win32 monitor work-area parent-relative popup flip/slide using `core.popup_el`
+    let pop_idx = core.tree.find_index_by_node_id(core.popup_el.node_id);
+    if pop_idx < 0 { return empty_summary(20); }
+    let pop_anchor = core.tree.nodes.as_slice()[pop_idx].popup_anchor;
     let monitor_work = zui_abi.RectI.new(0, 0, 1920, 1040);
-    // Parent window origin at (650, 200) px -> at 1.5x scale, anchor is at (1670, 860) px near bottom-right:
-    // below-anchor overflows 1040 (flips above!) and width 360px overflows 1920 (slides left!).
+    // Parent window placed near monitor bottom-right so at 1.5x scale the below-anchor popup
+    // overflows monitor bottom (flips above anchor!) and overflows monitor right (slides left!).
+    let parent_origin = zui_abi.PointF.new(650.0, 860.0);
+    let anchor_px_x = parent_origin.x + pop_anchor.anchor_rect_in_parent.x * host.dpi.scale_factor();
+    let anchor_px_y = parent_origin.y + pop_anchor.anchor_rect_in_parent.y * host.dpi.scale_factor();
     let placed = win32.resolve_win32_popup(
         pop_anchor,
         zui_abi.SizeF.new(240.0, 120.0),
-        zui_abi.PointF.new(650.0, 200.0),
+        parent_origin,
         monitor_work,
         host.dpi.scale_factor(),
     );
@@ -347,27 +243,30 @@ pub fn run_win32_dual_host_verification() -> VerificationSummary {
         && placed.screen_rect_px.right() <= monitor_work.right()
         && placed.screen_rect_px.x >= monitor_work.x
         && placed.screen_rect_px.y >= monitor_work.y
-        && placed.screen_rect_px.bottom() <= 860; // flipped above anchor!
+        && placed.screen_rect_px.bottom() <= i64(zui_abi.f64_round(anchor_px_y))
+        && placed.screen_rect_px.x < i64(zui_abi.f64_round(anchor_px_x));
     if !popup_ok { return empty_summary(20); }
 
-    // 9. GM Rule #2: Async "复制位置" clipboard copy + read via `Win32Host.pump_clipboard_requests()`
+    // 8. GM Rule #2: Async "复制位置" clipboard copy + read via `Win32Host.pump_clipboard_requests()`
     let tok = host.driver.mint_gesture_token(1000u64);
-    let loc_payload = "定位首差:step#11@183337us";
+    let loc_str = core.format_selected_location();
+    let loc_payload = string.as_bytes(loc_str^);
+    if loc_payload.len() == 0 { return empty_summary(21); }
     let wr = host.driver.services.submit_request(
         zui_host.ServiceKind.ClipboardWriteText,
         tok,
-        built.copy_btn_el.binding.node_gen,
-        built.copy_btn_el.slot,
-        built.copy_btn_el.binding.binding_gen,
+        core.copy_loc_el.binding.node_gen,
+        core.copy_loc_el.slot,
+        core.copy_loc_el.binding.binding_gen,
         loc_payload,
     );
     let pumped_w = host.pump_clipboard_requests();
     let rd = host.driver.services.submit_request(
         zui_host.ServiceKind.ClipboardReadText,
         tok,
-        built.copy_btn_el.binding.node_gen,
-        built.copy_btn_el.slot,
-        built.copy_btn_el.binding.binding_gen,
+        core.copy_loc_el.binding.node_gen,
+        core.copy_loc_el.slot,
+        core.copy_loc_el.binding.binding_gen,
         "",
     );
     let pumped_r = host.pump_clipboard_requests();
@@ -381,29 +280,22 @@ pub fn run_win32_dual_host_verification() -> VerificationSummary {
     }
     if !clip_ok { return empty_summary(21); }
 
-    // 10. D3D12Backend: Independent SwapChain + Borrowed CommandList HUD (`zui_timeline` + `zui_gfx`) + DXGI Device Removed
-    let vp = zui_abi.RectF.new(0.0, 0.0, 960.0, 540.0);
-    var tl = zui_timeline.TimelineView.from_replay_document(doc^, zui_abi.RectF.new(0.0, 380.0, 960.0, 140.0));
-    var hud_dl = zui_2d.DrawList.new();
-    let _ = tl.record_draw_list(hud_dl~);
-
+    // 9. D3D12Backend: Independent SwapChain directly from shared `b150.prepared` RenderPlan +
+    //    Borrowed CommandList HUD from `core.timeline` + `DXGI_ERROR_DEVICE_REMOVED` recovery
+    let vp = host.driver.env.viewport;
     let no_uploads: Vec<zui_gfx.PendingAtlasUpload> = Vec.new();
 
-    // 10a. Standalone SwapChain D3D12 encoding
+    // 9a. Standalone SwapChain D3D12 encoding directly from `b150.prepared` (real shared RenderPlan!)
     var d3d_standalone = win32.D3D12Backend.new_standalone(1u64, host.driver.surface);
-    let opts_sa = zui_gfx.PrepareOptions.standalone_window(
-        host.driver.root,
-        host.driver.surface,
-        d3d_standalone.device_state.device,
-        vp,
-        host.dpi.scale_factor(),
-    );
-    let prep_sa = zui_gfx.prepare_frame(dl_150^, no_uploads.as_slice(), opts_sa);
-    if !d3d_standalone.encode_prepared(prep_sa^) || d3d_standalone.recorded_passes <= 0 {
+    if b150.prepared.passes.pass_count() <= 0
+        || !d3d_standalone.encode_prepared(b150.prepared^)
+        || d3d_standalone.recorded_passes != b150.prepared.passes.pass_count() {
         return empty_summary(22);
     }
 
-    // 10b. Borrowed CommandList HUD D3D12 encoding (MUST preserve underlying host 3D scene!)
+    // 9b. Borrowed CommandList HUD D3D12 encoding from `core.timeline` (MUST preserve host 3D scene!)
+    var hud_dl = zui_2d.DrawList.new();
+    let _ = core.timeline.record_draw_list(hud_dl~);
     var d3d_hud = win32.D3D12Backend.new_borrowed_hud(2u64, host.driver.surface);
     let opts_hud = zui_gfx.PrepareOptions.borrowed_hud(
         host.driver.root,
@@ -427,7 +319,7 @@ pub fn run_win32_dual_host_verification() -> VerificationSummary {
         return empty_summary(25);
     }
 
-    // 10c. DXGI_ERROR_DEVICE_REMOVED retirement & clean recovery onto new device generation!
+    // 9c. DXGI_ERROR_DEVICE_REMOVED retirement & clean recovery onto new device generation!
     d3d_hud.on_dxgi_device_removed();
     let lost_ok = d3d_hud.device_removed_count == 1 && !d3d_hud.root_signature_bound;
     var d3d_recovered = win32.D3D12Backend.new_borrowed_hud(3u64, host.driver.surface);
@@ -443,12 +335,14 @@ pub fn run_win32_dual_host_verification() -> VerificationSummary {
     if !rec_ok { return empty_summary(26); }
 
     return VerificationSummary {
-        event_count: doc.len(),
+        event_count: core.doc_a.len(),
         first_diff_step: first_diff,
-        diff_filter_matches: filt.matched_indices.len(),
+        selected_step: core.selected_step,
+        diff_filter_matches: diff_matches,
         dib_125_checksum: dib_125.checksum,
         dib_150_checksum: dib_150.checksum,
         dib_150_bi_height: dib_150.header.bi_height,
+        tree_rebuilds: core.tree_rebuilds,
         tsf_nolayout_verified: nolayout_ok,
         uia_node_count: uia.nodes.len(),
         uia_invoke_accepted: uia_ok,
@@ -476,10 +370,12 @@ pub fn main() -> i32 {
         return s.error_code;
     }
 
-    let _ = io.println("=== ZUI Chinese Replay Inspector · Win32 Dual-Host Verification (v0.6.2) ===");
-    print_kv_i64("  Replay events loaded (Chinese demo)      : ", s.event_count);
+    let _ = io.println("=== ZUI Chinese Replay Inspector · Win32 Dual-Host Verification (Shared zui_inspector_core, v0.6.2) ===");
+    print_kv_i64("  Replay events loaded (shared demo)       : ", s.event_count);
     print_kv_i64("  First diff step located (定位首差)        : ", s.first_diff_step);
+    print_kv_i64("  Selected step after UIA invoke           : ", s.selected_step);
     print_kv_i64("  Filtered matches for TSF query '差异'     : ", s.diff_filter_matches);
+    print_kv_i64("  Persistent ControlTree rebuild count     : ", i64(s.tree_rebuilds));
     print_kv_i64("  Rendered Chinese/Latin glyphs / masks    : ", s.glyph_count);
     print_kv_i64("  Top-Down BGRA DIB bi_height @ 150% DPI   : ", i64(s.dib_150_bi_height));
     print_kv_i64("  UIA provider nodes synced                : ", s.uia_node_count);
