@@ -27,6 +27,15 @@ extern "C" fn free(ptr: c_handle);
 extern "C" fn memcpy(dst: c_handle, src: u8^&, n: usize) -> c_handle;
 extern "C" fn poll(fds: u8~&, nfds: u64, timeout: i32) -> i32;
 extern "C" fn clock_gettime(clk_id: i32, tp: i64~&) -> i32;
+extern "C" fn socket(domain: i32, sock_type: i32, protocol: i32) -> i32;
+extern "C" fn connect(sockfd: i32, addr: u8^&, addrlen: u32) -> i32;
+extern "C" fn close(fd: i32) -> i32;
+extern "C" fn sendmsg(sockfd: i32, msg: u64^&, flags: i32) -> i64;
+extern "C" fn recvmsg(sockfd: i32, msg: u64~&, flags: i32) -> i64;
+extern "C" fn memfd_create(name: u8^&, flags: u32) -> i32;
+extern "C" fn ftruncate(fd: i32, length: i64) -> i32;
+extern "C" fn mmap(addr: c_handle, length: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> u64;
+extern "C" fn munmap(addr: u64, length: usize) -> i32;
 
 pub fn package_version() -> u32 {
     return 602u32;
@@ -1348,6 +1357,7 @@ pub struct WlShmPresenter {
     pub active_slot: i32,
     pub next_frame_seq: u64,
     pub presented_frames: i64,
+    pub rejected_stale_presents: u64,
 }
 
 impl WlShmPresenter {
@@ -1356,6 +1366,7 @@ impl WlShmPresenter {
             active_slot: 0,
             next_frame_seq: 1u64,
             presented_frames: 0,
+            rejected_stale_presents: 0u64,
         };
     }
 
@@ -1369,13 +1380,33 @@ impl WlShmPresenter {
         return self.next_frame_seq;
     }
 
+    // Reserve a strictly monotonic output_seq AT PREPARE TIME so two overlapping
+    // prepared/uncommitted frames ALWAYS receive distinct monotonic sequence numbers
+    // (1, 2, ...); skipped seqs on dropped frames are valid per UI-3.
+    pub fn allocate_frame_seq(self~, driver: zui_host.HostDriver^) -> u64 {
+        var seq = self.next_frame_seq;
+        if seq == 0u64 {
+            seq = 1u64;
+        }
+        let floor = driver.last_presented_output_seq + 1u64;
+        if seq < floor {
+            seq = floor;
+        }
+        self.next_frame_seq = seq + 1u64;
+        return seq;
+    }
+
     // Prepare a SoftwareSurface bound to a prepare-time FrameCredential capturing
     // target identity, snapped physical size, scale, output_seq, and covered dirty revs.
+    // Advances `next_frame_seq` past `output_seq` so later auto-allocated seqs never collide.
     pub fn prepare_software_surface_with_seq(
-        self^,
+        self~,
         driver: zui_host.HostDriver^,
         output_seq: u64
     ) -> zui_2d.SoftwareSurface {
+        if output_seq >= self.next_frame_seq {
+            self.next_frame_seq = output_seq + 1u64;
+        }
         let cred = driver.capture_frame_credential(output_seq);
         return zui_2d.SoftwareSurface.new_with_credential(
             cred.width_px,
@@ -1386,18 +1417,18 @@ impl WlShmPresenter {
     }
 
     pub fn prepare_software_surface(
-        self^,
+        self~,
         driver: zui_host.HostDriver^
     ) -> zui_2d.SoftwareSurface {
-        let seq = self.next_monotonic_seq(driver, driver.env.rev);
+        let seq = self.allocate_frame_seq(driver);
         return self.prepare_software_surface_with_seq(driver, seq);
     }
 
     // Stage 1 (Pre-validate & Package ONLY — NEVER flips buffer slot or clears HostDriver dirty flags!):
-    // Validates `surf.surface_id`, prepare-time `surf.credential` (when valid), unified
-    // `PresentCandidate` via `driver.validate_present_candidate(...)`, `surf.scale`, and
-    // `surf.env_rev` (DPI-invariant same-physical-size guard) BEFORE touching pixel buffers
-    // (`surf.to_bgra8()` / `checksum_u64()`) or HostDriver state.
+    // Validates `surf.surface_id`, prepare-time `surf.credential` (when valid, strictly verifying
+    // EVERY field of `candidate` against `surf.credential` including `output_seq`, dimensions, and
+    // non-expanding coverage), unified `PresentCandidate` via `driver.validate_present_candidate(...)`,
+    // `surf.scale`, and `surf.env_rev` BEFORE touching pixel buffers or HostDriver state.
     pub fn package_software_surface(
         self^,
         driver: zui_host.HostDriver^,
@@ -1406,6 +1437,7 @@ impl WlShmPresenter {
         candidate: zui_host.PresentCandidate
     ) -> (zui_host.PresentOutcome, Option<WlShmFramePacket>) {
         if surf.width <= 0 || surf.height <= 0
+            || surf.linear_pixels.len() != surf.width * surf.height * 4
             || candidate.width_px != surf.width
             || candidate.height_px != surf.height
         {
@@ -1415,18 +1447,19 @@ impl WlShmPresenter {
             return (zui_host.PresentOutcome.RejectedStaleSurface, Option.<WlShmFramePacket>.None());
         }
         if surf.credential.valid {
-            if !surf.credential.surface.eq(candidate.surface)
-                || surf.credential.width_px != surf.width
-                || surf.credential.height_px != surf.height
-            {
-                return (zui_host.PresentOutcome.RejectedStaleSurface, Option.<WlShmFramePacket>.None());
-            }
-            if !surf.credential.device.eq(candidate.device) {
-                return (zui_host.PresentOutcome.RejectedDeviceLost, Option.<WlShmFramePacket>.None());
-            }
-            if surf.credential.env_rev != candidate.env_rev
-                || surf.credential.env_rev != driver.env.rev
-                || zui_abi.f64_abs(surf.credential.scale - driver.env.scale) > 0.0001
+            let cred = surf.credential;
+            if !candidate.surface.eq(cred.surface)
+                || !candidate.device.eq(cred.device)
+                || candidate.env_rev != cred.env_rev
+                || cred.env_rev != driver.env.rev
+                || candidate.output_seq != cred.output_seq
+                || candidate.width_px != cred.width_px
+                || candidate.height_px != cred.height_px
+                || cred.width_px != surf.width
+                || cred.height_px != surf.height
+                || candidate.covered_layout_rev > cred.covered_layout_rev
+                || candidate.covered_paint_rev > cred.covered_paint_rev
+                || zui_abi.f64_abs(cred.scale - driver.env.scale) > 0.0001
             {
                 return (zui_host.PresentOutcome.RejectedStaleEnv, Option.<WlShmFramePacket>.None());
             }
@@ -1478,9 +1511,27 @@ impl WlShmPresenter {
         );
     }
 
+    // Single-source Stage 1 helper deriving PresentCandidate directly from `surf.credential`
+    // so callers cannot accidentally pair pixels from frame A with metadata from frame B.
+    pub fn package_prepared_surface(
+        self^,
+        driver: zui_host.HostDriver^,
+        surf: zui_2d.SoftwareSurface^,
+        damage: zui_abi.RectI
+    ) -> (zui_host.PresentOutcome, Option<WlShmFramePacket>) {
+        if !surf.credential.valid {
+            return (zui_host.PresentOutcome.RejectedStaleEnv, Option.<WlShmFramePacket>.None());
+        }
+        let cand = zui_host.PresentCandidate.from_credential(surf.credential);
+        return self.package_software_surface(driver, surf, damage, cand);
+    }
+
     // Stage 2 (wl_shm Commit & Receipt Confirmation):
-    // Re-validates candidate against live `driver`, commits double-buffer slot ONLY on actual
-    // shm acceptance, and confirms via `driver.on_present_receipt(...)` ONLY after shm commit!
+    // FIRST verifies `candidate` field-for-field against `packet.candidate` (rejecting any
+    // mismatched candidate/packet pair such as `cand_B` + `pkt_A` BEFORE touching `driver`
+    // dirty flags, `active_slot`, `presented_frames`, or `next_frame_seq`!), then re-validates
+    // against live `driver`, and confirms via `driver.on_present_receipt(...)` ONLY on actual
+    // shm acceptance!
     pub fn commit_packaged_surface(
         self~,
         driver: zui_host.HostDriver~,
@@ -1488,6 +1539,25 @@ impl WlShmPresenter {
         packet: WlShmFramePacket,
         shm_outcome: zui_host.PresentOutcome
     ) -> (zui_host.PresentOutcome, Option<WlShmFramePacket>) {
+        let pkt_cand = packet.candidate;
+        let cand_matches_pkt = pkt_cand.surface.eq(candidate.surface)
+            && pkt_cand.device.eq(candidate.device)
+            && pkt_cand.env_rev == candidate.env_rev
+            && pkt_cand.output_seq == candidate.output_seq
+            && pkt_cand.covered_layout_rev == candidate.covered_layout_rev
+            && pkt_cand.covered_paint_rev == candidate.covered_paint_rev
+            && pkt_cand.width_px == candidate.width_px
+            && pkt_cand.height_px == candidate.height_px
+            && packet.frame_seq == pkt_cand.output_seq
+            && packet.width == pkt_cand.width_px
+            && packet.height == pkt_cand.height_px
+            && (!packet.surface.is_valid() || packet.surface.eq(pkt_cand.surface));
+        if !cand_matches_pkt {
+            self.rejected_stale_presents += 1u64;
+            driver.late_present_receipts += 1u64;
+            return (zui_host.PresentOutcome.RejectedStaleEnv, Option.<WlShmFramePacket>.None());
+        }
+
         var eff_out = shm_outcome;
         if eff_out.is_accepted() {
             let live_out = driver.validate_present_candidate(candidate);
@@ -1498,6 +1568,7 @@ impl WlShmPresenter {
             }
         }
         if !eff_out.is_accepted() {
+            self.rejected_stale_presents += 1u64;
             let _ = driver.on_present_receipt(candidate.into_receipt(eff_out));
             return (eff_out, Option.<WlShmFramePacket>.None());
         }
@@ -1505,7 +1576,14 @@ impl WlShmPresenter {
             && driver.last_presented_device.eq(driver.device)
             && driver.last_presented_env_rev == driver.env.rev;
         if same_presented_target && candidate.output_seq <= driver.last_presented_output_seq {
+            self.rejected_stale_presents += 1u64;
             let _ = driver.on_present_receipt(candidate.into_receipt(zui_host.PresentOutcome.RejectedStaleEnv));
+            return (zui_host.PresentOutcome.RejectedStaleEnv, Option.<WlShmFramePacket>.None());
+        }
+
+        let accepted = driver.on_present_receipt(candidate.into_receipt(zui_host.PresentOutcome.Accepted));
+        if !accepted {
+            self.rejected_stale_presents += 1u64;
             return (zui_host.PresentOutcome.RejectedStaleEnv, Option.<WlShmFramePacket>.None());
         }
 
@@ -1517,16 +1595,20 @@ impl WlShmPresenter {
         self.active_slot = if slot == 0 { 1 } else { 0 };
         if candidate.output_seq >= self.next_frame_seq {
             self.next_frame_seq = candidate.output_seq + 1u64;
-        } else {
-            self.next_frame_seq += 1u64;
         }
         self.presented_frames += 1;
-
-        let accepted = driver.on_present_receipt(candidate.into_receipt(zui_host.PresentOutcome.Accepted));
-        if !accepted {
-            return (zui_host.PresentOutcome.RejectedStaleEnv, Option.<WlShmFramePacket>.None());
-        }
         return (zui_host.PresentOutcome.Accepted, Option.<WlShmFramePacket>.Some(committed_pkt));
+    }
+
+    // Single-source Stage 2 helper committing `packet` directly with its own `packet.candidate`.
+    pub fn commit_packaged_frame(
+        self~,
+        driver: zui_host.HostDriver~,
+        packet: WlShmFramePacket,
+        shm_outcome: zui_host.PresentOutcome
+    ) -> (zui_host.PresentOutcome, Option<WlShmFramePacket>) {
+        let cand = packet.candidate;
+        return self.commit_packaged_surface(driver, cand, packet, shm_outcome);
     }
 
     pub fn present_software_surface_checked(
@@ -1539,7 +1621,13 @@ impl WlShmPresenter {
         covered_layout_rev: u64,
         covered_paint_rev: u64
     ) -> Option<WlShmFramePacket> {
-        let seq = if output_seq != 0u64 { output_seq } else { self.next_frame_seq };
+        let seq = if output_seq != 0u64 {
+            output_seq
+        } else if surf.credential.valid && surf.credential.output_seq != 0u64 {
+            surf.credential.output_seq
+        } else {
+            self.next_monotonic_seq(driver, frame_env_rev)
+        };
         let cand = if surf.credential.valid {
             var c = zui_host.PresentCandidate.from_credential(surf.credential);
             c.env_rev = frame_env_rev;
@@ -1569,6 +1657,7 @@ impl WlShmPresenter {
         };
         let (pkg_out, maybe_pkt) = self.package_software_surface(driver, surf, damage, cand);
         if !pkg_out.is_accepted() {
+            self.rejected_stale_presents += 1u64;
             let _ = driver.on_present_receipt(cand.into_receipt(pkg_out));
             return Option.<WlShmFramePacket>.None();
         }
@@ -1785,14 +1874,31 @@ impl WaylandHost {
         return next_view;
     }
 
-    // Prepare a credentialed SoftwareSurface sized to the current snapped viewport
-    // capturing prepare-time target identity and covered layout/paint dirty revisions.
-    pub fn prepare_software_surface(self^) -> zui_2d.SoftwareSurface {
+    // Prepare a credentialed SoftwareSurface sized to the current snapped viewport,
+    // reserving a strictly monotonic output_seq and capturing prepare-time target
+    // identity and covered layout/paint dirty revisions.
+    pub fn prepare_software_surface(self~) -> zui_2d.SoftwareSurface {
         return self.shm.prepare_software_surface(self.driver^);
     }
 
-    pub fn prepare_software_surface_with_seq(self^, output_seq: u64) -> zui_2d.SoftwareSurface {
+    pub fn prepare_software_surface_with_seq(self~, output_seq: u64) -> zui_2d.SoftwareSurface {
         return self.shm.prepare_software_surface_with_seq(self.driver^, output_seq);
+    }
+
+    pub fn package_prepared_surface(
+        self^,
+        surf: zui_2d.SoftwareSurface^,
+        damage: zui_abi.RectI
+    ) -> (zui_host.PresentOutcome, Option<WlShmFramePacket>) {
+        return self.shm.package_prepared_surface(self.driver^, surf, damage);
+    }
+
+    pub fn commit_packaged_frame(
+        self~,
+        packet: WlShmFramePacket,
+        shm_outcome: zui_host.PresentOutcome
+    ) -> (zui_host.PresentOutcome, Option<WlShmFramePacket>) {
+        return self.shm.commit_packaged_frame(self.driver~, packet, shm_outcome);
     }
 
     pub fn present_software(
@@ -3707,4 +3813,1600 @@ impl Drop for X11LiveWindow {
         self.close();
     }
 }
+
+// ============================================================================
+// Part 6: Real Native Wayland Wire Protocol Window (`WaylandLiveWindow`)
+// Zero-variadic-C-ABI-hazard native Wayland client speaking the binary Wayland
+// wire protocol directly over Linux AF_UNIX SOCK_STREAM + memfd_create +
+// SCM_RIGHTS (sendmsg/recvmsg) + mmap/munmap + poll(2).
+// ============================================================================
+
+fn wl_ptr_u8_ro_to_u64(p: u8^&) -> u64 {
+    var pv = p;
+    trust {
+        return (pv.^&.cast.<u64>()).*;
+    }
+}
+
+fn wl_ptr_u8_rw_to_u64(p: u8~&) -> u64 {
+    var pv = p;
+    trust {
+        return (pv.^&.cast.<u64>()).*;
+    }
+}
+
+fn wl_ptr_u64_rw_to_u64(p: u64~&) -> u64 {
+    var pv = p;
+    trust {
+        return (pv.^&.cast.<u64>()).*;
+    }
+}
+
+fn wl_u64_to_c_handle(addr: u64) -> c_handle {
+    var a = addr;
+    trust {
+        return (a.^&.cast.<c_handle>()).*;
+    }
+}
+
+fn wl_resolve_errno_sym() -> c_handle {
+    let sym_name = "__errno_location\0";
+    var sym = c_null();
+    trust { sym = dlsym(c_null(), sym_name[0].^&); }
+    return sym;
+}
+
+fn wl_last_errno_from_sym(sym: c_handle) -> i32 {
+    if sym == c_null() {
+        return 0;
+    }
+    var h = sym;
+    trust {
+        let f = (h.^&.cast.<fn() -> i32~&>()).*;
+        let ep = f();
+        return ep.*;
+    }
+}
+
+fn wl_push_u32_le(buf: Vec<u8>~, v: u32) {
+    buf.push(u8(v & 255u32));
+    buf.push(u8((v >> 8u32) & 255u32));
+    buf.push(u8((v >> 16u32) & 255u32));
+    buf.push(u8((v >> 24u32) & 255u32));
+}
+
+fn wl_push_i32_le(buf: Vec<u8>~, v: i32) {
+    wl_push_u32_le(buf, u32(v));
+}
+
+fn wl_push_header(buf: Vec<u8>~, obj_id: u32, size: u32, opcode: u32) {
+    wl_push_u32_le(buf, obj_id);
+    wl_push_u32_le(buf, (size << 16u32) | (opcode & 65535u32));
+}
+
+fn wl_str_wire_len(s: [u8]^) -> i64 {
+    let n = s.len() + 1;
+    let rem = n % 4;
+    let pad = if rem == 0 { 0 } else { 4 - rem };
+    return 4 + n + pad;
+}
+
+fn wl_push_str(buf: Vec<u8>~, s: [u8]^) {
+    let n = s.len() + 1;
+    wl_push_u32_le(buf, u32(n));
+    var i: i64 = 0;
+    while i < s.len() {
+        buf.push(s[i]);
+        i += 1;
+    }
+    buf.push(0u8);
+    let rem = n % 4;
+    if rem != 0 {
+        var pad = 4 - rem;
+        while pad > 0 {
+            buf.push(0u8);
+            pad -= 1;
+        }
+    }
+}
+
+fn wl_read_u32_le(buf: [u8]^, off: i64) -> u32 {
+    if off < 0 || off + 4 > buf.len() {
+        return 0u32;
+    }
+    return u32(buf[off])
+        | (u32(buf[off + 1]) << 8u32)
+        | (u32(buf[off + 2]) << 16u32)
+        | (u32(buf[off + 3]) << 24u32);
+}
+
+fn wl_read_i32_le(buf: [u8]^, off: i64) -> i32 {
+    return i32(wl_read_u32_le(buf, off));
+}
+
+fn wl_wire_str_eq(buf: [u8]^, str_off: i64, wire_len_with_nul: i64, expected: [u8]^) -> bool {
+    if wire_len_with_nul <= 0 || str_off < 0 || str_off + wire_len_with_nul > buf.len() {
+        return false;
+    }
+    // Wayland wire string includes trailing NUL byte.
+    let text_len = wire_len_with_nul - 1;
+    if text_len != expected.len() {
+        return false;
+    }
+    var i: i64 = 0;
+    while i < text_len {
+        if buf[str_off + i] != expected[i] {
+            return false;
+        }
+        i += 1;
+    }
+    return buf[str_off + text_len] == 0u8;
+}
+
+fn wl_poll_fd(fd: i32, events: u16, timeout_ms: i32, poll_buf: [u8]~) -> i32 {
+    if fd < 0 || poll_buf.len() < 8 {
+        return -1;
+    }
+    let fd_u = u32(fd);
+    poll_buf[0] = u8(fd_u & 255u32);
+    poll_buf[1] = u8((fd_u >> 8u32) & 255u32);
+    poll_buf[2] = u8((fd_u >> 16u32) & 255u32);
+    poll_buf[3] = u8((fd_u >> 24u32) & 255u32);
+    poll_buf[4] = u8(events & 255u16);
+    poll_buf[5] = u8((events >> 8u16) & 255u16);
+    poll_buf[6] = 0u8;
+    poll_buf[7] = 0u8;
+    var rc: i32 = -1;
+    trust {
+        rc = poll(poll_buf[0].~&, 1u64, timeout_ms);
+    }
+    return rc;
+}
+
+// Send bytes from data[start..start+len] over AF_UNIX stream socket with optional SCM_RIGHTS fd.
+// Uses MSG_NOSIGNAL (16384) to avoid SIGPIPE on compositor disconnect.
+fn wl_send_raw(fd: i32, data: [u8]^, start: i64, len: i64, attach_fd: i32) -> i64 {
+    if fd < 0 || start < 0 || len <= 0 || start + len > data.len() {
+        return -1;
+    }
+    var iov: [u64; 2] = [0u64, 0u64];
+    var cmsg: [u64; 3] = [0u64, 0u64, 0u64];
+    var msg: [u64; 7] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    var sent: i64 = -1;
+    trust {
+        iov[0] = wl_ptr_u8_ro_to_u64(data[start].^&);
+        iov[1] = u64(len);
+        msg[2] = wl_ptr_u64_rw_to_u64(iov[0].~&);
+        msg[3] = 1u64;
+        if attach_fd >= 0 {
+            // CMSG_LEN(4) = 20, SOL_SOCKET = 1, SCM_RIGHTS = 1, CMSG_SPACE(4) = 24
+            cmsg[0] = 20u64;
+            cmsg[1] = 1u64 | (1u64 << 32u64);
+            cmsg[2] = u64(u32(attach_fd));
+            msg[4] = wl_ptr_u64_rw_to_u64(cmsg[0].~&);
+            msg[5] = 24u64;
+        }
+        sent = sendmsg(fd, msg[0].^&, 16384);
+    }
+    return sent;
+}
+
+// Non-blocking recvmsg draining socket bytes AND closing any received SCM_RIGHTS fds
+// (such as wl_keyboard.keymap fd) so no file descriptors ever leak.
+// Returns >0 bytes read, 0 on EAGAIN/EINTR, -1 on EOF or fatal socket error.
+fn wl_recv_nonblocking(fd: i32, out_chunk: [u8]~, sym_errno: c_handle) -> i64 {
+    if fd < 0 || out_chunk.len() <= 0 {
+        return -1;
+    }
+    var iov: [u64; 2] = [0u64, 0u64];
+    var cmsg: [u64; 16] = [
+        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64
+    ];
+    var msg: [u64; 7] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    var n: i64 = -1;
+    trust {
+        iov[0] = wl_ptr_u8_rw_to_u64(out_chunk[0].~&);
+        iov[1] = u64(out_chunk.len());
+        msg[2] = wl_ptr_u64_rw_to_u64(iov[0].~&);
+        msg[3] = 1u64;
+        msg[4] = wl_ptr_u64_rw_to_u64(cmsg[0].~&);
+        msg[5] = 128u64;
+        // MSG_DONTWAIT(64) | MSG_CMSG_CLOEXEC(1073741824) = 1073741888
+        n = recvmsg(fd, msg[0].~&, 1073741888);
+    }
+    if n > 0 {
+        let ctrl_len = msg[5];
+        var off: u64 = 0u64;
+        while off + 16u64 <= ctrl_len && off < 128u64 {
+            let word_idx = i64(off / 8u64);
+            let clen = cmsg[word_idx];
+            if clen < 16u64 || off + clen > ctrl_len {
+                off = ctrl_len;
+            } else {
+                let lvl_type = cmsg[word_idx + 1];
+                let lvl = u32(lvl_type & 4294967295u64);
+                let ctype = u32((lvl_type >> 32u64) & 4294967295u64);
+                if lvl == 1u32 && ctype == 1u32 {
+                    let data_bytes = clen - 16u64;
+                    let fd_count = data_bytes / 4u64;
+                    var k: u64 = 0u64;
+                    while k < fd_count {
+                        let byte_pos = off + 16u64 + k * 4u64;
+                        if byte_pos + 4u64 <= 128u64 {
+                            let w = cmsg[i64(byte_pos / 8u64)];
+                            let rfd_u32 = if (byte_pos % 8u64) == 0u64 {
+                                u32(w & 4294967295u64)
+                            } else {
+                                u32((w >> 32u64) & 4294967295u64)
+                            };
+                            let rfd = i32(rfd_u32);
+                            if rfd >= 0 {
+                                trust { let _ = close(rfd); }
+                            }
+                        }
+                        k += 1u64;
+                    }
+                }
+                let step = ((clen + 7u64) / 8u64) * 8u64;
+                if step == 0u64 {
+                    off = ctrl_len;
+                } else {
+                    off += step;
+                }
+            }
+        }
+        return n;
+    }
+    if n == 0 {
+        return -1;
+    }
+    let err = wl_last_errno_from_sym(sym_errno);
+    if err == 11 || err == 4 {
+        return 0;
+    }
+    return -1;
+}
+
+// Resolve Wayland Unix socket path strictly from environment:
+// Returns empty Vec if WAYLAND_DISPLAY is unset/empty (NEVER guesses!).
+fn wl_resolve_socket_path(explicit_display: [u8]^, use_env: bool) -> Vec<u8> {
+    var out: Vec<u8> = Vec.new();
+    var disp_buf: Vec<u8> = Vec.new();
+    if use_env {
+        env.get("WAYLAND_DISPLAY") match {
+            Option.Some(v) => {
+                if v.len() == 0 {
+                    return out;
+                }
+                let sl = v.as_slice();
+                var i: i64 = 0;
+                while i < sl.len() {
+                    disp_buf.push(sl[i]);
+                    i += 1;
+                }
+            }
+            Option.None() => {
+                return out;
+            }
+        };
+    } else {
+        if explicit_display.len() == 0 {
+            return out;
+        }
+        var i: i64 = 0;
+        while i < explicit_display.len() {
+            disp_buf.push(explicit_display[i]);
+            i += 1;
+        }
+    }
+
+    let dsl = disp_buf.as_slice();
+    if dsl.len() == 0 {
+        return out;
+    }
+    // Absolute path starting with '/' (47)
+    if dsl[0] == 47u8 {
+        var i: i64 = 0;
+        while i < dsl.len() {
+            out.push(dsl[i]);
+            i += 1;
+        }
+        return out;
+    }
+
+    // Relative display name -> join $XDG_RUNTIME_DIR + "/" + $WAYLAND_DISPLAY
+    env.get("XDG_RUNTIME_DIR") match {
+        Option.Some(rt) => {
+            if rt.len() == 0 {
+                return out;
+            }
+            let rsl = rt.as_slice();
+            var i: i64 = 0;
+            while i < rsl.len() {
+                out.push(rsl[i]);
+                i += 1;
+            }
+            if rsl[rsl.len() - 1] != 47u8 {
+                out.push(47u8);
+            }
+            i = 0;
+            while i < dsl.len() {
+                out.push(dsl[i]);
+                i += 1;
+            }
+        }
+        Option.None() => {}
+    };
+    return out;
+}
+
+// Map Linux evdev keycodes (as delivered by wl_keyboard.key) to X11-compatible keysyms
+// so shared InspectorCore key handling works identically across X11 and Wayland.
+pub fn wl_evdev_keycode_to_keysym(keycode: u32, shift: bool) -> u64 {
+    if keycode == 1u32 { return 65307u64; }   // KEY_ESC -> XK_Escape
+    if keycode == 14u32 { return 65288u64; }  // KEY_BACKSPACE -> XK_BackSpace
+    if keycode == 15u32 { return if shift { 65056u64 } else { 65289u64 }; } // KEY_TAB
+    if keycode == 28u32 || keycode == 96u32 { return 65293u64; } // KEY_ENTER / KEY_KPENTER
+    if keycode == 57u32 { return 32u64; }     // KEY_SPACE
+    if keycode == 103u32 { return 65362u64; } // KEY_UP
+    if keycode == 108u32 { return 65364u64; } // KEY_DOWN
+    if keycode == 105u32 { return 65361u64; } // KEY_LEFT
+    if keycode == 106u32 { return 65363u64; } // KEY_RIGHT
+    if keycode == 102u32 { return 65360u64; } // KEY_HOME
+    if keycode == 107u32 { return 65367u64; } // KEY_END
+    if keycode == 104u32 { return 65365u64; } // KEY_PAGEUP
+    if keycode == 109u32 { return 65366u64; } // KEY_PAGEDOWN
+    if keycode == 111u32 { return 65535u64; } // KEY_DELETE
+
+    // Digits 1..9, 0 (evdev 2..11)
+    if keycode == 2u32 { return if shift { 33u64 } else { 49u64 }; }  // 1 / !
+    if keycode == 3u32 { return if shift { 64u64 } else { 50u64 }; }  // 2 / @
+    if keycode == 4u32 { return if shift { 35u64 } else { 51u64 }; }  // 3 / #
+    if keycode == 5u32 { return if shift { 36u64 } else { 52u64 }; }  // 4 / $
+    if keycode == 6u32 { return if shift { 37u64 } else { 53u64 }; }  // 5 / %
+    if keycode == 7u32 { return if shift { 94u64 } else { 54u64 }; }  // 6 / ^
+    if keycode == 8u32 { return if shift { 38u64 } else { 55u64 }; }  // 7 / &
+    if keycode == 9u32 { return if shift { 42u64 } else { 56u64 }; }  // 8 / *
+    if keycode == 10u32 { return if shift { 40u64 } else { 57u64 }; } // 9 / (
+    if keycode == 11u32 { return if shift { 41u64 } else { 48u64 }; } // 0 / )
+
+    // Punctuation
+    if keycode == 12u32 { return if shift { 95u64 } else { 45u64 }; } // - / _
+    if keycode == 13u32 { return if shift { 43u64 } else { 61u64 }; } // = / +
+    if keycode == 26u32 { return if shift { 123u64 } else { 91u64 }; } // [ / {
+    if keycode == 27u32 { return if shift { 125u64 } else { 93u64 }; } // ] / }
+    if keycode == 39u32 { return if shift { 58u64 } else { 59u64 }; }  // ; / :
+    if keycode == 40u32 { return if shift { 34u64 } else { 39u64 }; }  // ' / "
+    if keycode == 41u32 { return if shift { 126u64 } else { 96u64 }; } // ` / ~
+    if keycode == 43u32 { return if shift { 124u64 } else { 92u64 }; } // \ / |
+    if keycode == 51u32 { return if shift { 60u64 } else { 44u64 }; }  // , / <
+    if keycode == 52u32 { return if shift { 62u64 } else { 46u64 }; }  // . / >
+    if keycode == 53u32 { return if shift { 63u64 } else { 47u64 }; }  // / / ?
+
+    // QWERTY row (16..25): q w e r t y u i o p
+    var ch: u64 = 0u64;
+    if keycode == 16u32 { ch = 113u64; }
+    else if keycode == 17u32 { ch = 119u64; }
+    else if keycode == 18u32 { ch = 101u64; }
+    else if keycode == 19u32 { ch = 114u64; }
+    else if keycode == 20u32 { ch = 116u64; }
+    else if keycode == 21u32 { ch = 121u64; }
+    else if keycode == 22u32 { ch = 117u64; }
+    else if keycode == 23u32 { ch = 105u64; }
+    else if keycode == 24u32 { ch = 111u64; }
+    else if keycode == 25u32 { ch = 112u64; }
+    // ASDF row (30..38): a s d f g h j k l
+    else if keycode == 30u32 { ch = 97u64; }
+    else if keycode == 31u32 { ch = 115u64; }
+    else if keycode == 32u32 { ch = 100u64; }
+    else if keycode == 33u32 { ch = 102u64; }
+    else if keycode == 34u32 { ch = 103u64; }
+    else if keycode == 35u32 { ch = 104u64; }
+    else if keycode == 36u32 { ch = 106u64; }
+    else if keycode == 37u32 { ch = 107u64; }
+    else if keycode == 38u32 { ch = 108u64; }
+    // ZXCV row (44..50): z x c v b n m
+    else if keycode == 44u32 { ch = 122u64; }
+    else if keycode == 45u32 { ch = 120u64; }
+    else if keycode == 46u32 { ch = 99u64; }
+    else if keycode == 47u32 { ch = 118u64; }
+    else if keycode == 48u32 { ch = 98u64; }
+    else if keycode == 49u32 { ch = 110u64; }
+    else if keycode == 50u32 { ch = 109u64; }
+
+    if ch >= 97u64 && ch <= 122u64 {
+        return if shift { ch - 32u64 } else { ch };
+    }
+    return 0u64;
+}
+
+pub enum WaylandOsEvent {
+    None,
+    Configure(i64, i64),
+    Pointer(zui_abi.PointerEvent),
+    Scroll(f64, f64, f64, f64),
+    KeyInput(X11KeyInput),
+    CloseRequested,
+}
+
+pub struct WaylandLiveWindow {
+    sock_fd: i32,
+    sym_errno: c_handle,
+    next_obj_id: u32,
+    compositor_id: u32,
+    shm_id: u32,
+    xdg_wm_base_id: u32,
+    seat_id: u32,
+    seat_version: u32,
+    surface_id: u32,
+    xdg_surface_id: u32,
+    xdg_toplevel_id: u32,
+    pointer_id: u32,
+    keyboard_id: u32,
+    shm_pool_id: u32,
+    buf_ids: [u32; 2],
+    shm_fd: i32,
+    shm_addr: u64,
+    shm_slot_bytes: i64,
+    shm_pool_bytes: i64,
+    pool_width: i64,
+    pool_height: i64,
+    pub width: i64,
+    pub height: i64,
+    pub is_open: bool,
+    pub close_requested: bool,
+    pub configure_acks_count: u64,
+    pub frames_committed_count: u64,
+    pub buffers_released_count: u64,
+    pub protocol_errors_count: u64,
+    pub last_error_object_id: u32,
+    pub last_error_code: u32,
+    pub slot_busy: [bool; 2],
+    pub pointer_tracker: X11PointerTracker,
+    pending_configure_w: i64,
+    pending_configure_h: i64,
+    pointer_x: f64,
+    pointer_y: f64,
+    pointer_buttons: u32,
+    modifiers: zui_abi.Modifiers,
+    current_env_rev: u64,
+    sync_cb_id: u32,
+    sync_done: bool,
+    init_complete: bool,
+    send_buf: Vec<u8>,
+    recv_buf: Vec<u8>,
+    recv_pos: i64,
+    recv_tmp: Vec<u8>,
+    poll_buf: Vec<u8>,
+    in_events: Vec<WaylandOsEvent>,
+    out_events: Vec<WaylandOsEvent>,
+}
+
+impl WaylandLiveWindow {
+    fn alloc_id(self~) -> u32 {
+        let id = self.next_obj_id;
+        self.next_obj_id += 1u32;
+        return id;
+    }
+
+    fn enqueue_event(self~, ev: WaylandOsEvent) {
+        self.in_events.push(ev);
+    }
+
+    fn has_queued_events(self^) -> bool {
+        return self.out_events.len() > 0 || self.in_events.len() > 0;
+    }
+
+    fn dequeue_event(self~) -> WaylandOsEvent {
+        if self.out_events.len() == 0 {
+            while self.in_events.len() > 0 {
+                self.in_events.pop() match {
+                    Option.Some(e) => { self.out_events.push(e); }
+                    Option.None() => {}
+                };
+            }
+        }
+        return self.out_events.pop() match {
+            Option.Some(e) => e,
+            Option.None() => WaylandOsEvent.None,
+        };
+    }
+
+    fn queue_destroy_obj(self~, obj_id: u32, opcode: u32) {
+        if obj_id != 0u32 {
+            wl_push_header(self.send_buf~, obj_id, 8u32, opcode);
+        }
+    }
+
+    fn flush_send_buf(self~) -> bool {
+        if self.sock_fd < 0 {
+            return false;
+        }
+        var sent_total: i64 = 0;
+        let total = self.send_buf.len();
+        var retries: i32 = 0;
+        while sent_total < total {
+            let n = wl_send_raw(self.sock_fd, self.send_buf.as_slice(), sent_total, total - sent_total, -1);
+            if n > 0 {
+                sent_total += n;
+                retries = 0;
+            } else {
+                let err = wl_last_errno_from_sym(self.sym_errno);
+                if (err == 4 || err == 11) && retries < 200 {
+                    retries += 1;
+                    // POLLOUT = 4
+                    let _ = wl_poll_fd(self.sock_fd, 4u16, 10, self.poll_buf.as_mut_slice());
+                } else {
+                    self.send_buf.clear();
+                    return false;
+                }
+            }
+        }
+        self.send_buf.clear();
+        return true;
+    }
+
+    fn send_with_fd(self~, msg_bytes: [u8]^, fd_to_send: i32) -> bool {
+        if !self.flush_send_buf() {
+            return false;
+        }
+        var sent_total: i64 = 0;
+        let total = msg_bytes.len();
+        var attached = fd_to_send;
+        var retries: i32 = 0;
+        while sent_total < total {
+            let n = wl_send_raw(self.sock_fd, msg_bytes, sent_total, total - sent_total, attached);
+            if n > 0 {
+                sent_total += n;
+                attached = -1;
+                retries = 0;
+            } else {
+                let err = wl_last_errno_from_sym(self.sym_errno);
+                if (err == 4 || err == 11) && retries < 200 {
+                    retries += 1;
+                    let _ = wl_poll_fd(self.sock_fd, 4u16, 10, self.poll_buf.as_mut_slice());
+                } else {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    fn send_registry_bind(self~, name: u32, iface: [u8]^, ver: u32, new_id: u32) {
+        let str_w = wl_str_wire_len(iface);
+        let msg_size = u32(8 + 4 + str_w + 4 + 4);
+        // wl_registry (id = 2), opcode 0 = bind(name: uint, interface: string, version: uint, id: new_id)
+        wl_push_header(self.send_buf~, 2u32, msg_size, 0u32);
+        wl_push_u32_le(self.send_buf~, name);
+        wl_push_str(self.send_buf~, iface);
+        wl_push_u32_le(self.send_buf~, ver);
+        wl_push_u32_le(self.send_buf~, new_id);
+    }
+
+    fn send_set_title(self~, title_utf8: [u8]^) {
+        if self.xdg_toplevel_id == 0u32 {
+            return;
+        }
+        let str_w = wl_str_wire_len(title_utf8);
+        let msg_size = u32(8 + str_w);
+        // xdg_toplevel opcode 2 = set_title(title: string)
+        wl_push_header(self.send_buf~, self.xdg_toplevel_id, msg_size, 2u32);
+        wl_push_str(self.send_buf~, title_utf8);
+    }
+
+    fn send_set_app_id(self~, app_id: [u8]^) {
+        if self.xdg_toplevel_id == 0u32 {
+            return;
+        }
+        let str_w = wl_str_wire_len(app_id);
+        let msg_size = u32(8 + str_w);
+        // xdg_toplevel opcode 3 = set_app_id(app_id: string)
+        wl_push_header(self.send_buf~, self.xdg_toplevel_id, msg_size, 3u32);
+        wl_push_str(self.send_buf~, app_id);
+    }
+
+    fn dispatch_parsed_messages(self~) {
+        var did_reply = false;
+        var keep_parsing = true;
+        while keep_parsing {
+            let avail = self.recv_buf.len() - self.recv_pos;
+            if avail < 8 {
+                keep_parsing = false;
+            } else {
+                var obj_id: u32 = 0u32;
+                var msg_size: i64 = 0;
+                var opcode: u32 = 0u32;
+                {
+                    let rb = self.recv_buf.as_slice();
+                    obj_id = wl_read_u32_le(rb, self.recv_pos);
+                    let word1 = wl_read_u32_le(rb, self.recv_pos + 4);
+                    msg_size = i64((word1 >> 16u32) & 65535u32);
+                    opcode = word1 & 65535u32;
+                }
+                if msg_size < 8 || msg_size > avail {
+                    if msg_size < 8 {
+                        // Malformed stream header -> abort parsing cleanly.
+                        self.protocol_errors_count += 1u64;
+                        self.recv_pos = self.recv_buf.len();
+                    }
+                    keep_parsing = false;
+                } else {
+                    let payload_off = self.recv_pos + 8;
+                    let payload_len = msg_size - 8;
+                    self.recv_pos += msg_size;
+
+                    // 1. wl_display (id = 1)
+                    if obj_id == 1u32 {
+                        if opcode == 0u32 && payload_len >= 8 {
+                            // wl_display.error(object_id: object, code: uint, message: string)
+                            let rb = self.recv_buf.as_slice();
+                            self.last_error_object_id = wl_read_u32_le(rb, payload_off);
+                            self.last_error_code = wl_read_u32_le(rb, payload_off + 4);
+                            self.protocol_errors_count += 1u64;
+                        }
+                        // opcode 1 = delete_id -> ignored cleanly
+                    }
+                    // 2. Active sync wl_callback
+                    else if self.sync_cb_id != 0u32 && obj_id == self.sync_cb_id {
+                        if opcode == 0u32 {
+                            self.sync_done = true;
+                            self.sync_cb_id = 0u32;
+                        }
+                    }
+                    // 3. wl_registry (id = 2)
+                    else if obj_id == 2u32 {
+                        if opcode == 0u32 && payload_len >= 12 {
+                            // global(name: uint, interface: string, version: uint)
+                            var g_name: u32 = 0u32;
+                            var g_ver: u32 = 0u32;
+                            var bind_kind: i32 = 0; // 1=compositor, 2=shm, 3=xdg_wm_base, 4=seat
+                            {
+                                let rb = self.recv_buf.as_slice();
+                                g_name = wl_read_u32_le(rb, payload_off);
+                                let slen = i64(wl_read_u32_le(rb, payload_off + 4));
+                                let rem = slen % 4;
+                                let padded = slen + (if rem == 0 { 0 } else { 4 - rem });
+                                let ver_off = payload_off + 8 + padded;
+                                if slen > 0 && ver_off + 4 <= payload_off + payload_len {
+                                    g_ver = wl_read_u32_le(rb, ver_off);
+                                    let s_off = payload_off + 8;
+                                    if wl_wire_str_eq(rb, s_off, slen, "wl_compositor") {
+                                        bind_kind = 1;
+                                    } else if wl_wire_str_eq(rb, s_off, slen, "wl_shm") {
+                                        bind_kind = 2;
+                                    } else if wl_wire_str_eq(rb, s_off, slen, "xdg_wm_base") {
+                                        bind_kind = 3;
+                                    } else if wl_wire_str_eq(rb, s_off, slen, "wl_seat") {
+                                        bind_kind = 4;
+                                    }
+                                }
+                            }
+                            if bind_kind == 1 && self.compositor_id == 0u32 {
+                                let v = if g_ver < 4u32 { g_ver } else { 4u32 };
+                                let nid = self.alloc_id();
+                                self.compositor_id = nid;
+                                self.send_registry_bind(g_name, "wl_compositor", v, nid);
+                                did_reply = true;
+                            } else if bind_kind == 2 && self.shm_id == 0u32 {
+                                let nid = self.alloc_id();
+                                self.shm_id = nid;
+                                self.send_registry_bind(g_name, "wl_shm", 1u32, nid);
+                                did_reply = true;
+                            } else if bind_kind == 3 && self.xdg_wm_base_id == 0u32 {
+                                let v = if g_ver < 2u32 { g_ver } else { 2u32 };
+                                let nid = self.alloc_id();
+                                self.xdg_wm_base_id = nid;
+                                self.send_registry_bind(g_name, "xdg_wm_base", v, nid);
+                                did_reply = true;
+                            } else if bind_kind == 4 && self.seat_id == 0u32 {
+                                let v = if g_ver < 5u32 { g_ver } else { 5u32 };
+                                let nid = self.alloc_id();
+                                self.seat_id = nid;
+                                self.seat_version = v;
+                                self.send_registry_bind(g_name, "wl_seat", v, nid);
+                                did_reply = true;
+                            }
+                        }
+                    }
+                    // 4. xdg_wm_base: opcode 0 = ping(serial) -> reply pong(serial) opcode 3!
+                    else if self.xdg_wm_base_id != 0u32 && obj_id == self.xdg_wm_base_id {
+                        if opcode == 0u32 && payload_len >= 4 {
+                            let serial = wl_read_u32_le(self.recv_buf.as_slice(), payload_off);
+                            wl_push_header(self.send_buf~, self.xdg_wm_base_id, 12u32, 3u32);
+                            wl_push_u32_le(self.send_buf~, serial);
+                            did_reply = true;
+                        }
+                    }
+                    // 5. xdg_toplevel: opcode 0 = configure(w, h, states), opcode 1 = close()
+                    else if self.xdg_toplevel_id != 0u32 && obj_id == self.xdg_toplevel_id {
+                        if opcode == 0u32 && payload_len >= 8 {
+                            let rb = self.recv_buf.as_slice();
+                            let cw = i64(wl_read_i32_le(rb, payload_off));
+                            let ch = i64(wl_read_i32_le(rb, payload_off + 4));
+                            if cw > 0 && ch > 0 {
+                                self.pending_configure_w = cw;
+                                self.pending_configure_h = ch;
+                            }
+                        } else if opcode == 1u32 {
+                            self.close_requested = true;
+                            self.enqueue_event(WaylandOsEvent.CloseRequested);
+                        }
+                    }
+                    // 6. xdg_surface: opcode 0 = configure(serial) -> ack_configure(serial) opcode 4!
+                    else if self.xdg_surface_id != 0u32 && obj_id == self.xdg_surface_id {
+                        if opcode == 0u32 && payload_len >= 4 {
+                            let serial = wl_read_u32_le(self.recv_buf.as_slice(), payload_off);
+                            wl_push_header(self.send_buf~, self.xdg_surface_id, 12u32, 4u32);
+                            wl_push_u32_le(self.send_buf~, serial);
+                            self.configure_acks_count += 1u64;
+                            did_reply = true;
+                            if self.pending_configure_w > 0 && self.pending_configure_h > 0 {
+                                let nw = self.pending_configure_w;
+                                let nh = self.pending_configure_h;
+                                self.pending_configure_w = 0;
+                                self.pending_configure_h = 0;
+                                self.width = nw;
+                                self.height = nh;
+                                if self.init_complete {
+                                    self.enqueue_event(WaylandOsEvent.Configure(nw, nh));
+                                }
+                            }
+                        }
+                    }
+                    // 7. wl_buffer: opcode 0 = release() -> free double-buffer slot!
+                    else if (self.buf_ids[0] != 0u32 && obj_id == self.buf_ids[0])
+                        || (self.buf_ids[1] != 0u32 && obj_id == self.buf_ids[1])
+                    {
+                        if opcode == 0u32 {
+                            if obj_id == self.buf_ids[0] {
+                                self.slot_busy[0] = false;
+                            } else {
+                                self.slot_busy[1] = false;
+                            }
+                            self.buffers_released_count += 1u64;
+                        }
+                    }
+                    // 8. wl_seat: opcode 0 = capabilities(caps)
+                    else if self.seat_id != 0u32 && obj_id == self.seat_id {
+                        if opcode == 0u32 && payload_len >= 4 {
+                            let caps = wl_read_u32_le(self.recv_buf.as_slice(), payload_off);
+                            if (caps & 1u32) != 0u32 && self.pointer_id == 0u32 {
+                                let pid = self.alloc_id();
+                                self.pointer_id = pid;
+                                wl_push_header(self.send_buf~, self.seat_id, 12u32, 0u32);
+                                wl_push_u32_le(self.send_buf~, pid);
+                                did_reply = true;
+                            }
+                            if (caps & 2u32) != 0u32 && self.keyboard_id == 0u32 {
+                                let kid = self.alloc_id();
+                                self.keyboard_id = kid;
+                                wl_push_header(self.send_buf~, self.seat_id, 12u32, 1u32);
+                                wl_push_u32_le(self.send_buf~, kid);
+                                did_reply = true;
+                            }
+                        }
+                    }
+                    // 9. wl_pointer events
+                    else if self.pointer_id != 0u32 && obj_id == self.pointer_id {
+                        if opcode == 0u32 && payload_len >= 16 {
+                            // enter(serial, surface, surface_x, surface_y)
+                            let rb = self.recv_buf.as_slice();
+                            self.pointer_x = f64(wl_read_i32_le(rb, payload_off + 8)) / 256.0;
+                            self.pointer_y = f64(wl_read_i32_le(rb, payload_off + 12)) / 256.0;
+                        } else if opcode == 1u32 {
+                            // leave(serial, surface)
+                            self.pointer_buttons = 0u32;
+                            self.pointer_tracker.on_focus_out(self.current_env_rev, 0u64) match {
+                                Option.Some(cancel_pe) => {
+                                    self.enqueue_event(WaylandOsEvent.Pointer(cancel_pe));
+                                }
+                                Option.None() => {}
+                            };
+                        } else if opcode == 2u32 && payload_len >= 12 {
+                            // motion(time, surface_x, surface_y)
+                            var t_ms: u64 = 0u64;
+                            var fx: f64 = 0.0;
+                            var fy: f64 = 0.0;
+                            {
+                                let rb = self.recv_buf.as_slice();
+                                t_ms = u64(wl_read_u32_le(rb, payload_off));
+                                fx = f64(wl_read_i32_le(rb, payload_off + 4)) / 256.0;
+                                fy = f64(wl_read_i32_le(rb, payload_off + 8)) / 256.0;
+                            }
+                            self.pointer_x = fx;
+                            self.pointer_y = fy;
+                            let pe = self.pointer_tracker.on_motion(
+                                fx,
+                                fy,
+                                self.current_env_rev,
+                                t_ms *% 1000000u64,
+                                self.pointer_buttons,
+                                self.modifiers
+                            );
+                            self.enqueue_event(WaylandOsEvent.Pointer(pe));
+                        } else if opcode == 3u32 && payload_len >= 16 {
+                            // button(serial, time, button, state)
+                            var t_ms: u64 = 0u64;
+                            var btn: u32 = 0u32;
+                            var st: u32 = 0u32;
+                            {
+                                let rb = self.recv_buf.as_slice();
+                                t_ms = u64(wl_read_u32_le(rb, payload_off + 4));
+                                btn = wl_read_u32_le(rb, payload_off + 8);
+                                st = wl_read_u32_le(rb, payload_off + 12);
+                            }
+                            // Linux evdev: BTN_LEFT=272(0x110), BTN_RIGHT=273(0x111), BTN_MIDDLE=274(0x112)
+                            let bit: u32 = if btn == 272u32 {
+                                1u32
+                            } else if btn == 273u32 {
+                                2u32
+                            } else if btn == 274u32 {
+                                4u32
+                            } else {
+                                0u32
+                            };
+                            if bit != 0u32 {
+                                let ts_ns = t_ms *% 1000000u64;
+                                if st == 1u32 {
+                                    self.pointer_buttons = self.pointer_buttons | bit;
+                                    let pe = self.pointer_tracker.on_button_down(
+                                        self.pointer_x,
+                                        self.pointer_y,
+                                        self.current_env_rev,
+                                        ts_ns,
+                                        self.pointer_buttons,
+                                        self.modifiers
+                                    );
+                                    self.enqueue_event(WaylandOsEvent.Pointer(pe));
+                                } else {
+                                    self.pointer_buttons = self.pointer_buttons & (!bit);
+                                    let pe = self.pointer_tracker.on_button_up(
+                                        self.pointer_x,
+                                        self.pointer_y,
+                                        self.current_env_rev,
+                                        ts_ns,
+                                        self.pointer_buttons,
+                                        self.modifiers
+                                    );
+                                    self.enqueue_event(WaylandOsEvent.Pointer(pe));
+                                }
+                            }
+                        } else if opcode == 4u32 && payload_len >= 12 {
+                            // axis(time, axis, value)
+                            var axis: u32 = 0u32;
+                            var val: f64 = 0.0;
+                            {
+                                let rb = self.recv_buf.as_slice();
+                                axis = wl_read_u32_le(rb, payload_off + 4);
+                                val = f64(wl_read_i32_le(rb, payload_off + 8)) / 256.0;
+                            }
+                            if axis == 0u32 {
+                                self.enqueue_event(WaylandOsEvent.Scroll(0.0, val, self.pointer_x, self.pointer_y));
+                            } else {
+                                self.enqueue_event(WaylandOsEvent.Scroll(val, 0.0, self.pointer_x, self.pointer_y));
+                            }
+                        }
+                    }
+                    // 10. wl_keyboard events
+                    else if self.keyboard_id != 0u32 && obj_id == self.keyboard_id {
+                        if opcode == 2u32 {
+                            // leave -> reset depressed modifiers
+                            self.modifiers = zui_abi.Modifiers.none();
+                        } else if opcode == 3u32 && payload_len >= 16 {
+                            // key(serial, time, key, state)
+                            var t_ms: u64 = 0u64;
+                            var keycode: u32 = 0u32;
+                            var st: u32 = 0u32;
+                            {
+                                let rb = self.recv_buf.as_slice();
+                                t_ms = u64(wl_read_u32_le(rb, payload_off + 4));
+                                keycode = wl_read_u32_le(rb, payload_off + 8);
+                                st = wl_read_u32_le(rb, payload_off + 12);
+                            }
+                            let pressed = st == 1u32 || st == 2u32;
+                            let is_repeat = st == 2u32;
+                            // Track modifier keys directly as well as via wl_keyboard.modifiers
+                            if keycode == 42u32 || keycode == 54u32 {
+                                self.modifiers.shift = pressed;
+                            } else if keycode == 29u32 || keycode == 97u32 {
+                                self.modifiers.ctrl = pressed;
+                            } else if keycode == 56u32 || keycode == 100u32 {
+                                self.modifiers.alt = pressed;
+                            } else if keycode == 125u32 || keycode == 126u32 {
+                                self.modifiers.meta = pressed;
+                            }
+                            let keysym = wl_evdev_keycode_to_keysym(keycode, self.modifiers.shift);
+                            let intent = x11_keysym_to_intent(keysym, self.modifiers);
+                            var text_utf8: Vec<u8> = Vec.new();
+                            if pressed && !self.modifiers.ctrl && !self.modifiers.alt && !self.modifiers.meta {
+                                text_utf8 = x11_keysym_to_utf8(keysym, self.modifiers);
+                            }
+                            self.enqueue_event(WaylandOsEvent.KeyInput(X11KeyInput {
+                                key: zui_abi.KeyEvent {
+                                    intent: intent,
+                                    physical_key: keycode,
+                                    pressed: pressed,
+                                    repeat: is_repeat,
+                                    modifiers: self.modifiers,
+                                    timestamp_ns: t_ms *% 1000000u64,
+                                },
+                                keysym: keysym,
+                                text_utf8: text_utf8,
+                            }));
+                        } else if opcode == 4u32 && payload_len >= 16 {
+                            // modifiers(serial, mods_depressed, mods_latched, mods_locked, group)
+                            let depressed = wl_read_u32_le(self.recv_buf.as_slice(), payload_off + 4);
+                            self.modifiers = zui_abi.Modifiers {
+                                shift: (depressed & 1u32) != 0u32,
+                                ctrl: (depressed & 4u32) != 0u32,
+                                alt: (depressed & 8u32) != 0u32,
+                                meta: (depressed & 64u32) != 0u32,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+
+        // Compact recv_buf once parsed messages are consumed.
+        if self.recv_pos >= self.recv_buf.len() {
+            self.recv_buf.clear();
+            self.recv_pos = 0;
+        } else if self.recv_pos > 0 {
+            let rem = self.recv_buf.len() - self.recv_pos;
+            var k: i64 = 0;
+            let pos = self.recv_pos;
+            let rb = self.recv_buf.as_mut_slice();
+            while k < rem {
+                rb[k] = rb[pos + k];
+                k += 1;
+            }
+            self.recv_buf.truncate(rem);
+            self.recv_pos = 0;
+        }
+
+        if did_reply && self.send_buf.len() > 0 {
+            let _ = self.flush_send_buf();
+        }
+    }
+
+    // Drain any readable bytes from the socket without blocking, then dispatch all complete wire events.
+    // Returns false if the compositor closed the connection or a fatal socket error occurred.
+    fn read_and_dispatch_nonblocking(self~) -> bool {
+        if self.sock_fd < 0 {
+            return false;
+        }
+        var reads: i32 = 0;
+        var keep_reading = true;
+        while keep_reading && reads < 64 {
+            let n = wl_recv_nonblocking(self.sock_fd, self.recv_tmp.as_mut_slice(), self.sym_errno);
+            if n > 0 {
+                let tmp_sl = self.recv_tmp.as_slice();
+                var i: i64 = 0;
+                while i < n {
+                    self.recv_buf.push(tmp_sl[i]);
+                    i += 1;
+                }
+                reads += 1;
+            } else if n == 0 {
+                keep_reading = false;
+            } else {
+                // EOF or fatal error
+                self.is_open = false;
+                return false;
+            }
+        }
+        self.dispatch_parsed_messages();
+        return true;
+    }
+
+    // Synchronize with the compositor using wl_display.sync(new_id) and wait for wl_callback.done.
+    pub fn roundtrip(self~) -> bool {
+        if self.sock_fd < 0 {
+            return false;
+        }
+        let cb_id = self.alloc_id();
+        self.sync_cb_id = cb_id;
+        self.sync_done = false;
+        // wl_display(1).sync(callback: new_id) -> opcode 0, size 12
+        wl_push_header(self.send_buf~, 1u32, 12u32, 0u32);
+        wl_push_u32_le(self.send_buf~, cb_id);
+        if !self.flush_send_buf() {
+            self.sync_cb_id = 0u32;
+            return false;
+        }
+
+        let start_ns = monotonic_now_ns();
+        let deadline_ns = start_ns +% 2000000000u64; // 2s bounded timeout
+        while !self.sync_done {
+            if !self.read_and_dispatch_nonblocking() {
+                return false;
+            }
+            if self.sync_done {
+                return self.protocol_errors_count == 0u64;
+            }
+            let now_ns = monotonic_now_ns();
+            if now_ns >= deadline_ns {
+                return false;
+            }
+            let rem_ms = i32(((deadline_ns - now_ns) + 999999u64) / 1000000u64);
+            let wait_ms = if rem_ms > 50 { 50 } else if rem_ms < 1 { 1 } else { rem_ms };
+            // POLLIN = 1
+            let rc = wl_poll_fd(self.sock_fd, 1u16, wait_ms, self.poll_buf.as_mut_slice());
+            if rc < 0 {
+                let err = wl_last_errno_from_sym(self.sym_errno);
+                if err != 4 {
+                    return false;
+                }
+            }
+        }
+        return self.protocol_errors_count == 0u64;
+    }
+
+    fn destroy_shm_pool(self~) {
+        if self.sock_fd >= 0 {
+            if self.buf_ids[0] != 0u32 {
+                self.queue_destroy_obj(self.buf_ids[0], 0u32);
+                self.buf_ids[0] = 0u32;
+            }
+            if self.buf_ids[1] != 0u32 {
+                self.queue_destroy_obj(self.buf_ids[1], 0u32);
+                self.buf_ids[1] = 0u32;
+            }
+            if self.shm_pool_id != 0u32 {
+                // wl_shm_pool.destroy is opcode 1
+                self.queue_destroy_obj(self.shm_pool_id, 1u32);
+                self.shm_pool_id = 0u32;
+            }
+            let _ = self.flush_send_buf();
+        } else {
+            self.buf_ids[0] = 0u32;
+            self.buf_ids[1] = 0u32;
+            self.shm_pool_id = 0u32;
+        }
+        if self.shm_addr != 0u64 && self.shm_pool_bytes > 0 {
+            trust { let _ = munmap(self.shm_addr, usize(self.shm_pool_bytes)); }
+            self.shm_addr = 0u64;
+        }
+        if self.shm_fd >= 0 {
+            trust { let _ = close(self.shm_fd); }
+            self.shm_fd = -1;
+        }
+        self.slot_busy[0] = false;
+        self.slot_busy[1] = false;
+        self.shm_slot_bytes = 0;
+        self.shm_pool_bytes = 0;
+        self.pool_width = 0;
+        self.pool_height = 0;
+    }
+
+    fn create_shm_pool_for_size(self~, w: i64, h: i64) -> bool {
+        if self.sock_fd < 0 || self.shm_id == 0u32 || w <= 0 || h <= 0 {
+            return false;
+        }
+        let stride = w * 4;
+        let slot_bytes = stride * h;
+        let pool_bytes = slot_bytes * 2;
+        if stride <= 0 || slot_bytes <= 0 || pool_bytes <= 0 || pool_bytes > 2147483647 {
+            return false;
+        }
+
+        self.destroy_shm_pool();
+
+        let memfd_name = "zui_wl_shm\0";
+        var mfd: i32 = -1;
+        // MFD_CLOEXEC = 1
+        trust { mfd = memfd_create(memfd_name[0].^&, 1u32); }
+        if mfd < 0 {
+            return false;
+        }
+        var trc: i32 = -1;
+        trust { trc = ftruncate(mfd, pool_bytes); }
+        if trc != 0 {
+            trust { let _ = close(mfd); }
+            return false;
+        }
+        var addr: u64 = 0u64;
+        // PROT_READ|PROT_WRITE = 3, MAP_SHARED = 1
+        trust { addr = mmap(c_null(), usize(pool_bytes), 3, 1, mfd, 0); }
+        // MAP_FAILED = 0xffffffffffffffff
+        if addr == 0u64 || addr == 18446744073709551615u64 {
+            trust { let _ = close(mfd); }
+            return false;
+        }
+
+        let pool_id = self.alloc_id();
+        var create_pool_msg: Vec<u8> = Vec.new();
+        // wl_shm.create_pool(id: new_id, fd: fd, size: int) -> opcode 0, size 16
+        wl_push_header(create_pool_msg~, self.shm_id, 16u32, 0u32);
+        wl_push_u32_le(create_pool_msg~, pool_id);
+        wl_push_i32_le(create_pool_msg~, i32(pool_bytes));
+        if !self.send_with_fd(create_pool_msg.as_slice(), mfd) {
+            trust {
+                let _ = munmap(addr, usize(pool_bytes));
+                let _ = close(mfd);
+            }
+            return false;
+        }
+
+        let b0 = self.alloc_id();
+        let b1 = self.alloc_id();
+        // wl_shm_pool.create_buffer(id, offset, width, height, stride, format=1 [WL_SHM_FORMAT_XRGB8888]) -> opcode 0, size 32
+        wl_push_header(self.send_buf~, pool_id, 32u32, 0u32);
+        wl_push_u32_le(self.send_buf~, b0);
+        wl_push_i32_le(self.send_buf~, 0);
+        wl_push_i32_le(self.send_buf~, i32(w));
+        wl_push_i32_le(self.send_buf~, i32(h));
+        wl_push_i32_le(self.send_buf~, i32(stride));
+        wl_push_u32_le(self.send_buf~, 1u32);
+
+        wl_push_header(self.send_buf~, pool_id, 32u32, 0u32);
+        wl_push_u32_le(self.send_buf~, b1);
+        wl_push_i32_le(self.send_buf~, i32(slot_bytes));
+        wl_push_i32_le(self.send_buf~, i32(w));
+        wl_push_i32_le(self.send_buf~, i32(h));
+        wl_push_i32_le(self.send_buf~, i32(stride));
+        wl_push_u32_le(self.send_buf~, 1u32);
+
+        if !self.flush_send_buf() {
+            trust {
+                let _ = munmap(addr, usize(pool_bytes));
+                let _ = close(mfd);
+            }
+            return false;
+        }
+
+        self.shm_pool_id = pool_id;
+        self.buf_ids[0] = b0;
+        self.buf_ids[1] = b1;
+        self.shm_fd = mfd;
+        self.shm_addr = addr;
+        self.shm_slot_bytes = slot_bytes;
+        self.shm_pool_bytes = pool_bytes;
+        self.pool_width = w;
+        self.pool_height = h;
+        self.slot_busy[0] = false;
+        self.slot_busy[1] = false;
+        return true;
+    }
+
+    fn open_internal(explicit_display: [u8]^, use_env: bool, title_utf8: [u8]^, width: i64, height: i64) -> Option<WaylandLiveWindow> {
+        let sock_path = wl_resolve_socket_path(explicit_display, use_env);
+        if sock_path.len() == 0 || sock_path.len() >= 108 {
+            return Option.<WaylandLiveWindow>.None();
+        }
+
+        // AF_UNIX = 1, SOCK_STREAM | SOCK_CLOEXEC = 524289
+        var fd: i32 = -1;
+        trust { fd = socket(1, 524289, 0); }
+        if fd < 0 {
+            return Option.<WaylandLiveWindow>.None();
+        }
+
+        // struct sockaddr_un (110 bytes): u16 sun_family = 1, char sun_path[108]
+        var addr: Vec<u8> = Vec.new();
+        let _ = addr.reserve(110);
+        addr.push(1u8);
+        addr.push(0u8);
+        let psl = sock_path.as_slice();
+        var i: i64 = 0;
+        while i < psl.len() {
+            addr.push(psl[i]);
+            i += 1;
+        }
+        addr.push(0u8);
+        while addr.len() < 110 {
+            addr.push(0u8);
+        }
+        let addrlen = u32(2 + psl.len() + 1);
+
+        var conn_rc: i32 = -1;
+        let asl = addr.as_slice();
+        trust { conn_rc = connect(fd, asl[0].^&, addrlen); }
+        if conn_rc != 0 {
+            trust { let _ = close(fd); }
+            return Option.<WaylandLiveWindow>.None();
+        }
+
+        let eff_w = zui_abi.i64_max(1, width);
+        let eff_h = zui_abi.i64_max(1, height);
+
+        var recv_tmp: Vec<u8> = Vec.new();
+        let _ = recv_tmp.reserve(4096);
+        i = 0;
+        while i < 4096 {
+            recv_tmp.push(0u8);
+            i += 1;
+        }
+        var poll_buf: Vec<u8> = Vec.new();
+        let _ = poll_buf.reserve(8);
+        i = 0;
+        while i < 8 {
+            poll_buf.push(0u8);
+            i += 1;
+        }
+
+        var win = WaylandLiveWindow {
+            sock_fd: fd,
+            sym_errno: wl_resolve_errno_sym(),
+            next_obj_id: 3u32, // 1 = wl_display, 2 = wl_registry
+            compositor_id: 0u32,
+            shm_id: 0u32,
+            xdg_wm_base_id: 0u32,
+            seat_id: 0u32,
+            seat_version: 0u32,
+            surface_id: 0u32,
+            xdg_surface_id: 0u32,
+            xdg_toplevel_id: 0u32,
+            pointer_id: 0u32,
+            keyboard_id: 0u32,
+            shm_pool_id: 0u32,
+            buf_ids: [0u32, 0u32],
+            shm_fd: -1,
+            shm_addr: 0u64,
+            shm_slot_bytes: 0,
+            shm_pool_bytes: 0,
+            pool_width: 0,
+            pool_height: 0,
+            width: eff_w,
+            height: eff_h,
+            is_open: true,
+            close_requested: false,
+            configure_acks_count: 0u64,
+            frames_committed_count: 0u64,
+            buffers_released_count: 0u64,
+            protocol_errors_count: 0u64,
+            last_error_object_id: 0u32,
+            last_error_code: 0u32,
+            slot_busy: [false, false],
+            pointer_tracker: X11PointerTracker.new(),
+            pending_configure_w: 0,
+            pending_configure_h: 0,
+            pointer_x: 0.0,
+            pointer_y: 0.0,
+            pointer_buttons: 0u32,
+            modifiers: zui_abi.Modifiers.none(),
+            current_env_rev: 1u64,
+            sync_cb_id: 0u32,
+            sync_done: false,
+            init_complete: false,
+            send_buf: Vec.new(),
+            recv_buf: Vec.new(),
+            recv_pos: 0,
+            recv_tmp: recv_tmp,
+            poll_buf: poll_buf,
+            in_events: Vec.new(),
+            out_events: Vec.new(),
+        };
+
+        // Step 1: wl_display(1).get_registry(new_id=2) (opcode 1, size 12) + roundtrip to bind globals.
+        wl_push_header(win.send_buf~, 1u32, 12u32, 1u32);
+        wl_push_u32_le(win.send_buf~, 2u32);
+        if !win.roundtrip() {
+            win.close();
+            return Option.<WaylandLiveWindow>.None();
+        }
+        if win.compositor_id == 0u32 || win.shm_id == 0u32 || win.xdg_wm_base_id == 0u32 {
+            win.close();
+            return Option.<WaylandLiveWindow>.None();
+        }
+
+        // Step 2: Create wl_surface + xdg_surface + xdg_toplevel, set title, and perform initial empty commit!
+        let surf_id = win.alloc_id();
+        let xdg_surf_id = win.alloc_id();
+        let toplevel_id = win.alloc_id();
+        win.surface_id = surf_id;
+        win.xdg_surface_id = xdg_surf_id;
+        win.xdg_toplevel_id = toplevel_id;
+
+        // wl_compositor.create_surface(surf_id) -> opcode 0, size 12
+        wl_push_header(win.send_buf~, win.compositor_id, 12u32, 0u32);
+        wl_push_u32_le(win.send_buf~, surf_id);
+
+        // xdg_wm_base.get_xdg_surface(xdg_surf_id, surf_id) -> opcode 2, size 16
+        wl_push_header(win.send_buf~, win.xdg_wm_base_id, 16u32, 2u32);
+        wl_push_u32_le(win.send_buf~, xdg_surf_id);
+        wl_push_u32_le(win.send_buf~, surf_id);
+
+        // xdg_surface.get_toplevel(toplevel_id) -> opcode 1, size 12
+        wl_push_header(win.send_buf~, xdg_surf_id, 12u32, 1u32);
+        wl_push_u32_le(win.send_buf~, toplevel_id);
+
+        win.send_set_title(title_utf8);
+        win.send_set_app_id("org.zui.wayland");
+
+        // Initial empty wl_surface.commit() (opcode 6, size 8) required by xdg-shell before attaching any buffer!
+        wl_push_header(win.send_buf~, surf_id, 8u32, 6u32);
+        if !win.flush_send_buf() {
+            win.close();
+            return Option.<WaylandLiveWindow>.None();
+        }
+
+        // Wait until compositor delivers xdg_surface.configure and we ack_configure (bounded 2s timeout).
+        let cfg_start = monotonic_now_ns();
+        let cfg_deadline = cfg_start +% 2000000000u64;
+        while win.configure_acks_count == 0u64 {
+            if !win.read_and_dispatch_nonblocking() {
+                win.close();
+                return Option.<WaylandLiveWindow>.None();
+            }
+            if win.configure_acks_count > 0u64 {
+                break;
+            }
+            let now_ns = monotonic_now_ns();
+            if now_ns >= cfg_deadline {
+                win.close();
+                return Option.<WaylandLiveWindow>.None();
+            }
+            let _ = wl_poll_fd(win.sock_fd, 1u16, 20, win.poll_buf.as_mut_slice());
+        }
+
+        // Finalize handshake roundtrip (also picks up wl_seat capabilities & verifies zero protocol errors).
+        if !win.roundtrip() || win.protocol_errors_count != 0u64 {
+            win.close();
+            return Option.<WaylandLiveWindow>.None();
+        }
+        win.init_complete = true;
+        return Option.<WaylandLiveWindow>.Some(win);
+    }
+
+    // Open a real native Wayland window on $WAYLAND_DISPLAY (returns Option.None() cleanly when unset/unreachable).
+    pub fn open(title_utf8: [u8]^, width: i64, height: i64) -> Option<WaylandLiveWindow> {
+        return WaylandLiveWindow.open_internal("", true, title_utf8, width, height);
+    }
+
+    // Open a real native Wayland window targeting an explicit display name or absolute socket path.
+    pub fn open_display(display_name: [u8]^, title_utf8: [u8]^, width: i64, height: i64) -> Option<WaylandLiveWindow> {
+        return WaylandLiveWindow.open_internal(display_name, false, title_utf8, width, height);
+    }
+
+    pub fn connection_fd(self^) -> i32 {
+        return self.sock_fd;
+    }
+
+    // Present a zui_2d SoftwareSurface into a double-buffered wl_shm pool with strict
+    // wl_buffer.release tracking: NEVER overwrites a buffer still held by the compositor!
+    pub fn present_surface_checked(self~, surf: zui_2d.SoftwareSurface^) -> zui_host.PresentOutcome {
+        if !self.is_open || self.sock_fd < 0 || self.surface_id == 0u32 {
+            return zui_host.PresentOutcome.RejectedStaleSurface;
+        }
+        if surf.width <= 0 || surf.height <= 0
+            || surf.linear_pixels.len() != surf.width * surf.height * 4
+        {
+            return zui_host.PresentOutcome.RejectedStaleSurface;
+        }
+
+        // Process any already-pending wl_buffer.release / ping / configure events first.
+        if !self.read_and_dispatch_nonblocking() {
+            return zui_host.PresentOutcome.RejectedStaleSurface;
+        }
+
+        // Lazily create or recreate double-buffered wl_shm pool when dimensions change.
+        if self.shm_pool_id == 0u32
+            || self.shm_addr == 0u64
+            || self.pool_width != surf.width
+            || self.pool_height != surf.height
+        {
+            if !self.create_shm_pool_for_size(surf.width, surf.height) {
+                return zui_host.PresentOutcome.DeferredBackpressure;
+            }
+        }
+
+        // Pick an idle slot; if BOTH slots are busy, wait up to 500ms for compositor wl_buffer.release!
+        var chosen: i64 = -1;
+        if !self.slot_busy[0] {
+            chosen = 0;
+        } else if !self.slot_busy[1] {
+            chosen = 1;
+        } else {
+            let wait_start = monotonic_now_ns();
+            let wait_deadline = wait_start +% 500000000u64;
+            while chosen < 0 {
+                if !self.read_and_dispatch_nonblocking() {
+                    return zui_host.PresentOutcome.RejectedStaleSurface;
+                }
+                if !self.slot_busy[0] {
+                    chosen = 0;
+                } else if !self.slot_busy[1] {
+                    chosen = 1;
+                } else {
+                    let now_ns = monotonic_now_ns();
+                    if now_ns >= wait_deadline {
+                        return zui_host.PresentOutcome.DeferredBackpressure;
+                    }
+                    let rem_ms = i32(((wait_deadline - now_ns) + 999999u64) / 1000000u64);
+                    let wms = if rem_ms > 20 { 20 } else if rem_ms < 1 { 1 } else { rem_ms };
+                    let _ = wl_poll_fd(self.sock_fd, 1u16, wms, self.poll_buf.as_mut_slice());
+                }
+            }
+        }
+
+        let bgra = surf.to_bgra8();
+        if bgra.len() != self.shm_slot_bytes {
+            return zui_host.PresentOutcome.RejectedStaleSurface;
+        }
+
+        // Copy Top-Down BGRA/XRGB8888 directly into mapped shm slot memory.
+        let slot_offset = chosen * self.shm_slot_bytes;
+        let dst_addr = self.shm_addr +% u64(slot_offset);
+        let bgra_sl = bgra.as_slice();
+        trust {
+            let dst_h = wl_u64_to_c_handle(dst_addr);
+            let _ = memcpy(dst_h, bgra_sl[0].^&, usize(self.shm_slot_bytes));
+        }
+
+        let buf_id = self.buf_ids[chosen];
+        // wl_surface.attach(buffer, 0, 0) -> opcode 1, size 20
+        wl_push_header(self.send_buf~, self.surface_id, 20u32, 1u32);
+        wl_push_u32_le(self.send_buf~, buf_id);
+        wl_push_i32_le(self.send_buf~, 0);
+        wl_push_i32_le(self.send_buf~, 0);
+
+        // wl_surface.damage(0, 0, w, h) -> opcode 2, size 24
+        wl_push_header(self.send_buf~, self.surface_id, 24u32, 2u32);
+        wl_push_i32_le(self.send_buf~, 0);
+        wl_push_i32_le(self.send_buf~, 0);
+        wl_push_i32_le(self.send_buf~, i32(surf.width));
+        wl_push_i32_le(self.send_buf~, i32(surf.height));
+
+        // wl_surface.commit() -> opcode 6, size 8
+        wl_push_header(self.send_buf~, self.surface_id, 8u32, 6u32);
+
+        if !self.flush_send_buf() {
+            return zui_host.PresentOutcome.RejectedStaleSurface;
+        }
+
+        self.slot_busy[chosen] = true;
+        self.frames_committed_count += 1u64;
+        let _ = self.read_and_dispatch_nonblocking();
+        return zui_host.PresentOutcome.Accepted;
+    }
+
+    pub fn present_surface(self~, surf: zui_2d.SoftwareSurface^) -> bool {
+        let out = self.present_surface_checked(surf);
+        return out.is_accepted();
+    }
+
+    // Non-blocking OS event poll: flushes outgoing requests, drains socket without blocking,
+    // and yields one translated WaylandOsEvent at a time (WaylandOsEvent.None when empty).
+    pub fn poll_next_event(self~, env_rev: u64) -> WaylandOsEvent {
+        self.current_env_rev = env_rev;
+        if !self.has_queued_events() {
+            if !self.is_open || self.sock_fd < 0 {
+                return WaylandOsEvent.None;
+            }
+            if self.send_buf.len() > 0 {
+                let _ = self.flush_send_buf();
+            }
+            let _ = self.read_and_dispatch_nonblocking();
+        }
+        return self.dequeue_event() match {
+            WaylandOsEvent.Pointer(pe_val) => {
+                var pe = pe_val;
+                if env_rev != 0u64 {
+                    pe.env_rev = env_rev;
+                }
+                WaylandOsEvent.Pointer(pe)
+            }
+            other => other,
+        };
+    }
+
+    // Kernel-level idle wait on the Wayland Unix socket via poll(2) -> 0% idle CPU.
+    pub fn wait_for_event(self~, timeout_ms: i32) -> bool {
+        if !self.is_open || self.sock_fd < 0 {
+            return false;
+        }
+        if self.has_queued_events() {
+            return true;
+        }
+        if self.send_buf.len() > 0 {
+            let _ = self.flush_send_buf();
+        }
+        if !self.read_and_dispatch_nonblocking() {
+            return false;
+        }
+        if self.has_queued_events() {
+            return true;
+        }
+        let rc = wl_poll_fd(self.sock_fd, 1u16, timeout_ms, self.poll_buf.as_mut_slice());
+        return rc > 0;
+    }
+
+    pub fn wait_for_event_deadline(
+        self~,
+        now_ns: u64,
+        earliest_deadline_ns: u64,
+        max_wait_ms: i32
+    ) -> bool {
+        if !self.is_open || self.sock_fd < 0 {
+            return false;
+        }
+        if earliest_deadline_ns == 0u64 {
+            return self.wait_for_event(max_wait_ms);
+        }
+        if earliest_deadline_ns <= now_ns {
+            return self.wait_for_event(0);
+        }
+        let delta_ns = earliest_deadline_ns - now_ns;
+        var delta_ms_u64 = (delta_ns + 999999u64) / 1000000u64;
+        if delta_ms_u64 > 2147483647u64 {
+            delta_ms_u64 = 2147483647u64;
+        }
+        var timeout_ms = i32(delta_ms_u64);
+        if timeout_ms < 1 {
+            timeout_ms = 1;
+        }
+        if max_wait_ms == 0 {
+            timeout_ms = 0;
+        } else if max_wait_ms > 0 && timeout_ms > max_wait_ms {
+            timeout_ms = max_wait_ms;
+        }
+        return self.wait_for_event(timeout_ms);
+    }
+
+    pub fn request_close(self~) {
+        self.close_requested = true;
+        self.enqueue_event(WaylandOsEvent.CloseRequested);
+    }
+
+    // Idempotent cleanup: destroy Wayland objects in spec-compliant reverse dependency order,
+    // unmap shm pool, close memfd, and close AF_UNIX socket fd.
+    pub fn close(self~) {
+        self.destroy_shm_pool();
+        if self.sock_fd >= 0 {
+            // Destroy xdg_toplevel -> xdg_surface -> wl_surface BEFORE xdg_wm_base!
+            if self.xdg_toplevel_id != 0u32 {
+                self.queue_destroy_obj(self.xdg_toplevel_id, 0u32);
+                self.xdg_toplevel_id = 0u32;
+            }
+            if self.xdg_surface_id != 0u32 {
+                self.queue_destroy_obj(self.xdg_surface_id, 0u32);
+                self.xdg_surface_id = 0u32;
+            }
+            if self.surface_id != 0u32 {
+                self.queue_destroy_obj(self.surface_id, 0u32);
+                self.surface_id = 0u32;
+            }
+            if self.pointer_id != 0u32 {
+                if self.seat_version >= 3u32 {
+                    self.queue_destroy_obj(self.pointer_id, 1u32);
+                }
+                self.pointer_id = 0u32;
+            }
+            if self.keyboard_id != 0u32 {
+                if self.seat_version >= 3u32 {
+                    self.queue_destroy_obj(self.keyboard_id, 0u32);
+                }
+                self.keyboard_id = 0u32;
+            }
+            if self.seat_id != 0u32 {
+                if self.seat_version >= 5u32 {
+                    self.queue_destroy_obj(self.seat_id, 3u32);
+                }
+                self.seat_id = 0u32;
+            }
+            if self.xdg_wm_base_id != 0u32 {
+                self.queue_destroy_obj(self.xdg_wm_base_id, 0u32);
+                self.xdg_wm_base_id = 0u32;
+            }
+            let _ = self.flush_send_buf();
+            let fd = self.sock_fd;
+            self.sock_fd = -1;
+            trust { let _ = close(fd); }
+        }
+        self.compositor_id = 0u32;
+        self.shm_id = 0u32;
+        self.is_open = false;
+    }
+}
+
+impl Drop for WaylandLiveWindow {
+    fn drop(self: Self~) {
+        self.close();
+    }
+}
+
 
