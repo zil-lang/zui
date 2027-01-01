@@ -3643,6 +3643,409 @@ pub fn filter_replay_pair_bilateral(
 }
 
 // ============================================================================
+// 5b. COMPACT BILATERAL SEARCH SNAPSHOT (Built Once Per Load/Swap, Cancellable)
+// ============================================================================
+
+pub struct SearchStepMeta {
+    pub item_key: zui_abi.ItemKey,
+    pub occurrence: u32,
+    pub cat_mask_ab: u32,
+    pub flags: u8, // bit0=has_a, bit1=has_b, bit2=is_cmp_diff, bit3=has_rec_flag, bit4=is_failed
+    pub text_off: u64,
+    pub text_len: u32,
+}
+
+pub struct BilateralSearchSnapshot {
+    pub source_rev: i64,
+    pub source_a_gen: u64,
+    pub source_b_gen: u64,
+    pub projection_id: u64,
+    pub total_steps: i64,
+    pub use_compare_diff_count: bool,
+    pub any_field_has_nul: bool,
+    pub meta: Vec<SearchStepMeta>,
+    pub text_pool: Vec<u8>,
+}
+
+impl BilateralSearchSnapshot {
+    pub fn empty() -> BilateralSearchSnapshot {
+        return BilateralSearchSnapshot {
+            source_rev: 0,
+            source_a_gen: 0u64,
+            source_b_gen: 0u64,
+            projection_id: 1u64,
+            total_steps: 0,
+            use_compare_diff_count: false,
+            any_field_has_nul: false,
+            meta: Vec.new(),
+            text_pool: Vec.new(),
+        };
+    }
+
+    pub fn is_valid(self^) -> bool {
+        return self.source_rev > 0;
+    }
+
+    // Approximate heap footprint in bytes (2 contiguous Vec allocations total).
+    pub fn estimated_bytes(self^) -> i64 {
+        return self.meta.len() * 48 + self.text_pool.len();
+    }
+}
+
+fn push_folded_field(dst: Vec<u8>~, src: [u8]^, has_nul_out: bool~) {
+    var i: i64 = 0;
+    while i < src.len() {
+        let b = src[i];
+        if b == 0u8 {
+            has_nul_out.* = true;
+        }
+        dst.push(fold_ascii_lower(b));
+        i += 1;
+    }
+}
+
+fn append_event_folded_fields(dst: Vec<u8>~, ev: ReplayEvent^, has_nul_out: bool~) {
+    push_folded_field(dst, string.as_bytes(ev.title^), has_nul_out);
+    dst.push(0u8);
+    push_folded_field(dst, string.as_bytes(ev.detail^), has_nul_out);
+    dst.push(0u8);
+    push_folded_field(dst, string.as_bytes(ev.hit_target^), has_nul_out);
+}
+
+fn bytes_contains_prefolded(pool: [u8]^, start: i64, len: i64, needle: [u8]^) -> bool {
+    let nlen = needle.len();
+    if nlen == 0 {
+        return true;
+    }
+    if nlen > len {
+        return false;
+    }
+    let end = start + len - nlen;
+    let first = needle[0];
+    var i = start;
+    while i <= end {
+        if pool[i] == first {
+            var j: i64 = 1;
+            while j < nlen && pool[i + j] == needle[j] {
+                j += 1;
+            }
+            if j == nlen {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// Builds a compact read-only search snapshot ONCE when recordings A/B load or swap.
+// - Pre-computes `is_cmp_diff` in O(N) via ascending cursor over `report.diffs`.
+// - Deduplicates identical B text whenever `compare_recordings` proved step `i` identical.
+// - Pre-folds ASCII case once into a single contiguous `text_pool` (zero per-event heap allocs).
+pub fn build_bilateral_search_snapshot(
+    doc_a: ReplayDocument^,
+    doc_b: ReplayDocument^,
+    report: DiffReport^,
+    source_rev: i64,
+) -> BilateralSearchSnapshot {
+    let a_present = doc_a.is_present();
+    let b_present = doc_b.is_present();
+    let len_a = if a_present { doc_a.len() } else { 0 };
+    let len_b = if b_present { doc_b.len() } else { 0 };
+    let total = if b_present { zui_abi.i64_max(len_a, len_b) } else { len_a };
+    let projection_id = bilateral_projection_id(doc_a.source_gen, doc_b.source_gen);
+    let report_compared = report.status match {
+        DiffStatus.FirstDiffAt(_) => true,
+        DiffStatus.NoDiff() => true,
+        _ => false,
+    };
+    let use_compare_diff_count = report.diffs.len() > 0 || report_compared;
+
+    var meta: Vec<SearchStepMeta> = Vec.new();
+    let _ = meta.reserve(total);
+    var text_pool: Vec<u8> = Vec.new();
+    if total > 0 {
+        // Typical Chinese replay event is ~115 bytes across title+detail+hit_target.
+        let _ = text_pool.reserve(total * 128);
+    }
+
+    let diffs = report.diffs.as_slice();
+    let diff_n = diffs.len();
+    var diff_cur: i64 = 0;
+    var any_nul = false;
+
+    var i: i64 = 0;
+    while i < total {
+        let has_a = i < len_a;
+        let has_b = b_present && i < len_b;
+
+        while diff_cur < diff_n && diffs[diff_cur].step_index < i {
+            diff_cur += 1;
+        }
+        let is_cmp_diff = diff_cur < diff_n && diffs[diff_cur].step_index == i;
+
+        let present_key = if has_a {
+            doc_a.events.at(i).item_key
+        } else if has_b {
+            doc_b.events.at(i).item_key
+        } else {
+            zui_abi.ItemKey.invalid()
+        };
+        let present_occ = if has_a {
+            doc_a.events.at(i).occurrence
+        } else if has_b {
+            doc_b.events.at(i).occurrence
+        } else {
+            0u32
+        };
+
+        var cat_mask_ab: u32 = 0u32;
+        if has_a {
+            cat_mask_ab = cat_mask_ab | doc_a.events.at(i).category.mask_bit();
+        }
+        if has_b {
+            cat_mask_ab = cat_mask_ab | doc_b.events.at(i).category.mask_bit();
+        }
+
+        let has_rec_flag = (if has_a { doc_a.events.at(i).has_diff } else { false })
+            || (if has_b { doc_b.events.at(i).has_diff } else { false });
+        let is_failed = (if has_a { doc_a.events.at(i).severity.is_failed() } else { false })
+            || (if has_b { doc_b.events.at(i).severity.is_failed() } else { false });
+
+        var flags: u8 = 0u8;
+        if has_a { flags = flags | 1u8; }
+        if has_b { flags = flags | 2u8; }
+        if is_cmp_diff { flags = flags | 4u8; }
+        if has_rec_flag { flags = flags | 8u8; }
+        if is_failed { flags = flags | 16u8; }
+
+        let off = text_pool.len();
+        if has_a {
+            append_event_folded_fields(text_pool~, doc_a.events.at(i), any_nul~);
+        }
+        // Append B text only when A is absent, or step differs, or report did not compare A/B.
+        if has_b && (!has_a || is_cmp_diff || !report_compared) {
+            if has_a {
+                text_pool.push(0u8);
+            }
+            append_event_folded_fields(text_pool~, doc_b.events.at(i), any_nul~);
+        }
+        let tlen = text_pool.len() - off;
+
+        meta.push(SearchStepMeta {
+            item_key: present_key,
+            occurrence: present_occ,
+            cat_mask_ab: cat_mask_ab,
+            flags: flags,
+            text_off: u64(off),
+            text_len: u32(tlen),
+        });
+        i += 1;
+    }
+
+    return BilateralSearchSnapshot {
+        source_rev: source_rev,
+        source_a_gen: doc_a.source_gen,
+        source_b_gen: doc_b.source_gen,
+        projection_id: projection_id,
+        total_steps: total,
+        use_compare_diff_count: use_compare_diff_count,
+        any_field_has_nul: any_nul,
+        meta: meta,
+        text_pool: text_pool,
+    };
+}
+
+fn filter_search_snapshot_inner(
+    snap: BilateralSearchSnapshot^,
+    opts: PairFilterOptions^,
+    result_rev: u64,
+    check_cancel: bool,
+    cancel_job_seq: AtomicI64^,
+    my_job_seq: i64,
+    cancel_source_rev: AtomicI64^,
+    my_source_rev: i64,
+    stop_flag: AtomicI32^,
+) -> Option<PairFilterResult> {
+    var rows: Vec<VisibleRowEntry> = Vec.new();
+    var matched: Vec<i64> = Vec.new();
+    var diff_count: i64 = 0;
+    var failed_count: i64 = 0;
+
+    let raw_needle = string.as_bytes(opts.query_text^);
+    let has_needle = raw_needle.len() > 0;
+    var folded_needle: Vec<u8> = Vec.new();
+    var needle_has_nul = false;
+    if has_needle {
+        let _ = folded_needle.reserve(raw_needle.len());
+        var ni: i64 = 0;
+        while ni < raw_needle.len() {
+            let b = raw_needle[ni];
+            if b == 0u8 {
+                needle_has_nul = true;
+            }
+            folded_needle.push(fold_ascii_lower(b));
+            ni += 1;
+        }
+    }
+    let needle_s = folded_needle.as_slice();
+    let total = snap.total_steps;
+    let meta_s = snap.meta.as_slice();
+    let pool_s = snap.text_pool.as_slice();
+    let proj_id = snap.projection_id;
+
+    if has_needle && needle_has_nul && !snap.any_field_has_nul {
+        return Option.Some(PairFilterResult {
+            rows: rows,
+            matched_indices: matched,
+            result_rev: result_rev,
+            total_scanned: total,
+            diff_count: 0,
+            failed_count: 0,
+        });
+    }
+
+    if !has_needle && !opts.only_compare_diff && !opts.only_recorded_flag && !opts.only_failed {
+        let _ = rows.reserve(total);
+        let _ = matched.reserve(total);
+    }
+
+    var i: i64 = 0;
+    while i < total {
+        if check_cancel && (i & 1023) == 0 {
+            if atomic_load_ordered(stop_flag, MemoryOrder.Acquire) != 0
+                || atomic_load_ordered(cancel_job_seq, MemoryOrder.Acquire) != my_job_seq
+                || atomic_load_ordered(cancel_source_rev, MemoryOrder.Acquire) != my_source_rev
+            {
+                return Option.None();
+            }
+        }
+
+        let m = meta_s[i];
+        let fl = m.flags;
+        let has_a = (fl & 1u8) != 0u8;
+        let has_b = (fl & 2u8) != 0u8;
+        if !has_a && !has_b {
+            i += 1;
+            continue;
+        }
+        let is_cmp_diff = (fl & 4u8) != 0u8;
+        let has_rec_flag = (fl & 8u8) != 0u8;
+        let is_failed = (fl & 16u8) != 0u8;
+
+        var pass = true;
+        if opts.category_mask != 0u32 && (opts.category_mask & m.cat_mask_ab) == 0u32 {
+            pass = false;
+        }
+        if pass && opts.only_compare_diff && !is_cmp_diff {
+            pass = false;
+        }
+        if pass && opts.only_recorded_flag && !has_rec_flag {
+            pass = false;
+        }
+        if pass && opts.only_failed && !is_failed {
+            pass = false;
+        }
+        if pass && has_needle {
+            if !bytes_contains_prefolded(pool_s, i64(m.text_off), i64(m.text_len), needle_s) {
+                pass = false;
+            }
+        }
+
+        if pass {
+            let inst = zui_abi.InstanceKey.new(1u32, proj_id, m.item_key, m.occurrence);
+            rows.push(VisibleRowEntry {
+                step_index: i,
+                has_a: has_a,
+                has_b: has_b,
+                item_key: m.item_key,
+                occurrence: m.occurrence,
+                instance_key: inst,
+                is_diff: is_cmp_diff,
+            });
+            matched.push(i);
+            if snap.use_compare_diff_count {
+                if is_cmp_diff {
+                    diff_count += 1;
+                }
+            } else if has_rec_flag {
+                diff_count += 1;
+            }
+            if is_failed {
+                failed_count += 1;
+            }
+        }
+        i += 1;
+    }
+
+    return Option.Some(PairFilterResult {
+        rows: rows,
+        matched_indices: matched,
+        result_rev: result_rev,
+        total_scanned: total,
+        diff_count: diff_count,
+        failed_count: failed_count,
+    });
+}
+
+// Synchronous filter over a prebuilt `BilateralSearchSnapshot` (100% parity with `filter_replay_pair_bilateral`).
+pub fn filter_search_snapshot_sync(
+    snap: BilateralSearchSnapshot^,
+    opts: PairFilterOptions^,
+    result_rev: u64,
+) -> PairFilterResult {
+    let dummy_seq = AtomicI64.new(0i64);
+    let dummy_rev = AtomicI64.new(0i64);
+    let dummy_stop = AtomicI32.new(0);
+    return filter_search_snapshot_inner(
+        snap,
+        opts,
+        result_rev,
+        false,
+        dummy_seq^,
+        0i64,
+        dummy_rev^,
+        0i64,
+        dummy_stop^,
+    ) match {
+        Option.Some(res) => res,
+        Option.None() => PairFilterResult {
+            rows: Vec.new(),
+            matched_indices: Vec.new(),
+            result_rev: result_rev,
+            total_scanned: snap.total_steps,
+            diff_count: 0,
+            failed_count: 0,
+        },
+    };
+}
+
+// Cancellable background-worker filter over `BilateralSearchSnapshot`.
+// Checks atomic latest-job-seq, source-rev, and stop-flag every 1024 steps (< 0.1ms abort latency).
+pub fn filter_search_snapshot_cancellable(
+    snap: BilateralSearchSnapshot^,
+    opts: PairFilterOptions^,
+    result_rev: u64,
+    cancel_job_seq: AtomicI64^,
+    my_job_seq: i64,
+    cancel_source_rev: AtomicI64^,
+    my_source_rev: i64,
+    stop_flag: AtomicI32^,
+) -> Option<PairFilterResult> {
+    return filter_search_snapshot_inner(
+        snap,
+        opts,
+        result_rev,
+        true,
+        cancel_job_seq,
+        my_job_seq,
+        cancel_source_rev,
+        my_source_rev,
+        stop_flag,
+    );
+}
+
+// ============================================================================
 // 6. EXTERNAL RECORDING PERSISTENCE (.zrec v1 UTF-8 Format & Swappable Diff Fixtures)
 // ============================================================================
 

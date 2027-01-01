@@ -2,6 +2,8 @@
 
 import std.fs;
 import std.string;
+import std.task;
+import std.time;
 import zui_abi;
 import zui_core;
 import zui_style;
@@ -573,6 +575,107 @@ pub fn test_r8_linux_exclusive_create_and_ppm_failure_parity() -> i32 {
     let _ = fs.remove_file(view_legacy);
     let _ = fs.remove_file(shot_p);
     let _ = fs.remove_file(shot_legacy);
+    return 0;
+}
+
+// Stage 8 (G9.11): End-to-End InspectorApp + Real Background Search Worker (Rapid Typing Burst,
+// Real FreeType/HarfBuzz Frame Render After Commit, Swap-B Stale Rejection & Clean Shutdown).
+pub fn test_g911_inspector_app_bg_search_e2e_burst_and_render() -> i32 {
+    var app = inspector.InspectorApp.new(640.0, 400.0, 1.0);
+    app.sync_ui();
+
+    // Sync reference count for "输入法"
+    app.core.set_search_query(app.host.driver~, "输入法");
+    let expected_ime = app.core.filtered_indices.len();
+    if expected_ime != 87 { return fail(1); }
+    app.core.set_search_query(app.host.driver~, "");
+
+    app.core.set_search_execution_mode(zui_inspector_core.SearchExecutionMode.ForceAsync);
+    app.core.bg_test_delay_ms = 10u64;
+
+    bus_s: {
+        let bus = zui_inspector_core.BgSearchBus.new()@bus_s;
+        w_s: {
+            let worker = go@w_s zui_inspector_core.bg_search_worker_loop(bus);
+            app.core.attach_bg_search(true);
+            zui_inspector_core.sync_bg_search_bus(bus, app.core~);
+
+            let t0 = time.monotonic_ns();
+            while atomic_load_ordered(bus.snapshots_installed^, MemoryOrder.Acquire) < 1i64 {
+                if time.monotonic_ns() - t0 > 2000000000u64 {
+                    zui_inspector_core.shutdown_bg_search_bus(bus, app.core~);
+                    let _ = worker.wait();
+                    return fail(2);
+                }
+                task.sleep_ms(1u64);
+            }
+
+            // Focus search box via real Ctrl+F and type "输" -> "入" -> "法"
+            let ctrl_f = zui_abi.KeyEvent {
+                intent: zui_abi.KeyIntent.Find,
+                physical_key: 41u32,
+                pressed: true,
+                repeat: false,
+                modifiers: zui_abi.Modifiers.new(false, true, false, false),
+                timestamp_ns: 100u64,
+            };
+            let _ = app.core.handle_key_and_text(app.host.driver~, ctrl_f, 102u64, "");
+            if !app.core.is_search_focused() {
+                zui_inspector_core.shutdown_bg_search_bus(bus, app.core~);
+                let _ = worker.wait();
+                return fail(3);
+            }
+
+            let plain_key = zui_abi.KeyEvent {
+                intent: zui_abi.KeyIntent.None,
+                physical_key: 0u32,
+                pressed: true,
+                repeat: false,
+                modifiers: zui_abi.Modifiers.none(),
+                timestamp_ns: 200u64,
+            };
+            let _ = app.core.handle_key_and_text(app.host.driver~, plain_key, 0u64, "输");
+            zui_inspector_core.sync_bg_search_bus(bus, app.core~);
+            let _ = app.core.handle_key_and_text(app.host.driver~, plain_key, 0u64, "入");
+            zui_inspector_core.sync_bg_search_bus(bus, app.core~);
+            let _ = app.core.handle_key_and_text(app.host.driver~, plain_key, 0u64, "法");
+            zui_inspector_core.sync_bg_search_bus(bus, app.core~);
+
+            // Poll until final query commits
+            let t1 = time.monotonic_ns();
+            while app.core.search_in_flight {
+                let _ = zui_inspector_core.poll_bg_search_bus(bus, app.core~, app.host.driver~);
+                if app.core.search_in_flight {
+                    if time.monotonic_ns() - t1 > 3000000000u64 {
+                        zui_inspector_core.shutdown_bg_search_bus(bus, app.core~);
+                        let _ = worker.wait();
+                        return fail(4);
+                    }
+                    task.sleep_ms(1u64);
+                }
+            }
+
+            if app.core.filtered_indices.len() != expected_ime {
+                zui_inspector_core.shutdown_bg_search_bus(bus, app.core~);
+                let _ = worker.wait();
+                return fail(5);
+            }
+
+            // Render real FreeType/HarfBuzz frame after async commit
+            let out = app.render_frame("");
+            if out.checksum_u64 == 0u64 || out.glyph_count < 40 {
+                zui_inspector_core.shutdown_bg_search_bus(bus, app.core~);
+                let _ = worker.wait();
+                return fail(6);
+            }
+
+            zui_inspector_core.shutdown_bg_search_bus(bus, app.core~);
+            let stats = worker.wait();
+            if stats.snapshots_installed != 1i64 || stats.jobs_completed < 1i64 {
+                return fail(7);
+            }
+        }
+    }
     return 0;
 }
 
