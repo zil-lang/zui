@@ -1030,4 +1030,357 @@ pub fn test_shared_text_editor_home_end_delete_and_set_text() -> i32 {
     return 0;
 }
 
+// Test 13 (P0): Virtual list scroll keeps exact node_id & BindingId for surviving ItemKeys,
+// preserves FocusManager focus on step 3 (item_id=4) so Space activates step 3 (NOT step 4!),
+// reorders parent.children to desired_keys order + trailing child, and cancels revoked captures with ZERO ghost click!
+pub fn test_virtual_list_scroll_preserves_focus_identity_and_cancels_revoked_captures() -> i32 {
+    let root = zui_abi.RootId.new(1u64, 1u64);
+    var u = zui_controls.UiBuilder.begin(root, 1u64);
+
+    let k0 = zui_abi.ItemKey.new(1u64, 1u64, 1u64, 1u64); // step 0
+    let k1 = zui_abi.ItemKey.new(1u64, 1u64, 2u64, 1u64); // step 1
+    let k2 = zui_abi.ItemKey.new(1u64, 1u64, 3u64, 1u64); // step 2
+    let k3 = zui_abi.ItemKey.new(1u64, 1u64, 4u64, 1u64); // step 3 (focused!)
+    let k4 = zui_abi.ItemKey.new(1u64, 1u64, 5u64, 1u64); // step 4
+    let k5 = zui_abi.ItemKey.new(1u64, 1u64, 6u64, 1u64); // step 5
+    let k6 = zui_abi.ItemKey.new(1u64, 1u64, 7u64, 1u64); // step 6
+
+    let r0 = u.list_item("w-240 h-28", k0, false, "步骤 #0", 1301u32);
+    let r1 = u.list_item("w-240 h-28", k1, false, "步骤 #1", 1301u32);
+    let r2 = u.list_item("w-240 h-28", k2, false, "步骤 #2", 1301u32);
+    let r3 = u.list_item("w-240 h-28", k3, false, "步骤 #3", 1301u32);
+    let r4 = u.list_item("w-240 h-28", k4, false, "步骤 #4", 1301u32);
+    let empty_el = u.txt("w-240 h-24", "空列表");
+
+    let list_kids: [zui_controls.El; 6] = [r0, r1, r2, r3, r4, empty_el];
+    let list_col = u.col("p-4 gap-2", list_kids[0..6]^);
+
+    var tree = u.finish_build(list_col) match {
+        .ok(t) => t,
+        .err(_) => { return 1; }
+    };
+    let _ = tree.set_node_hidden(empty_el.node_id, true);
+
+    let env = zui_abi.LayoutEnv.desktop(300.0, 220.0, 1.0, 1u64);
+    var styles = zui_style.StyleRegistry.new();
+    let theme = zui_style.Theme.dark();
+    var fonts = zui_text.FontRegistry.with_default_linux_fonts();
+    let provider = zui_text.UnicodeProvider.builtin();
+    zui_controls.layout_controls(tree~, env^, styles~, theme^, fonts~, provider^);
+
+    var focus = zui_controls.FocusManager.new();
+    var router = zui_controls.ActionRouter.new();
+    var arena = zui_controls.GestureArena.new();
+
+    // Start a touch press capture on slot 0 (step 0) AND focus step 3 (item_id=4).
+    let i_r0 = tree.find_index_by_node_id(r0.node_id);
+    let i_r1 = tree.find_index_by_node_id(r1.node_id);
+    let i_r3 = tree.find_index_by_node_id(r3.node_id);
+    let b_r0_before = tree.nodes.as_slice()[i_r0].binding;
+    let b_r1_before = tree.nodes.as_slice()[i_r1].binding;
+    let b_r3_before = tree.nodes.as_slice()[i_r3].binding;
+
+    let r0_rect = tree.nodes.as_slice()[i_r0].rect;
+    let p_r0 = zui_abi.PointF.new(r0_rect.x + 12.0, r0_rect.y + 12.0);
+    let _ = arena.process_pointer_event(tree~, focus~, router~, zui_abi.PointerEvent.touch(7u64, zui_abi.PointerPhase.Down, p_r0, 1u64, 50u64, 100u64));
+
+    // Explicitly focus step 3 (`item_id=4`)
+    if !focus.focus_node(tree~, r3.node_id) { return 2; }
+    if !focus.focused_item_key.eq(k3) { return 3; }
+
+    // Scroll down 2 rows: visible keys become steps 2..6!
+    let slot_ids: [u64; 5] = [r0.node_id, r1.node_id, r2.node_id, r3.node_id, r4.node_id];
+    let trailing_ids: [u64; 1] = [empty_el.node_id];
+    let desired: [zui_abi.ItemKey; 5] = [k2, k3, k4, k5, k6];
+
+    let rec = tree.reconcile_virtual_list_slots(list_col.node_id, slot_ids[0..5]^, trailing_ids[0..1]^, desired[0..5]^);
+
+    // 1. Exact reuse & rebind counts: steps 2,3,4 reused; steps 5,6 rebound into freed slots 0,1!
+    if rec.reused_count != 3 || rec.rebound_count != 2 { return 4; }
+    if rec.mounted_node_ids.len() != 5 { return 5; }
+
+    // 2. Step 3 (desired[1]) MUST keep its EXACT SAME node_id AND exact same BindingId!
+    let mounted_step3_nid = rec.mounted_node_ids.as_slice()[1];
+    if mounted_step3_nid != r3.node_id { return 6; }
+    let i_r3_after = tree.find_index_by_node_id(r3.node_id);
+    if !tree.nodes.as_slice()[i_r3_after].binding.eq(b_r3_before) { return 7; }
+    if !tree.nodes.as_slice()[i_r3_after].item_key.eq(k3) { return 8; }
+
+    // Verify mounted_node_ids order: [r2, r3, r4, r0, r1]
+    if rec.mounted_node_ids.as_slice()[0] != r2.node_id { return 9; }
+    if rec.mounted_node_ids.as_slice()[2] != r4.node_id { return 10; }
+
+    // Verify parent.children reordered in-place to [r2, r3, r4, r0, r1, empty_el]
+    let p_idx = tree.find_index_by_node_id(list_col.node_id);
+    if tree.nodes.as_slice()[p_idx].children.len() != 6 { return 11; }
+    let ch0 = tree.nodes.as_slice()[p_idx].children.as_slice()[0];
+    let ch1 = tree.nodes.as_slice()[p_idx].children.as_slice()[1];
+    let ch5 = tree.nodes.as_slice()[p_idx].children.as_slice()[5];
+    if tree.nodes.as_slice()[ch0].node_id != r2.node_id { return 12; }
+    if tree.nodes.as_slice()[ch1].node_id != r3.node_id { return 13; }
+    if tree.nodes.as_slice()[ch5].node_id != empty_el.node_id { return 14; }
+
+    // 3. Revoked bindings MUST contain old bindings of slots 0 and 1 (steps 0 and 1)!
+    if rec.revoked_bindings.len() != 2 { return 15; }
+    var saw_b0 = false;
+    var saw_b1 = false;
+    var ri: i64 = 0;
+    while ri < rec.revoked_bindings.len() {
+        if rec.revoked_bindings.as_slice()[ri].eq(b_r0_before) { saw_b0 = true; }
+        if rec.revoked_bindings.as_slice()[ri].eq(b_r1_before) { saw_b1 = true; }
+        ri += 1;
+    }
+    if !saw_b0 || !saw_b1 { return 16; }
+
+    // Cancel revoked captures -> releasing finger 7 produces ZERO ghost click!
+    arena.cancel_revoked_bindings(tree~, rec.revoked_bindings.as_slice());
+    let up_ghost = arena.process_pointer_event(tree~, focus~, router~, zui_abi.PointerEvent.touch(7u64, zui_abi.PointerPhase.Up, p_r0, 1u64, 50u64, 150u64));
+    if up_ghost.activated || router.dispatched_count() != 0 { return 17; }
+
+    // 4. FocusManager.reconcile_after_rebuild MUST keep focus on step 3's node_id (NOT step 4)!
+    focus.reconcile_after_rebuild(tree~);
+    if focus.focused_node_id != r3.node_id { return 18; }
+    if !focus.focused_binding.eq(b_r3_before) { return 19; }
+    if !focus.focused_item_key.eq(k3) { return 20; }
+    if !tree.nodes.as_slice()[i_r3_after].focused { return 21; }
+
+    // 5. Dispatching KeyIntent.Space MUST activate step 3 (item_id=4), NOT step 4!
+    let space_ev = zui_abi.KeyEvent {
+        intent: zui_abi.KeyIntent.Space,
+        physical_key: 32u32,
+        pressed: true,
+        repeat: false,
+        modifiers: zui_abi.Modifiers.none(),
+        timestamp_ns: 200u64,
+    };
+    let act = router.dispatch_key_event(tree~, focus~, space_ev, false);
+    if !zui_controls.action_status_is_ok(act.status) { return 22; }
+    if act.node_id != r3.node_id || !act.item_key.eq(k3) || act.item_key.item_id != 4u64 { return 23; }
+
+    return 0;
+}
+
+// Test 14 (P0): Scrolling focused item completely out of view clears focus (NEVER silently focuses unrelated item),
+// and rebinding a non-keyed node also clears stale focus instead of silently adopting the new binding.
+pub fn test_focus_cleared_when_item_scrolled_out_or_binding_rebound() -> i32 {
+    let root = zui_abi.RootId.new(1u64, 1u64);
+    var u = zui_controls.UiBuilder.begin(root, 1u64);
+
+    let k0 = zui_abi.ItemKey.new(1u64, 1u64, 1u64, 1u64);
+    let k1 = zui_abi.ItemKey.new(1u64, 1u64, 2u64, 1u64);
+    let k2 = zui_abi.ItemKey.new(1u64, 1u64, 3u64, 1u64);
+    let k3 = zui_abi.ItemKey.new(1u64, 1u64, 4u64, 1u64);
+    let k4 = zui_abi.ItemKey.new(1u64, 1u64, 5u64, 1u64);
+
+    let k10 = zui_abi.ItemKey.new(1u64, 1u64, 11u64, 1u64);
+    let k11 = zui_abi.ItemKey.new(1u64, 1u64, 12u64, 1u64);
+    let k12 = zui_abi.ItemKey.new(1u64, 1u64, 13u64, 1u64);
+    let k13 = zui_abi.ItemKey.new(1u64, 1u64, 14u64, 1u64);
+    let k14 = zui_abi.ItemKey.new(1u64, 1u64, 15u64, 1u64);
+
+    let r0 = u.list_item("w-240 h-28", k0, false, "步骤 #0", 1401u32);
+    let r1 = u.list_item("w-240 h-28", k1, false, "步骤 #1", 1401u32);
+    let r2 = u.list_item("w-240 h-28", k2, false, "步骤 #2", 1401u32);
+    let r3 = u.list_item("w-240 h-28", k3, false, "步骤 #3", 1401u32);
+    let r4 = u.list_item("w-240 h-28", k4, false, "步骤 #4", 1401u32);
+    let plain_btn = u.btn("w-120 h-32", "普通按钮", 1402u32);
+
+    let list_kids: [zui_controls.El; 5] = [r0, r1, r2, r3, r4];
+    let list_col = u.col("gap-2", list_kids[0..5]^);
+    let root_el = u.col2("p-4 gap-4", plain_btn, list_col);
+
+    var tree = u.finish_build(root_el) match {
+        .ok(t) => t,
+        .err(_) => { return 1; }
+    };
+
+    var focus = zui_controls.FocusManager.new();
+
+    // 1. Focus step 3 via focus_by_item_key
+    if !focus.focus_by_item_key(tree~, k3) { return 2; }
+    if focus.focused_node_id != r3.node_id || !focus.focused_item_key.eq(k3) { return 3; }
+
+    // 2. Scroll far down to steps 10..14 (step 3 is completely scrolled out!)
+    let slot_ids: [u64; 5] = [r0.node_id, r1.node_id, r2.node_id, r3.node_id, r4.node_id];
+    let empty_trailing: [u64; 0] = [];
+    let far_keys: [zui_abi.ItemKey; 5] = [k10, k11, k12, k13, k14];
+    let rec = tree.reconcile_virtual_list_slots(list_col.node_id, slot_ids[0..5]^, empty_trailing[0..0]^, far_keys[0..5]^);
+    if rec.reused_count != 0 || rec.rebound_count != 5 || rec.revoked_bindings.len() != 5 { return 4; }
+
+    // Reconcile MUST clear focus — NEVER silently adopt step 13 (which now occupies r3's slot)!
+    focus.reconcile_after_rebuild(tree~);
+    if focus.focused_node_id != 0u64 { return 5; }
+    if focus.focused_binding.is_valid() || focus.focused_item_key.is_valid() { return 6; }
+    let i_r3 = tree.find_index_by_node_id(r3.node_id);
+    if tree.nodes.as_slice()[i_r3].focused { return 7; }
+
+    // 3. Focus a non-item-keyed node, rebind its binding_gen -> reconcile MUST clear focus instead of adopting new binding!
+    if !focus.focus_node(tree~, plain_btn.node_id) { return 8; }
+    if focus.focused_item_key.is_valid() { return 9; }
+    let _ = tree.rebind_node(plain_btn.node_id);
+    focus.reconcile_after_rebuild(tree~);
+    if focus.focused_node_id != 0u64 || focus.focused_binding.is_valid() { return 10; }
+
+    return 0;
+}
+
+// Test 15 (P1): Targeted partial paragraph relayout updates button text ("切换浅色" -> "切换深色")
+// and TextInput caret in-place WITHOUT calling layout_controls, leaving all node rects untouched!
+pub fn test_partial_paragraph_relayout_updates_glyphs_without_full_layout() -> i32 {
+    let root = zui_abi.RootId.new(1u64, 1u64);
+    var u = zui_controls.UiBuilder.begin(root, 1u64);
+
+    let theme_btn = u.btn("Sec w-108 h-32", "切换浅色", 1501u32);
+    let auto_btn = u.btn("Sec", "短", 1502u32);
+    let search_in = u.inp("Ctl w-200 h-32", "初始", "搜索", 1503u32);
+    let root_el = u.col3("Panel p-8 gap-8", theme_btn, auto_btn, search_in);
+
+    var tree = u.finish_build(root_el) match {
+        .ok(t) => t,
+        .err(_) => { return 1; }
+    };
+
+    var focus = zui_controls.FocusManager.new();
+    if !focus.focus_node(tree~, search_in.node_id) { return 2; }
+
+    let env = zui_abi.LayoutEnv.desktop(320.0, 180.0, 1.0, 1u64);
+    var styles = zui_style.StyleRegistry.new();
+    let theme = zui_style.Theme.dark();
+    var fonts = zui_text.FontRegistry.with_default_linux_fonts();
+    let provider = zui_text.UnicodeProvider.builtin();
+    var cache = zui_text.GlyphRasterCache.new(1048576);
+
+    zui_controls.layout_controls(tree~, env^, styles~, theme^, fonts~, provider^);
+
+    let i_btn = tree.find_index_by_node_id(theme_btn.node_id);
+    let i_auto = tree.find_index_by_node_id(auto_btn.node_id);
+    let i_inp = tree.find_index_by_node_id(search_in.node_id);
+    let rect_btn_before = tree.nodes.as_slice()[i_btn].rect;
+    let rect_inp_before = tree.nodes.as_slice()[i_inp].rect;
+    let caret_before = tree.nodes.as_slice()[i_inp].caret_rect;
+
+    // Render baseline frame with "切换浅色"
+    var dl_before = zui_2d.DrawList.new();
+    zui_controls.paint_controls(tree^, styles^, theme^, fonts~, cache~, dl_before~);
+    var surf_before = zui_2d.SoftwareSurface.new(320, 180, 1.0, zui_abi.SurfaceId.new(1u64, 1u64));
+    let bg = zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(16u8, 18u8, 22u8));
+    surf_before.clear(bg);
+    surf_before.rasterize(dl_before^);
+    let checksum_before = surf_before.checksum_u64();
+
+    // Update ONLY theme_btn text in-place: "切换浅色" -> "切换深色", and call relayout_node_paragraph (NO layout_controls!)
+    if !tree.set_node_text(theme_btn.node_id, "切换深色") { return 3; }
+    let needs_parent = zui_controls.relayout_node_paragraph(tree~, theme_btn.node_id, env^, fonts~, provider^);
+    if needs_parent { return 4; } // Fits cleanly in-place!
+
+    // Node rects MUST remain completely untouched!
+    let rect_btn_after = tree.nodes.as_slice()[i_btn].rect;
+    if rect_btn_after.x != rect_btn_before.x || rect_btn_after.y != rect_btn_before.y
+        || rect_btn_after.w != rect_btn_before.w || rect_btn_after.h != rect_btn_before.h
+    {
+        return 5;
+    }
+
+    // Verify paragraph in tree.paragraphs was updated to the new glyph layout ("切换深色" has codepoint U+6DF1 '深' != U+6D45 '浅')
+    let pidx_btn = tree.find_paragraph_index(i_btn);
+    if pidx_btn < 0 { return 6; }
+    var saw_shen = false;
+    var gi: i64 = 0;
+    let gs = tree.paragraphs.as_slice()[pidx_btn].layout.glyphs.as_slice();
+    while gi < gs.len() {
+        if gs[gi].codepoint == 0x6DF1u32 { saw_shen = true; } // '深'
+        if gs[gi].codepoint == 0x6D45u32 { return 7; } // '浅' must NOT remain!
+        gi += 1;
+    }
+    if !saw_shen { return 8; }
+
+    // Paint again WITHOUT layout_controls and verify rendered pixels actually changed!
+    var dl_after = zui_2d.DrawList.new();
+    zui_controls.paint_controls(tree^, styles^, theme^, fonts~, cache~, dl_after~);
+    var surf_after = zui_2d.SoftwareSurface.new(320, 180, 1.0, zui_abi.SurfaceId.new(1u64, 1u64));
+    surf_after.clear(bg);
+    surf_after.rasterize(dl_after^);
+    let checksum_after = surf_after.checksum_u64();
+    if checksum_after == checksum_before { return 9; }
+
+    // Focused TextInput in-place text + selection update via relayout_node_paragraph updates caret_rect!
+    let _ = tree.set_node_text(search_in.node_id, "初始输入更新");
+    tree.set_node_selection(search_in.node_id, 18, 18);
+    let inp_needs_parent = zui_controls.relayout_node_paragraph(tree~, search_in.node_id, env^, fonts~, provider^);
+    if inp_needs_parent { return 10; }
+    if !tree.nodes.as_slice()[i_inp].has_caret { return 11; }
+    if tree.nodes.as_slice()[i_inp].caret_rect.x <= caret_before.x { return 12; }
+    if tree.nodes.as_slice()[i_inp].rect.w != rect_inp_before.w { return 13; }
+
+    // Auto-sized button overflowing its existing inner box MUST signal true (parent relayout needed)!
+    let _ = tree.set_node_text(auto_btn.node_id, "这是一段明显超出原有自动宽度的超长按钮标题");
+    let auto_needs_parent = zui_controls.relayout_node_paragraph(tree~, auto_btn.node_id, env^, fonts~, provider^);
+    if !auto_needs_parent { return 14; }
+    let _ = i_auto;
+
+    return 0;
+}
+
+// Test 16 (P1): Independent live semantics sync (`sync_semantics_live`) updates SemanticsTree
+// focused node & flags immediately after FocusManager.focus_node WITHOUT calling layout_controls!
+pub fn test_independent_live_semantics_sync_without_layout() -> i32 {
+    let root = zui_abi.RootId.new(1u64, 1u64);
+    var u = zui_controls.UiBuilder.begin(root, 1u64);
+
+    let search_in = u.inp("Ctl w-200 h-32", "", "搜索事件", 1601u32);
+    let action_btn = u.btn("Sec w-100 h-32", "切换浅色", 1602u32);
+    let root_el = u.row2("p-8 gap-8", search_in, action_btn);
+
+    var tree = u.finish_build(root_el) match {
+        .ok(t) => t,
+        .err(_) => { return 1; }
+    };
+
+    let env = zui_abi.LayoutEnv.desktop(360.0, 100.0, 1.0, 1u64);
+    var styles = zui_style.StyleRegistry.new();
+    let theme = zui_style.Theme.dark();
+    var fonts = zui_text.FontRegistry.with_default_linux_fonts();
+    let provider = zui_text.UnicodeProvider.builtin();
+    zui_controls.layout_controls(tree~, env^, styles~, theme^, fonts~, provider^);
+
+    var focus = zui_controls.FocusManager.new();
+    var a11y = zui_host.SemanticsTree.new(root);
+
+    // Initial focus on action_btn -> sync_semantics
+    if !focus.focus_node(tree~, action_btn.node_id) { return 2; }
+    let sum0 = zui_controls.sync_semantics(tree^, a11y~);
+    if sum0.focused_node_id != action_btn.node_id { return 3; }
+
+    // Simulate Ctrl+F focus shift to search_in + in-place button text update, then call sync_semantics_live
+    // WITHOUT calling layout_controls!
+    if !focus.focus_node(tree~, search_in.node_id) { return 4; }
+    let _ = tree.set_node_text(action_btn.node_id, "切换深色");
+    let sum1 = zui_controls.sync_semantics_live(tree^, a11y~);
+
+    if sum1.focused_node_id != search_in.node_id { return 5; }
+    if sum1.next_rev <= sum0.next_rev { return 6; }
+
+    // Verify SemanticsTree node flags & updated button label directly!
+    var saw_search_focused = false;
+    var saw_btn_unfocused_and_updated = false;
+    var i: i64 = 0;
+    while i < a11y.nodes.len() {
+        let sn = a11y.nodes.as_slice()[i]^;
+        if sn.node_id == search_in.node_id {
+            if sn.flags.focused && sn.has_bounds {
+                saw_search_focused = true;
+            }
+        } else if sn.node_id == action_btn.node_id {
+            if !sn.flags.focused && bytes_match(string.as_bytes(sn.name^), "切换深色") {
+                saw_btn_unfocused_and_updated = true;
+            }
+        }
+        i += 1;
+    }
+    if !saw_search_focused || !saw_btn_unfocused_and_updated { return 7; }
+
+    return 0;
+}
+
+
 
