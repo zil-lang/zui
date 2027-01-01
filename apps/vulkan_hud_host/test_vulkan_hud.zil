@@ -19,29 +19,108 @@ import zui_gfx;
 import zui_vulkan_backend as zui_vk;
 import std.fs as fs;
 
-pub fn test_vulkan_hud_host_runs_both_modes_and_exports_ppm() -> i32 {
-    let p1 = "/tmp/zui_w2_test_batch.ppm";
-    let p2 = "/tmp/zui_w2_test_hud.ppm";
-    let _ = fs.remove_file(p1);
-    let _ = fs.remove_file(p2);
+extern "C" fn mkdtemp(template: u8~&) -> c_handle;
+extern "C" fn rmdir(path: u8^&) -> i32;
 
-    let rc = app.run_all_modes("", p1, p2);
+fn create_unique_temp_dir(prefix: [u8]^) -> Vec<u8> {
+    var tmpl: Vec<u8> = Vec.new();
+    let _ = tmpl.reserve(prefix.len() + 8);
+    var i: i64 = 0;
+    while i < prefix.len() {
+        tmpl.push(prefix[i]);
+        i += 1;
+    }
+    var x: i32 = 0;
+    while x < 6 {
+        tmpl.push(88u8); // 'X'
+        x += 1;
+    }
+    tmpl.push(0u8);
+    let ptr = trust {
+        let s = tmpl.as_mut_slice();
+        mkdtemp(s[0].~&)
+    };
+    if ptr == c_null() {
+        return Vec.new();
+    }
+    let _ = tmpl.pop();
+    return tmpl;
+}
+
+fn remove_temp_dir(dir: [u8]^) {
+    if dir.len() == 0 {
+        return;
+    }
+    var c_dir: Vec<u8> = Vec.new();
+    let _ = c_dir.reserve(dir.len() + 1);
+    var i: i64 = 0;
+    while i < dir.len() {
+        c_dir.push(dir[i]);
+        i += 1;
+    }
+    c_dir.push(0u8);
+    trust {
+        let s = c_dir.as_slice();
+        let _ = rmdir(s[0].^&);
+    }
+}
+
+fn join_test_path(dir: [u8]^, file: [u8]^) -> Vec<u8> {
+    var out: Vec<u8> = Vec.new();
+    let _ = out.reserve(dir.len() + 1 + file.len());
+    var i: i64 = 0;
+    while i < dir.len() {
+        out.push(dir[i]);
+        i += 1;
+    }
+    if out.len() > 0 && out.as_slice()[out.len() - 1] != 47u8 {
+        out.push(47u8);
+    }
+    i = 0;
+    while i < file.len() {
+        out.push(file[i]);
+        i += 1;
+    }
+    return out;
+}
+
+pub fn test_vulkan_hud_host_runs_both_modes_and_exports_ppm() -> i32 {
+    let tmp_dir = create_unique_temp_dir("/tmp/zui_w2_modes_");
+    if tmp_dir.len() == 0 {
+        return 89;
+    }
+    let p1 = join_test_path(tmp_dir.as_slice(), "zui_w2_test_batch.ppm");
+    let p2 = join_test_path(tmp_dir.as_slice(), "zui_w2_test_hud.ppm");
+
+    let rc = app.run_all_modes("", p1.as_slice(), p2.as_slice());
     if rc != 0 {
-        let _ = fs.remove_file(p1);
-        let _ = fs.remove_file(p2);
+        let _ = fs.remove_file(p1.as_slice());
+        let _ = fs.remove_file(p2.as_slice());
+        remove_temp_dir(tmp_dir.as_slice());
         return rc;
     }
 
-    let b1 = fs.read_to_bytes(p1) match {
+    let b1 = fs.read_to_bytes(p1.as_slice()) match {
         .ok(b) => { b }
-        .err(_) => { return 90; }
+        .err(_) => {
+            let _ = fs.remove_file(p1.as_slice());
+            let _ = fs.remove_file(p2.as_slice());
+            remove_temp_dir(tmp_dir.as_slice());
+            return 90;
+        }
     };
-    let b2 = fs.read_to_bytes(p2) match {
+    let b2 = fs.read_to_bytes(p2.as_slice()) match {
         .ok(b) => { b }
-        .err(_) => { return 91; }
+        .err(_) => {
+            let _ = fs.remove_file(p1.as_slice());
+            let _ = fs.remove_file(p2.as_slice());
+            remove_temp_dir(tmp_dir.as_slice());
+            return 91;
+        }
     };
-    let _ = fs.remove_file(p1);
-    let _ = fs.remove_file(p2);
+    let _ = fs.remove_file(p1.as_slice());
+    let _ = fs.remove_file(p2.as_slice());
+    remove_temp_dir(tmp_dir.as_slice());
 
     // P6 header + 480 * 320 * 3 = 460800 RGB bytes
     if b1.len() < 460810 || b2.len() < 460810 {
@@ -56,55 +135,152 @@ pub fn test_vulkan_hud_host_runs_both_modes_and_exports_ppm() -> i32 {
 }
 
 pub fn test_w2_interactive_settings_3d_hud_multi_frame_lavapipe() -> i32 {
-    let f1_ppm = "/tmp/frame1_hud_100pct.ppm";
-    let f2_ppm = "/tmp/frame2_hud_120hz.ppm";
-    let f3_ppm = "/tmp/frame3_camera_and_cjk.ppm";
-    let f4_ppm = "/tmp/frame4_hidpi_125pct.ppm";
-    let _ = fs.remove_file(f1_ppm);
-    let _ = fs.remove_file(f2_ppm);
-    let _ = fs.remove_file(f3_ppm);
-    let _ = fs.remove_file(f4_ppm);
+    let tmp_dir = create_unique_temp_dir("/tmp/zui_w2_hud_");
+    if tmp_dir.len() == 0 {
+        return 99;
+    }
+    let f1_ppm = join_test_path(tmp_dir.as_slice(), "frame1_hud_100pct.ppm");
+    let f2_ppm = join_test_path(tmp_dir.as_slice(), "frame2_hud_120hz.ppm");
+    let f3_ppm = join_test_path(tmp_dir.as_slice(), "frame3_camera_and_cjk.ppm");
+    let f4_ppm = join_test_path(tmp_dir.as_slice(), "frame4_hidpi_125pct.ppm");
 
-    let sum = app.run_interactive_3d_hud("", "/tmp");
+    let sum = app.run_interactive_3d_hud("", tmp_dir.as_slice());
     if !sum.ok {
-        let _ = fs.remove_file(f1_ppm);
-        let _ = fs.remove_file(f2_ppm);
-        let _ = fs.remove_file(f3_ppm);
-        let _ = fs.remove_file(f4_ppm);
+        let _ = fs.remove_file(f1_ppm.as_slice());
+        let _ = fs.remove_file(f2_ppm.as_slice());
+        let _ = fs.remove_file(f3_ppm.as_slice());
+        let _ = fs.remove_file(f4_ppm.as_slice());
+        remove_temp_dir(tmp_dir.as_slice());
         return 100 + sum.error_stage;
     }
 
     app.print_interactive_hud_summary(sum^);
     let vrc = app.verify_interactive_3d_hud_summary(sum^);
     if vrc != 0 {
-        let _ = fs.remove_file(f1_ppm);
-        let _ = fs.remove_file(f2_ppm);
-        let _ = fs.remove_file(f3_ppm);
-        let _ = fs.remove_file(f4_ppm);
+        let _ = fs.remove_file(f1_ppm.as_slice());
+        let _ = fs.remove_file(f2_ppm.as_slice());
+        let _ = fs.remove_file(f3_ppm.as_slice());
+        let _ = fs.remove_file(f4_ppm.as_slice());
+        remove_temp_dir(tmp_dir.as_slice());
         return 200 + vrc;
     }
 
     // Explicit double-check of core architectural & lifecycle invariants
-    if sum.frames_rendered != 4u64 || sum.host_queue_submits != 4u64 { return 230; }
-    if sum.submitted_frames != 4u64 || sum.completed_frames != 4u64 || sum.reclaimed_slots != 4u64 { return 231; }
-    if sum.in_flight_at_shutdown != 0 || !sum.clean_destroy_status_destroyed { return 232; }
-    if sum.zui_devices_created != 0u64 || sum.in_pass_uploads_total != 0u64 { return 233; }
+    if sum.frames_rendered != 4u64 || sum.host_queue_submits != 4u64 {
+        let _ = fs.remove_file(f1_ppm.as_slice());
+        let _ = fs.remove_file(f2_ppm.as_slice());
+        let _ = fs.remove_file(f3_ppm.as_slice());
+        let _ = fs.remove_file(f4_ppm.as_slice());
+        remove_temp_dir(tmp_dir.as_slice());
+        return 230;
+    }
+    if sum.submitted_frames != 4u64 || sum.completed_frames != 4u64 || sum.reclaimed_slots != 4u64 {
+        let _ = fs.remove_file(f1_ppm.as_slice());
+        let _ = fs.remove_file(f2_ppm.as_slice());
+        let _ = fs.remove_file(f3_ppm.as_slice());
+        let _ = fs.remove_file(f4_ppm.as_slice());
+        remove_temp_dir(tmp_dir.as_slice());
+        return 231;
+    }
+    if sum.in_flight_at_shutdown != 0 || !sum.clean_destroy_status_destroyed {
+        let _ = fs.remove_file(f1_ppm.as_slice());
+        let _ = fs.remove_file(f2_ppm.as_slice());
+        let _ = fs.remove_file(f3_ppm.as_slice());
+        let _ = fs.remove_file(f4_ppm.as_slice());
+        remove_temp_dir(tmp_dir.as_slice());
+        return 232;
+    }
+    if sum.zui_devices_created != 0u64 || sum.in_pass_uploads_total != 0u64 {
+        let _ = fs.remove_file(f1_ppm.as_slice());
+        let _ = fs.remove_file(f2_ppm.as_slice());
+        let _ = fs.remove_file(f3_ppm.as_slice());
+        let _ = fs.remove_file(f4_ppm.as_slice());
+        remove_temp_dir(tmp_dir.as_slice());
+        return 233;
+    }
     if sum.degraded_f1 != 0u64 || sum.degraded_f2 != 0u64 || sum.degraded_f3 != 0u64 || sum.degraded_f4_hidpi != 0u64 {
+        let _ = fs.remove_file(f1_ppm.as_slice());
+        let _ = fs.remove_file(f2_ppm.as_slice());
+        let _ = fs.remove_file(f3_ppm.as_slice());
+        let _ = fs.remove_file(f4_ppm.as_slice());
+        remove_temp_dir(tmp_dir.as_slice());
         return 234;
     }
-    if sum.hidpi_f4_bright_text_px <= 0 { return 235; }
-    if sum.diff_f1_f2_inside_hud <= 500 || sum.diff_f1_f2_outside_hud != 0 { return 236; }
-    if sum.diff_f2_f3_outside_hud <= 2000 || !sum.fg_gold_intact_all_4_frames { return 237; }
+    if sum.hidpi_f4_bright_text_px <= 0 {
+        let _ = fs.remove_file(f1_ppm.as_slice());
+        let _ = fs.remove_file(f2_ppm.as_slice());
+        let _ = fs.remove_file(f3_ppm.as_slice());
+        let _ = fs.remove_file(f4_ppm.as_slice());
+        remove_temp_dir(tmp_dir.as_slice());
+        return 235;
+    }
+    if sum.diff_f1_f2_inside_hud <= 500 || sum.diff_f1_f2_outside_hud != 0 {
+        let _ = fs.remove_file(f1_ppm.as_slice());
+        let _ = fs.remove_file(f2_ppm.as_slice());
+        let _ = fs.remove_file(f3_ppm.as_slice());
+        let _ = fs.remove_file(f4_ppm.as_slice());
+        remove_temp_dir(tmp_dir.as_slice());
+        return 236;
+    }
+    if sum.diff_f2_f3_outside_hud <= 2000 || !sum.fg_gold_intact_all_4_frames {
+        let _ = fs.remove_file(f1_ppm.as_slice());
+        let _ = fs.remove_file(f2_ppm.as_slice());
+        let _ = fs.remove_file(f3_ppm.as_slice());
+        let _ = fs.remove_file(f4_ppm.as_slice());
+        remove_temp_dir(tmp_dir.as_slice());
+        return 237;
+    }
 
-    // Verify all 4 P6 PPM snapshots written cleanly with exact dimensions
-    let b1 = fs.read_to_bytes(f1_ppm) match { .ok(b) => b, .err(_) => { return 240; } };
-    let b2 = fs.read_to_bytes(f2_ppm) match { .ok(b) => b, .err(_) => { return 241; } };
-    let b3 = fs.read_to_bytes(f3_ppm) match { .ok(b) => b, .err(_) => { return 242; } };
-    let b4 = fs.read_to_bytes(f4_ppm) match { .ok(b) => b, .err(_) => { return 243; } };
-    let _ = fs.remove_file(f1_ppm);
-    let _ = fs.remove_file(f2_ppm);
-    let _ = fs.remove_file(f3_ppm);
-    let _ = fs.remove_file(f4_ppm);
+    // Verify all 4 P6 PPM snapshots written cleanly into the per-run temp directory
+    let b1 = fs.read_to_bytes(f1_ppm.as_slice()) match {
+        .ok(b) => b,
+        .err(_) => {
+            let _ = fs.remove_file(f1_ppm.as_slice());
+            let _ = fs.remove_file(f2_ppm.as_slice());
+            let _ = fs.remove_file(f3_ppm.as_slice());
+            let _ = fs.remove_file(f4_ppm.as_slice());
+            remove_temp_dir(tmp_dir.as_slice());
+            return 240;
+        }
+    };
+    let b2 = fs.read_to_bytes(f2_ppm.as_slice()) match {
+        .ok(b) => b,
+        .err(_) => {
+            let _ = fs.remove_file(f1_ppm.as_slice());
+            let _ = fs.remove_file(f2_ppm.as_slice());
+            let _ = fs.remove_file(f3_ppm.as_slice());
+            let _ = fs.remove_file(f4_ppm.as_slice());
+            remove_temp_dir(tmp_dir.as_slice());
+            return 241;
+        }
+    };
+    let b3 = fs.read_to_bytes(f3_ppm.as_slice()) match {
+        .ok(b) => b,
+        .err(_) => {
+            let _ = fs.remove_file(f1_ppm.as_slice());
+            let _ = fs.remove_file(f2_ppm.as_slice());
+            let _ = fs.remove_file(f3_ppm.as_slice());
+            let _ = fs.remove_file(f4_ppm.as_slice());
+            remove_temp_dir(tmp_dir.as_slice());
+            return 242;
+        }
+    };
+    let b4 = fs.read_to_bytes(f4_ppm.as_slice()) match {
+        .ok(b) => b,
+        .err(_) => {
+            let _ = fs.remove_file(f1_ppm.as_slice());
+            let _ = fs.remove_file(f2_ppm.as_slice());
+            let _ = fs.remove_file(f3_ppm.as_slice());
+            let _ = fs.remove_file(f4_ppm.as_slice());
+            remove_temp_dir(tmp_dir.as_slice());
+            return 243;
+        }
+    };
+    let _ = fs.remove_file(f1_ppm.as_slice());
+    let _ = fs.remove_file(f2_ppm.as_slice());
+    let _ = fs.remove_file(f3_ppm.as_slice());
+    let _ = fs.remove_file(f4_ppm.as_slice());
+    remove_temp_dir(tmp_dir.as_slice());
 
     // 768 * 480 * 3 = 1,105,920 bytes; 960 * 600 * 3 = 1,728,000 bytes
     if b1.len() < 1105930 || b2.len() < 1105930 || b3.len() < 1105930 || b4.len() < 1728010 {
@@ -246,10 +422,13 @@ pub fn test_w2_fault_repeated_submit_failures_no_slot_or_ticket_leak() -> i32 {
 }
 
 // Regression 2: Dual wait failure (vkWaitForFences = VK_TIMEOUT AND vkDeviceWaitIdle = error)
-// after a REAL vkQueueSubmit MUST preserve in-flight lease ownership, MUST NOT call
-// on_host_fence_completed or increment completed counts, MUST defer shutdown with
-// BusyInFlightDeferred without freeing GPU handles, and MUST destroy cleanly via
-// DestroyedAfterDeviceIdle once device idle is subsequently confirmed.
+// after a REAL vkQueueSubmit MUST:
+//   1. Preserve in-flight lease ownership & unconfirmed ticket (has_unconfirmed_frame == true).
+//   2. Block subsequent render_frame() BEFORE issuing a new GFX ticket or calling begin_frame_cmd /
+//      vkResetCommandBuffer while the prior submission remains unconfirmed!
+//   3. Defer shutdown with BusyInFlightDeferred without freeing ZUI or host handles.
+//   4. On recovery shutdown (both fence-signaled & device-idle-confirmed paths), settle BOTH the
+//      ZUI lease AND the zui_gfx Submitted ticket so 0 Submitted tickets and 0 active slots remain!
 pub fn test_w2_fault_dual_wait_failure_defers_reclaim_and_teardown() -> i32 {
     let hud_rect = zui_abi.RectF.new(24.0, 24.0, 480.0, 340.0);
     var session = app.Interactive3DHudSession.create("", 768.0, 480.0, hud_rect);
@@ -275,31 +454,32 @@ pub fn test_w2_fault_dual_wait_failure_defers_reclaim_and_teardown() -> i32 {
         return 403;
     }
     // Real submit happened, wait unconfirmed -> NOT completed, slot stays strictly InFlight, atlas staging stays locked!
-    if session.host.host_queue_submits != 1u64 || session.zui.submitted_frames != 1u64 {
+    if !session.has_unconfirmed_frame || session.unconfirmed_ticket_id == 0u64 || !session.unconfirmed_lease.is_valid() {
         session.host.inject_fence_wait_rc = 0;
         session.host.inject_device_idle_rc = 0;
         let _ = session.shutdown();
         return 404;
     }
-    if session.frames_rendered != 0u64 || session.zui.completed_frames != 0u64 || session.zui.reclaimed_slots != 0u64 {
+    if session.host.host_queue_submits != 1u64 || session.host.begin_cmd_calls != 1u64 || session.zui.submitted_frames != 1u64 {
         session.host.inject_fence_wait_rc = 0;
         session.host.inject_device_idle_rc = 0;
         let _ = session.shutdown();
         return 405;
     }
-    if session.zui.in_flight_slot_count() != 1 || session.zui.reserved_slot_count() != 0 {
+    if session.frames_rendered != 0u64 || session.zui.completed_frames != 0u64 || session.zui.reclaimed_slots != 0u64 {
         session.host.inject_fence_wait_rc = 0;
         session.host.inject_device_idle_rc = 0;
         let _ = session.shutdown();
         return 406;
     }
-    if !session.zui.is_atlas_staging_in_flight() {
+    if session.zui.in_flight_slot_count() != 1 || session.zui.reserved_slot_count() != 0 || !session.zui.is_atlas_staging_in_flight() {
         session.host.inject_fence_wait_rc = 0;
         session.host.inject_device_idle_rc = 0;
         let _ = session.shutdown();
         return 407;
     }
-    if session.dev_state.total_completed_tickets != 0u64 || session.dev_state.active_slot_count() != 1
+    if session.dev_state.total_completed_tickets != 0u64 || session.dev_state.total_discarded_tickets != 0u64
+        || session.dev_state.active_slot_count() != 1
         || session.dev_state.count_tickets_in_state(zui_gfx.TicketState.Submitted) != 1
     {
         session.host.inject_fence_wait_rc = 0;
@@ -308,42 +488,202 @@ pub fn test_w2_fault_dual_wait_failure_defers_reclaim_and_teardown() -> i32 {
         return 408;
     }
 
+    // GPT-6 exact repro: while wait fault is STILL active AND inject_begin_cmd_rc = -1,
+    // calling render_frame() MUST fail BEFORE issuing any new GFX ticket AND BEFORE entering
+    // begin_frame_cmd() (NOT stage 4, 0 discarded tickets, begin_cmd_calls unchanged at 1!).
+    session.host.inject_begin_cmd_rc = vctx.vk_error_out_of_host_memory();
+    let rep_blocked = session.render_frame();
+    session.host.inject_begin_cmd_rc = 0;
+    if rep_blocked.ok || rep_blocked.error_stage != 3 {
+        session.host.inject_fence_wait_rc = 0;
+        session.host.inject_device_idle_rc = 0;
+        let _ = session.shutdown();
+        return 409;
+    }
+    if !vctx.host_wait_outcome_eq(rep_blocked.wait_outcome, vctx.HostWaitOutcome.UnconfirmedWaitFailed) {
+        session.host.inject_fence_wait_rc = 0;
+        session.host.inject_device_idle_rc = 0;
+        let _ = session.shutdown();
+        return 410;
+    }
+    if session.host.begin_cmd_calls != 1u64 || session.host.host_queue_submits != 1u64 {
+        session.host.inject_fence_wait_rc = 0;
+        session.host.inject_device_idle_rc = 0;
+        let _ = session.shutdown();
+        return 411;
+    }
+    if session.dev_state.total_discarded_tickets != 0u64 || session.dev_state.active_slot_count() != 1
+        || session.dev_state.count_tickets_in_state(zui_gfx.TicketState.Submitted) != 1
+        || !session.has_unconfirmed_frame
+    {
+        session.host.inject_fence_wait_rc = 0;
+        session.host.inject_device_idle_rc = 0;
+        let _ = session.shutdown();
+        return 412;
+    }
+
     // Attempt shutdown while device idle STILL fails -> MUST defer and NOT destroy GPU handles!
     let st_deferred = session.shutdown();
     if !zui_vk.renderer_destroy_status_eq(st_deferred, zui_vk.RendererDestroyStatus.BusyInFlightDeferred) {
         session.host.inject_fence_wait_rc = 0;
         session.host.inject_device_idle_rc = 0;
         let _ = session.shutdown();
-        return 410;
+        return 413;
     }
     if session.zui.destroyed_gpu_resources || !session.zui.destroy_deferred || !session.zui.destroy_skipped_in_flight {
         session.host.inject_fence_wait_rc = 0;
         session.host.inject_device_idle_rc = 0;
         let _ = session.shutdown();
-        return 411;
+        return 414;
     }
     if session.host.destroyed_vulkan_handles || !session.host.destroy_skipped_in_flight {
         session.host.inject_fence_wait_rc = 0;
         session.host.inject_device_idle_rc = 0;
         let _ = session.shutdown();
-        return 412;
+        return 415;
     }
-    if session.zui.in_flight_slot_count() != 1 || !session.zui.is_atlas_staging_in_flight() {
+    if !session.has_unconfirmed_frame || session.zui.in_flight_slot_count() != 1 || !session.zui.is_atlas_staging_in_flight()
+        || session.dev_state.active_slot_count() != 1
+        || session.dev_state.count_tickets_in_state(zui_gfx.TicketState.Submitted) != 1
+    {
         session.host.inject_fence_wait_rc = 0;
         session.host.inject_device_idle_rc = 0;
         let _ = session.shutdown();
-        return 413;
+        return 416;
     }
 
-    // Now allow real vkDeviceWaitIdle to succeed -> shutdown routes through destroy_after_device_idle(true)!
+    // Recovery Case A (shutdown settles): clear wait fault -> second shutdown settles BOTH
+    // ZUI lease AND zui_gfx Submitted ticket, leaving 0 active slots and 0 Submitted tickets!
     session.host.inject_fence_wait_rc = 0;
     session.host.inject_device_idle_rc = 0;
-    let st_idle = session.shutdown();
-    if !zui_vk.renderer_destroy_status_eq(st_idle, zui_vk.RendererDestroyStatus.DestroyedAfterDeviceIdle) {
-        return 414;
+    let st_clean = session.shutdown();
+    if !zui_vk.renderer_destroy_status_eq(st_clean, zui_vk.RendererDestroyStatus.Destroyed) {
+        return 417;
     }
     if !session.zui.destroyed_gpu_resources || !session.host.destroyed_vulkan_handles {
-        return 415;
+        return 418;
+    }
+    if session.has_unconfirmed_frame || session.zui.in_flight_slot_count() != 0 || session.zui.is_atlas_staging_in_flight() {
+        return 419;
+    }
+    if session.dev_state.active_slot_count() != 0
+        || session.dev_state.count_tickets_in_state(zui_gfx.TicketState.Submitted) != 0
+        || session.dev_state.total_completed_tickets != 1u64
+        || session.frames_rendered != 1u64
+        || session.zui.completed_frames != 1u64
+    {
+        return 420;
+    }
+
+    // Recovery Case A2 (shutdown settles via vkDeviceWaitIdle fallback while fence stays VK_TIMEOUT):
+    var s_idle = app.Interactive3DHudSession.create("", 768.0, 480.0, hud_rect);
+    if !s_idle.initialized {
+        let _ = s_idle.shutdown();
+        return 421;
+    }
+    s_idle.host.inject_fence_wait_rc = vctx.vk_timeout();
+    s_idle.host.inject_device_idle_rc = vctx.vk_error_out_of_host_memory();
+    let r_i1 = s_idle.render_frame();
+    if r_i1.ok || r_i1.error_stage != 8 || !s_idle.has_unconfirmed_frame {
+        s_idle.host.inject_fence_wait_rc = 0;
+        s_idle.host.inject_device_idle_rc = 0;
+        let _ = s_idle.shutdown();
+        return 422;
+    }
+    let st_i_def = s_idle.shutdown();
+    if !zui_vk.renderer_destroy_status_eq(st_i_def, zui_vk.RendererDestroyStatus.BusyInFlightDeferred) {
+        s_idle.host.inject_fence_wait_rc = 0;
+        s_idle.host.inject_device_idle_rc = 0;
+        let _ = s_idle.shutdown();
+        return 423;
+    }
+    // Keep fence timed out, allow real vkDeviceWaitIdle to confirm idle -> DestroyedAfterDeviceIdle with 0 Submitted tickets!
+    s_idle.host.inject_device_idle_rc = 0;
+    let st_i_done = s_idle.shutdown();
+    if !zui_vk.renderer_destroy_status_eq(st_i_done, zui_vk.RendererDestroyStatus.DestroyedAfterDeviceIdle) {
+        return 424;
+    }
+    if !s_idle.zui.destroyed_gpu_resources || !s_idle.host.destroyed_vulkan_handles
+        || s_idle.has_unconfirmed_frame || s_idle.zui.in_flight_slot_count() != 0
+        || s_idle.dev_state.active_slot_count() != 0
+        || s_idle.dev_state.count_tickets_in_state(zui_gfx.TicketState.Submitted) != 0
+        || s_idle.dev_state.total_completed_tickets != 1u64
+    {
+        return 425;
+    }
+    return 0;
+}
+
+// Regression 2B (Recovery Case B): After dual wait failure, clearing the wait fault and
+// retrying render_frame() MUST settle the prior unconfirmed frame FIRST (completing its ZUI lease
+// & GFX ticket and committing its atlas), then cleanly record & complete the new frame!
+pub fn test_w2_fault_dual_wait_failure_retry_render_frame_recovery() -> i32 {
+    let hud_rect = zui_abi.RectF.new(24.0, 24.0, 480.0, 340.0);
+    var session = app.Interactive3DHudSession.create("", 768.0, 480.0, hud_rect);
+    if !session.initialized {
+        let _ = session.shutdown();
+        return 451;
+    }
+
+    session.host.inject_fence_wait_rc = vctx.vk_timeout();
+    session.host.inject_device_idle_rc = vctx.vk_error_out_of_host_memory();
+    let r1 = session.render_frame();
+    if r1.ok || r1.error_stage != 8
+        || !vctx.host_wait_outcome_eq(r1.wait_outcome, vctx.HostWaitOutcome.UnconfirmedWaitFailed)
+        || !session.has_unconfirmed_frame
+        || session.host.host_queue_submits != 1u64
+        || session.host.begin_cmd_calls != 1u64
+        || session.zui.in_flight_slot_count() != 1
+        || session.dev_state.active_slot_count() != 1
+        || session.dev_state.count_tickets_in_state(zui_gfx.TicketState.Submitted) != 1
+    {
+        session.host.inject_fence_wait_rc = 0;
+        session.host.inject_device_idle_rc = 0;
+        let _ = session.shutdown();
+        return 452;
+    }
+
+    // Clear wait fault -> retry render_frame(): settles frame 1 first, then records & completes frame 2!
+    session.host.inject_fence_wait_rc = 0;
+    session.host.inject_device_idle_rc = 0;
+    let r2 = session.render_frame();
+    if !r2.ok || r2.error_stage != 0
+        || !vctx.host_wait_outcome_eq(r2.wait_outcome, vctx.HostWaitOutcome.FenceSignaled)
+        || r2.frame_index != 2u64
+        || r2.prepass_uploads_this_frame != 0u64
+        || r2.degraded_missing_glyphs != 0u64
+    {
+        let _ = session.shutdown();
+        return 453;
+    }
+    if session.has_unconfirmed_frame
+        || session.host.host_queue_submits != 2u64
+        || session.host.begin_cmd_calls != 2u64
+        || session.frames_rendered != 2u64
+        || session.zui.submitted_frames != 2u64
+        || session.zui.completed_frames != 2u64
+        || session.zui.reclaimed_slots != 2u64
+        || session.zui.in_flight_slot_count() != 0
+        || session.zui.is_atlas_staging_in_flight()
+    {
+        let _ = session.shutdown();
+        return 454;
+    }
+    if session.dev_state.total_completed_tickets != 2u64
+        || session.dev_state.active_slot_count() != 0
+        || session.dev_state.count_tickets_in_state(zui_gfx.TicketState.Submitted) != 0
+        || session.dev_state.total_discarded_tickets != 0u64
+    {
+        let _ = session.shutdown();
+        return 455;
+    }
+
+    let st = session.shutdown();
+    if !zui_vk.renderer_destroy_status_eq(st, zui_vk.RendererDestroyStatus.Destroyed) {
+        return 456;
+    }
+    if !session.zui.destroyed_gpu_resources || !session.host.destroyed_vulkan_handles {
+        return 457;
     }
     return 0;
 }

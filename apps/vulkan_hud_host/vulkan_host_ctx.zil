@@ -632,6 +632,7 @@ pub struct VulkanHostContext {
     pub color_format: u32,
     pub adapter: zui_vk.VulkanAdapterInfo,
     pub host_queue_submits: u64,
+    pub begin_cmd_calls: u64,
     pub resize_count: u64,
     pub device_lost: bool,
     pub device_idle_failed: bool,
@@ -793,6 +794,7 @@ impl VulkanHostContext {
             color_format: zui_vk.vk_format_r8g8b8a8_unorm(),
             adapter: zui_vk.VulkanAdapterInfo.empty(),
             host_queue_submits: 0u64,
+            begin_cmd_calls: 0u64,
             resize_count: 0u64,
             device_lost: false,
             device_idle_failed: false,
@@ -1193,6 +1195,7 @@ impl VulkanHostContext {
     }
 
     pub fn begin_frame_cmd(self~) -> bool {
+        self.begin_cmd_calls += 1u64;
         if !self.ready || self.device_lost { return false; }
         if self.inject_begin_cmd_rc != 0 { return false; }
         var p_rc = self.p_reset_cmd_buf;

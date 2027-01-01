@@ -431,6 +431,9 @@ pub struct Interactive3DHudSession {
     pub next_pointer_seq: u64,
     pub next_timestamp_ns: u64,
     pub freetype_active: bool,
+    pub has_unconfirmed_frame: bool,
+    pub unconfirmed_ticket_id: u64,
+    pub unconfirmed_lease: zui_vk.GpuFrameLease,
 }
 
 impl Interactive3DHudSession {
@@ -484,6 +487,9 @@ impl Interactive3DHudSession {
                 next_pointer_seq: 1u64,
                 next_timestamp_ns: 1000u64,
                 freetype_active: ft_active,
+                has_unconfirmed_frame: false,
+                unconfirmed_ticket_id: 0u64,
+                unconfirmed_lease: zui_vk.GpuFrameLease.empty(),
             };
         }
 
@@ -515,6 +521,9 @@ impl Interactive3DHudSession {
             next_pointer_seq: 1u64,
             next_timestamp_ns: 1000u64,
             freetype_active: ft_active,
+            has_unconfirmed_frame: false,
+            unconfirmed_ticket_id: 0u64,
+            unconfirmed_lease: zui_vk.GpuFrameLease.empty(),
         };
     }
 
@@ -754,11 +763,87 @@ impl Interactive3DHudSession {
         return r_up;
     }
 
+    // Single shared settlement helper for an in-flight submitted frame whose completion
+    // wait has not yet been confirmed:
+    //   - FenceSignaled / DeviceIdleConfirmed -> safely completes ZUI lease & zui_gfx ticket,
+    //     increments frames_rendered, and clears unconfirmed tracking.
+    //   - DeviceLost -> marks host device_lost, notifies ZUI & retires zui_gfx ticket as DeviceLost,
+    //     and clears unconfirmed tracking.
+    //   - UnconfirmedWaitFailed -> keeps unconfirmed_ticket_id & unconfirmed_lease intact so neither
+    //     command buffer reuse, new ticket issue, nor GPU handle destruction can happen prematurely.
+    pub fn settle_unconfirmed_frame(self~) -> vctx.HostWaitOutcome {
+        if !self.has_unconfirmed_frame {
+            return vctx.HostWaitOutcome.FenceSignaled;
+        }
+        if self.host.device_lost {
+            self.zui.mark_device_wait_failed();
+            let _ = self.dev_state.on_device_lost(self.device_id);
+            self.has_unconfirmed_frame = false;
+            self.unconfirmed_ticket_id = 0u64;
+            self.unconfirmed_lease = zui_vk.GpuFrameLease.empty();
+            return vctx.HostWaitOutcome.DeviceLost;
+        }
+        let wait_res = self.host.wait_submitted_frame();
+        return wait_res match {
+            vctx.HostWaitOutcome.FenceSignaled => {
+                if self.unconfirmed_lease.is_valid() {
+                    let _ = self.zui.on_host_fence_completed(self.unconfirmed_lease);
+                }
+                if self.unconfirmed_ticket_id != 0u64 {
+                    let _ = self.dev_state.complete_ticket(self.unconfirmed_ticket_id);
+                }
+                self.frames_rendered += 1u64;
+                self.has_unconfirmed_frame = false;
+                self.unconfirmed_ticket_id = 0u64;
+                self.unconfirmed_lease = zui_vk.GpuFrameLease.empty();
+                vctx.HostWaitOutcome.FenceSignaled
+            }
+            vctx.HostWaitOutcome.DeviceIdleConfirmed => {
+                if self.unconfirmed_lease.is_valid() {
+                    let _ = self.zui.on_host_fence_completed(self.unconfirmed_lease);
+                }
+                if self.unconfirmed_ticket_id != 0u64 {
+                    let _ = self.dev_state.complete_ticket(self.unconfirmed_ticket_id);
+                }
+                self.frames_rendered += 1u64;
+                self.has_unconfirmed_frame = false;
+                self.unconfirmed_ticket_id = 0u64;
+                self.unconfirmed_lease = zui_vk.GpuFrameLease.empty();
+                vctx.HostWaitOutcome.DeviceIdleConfirmed
+            }
+            vctx.HostWaitOutcome.DeviceLost => {
+                self.host.device_lost = true;
+                self.zui.mark_device_wait_failed();
+                let _ = self.dev_state.on_device_lost(self.device_id);
+                self.has_unconfirmed_frame = false;
+                self.unconfirmed_ticket_id = 0u64;
+                self.unconfirmed_lease = zui_vk.GpuFrameLease.empty();
+                vctx.HostWaitOutcome.DeviceLost
+            }
+            vctx.HostWaitOutcome.UnconfirmedWaitFailed => {
+                self.zui.mark_device_wait_failed();
+                vctx.HostWaitOutcome.UnconfirmedWaitFailed
+            }
+            vctx.HostWaitOutcome.NotSubmitted => {
+                self.zui.mark_device_wait_failed();
+                vctx.HostWaitOutcome.UnconfirmedWaitFailed
+            }
+        };
+    }
+
     // Resizes the host's offscreen physical target for a new DPI scale (e.g. 1.0 -> 1.25)
     // while keeping the SAME VkDevice, SAME VkRenderPass, SAME ZuiVulkanRenderer, and SAME SettingsWorkbench!
     pub fn set_dpi_scale_and_resize(self~, new_scale: f64) -> bool {
-        if !self.initialized || new_scale <= 0.0 {
+        if !self.initialized || self.host.device_lost || self.zui.destroy_deferred || new_scale <= 0.0 {
             return false;
+        }
+        if self.has_unconfirmed_frame {
+            let prev_wait = self.settle_unconfirmed_frame();
+            let settled = vctx.host_wait_outcome_eq(prev_wait, vctx.HostWaitOutcome.FenceSignaled)
+                || vctx.host_wait_outcome_eq(prev_wait, vctx.HostWaitOutcome.DeviceIdleConfirmed);
+            if !settled {
+                return false;
+            }
         }
         let new_w = u32(zui_abi.f64_round(self.logical_width * new_scale));
         let new_h = u32(zui_abi.f64_round(self.logical_height * new_scale));
@@ -773,6 +858,8 @@ impl Interactive3DHudSession {
     }
 
     // Renders ONE complete live frame on the SAME VkDevice & SAME VkRenderPass:
+    //   0. Guard single command buffer & ticket ownership: settle any prior unconfirmed submission
+    //      BEFORE issuing any new GFX ticket or calling begin_frame_cmd / vkResetCommandBuffer!
     //   1. Persistent `SettingsWorkbench.build_draw_list(env)` (shared HiDPI glyph demand preparation)
     //   2. `ZuiVulkanRenderer.prepare_frame_before_pass` (pre-pass atlas upload OUTSIDE render pass)
     //   3. Host opens VkRenderPass & draws 3D background geometry driven by (camera_yaw, camera_pitch)
@@ -787,6 +874,20 @@ impl Interactive3DHudSession {
                 if self.host.device_lost { vctx.HostWaitOutcome.DeviceLost } else { vctx.HostWaitOutcome.NotSubmitted }
             );
         }
+        if self.zui.destroy_deferred || self.zui.destroyed_gpu_resources || self.host.destroyed_vulkan_handles {
+            return InteractiveFrameReport.failed_with_outcome(1, vctx.HostWaitOutcome.NotSubmitted);
+        }
+        // Strictly block issuing new GFX tickets or resetting the single host command buffer
+        // while a prior GPU submission has not been proven complete!
+        if self.has_unconfirmed_frame {
+            let prev_wait = self.settle_unconfirmed_frame();
+            let prev_settled = vctx.host_wait_outcome_eq(prev_wait, vctx.HostWaitOutcome.FenceSignaled)
+                || vctx.host_wait_outcome_eq(prev_wait, vctx.HostWaitOutcome.DeviceIdleConfirmed);
+            if !prev_settled {
+                return InteractiveFrameReport.failed_with_outcome(3, prev_wait);
+            }
+        }
+
         let t0_ns = zui_vk.monotonic_now_ns();
         let env = self.current_layout_env();
 
@@ -883,65 +984,53 @@ impl Interactive3DHudSession {
         // 9. Lifecycle State 2 (Submitted / InFlight): vkQueueSubmit returned VK_SUCCESS.
         let zui_submitted = self.zui.mark_frame_submitted(prep.lease);
         let gfx_submitted = if zui_submitted { self.dev_state.submit_ticket(ticket_id) } else { false };
-
-        // 10. Wait for GPU completion & strictly classify outcome before any slot reclamation:
-        //     - FenceSignaled / DeviceIdleConfirmed -> State 3 (Confirmed Completed):
-        //         safe to call `on_host_fence_completed(lease)` and `dev_state.complete_ticket(ticket_id)`.
-        //     - DeviceLost -> DO NOT call `on_host_fence_completed(lease)`; retire gfx state as DeviceLost.
-        //     - UnconfirmedWaitFailed -> STRICTLY DO NOT call `on_host_fence_completed(lease)`;
-        //         keep lease in-flight (`in_flight_slot_count() > 0`) & atlas glyphs `PendingUpload`!
-        let wait_res = self.host.wait_submitted_frame();
-        wait_res match {
-            vctx.HostWaitOutcome.FenceSignaled => {
-                if !zui_submitted {
-                    let _ = self.zui.cancel_prepared_frame(prep.lease);
-                    let _ = discard_pending_gfx_ticket(self.dev_state~, ticket_id);
-                    return InteractiveFrameReport.failed_with_outcome(8, wait_res);
-                }
-                if !self.zui.on_host_fence_completed(prep.lease) {
-                    return InteractiveFrameReport.failed_with_outcome(9, wait_res);
-                }
-                if gfx_submitted {
-                    let _ = self.dev_state.complete_ticket(ticket_id);
-                } else {
-                    let _ = discard_pending_gfx_ticket(self.dev_state~, ticket_id);
-                    return InteractiveFrameReport.failed_with_outcome(9, wait_res);
-                }
-            }
-            vctx.HostWaitOutcome.DeviceIdleConfirmed => {
-                if !zui_submitted {
-                    let _ = self.zui.cancel_prepared_frame(prep.lease);
-                    let _ = discard_pending_gfx_ticket(self.dev_state~, ticket_id);
-                    return InteractiveFrameReport.failed_with_outcome(8, wait_res);
-                }
-                if !self.zui.on_host_fence_completed(prep.lease) {
-                    return InteractiveFrameReport.failed_with_outcome(9, wait_res);
-                }
-                if gfx_submitted {
-                    let _ = self.dev_state.complete_ticket(ticket_id);
-                } else {
-                    let _ = discard_pending_gfx_ticket(self.dev_state~, ticket_id);
-                    return InteractiveFrameReport.failed_with_outcome(9, wait_res);
-                }
-            }
-            vctx.HostWaitOutcome.DeviceLost => {
+        if !zui_submitted || !gfx_submitted {
+            let fb_wait = self.host.wait_submitted_frame();
+            if vctx.host_wait_outcome_eq(fb_wait, vctx.HostWaitOutcome.DeviceLost) {
                 self.zui.mark_device_wait_failed();
                 let _ = self.dev_state.on_device_lost(self.device_id);
                 return InteractiveFrameReport.failed_with_outcome(8, vctx.HostWaitOutcome.DeviceLost);
             }
-            vctx.HostWaitOutcome.UnconfirmedWaitFailed => {
-                self.zui.mark_device_wait_failed();
-                return InteractiveFrameReport.failed_with_outcome(8, vctx.HostWaitOutcome.UnconfirmedWaitFailed);
+            if vctx.host_wait_outcome_eq(fb_wait, vctx.HostWaitOutcome.FenceSignaled)
+                || vctx.host_wait_outcome_eq(fb_wait, vctx.HostWaitOutcome.DeviceIdleConfirmed)
+            {
+                if zui_submitted {
+                    let _ = self.zui.on_host_fence_completed(prep.lease);
+                } else {
+                    let _ = self.zui.cancel_prepared_frame(prep.lease);
+                }
+                if gfx_submitted {
+                    let _ = self.dev_state.complete_ticket(ticket_id);
+                } else {
+                    let _ = discard_pending_gfx_ticket(self.dev_state~, ticket_id);
+                }
+                return InteractiveFrameReport.failed_with_outcome(9, fb_wait);
             }
-            vctx.HostWaitOutcome.NotSubmitted => {
-                self.zui.mark_device_wait_failed();
-                return InteractiveFrameReport.failed_with_outcome(8, vctx.HostWaitOutcome.UnconfirmedWaitFailed);
-            }
-        };
+            self.zui.mark_device_wait_failed();
+            self.has_unconfirmed_frame = true;
+            self.unconfirmed_ticket_id = if gfx_submitted { ticket_id } else { 0u64 };
+            self.unconfirmed_lease = if zui_submitted { prep.lease } else { zui_vk.GpuFrameLease.empty() };
+            return InteractiveFrameReport.failed_with_outcome(8, vctx.HostWaitOutcome.UnconfirmedWaitFailed);
+        }
+
+        // 10. Record in-flight ownership & settle via the single shared `settle_unconfirmed_frame()`:
+        //     - FenceSignaled / DeviceIdleConfirmed -> State 3 (Confirmed Completed):
+        //         completes lease & gfx ticket, increments frames_rendered, clears unconfirmed tracking.
+        //     - DeviceLost -> retires gfx state as DeviceLost without completing lease.
+        //     - UnconfirmedWaitFailed -> keeps unconfirmed lease & ticket intact so future
+        //         render_frame() / shutdown() calls MUST settle this submission first!
+        self.has_unconfirmed_frame = true;
+        self.unconfirmed_ticket_id = ticket_id;
+        self.unconfirmed_lease = prep.lease;
+        let wait_res = self.settle_unconfirmed_frame();
+        let wait_ok = vctx.host_wait_outcome_eq(wait_res, vctx.HostWaitOutcome.FenceSignaled)
+            || vctx.host_wait_outcome_eq(wait_res, vctx.HostWaitOutcome.DeviceIdleConfirmed);
+        if !wait_ok {
+            return InteractiveFrameReport.failed_with_outcome(8, wait_res);
+        }
 
         let rgba = self.host.readback_rgba();
         let t1_ns = zui_vk.monotonic_now_ns();
-        self.frames_rendered += 1u64;
 
         return InteractiveFrameReport {
             ok: true,
@@ -963,18 +1052,21 @@ impl Interactive3DHudSession {
     }
 
     pub fn shutdown(self~) -> zui_vk.RendererDestroyStatus {
-        // Explicit wait-checked teardown:
-        //   - Device lost -> destroy_on_device_lost() -> DestroyedOnDeviceLost
-        //   - 0 in-flight -> check wait_device_idle_rc(), then try_destroy() -> Destroyed
-        //   - >0 in-flight:
-        //       * wait_device_idle_rc() == VK_SUCCESS (0) -> destroy_after_device_idle(true)
-        //       * wait_device_idle_rc() == VK_ERROR_DEVICE_LOST (-4) -> destroy_on_device_lost()
-        //       * wait failed -> destroy_after_device_idle(false) -> BusyInFlightDeferred
-        //         (MUST NOT free ZUI or host GPU handles while GPU work is unconfirmed!)
+        // Explicit wait-checked teardown sharing `settle_unconfirmed_frame()` so ZERO
+        // `Submitted` GFX tickets or active slots ever remain after any successful teardown:
+        //   - Device lost -> dev_state.on_device_lost() + destroy_on_device_lost() -> DestroyedOnDeviceLost
+        //   - Unconfirmed in-flight submission -> settle_unconfirmed_frame() FIRST:
+        //       * FenceSignaled / DeviceIdleConfirmed -> completes BOTH ZUI lease & GFX ticket,
+        //         then cleanly destroys ZUI & host handles.
+        //       * DeviceLost -> routes to destroy_on_device_lost() (GFX ticket already DeviceLost).
+        //       * UnconfirmedWaitFailed -> destroy_after_device_idle(false) -> BusyInFlightDeferred
+        //         without freeing ZUI or host handles!
         var st = zui_vk.RendererDestroyStatus.AlreadyDestroyed;
-        let in_flight = self.zui.in_flight_slot_count();
 
         if self.host.device_lost {
+            self.has_unconfirmed_frame = false;
+            self.unconfirmed_ticket_id = 0u64;
+            self.unconfirmed_lease = zui_vk.GpuFrameLease.empty();
             let _ = self.dev_state.on_device_lost(self.device_id);
             self.host.drain_device_for_device_lost_teardown();
             st = self.zui.destroy_on_device_lost();
@@ -983,6 +1075,41 @@ impl Interactive3DHudSession {
             return st;
         }
 
+        if self.has_unconfirmed_frame {
+            let was_destroyed_before = self.zui.destroyed_gpu_resources;
+            let settle_res = self.settle_unconfirmed_frame();
+            if vctx.host_wait_outcome_eq(settle_res, vctx.HostWaitOutcome.DeviceLost) {
+                self.host.drain_device_for_device_lost_teardown();
+                st = self.zui.destroy_on_device_lost();
+                let _ = self.host.destroy();
+                self.initialized = false;
+                return st;
+            }
+            let settled_ok = vctx.host_wait_outcome_eq(settle_res, vctx.HostWaitOutcome.FenceSignaled)
+                || vctx.host_wait_outcome_eq(settle_res, vctx.HostWaitOutcome.DeviceIdleConfirmed);
+            if !settled_ok {
+                self.zui.mark_device_wait_failed();
+                st = self.zui.destroy_after_device_idle(false);
+                self.host.destroy_skipped_in_flight = true;
+                return st;
+            }
+            // If an earlier deferred shutdown set `zui.destroy_deferred`, completing the final
+            // in-flight lease inside `on_host_fence_completed()` auto-finalized ZUI GPU teardown.
+            if !was_destroyed_before && self.zui.destroyed_gpu_resources {
+                if !self.host.destroy() {
+                    self.host.destroy_skipped_in_flight = true;
+                    return zui_vk.RendererDestroyStatus.BusyInFlightDeferred;
+                }
+                self.initialized = false;
+                return if vctx.host_wait_outcome_eq(settle_res, vctx.HostWaitOutcome.DeviceIdleConfirmed) {
+                    zui_vk.RendererDestroyStatus.DestroyedAfterDeviceIdle
+                } else {
+                    zui_vk.RendererDestroyStatus.Destroyed
+                };
+            }
+        }
+
+        let in_flight = self.zui.in_flight_slot_count();
         if in_flight == 0 {
             if !self.host.destroyed_vulkan_handles && self.host.ready {
                 let idle_rc = self.host.wait_device_idle_rc();
@@ -1001,7 +1128,10 @@ impl Interactive3DHudSession {
                 }
             }
             st = self.zui.try_destroy();
-            let _ = self.host.destroy();
+            if !self.host.destroy() {
+                self.host.destroy_skipped_in_flight = true;
+                return zui_vk.RendererDestroyStatus.BusyInFlightDeferred;
+            }
             self.initialized = false;
             return st;
         }
