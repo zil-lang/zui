@@ -535,6 +535,7 @@ pub struct SemanticsNode {
     pub bounds: zui_abi.RectF,
     pub parent_id: u64,
     pub item_key: zui_abi.ItemKey,
+    pub instance_key: zui_abi.InstanceKey,
 }
 
 impl SemanticsNode {
@@ -567,6 +568,7 @@ impl SemanticsNode {
             bounds: zui_abi.RectF.zero(),
             parent_id: parent_id,
             item_key: zui_abi.ItemKey.invalid(),
+            instance_key: zui_abi.InstanceKey.invalid(),
         };
     }
 }
