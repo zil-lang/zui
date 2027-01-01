@@ -141,6 +141,7 @@ jobs:
           trap cleanup EXIT
 
           WAYLAND_SOCK="wayland-zui-ci"
+          WAYLAND_DEBUG=server \
           XDG_RUNTIME_DIR="$XDG_DIR" \
             weston --backend=headless --renderer=pixman --no-config \
             --socket="$WAYLAND_SOCK" --idle-time=0 --width=1024 --height=768 \
@@ -162,11 +163,18 @@ jobs:
             exit 1
           fi
 
+          # Note: --wayland-smoke triggers an internal simulated click (WAYLAND_SMOKE_INTERNAL_CLICK)
+          # solely to validate headless compositor frame submission, wl_buffer.release recycling, and
+          # filtered rendering. Real external wl_pointer/wl_keyboard input is tracked separately
+          # (and verified separately via Weston compositor input).
           set +e
           env -u DISPLAY \
             XDG_RUNTIME_DIR="$XDG_DIR" \
             WAYLAND_DISPLAY="$WAYLAND_SOCK" \
-            timeout 30 "$BIN_PATH" --live-window --max-events 1 \
+            timeout 30 "$BIN_PATH" \
+              --a examples/recordings/baseline_a.zrec \
+              --b examples/recordings/candidate_c_diff108.zrec \
+              --live-window --wayland-smoke \
             >"$XDG_DIR/wayland_smoke.log" 2>&1
           smoke_rc=$?
           set -e
@@ -176,19 +184,62 @@ jobs:
 
           if [[ "$smoke_rc" -ne 0 ]]; then
             echo "FAIL: Wayland live window smoke exited with status $smoke_rc" >&2
-            echo "--- weston.log ---" >&2
-            cat "$XDG_DIR/weston.log" >&2 || true
+            echo "--- weston.log (tail) ---" >&2
+            tail -n 100 "$XDG_DIR/weston.log" >&2 || true
             exit 1
           fi
 
           if ! grep -Fq "WAYLAND_LIVE_WINDOW_READY" "$XDG_DIR/wayland_smoke.log"; then
             echo "FAIL: Expected WAYLAND_LIVE_WINDOW_READY in headless Weston smoke output!" >&2
-            echo "--- weston.log ---" >&2
-            cat "$XDG_DIR/weston.log" >&2 || true
+            echo "--- weston.log (tail) ---" >&2
+            tail -n 100 "$XDG_DIR/weston.log" >&2 || true
             exit 1
           fi
 
-          echo "PASS: Headless Weston Wayland live window smoke verified (WAYLAND_LIVE_WINDOW_READY with DISPLAY unset)."
+          if ! grep -Fq "WAYLAND_SMOKE_INTERNAL_CLICK:" "$XDG_DIR/wayland_smoke.log"; then
+            echo "FAIL: Expected explicit WAYLAND_SMOKE_INTERNAL_CLICK distinction marker in smoke output!" >&2
+            exit 1
+          fi
+
+          committed_frames="$(awk -F': ' '/^Wayland 实窗提交帧数: / {print $2; exit}' "$XDG_DIR/wayland_smoke.log")"
+          released_buffers="$(awk -F': ' '/^Wayland 实窗 wl_buffer\.release 回收次数: / {print $2; exit}' "$XDG_DIR/wayland_smoke.log")"
+          proto_errors="$(awk -F': ' '/^Wayland 实窗协议错误数: / {print $2; exit}' "$XDG_DIR/wayland_smoke.log")"
+          filtered_events="$(awk -F': ' '/^Wayland 实窗过滤匹配事件数: / {print $2; exit}' "$XDG_DIR/wayland_smoke.log")"
+          smoke_events="$(awk -F': ' '/^Wayland 实窗内部模拟事件数\(smoke\): / {print $2; exit}' "$XDG_DIR/wayland_smoke.log")"
+          ext_pointer_events="$(awk -F': ' '/^Wayland 实窗外部指针事件数: / {print $2; exit}' "$XDG_DIR/wayland_smoke.log")"
+          server_proto_errors="$(grep -Ec 'wl_display[@#]1\.error' "$XDG_DIR/weston.log" || true)"
+
+          if [[ ! "$committed_frames" =~ ^[0-9]+$ ]] || (( committed_frames < 2 )); then
+            echo "FAIL: Expected Wayland 实窗提交帧数 >= 2, got '${committed_frames}'" >&2
+            exit 1
+          fi
+          if [[ ! "$released_buffers" =~ ^[0-9]+$ ]] || (( released_buffers < 1 )); then
+            echo "FAIL: Expected Wayland 实窗 wl_buffer.release 回收次数 >= 1, got '${released_buffers}'" >&2
+            exit 1
+          fi
+          if [[ "$proto_errors" != "0" ]]; then
+            echo "FAIL: Expected Wayland 实窗协议错误数: 0, got '${proto_errors}'" >&2
+            exit 1
+          fi
+          if [[ "$server_proto_errors" != "0" ]]; then
+            echo "FAIL: Expected Weston WAYLAND_DEBUG=server wl_display[@#]1.error count == 0, got '${server_proto_errors}'" >&2
+            grep -E 'wl_display[@#]1\.error' "$XDG_DIR/weston.log" >&2 || true
+            exit 1
+          fi
+          if [[ "$filtered_events" != "1" ]]; then
+            echo "FAIL: Expected Wayland 实窗过滤匹配事件数: 1, got '${filtered_events}'" >&2
+            exit 1
+          fi
+          if [[ "$smoke_events" != "2" ]]; then
+            echo "FAIL: Expected Wayland 实窗内部模拟事件数(smoke): 2, got '${smoke_events}'" >&2
+            exit 1
+          fi
+          if [[ "$ext_pointer_events" != "0" ]]; then
+            echo "FAIL: Expected Wayland 实窗外部指针事件数: 0 in headless smoke, got '${ext_pointer_events}'" >&2
+            exit 1
+          fi
+
+          echo "PASS: Headless Weston Wayland live window smoke verified (frames=$committed_frames, releases=$released_buffers, client_proto_errors=0, server_proto_errors=0, filtered=$filtered_events, internal_smoke=$smoke_events, external_pointer=$ext_pointer_events)."
 
   windows-x64:
     name: Windows x64 (native inspector_win32_live O2 build + HWND smoke)
