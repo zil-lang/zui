@@ -40,16 +40,30 @@ fn append_bytes(dst: Vec<u8>~, src: [u8]^) {
     }
 }
 
+fn bytes_eq(a: [u8]^, b: [u8]^) -> bool {
+    if a.len() != b.len() { return false; }
+    var i: i64 = 0;
+    while i < a.len() {
+        if a[i] != b[i] { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn is_ws_byte(b: u8) -> bool {
+    return b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8;
+}
+
 fn tokens_contain_word(tokens: [u8]^, word: [u8]^) -> bool {
     let wlen = word.len();
     if wlen == 0 || tokens.len() < wlen { return false; }
     var pos: i64 = 0;
     while pos < tokens.len() {
-        while pos < tokens.len() && (tokens[pos] == 32u8 || tokens[pos] == 9u8 || tokens[pos] == 10u8 || tokens[pos] == 13u8) {
+        while pos < tokens.len() && is_ws_byte(tokens[pos]) {
             pos += 1;
         }
         let start = pos;
-        while pos < tokens.len() && tokens[pos] != 32u8 && tokens[pos] != 9u8 && tokens[pos] != 10u8 && tokens[pos] != 13u8 {
+        while pos < tokens.len() && !is_ws_byte(tokens[pos]) {
             pos += 1;
         }
         if pos - start == wlen {
@@ -66,6 +80,44 @@ fn tokens_contain_word(tokens: [u8]^, word: [u8]^) -> bool {
         }
     }
     return false;
+}
+
+fn replace_token_word(tokens: [u8]^, from_word: [u8]^, to_word: [u8]^) -> Vec<u8> {
+    var out: Vec<u8> = Vec.new();
+    let flen = from_word.len();
+    var pos: i64 = 0;
+    while pos < tokens.len() {
+        if is_ws_byte(tokens[pos]) {
+            out.push(tokens[pos]);
+            pos += 1;
+        } else {
+            let start = pos;
+            while pos < tokens.len() && !is_ws_byte(tokens[pos]) {
+                pos += 1;
+            }
+            var eq = (pos - start == flen);
+            if eq {
+                var k: i64 = 0;
+                while k < flen {
+                    if tokens[start + k] != from_word[k] {
+                        eq = false;
+                        break;
+                    }
+                    k += 1;
+                }
+            }
+            if eq {
+                append_bytes(out~, to_word);
+            } else {
+                var k = start;
+                while k < pos {
+                    out.push(tokens[k]);
+                    k += 1;
+                }
+            }
+        }
+    }
+    return out;
 }
 
 // ============================================================================
@@ -323,6 +375,176 @@ impl ControlTree {
             i += 1;
         }
         return -1;
+    }
+
+    // --- In-Place Node Updates (preserve node_id, slot, BindingId -> FocusManager & GestureArena stay intact!) ---
+
+    pub fn set_node_text(self~, node_id: u64, text: [u8]^) -> bool {
+        let idx = self.find_index_by_node_id(node_id);
+        if idx < 0 { return false; }
+        if bytes_eq(self.nodes.as_slice()[idx].text.as_slice(), text) {
+            return false;
+        }
+        self.nodes.as_mut_slice()[idx].text = clone_bytes(text);
+        return true;
+    }
+
+    pub fn set_node_placeholder(self~, node_id: u64, placeholder: [u8]^) -> bool {
+        let idx = self.find_index_by_node_id(node_id);
+        if idx < 0 { return false; }
+        if bytes_eq(self.nodes.as_slice()[idx].placeholder.as_slice(), placeholder) {
+            return false;
+        }
+        self.nodes.as_mut_slice()[idx].placeholder = clone_bytes(placeholder);
+        return true;
+    }
+
+    pub fn set_node_checked(self~, node_id: u64, checked: bool) -> bool {
+        let idx = self.find_index_by_node_id(node_id);
+        if idx < 0 { return false; }
+        if self.nodes.as_slice()[idx].checked == checked {
+            return false;
+        }
+        self.nodes.as_mut_slice()[idx].checked = checked;
+        return true;
+    }
+
+    pub fn set_node_selected(self~, node_id: u64, selected: bool) -> bool {
+        let idx = self.find_index_by_node_id(node_id);
+        if idx < 0 { return false; }
+        if self.nodes.as_slice()[idx].selected == selected {
+            return false;
+        }
+        self.nodes.as_mut_slice()[idx].selected = selected;
+        return true;
+    }
+
+    pub fn set_node_expanded(self~, node_id: u64, expanded: bool) -> bool {
+        let idx = self.find_index_by_node_id(node_id);
+        if idx < 0 { return false; }
+        if self.nodes.as_slice()[idx].expanded == expanded {
+            return false;
+        }
+        self.nodes.as_mut_slice()[idx].expanded = expanded;
+        return true;
+    }
+
+    pub fn set_node_hidden(self~, node_id: u64, hidden: bool) -> bool {
+        let idx = self.find_index_by_node_id(node_id);
+        if idx < 0 { return false; }
+        if self.nodes.as_slice()[idx].hidden == hidden {
+            return false;
+        }
+        self.nodes.as_mut_slice()[idx].hidden = hidden;
+        if control_kind_tag(self.nodes.as_slice()[idx].kind) == 10 {
+            if !hidden {
+                self.active_popup_idx = idx;
+                if self.nodes.as_slice()[idx].modal {
+                    self.active_modal_idx = idx;
+                }
+            } else {
+                if self.active_popup_idx == idx { self.active_popup_idx = -1; }
+                if self.active_modal_idx == idx { self.active_modal_idx = -1; }
+            }
+        }
+        return true;
+    }
+
+    pub fn set_node_active_tab(self~, node_id: u64, active: bool) -> bool {
+        let idx = self.find_index_by_node_id(node_id);
+        if idx < 0 { return false; }
+        let old_active = self.nodes.as_slice()[idx].is_active_tab;
+        let old_sel = self.nodes.as_slice()[idx].selected;
+        var changed = (old_active != active) || (old_sel != active);
+        self.nodes.as_mut_slice()[idx].is_active_tab = active;
+        self.nodes.as_mut_slice()[idx].selected = active;
+        let cur_tok = clone_bytes(self.nodes.as_slice()[idx].style_tokens.as_slice());
+        if active && tokens_contain_word(cur_tok.as_slice(), "TabIdle") {
+            let next_tok = replace_token_word(cur_tok.as_slice(), "TabIdle", "TabAct");
+            if !bytes_eq(cur_tok.as_slice(), next_tok.as_slice()) {
+                self.nodes.as_mut_slice()[idx].style_tokens = next_tok;
+                changed = true;
+            }
+        } else if !active && tokens_contain_word(cur_tok.as_slice(), "TabAct") {
+            let next_tok = replace_token_word(cur_tok.as_slice(), "TabAct", "TabIdle");
+            if !bytes_eq(cur_tok.as_slice(), next_tok.as_slice()) {
+                self.nodes.as_mut_slice()[idx].style_tokens = next_tok;
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
+    pub fn set_node_style_tokens(self~, node_id: u64, tokens: [u8]^) -> bool {
+        let idx = self.find_index_by_node_id(node_id);
+        if idx < 0 { return false; }
+        if bytes_eq(self.nodes.as_slice()[idx].style_tokens.as_slice(), tokens) {
+            return false;
+        }
+        self.nodes.as_mut_slice()[idx].style_tokens = clone_bytes(tokens);
+        return true;
+    }
+
+    pub fn set_node_split_ratio(self~, node_id: u64, ratio: f64) -> bool {
+        let idx = self.find_index_by_node_id(node_id);
+        if idx < 0 { return false; }
+        let old = self.nodes.as_slice()[idx].split_ratio;
+        if zui_abi.f64_abs(old - ratio) <= 1.0e-9 {
+            return false;
+        }
+        self.nodes.as_mut_slice()[idx].split_ratio = ratio;
+        return true;
+    }
+
+    pub fn set_node_selection(self~, node_id: u64, sel_start: i64, sel_end: i64) {
+        let idx = self.find_index_by_node_id(node_id);
+        if idx < 0 { return; }
+        self.nodes.as_mut_slice()[idx].sel_start_byte = sel_start;
+        self.nodes.as_mut_slice()[idx].sel_end_byte = sel_end;
+    }
+
+    // Recycled list row binding update (v0.6.2 §2.1):
+    // If `item_key` changed, bumps `binding_gen` via `rebind_node` so stale captures/actions are rejected.
+    // If `item_key` is identical, preserves `binding` untouched.
+    pub fn set_node_item_key(self~, node_id: u64, key: zui_abi.ItemKey) -> bool {
+        let idx = self.find_index_by_node_id(node_id);
+        if idx < 0 { return false; }
+        let old = self.nodes.as_slice()[idx].item_key;
+        if old.eq(key) {
+            return false;
+        }
+        self.nodes.as_mut_slice()[idx].item_key = key;
+        let _ = self.rebind_node(node_id);
+        return true;
+    }
+
+    pub fn set_tabs_active_key(self~, tabs_node_id: u64, active_key: u32) -> bool {
+        let idx = self.find_index_by_node_id(tabs_node_id);
+        if idx < 0 { return false; }
+        if control_kind_tag(self.nodes.as_slice()[idx].kind) != 9 {
+            return false;
+        }
+        let old_key = self.nodes.as_slice()[idx].active_tab_key;
+        var changed = (old_key != active_key);
+        self.nodes.as_mut_slice()[idx].active_tab_key = active_key;
+
+        let kcount = self.nodes.as_slice()[idx].tab_keys.len();
+        let ccount = self.nodes.as_slice()[idx].children.len();
+        let count = zui_abi.i64_min(kcount, ccount);
+        var i: i64 = 0;
+        while i < count {
+            let k = self.nodes.as_slice()[idx].tab_keys.as_slice()[i];
+            let cidx = self.nodes.as_slice()[idx].children.as_slice()[i];
+            let want_hidden = (k != active_key);
+            if cidx >= 0 && cidx < self.nodes.len() {
+                if self.nodes.as_slice()[cidx].hidden != want_hidden {
+                    self.nodes.as_mut_slice()[cidx].hidden = want_hidden;
+                    changed = true;
+                }
+            }
+            i += 1;
+        }
+        return changed;
     }
 }
 
@@ -1864,6 +2086,26 @@ impl SharedTextEditor {
         return self.session.cancel_preedit(sid, seq);
     }
 
+    pub fn set_text(self~, text_utf8: [u8]^, timestamp_ns: u64) -> zui_host.EditStatus {
+        if self.session.preedit_active {
+            let _ = self.cancel_ime_preedit();
+        }
+        let cur_len = self.session.committed_bytes().len();
+        if bytes_eq(self.session.committed_bytes(), text_utf8) {
+            self.move_caret_to_edge(true, false);
+            return zui_host.EditStatus.Accepted;
+        }
+        let seq = self.alloc_seq();
+        let rev = self.session.doc_rev;
+        let sid = self.session.session;
+        let st = self.session.replace_range(sid, rev, seq, zui_host.TextIndexUnit.Utf8Byte, 0, cur_len, text_utf8);
+        let ok = st match { zui_host.EditStatus.Accepted => true, _ => false };
+        if ok {
+            self.record_history_snapshot(timestamp_ns, 0u64);
+        }
+        return st;
+    }
+
     pub fn insert_text(self~, text_utf8: [u8]^, timestamp_ns: u64) -> zui_host.EditStatus {
         let seq = self.alloc_seq();
         let rev = self.session.doc_rev;
@@ -1899,10 +2141,43 @@ impl SharedTextEditor {
         return st;
     }
 
+    // Delete deletes active selection OR exactly one UAX #29 grapheme cluster forward!
+    pub fn delete_grapheme_forward(self~, provider: zui_text.UnicodeProvider^, timestamp_ns: u64) -> zui_host.EditStatus {
+        let lo = zui_abi.i64_min(self.session.sel_anchor_byte, self.session.sel_active_byte);
+        let hi = zui_abi.i64_max(self.session.sel_anchor_byte, self.session.sel_active_byte);
+        let del_lo = lo;
+        var del_hi = hi;
+        if lo == hi {
+            let total_len = self.session.committed_bytes().len();
+            if hi >= total_len { return zui_host.EditStatus.Accepted; }
+            del_hi = zui_text.move_caret_grapheme(self.session.committed_bytes(), hi, 1, provider);
+            if del_hi <= del_lo { return zui_host.EditStatus.Accepted; }
+        }
+        let seq = self.alloc_seq();
+        let rev = self.session.doc_rev;
+        let sid = self.session.session;
+        let st = self.session.replace_range(sid, rev, seq, zui_host.TextIndexUnit.Utf8Byte, del_lo, del_hi, "");
+        let ok = st match { zui_host.EditStatus.Accepted => true, _ => false };
+        if ok {
+            self.record_history_snapshot(timestamp_ns, 0u64);
+        }
+        return st;
+    }
+
     // Move caret by `delta_graphemes` UAX #29 grapheme clusters (optionally extending selection).
     pub fn move_caret(self~, delta_graphemes: i64, extend_selection: bool, provider: zui_text.UnicodeProvider^) {
         let cur = self.session.sel_active_byte;
         let next = zui_text.move_caret_grapheme(self.session.committed_bytes(), cur, delta_graphemes, provider);
+        let anchor = if extend_selection { self.session.sel_anchor_byte } else { next };
+        let seq = self.alloc_seq();
+        let rev = self.session.doc_rev;
+        let sid = self.session.session;
+        let _ = self.session.set_selection(sid, rev, seq, zui_host.TextIndexUnit.Utf8Byte, anchor, next);
+    }
+
+    // Move caret to start (`to_end == false`) or end (`to_end == true`), optionally extending selection.
+    pub fn move_caret_to_edge(self~, to_end: bool, extend_selection: bool) {
+        let next = if to_end { self.session.committed_bytes().len() } else { 0 };
         let anchor = if extend_selection { self.session.sel_anchor_byte } else { next };
         let seq = self.alloc_seq();
         let rev = self.session.doc_rev;
@@ -2044,12 +2319,32 @@ impl SharedTextEditor {
                 }
                 return EditorKeyOutcome.Handled;
             }
+            zui_abi.KeyIntent.Home => {
+                if !self.session.preedit_active {
+                    self.move_caret_to_edge(false, key.modifiers.shift);
+                }
+                return EditorKeyOutcome.Handled;
+            }
+            zui_abi.KeyIntent.End => {
+                if !self.session.preedit_active {
+                    self.move_caret_to_edge(true, key.modifiers.shift);
+                }
+                return EditorKeyOutcome.Handled;
+            }
             zui_abi.KeyIntent.Backspace => {
                 if self.session.preedit_active {
                     let _ = self.cancel_ime_preedit();
                     return EditorKeyOutcome.Handled;
                 }
                 let _ = self.backspace_grapheme(provider, key.timestamp_ns);
+                return EditorKeyOutcome.Handled;
+            }
+            zui_abi.KeyIntent.Delete => {
+                if self.session.preedit_active {
+                    let _ = self.cancel_ime_preedit();
+                    return EditorKeyOutcome.Handled;
+                }
+                let _ = self.delete_grapheme_forward(provider, key.timestamp_ns);
                 return EditorKeyOutcome.Handled;
             }
             zui_abi.KeyIntent.Undo => {
@@ -2207,6 +2502,27 @@ fn node_text_left_inset(kind: ControlKind) -> f64 {
     return 0.0;
 }
 
+fn resolve_node_style(
+    tree: ControlTree^,
+    ctrl_idx: i64,
+    env: zui_abi.LayoutEnv^,
+    styles: zui_style.StyleRegistry~,
+    theme: zui_style.Theme^,
+) -> zui_style.ResolvedStyle {
+    var state = zui_style.StyleState.from_env(theme, env);
+    state.hovered = tree.nodes.as_slice()[ctrl_idx].hovered;
+    state.active = tree.nodes.as_slice()[ctrl_idx].pressed;
+    state.focused = tree.nodes.as_slice()[ctrl_idx].focused;
+    state.disabled = tree.nodes.as_slice()[ctrl_idx].disabled;
+
+    let overrides = zui_style.DynamicOverrides.new();
+    let tok_bytes = clone_bytes(tree.nodes.as_slice()[ctrl_idx].style_tokens.as_slice());
+    let base_rs = styles.resolve_tokens(tok_bytes.as_slice(), theme, env.root_font_px, state, overrides^);
+    let kind = tree.nodes.as_slice()[ctrl_idx].kind;
+    let selected = tree.nodes.as_slice()[ctrl_idx].selected;
+    return apply_control_default_style(kind, base_rs, theme, state.hovered, state.active, selected, state.disabled);
+}
+
 fn build_layout_subtree(
     tree: ControlTree~,
     ctrl_idx: i64,
@@ -2224,18 +2540,8 @@ fn build_layout_subtree(
         return -1;
     }
 
-    var state = zui_style.StyleState.from_env(theme, env);
-    state.hovered = tree.nodes.as_slice()[ctrl_idx].hovered;
-    state.active = tree.nodes.as_slice()[ctrl_idx].pressed;
-    state.focused = tree.nodes.as_slice()[ctrl_idx].focused;
-    state.disabled = tree.nodes.as_slice()[ctrl_idx].disabled;
-
-    let overrides = zui_style.DynamicOverrides.new();
-    let tok_bytes = clone_bytes(tree.nodes.as_slice()[ctrl_idx].style_tokens.as_slice());
-    let base_rs = styles.resolve_tokens(tok_bytes.as_slice(), theme, env.root_font_px, state, overrides^);
     let kind = tree.nodes.as_slice()[ctrl_idx].kind;
-    let selected = tree.nodes.as_slice()[ctrl_idx].selected;
-    let rs = apply_control_default_style(kind, base_rs, theme, state.hovered, state.active, selected, state.disabled);
+    let rs = resolve_node_style(tree.*^, ctrl_idx, env, styles, theme);
     tree.nodes.as_mut_slice()[ctrl_idx].resolved_style = rs;
 
     let ktag = control_kind_tag(kind);
@@ -2409,6 +2715,61 @@ pub fn layout_controls(
     }
 }
 
+// Re-resolve `resolved_style` on every visible node in-place for theme/hover/pressed/selected/focused changes
+// WITHOUT rebuilding `ControlTree` or re-running `LayoutTree`!
+// Also updates `caret_rect` / `has_caret` on focused `TextInput` nodes using existing `tree.paragraphs` if present.
+pub fn update_styles_for_paint(
+    tree: ControlTree~,
+    env: zui_abi.LayoutEnv^,
+    styles: zui_style.StyleRegistry~,
+    theme: zui_style.Theme^,
+) {
+    let ncount = tree.nodes.len();
+    var i: i64 = 0;
+    while i < ncount {
+        if tree.is_effectively_hidden(i) {
+            tree.nodes.as_mut_slice()[i].has_caret = false;
+        } else {
+            let rs = resolve_node_style(tree.*^, i, env, styles, theme);
+            tree.nodes.as_mut_slice()[i].resolved_style = rs;
+
+            let ktag = control_kind_tag(tree.nodes.as_slice()[i].kind);
+            if ktag == 7 && tree.nodes.as_slice()[i].focused {
+                let pidx = tree.find_paragraph_index(i);
+                if pidx >= 0 {
+                    let has_val = tree.nodes.as_slice()[i].text.len() > 0;
+                    let caret_off = if has_val { tree.nodes.as_slice()[i].sel_end_byte } else { 0 };
+                    let np = tree.paragraphs.as_slice()[pidx]^;
+                    let cr = zui_text.caret_rect(np.layout^, caret_off, false).translate(np.origin.x, np.origin.y);
+                    tree.nodes.as_mut_slice()[i].caret_rect = cr;
+                    tree.nodes.as_mut_slice()[i].has_caret = true;
+                } else {
+                    tree.nodes.as_mut_slice()[i].has_caret = false;
+                }
+            } else {
+                tree.nodes.as_mut_slice()[i].has_caret = false;
+            }
+        }
+        i += 1;
+    }
+}
+
+fn should_clip_node(ktag: i32, style_tokens: [u8]^, rs: zui_style.ResolvedStyle) -> bool {
+    // Split, Text, Button, Checkbox, TextInput, ListItem, and Popup clip their content to their own bounds.
+    if ktag == 3 || ktag == 4 || ktag == 5 || ktag == 6 || ktag == 7 || ktag == 8 || ktag == 10 {
+        return true;
+    }
+    // Col / Row clip when styled as a Panel or having a visible background or border.
+    if ktag == 0 || ktag == 1 {
+        let has_bg = rs.bg_color.a > 0.001f32;
+        let has_border = rs.border_width > 0.0 && rs.border_color.a > 0.001f32;
+        if has_bg || has_border || tokens_contain_word(style_tokens, "Panel") {
+            return true;
+        }
+    }
+    return false;
+}
+
 fn paint_node_recursive(
     tree: ControlTree^,
     node_idx: i64,
@@ -2431,6 +2792,7 @@ fn paint_node_recursive(
 
     let r = n.rect;
     let rs = n.resolved_style;
+    let pushed_clip = !r.is_empty() && should_clip_node(ktag, n.style_tokens.as_slice(), rs);
 
     if !r.is_empty() {
         // 1. Background fill (honors ResolvedStyle.bg_color from ZSS recipes: Act / Sec / TabAct / TabIdle)
@@ -2441,6 +2803,10 @@ fn paint_node_recursive(
         // 2. Border (honors ResolvedStyle.border_width & border_color)
         if rs.border_width > 0.0 && rs.border_color.a > 0.001f32 {
             draw_list.stroke_rect(r, rs.radius, rs.border_width, rs.border_color);
+        }
+
+        if pushed_clip {
+            draw_list.push_clip(r, rs.radius);
         }
 
         // 2b. Active tab indicator: crisp 3px bottom accent underline in `theme.main`
@@ -2513,20 +2879,24 @@ fn paint_node_recursive(
                 draw_list.fill_rect(n.caret_rect, zui_abi.CornerRadiiF.zero(), theme.ink.default_shade());
             }
         }
-
-        // 5. Focus ring
-        if n.focused {
-            let ring_r = zui_abi.RectF.new(r.x - 1.5, r.y - 1.5, r.w + 3.0, r.h + 3.0);
-            draw_list.stroke_rect(ring_r, rs.radius, 2.0, theme.main.hover_shade());
-        }
     }
 
-    // Recurse into children
+    // Recurse into children (strictly inside clip if `pushed_clip` is true!)
     let cs = n.children.as_slice();
     var ci: i64 = 0;
     while ci < cs.len() {
         paint_node_recursive(tree, cs[ci], false, theme, fonts, raster_cache, draw_list);
         ci += 1;
+    }
+
+    if pushed_clip {
+        draw_list.pop_clip();
+    }
+
+    // 5. Outer focus ring painted AFTER pop_clip so the 1.5px outset ring is never cut off!
+    if !r.is_empty() && n.focused {
+        let ring_r = zui_abi.RectF.new(r.x - 1.5, r.y - 1.5, r.w + 3.0, r.h + 3.0);
+        draw_list.stroke_rect(ring_r, rs.radius, 2.0, theme.main.hover_shade());
     }
 }
 

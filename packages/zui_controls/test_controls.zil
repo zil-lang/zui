@@ -716,3 +716,318 @@ pub fn test_button_hierarchy_tab_underline_and_placeholder_contrast() -> i32 {
     return 0;
 }
 
+// Test 10: In-place ControlTree updates preserve node_id, slot, BindingId, and FocusManager focus;
+// set_node_item_key bumps binding_gen ONLY when ItemKey actually changes (rejecting ghost clicks on recycled rows).
+pub fn test_inplace_control_tree_updates_and_item_key_rebind() -> i32 {
+    let root = zui_abi.RootId.new(1u64, 1u64);
+    var u = zui_controls.UiBuilder.begin(root, 1u64);
+
+    let inp_el = u.inp("Ctl w-200 h-32", "初始文本", "旧提示", 801u32);
+    let chk_el = u.check("w-140 h-28", "自动筛选", false, 802u32);
+    let key_a = zui_abi.ItemKey.new(1u64, 1u64, 10u64, 1u64);
+    let key_b = zui_abi.ItemKey.new(1u64, 1u64, 20u64, 1u64);
+    let row_el = u.list_item("w-200 h-28", key_a, false, "帧 #10", 803u32);
+    let tab_btn1 = u.tab_btn("w-80 h-28", "概览", true, 804u32);
+    let tab_btn2 = u.tab_btn("w-80 h-28", "详情", false, 805u32);
+    let tab_p1 = u.txt("w-180 h-24", "面板1");
+    let tab_p2 = u.txt("w-180 h-24", "面板2");
+    var tdefs: Vec<zui_controls.TabDef> = Vec.new();
+    tdefs.push(zui_controls.TabDef.new(1u32, "概览", tab_p1));
+    tdefs.push(zui_controls.TabDef.new(2u32, "详情", tab_p2));
+    let tabs_el = u.tabs("gap-4", 1u32, tdefs.as_slice());
+
+    let tab_bar = u.row2("gap-4", tab_btn1, tab_btn2);
+    let left_col = u.col3("Panel p-6 gap-6", inp_el, chk_el, row_el);
+    let right_col = u.col2("Panel p-6 gap-6", tab_bar, tabs_el);
+    let root_el = u.split("", 0.5, 160.0, 160.0, left_col, right_col);
+
+    var tree = u.finish_build(root_el) match {
+        .ok(t) => t,
+        .err(_) => { return 1; }
+    };
+
+    var focus = zui_controls.FocusManager.new();
+    if !focus.focus_node(tree~, inp_el.node_id) { return 2; }
+
+    let i_inp = tree.find_index_by_node_id(inp_el.node_id);
+    let i_chk = tree.find_index_by_node_id(chk_el.node_id);
+    let i_row = tree.find_index_by_node_id(row_el.node_id);
+    let i_t1 = tree.find_index_by_node_id(tab_btn1.node_id);
+    let i_t2 = tree.find_index_by_node_id(tab_btn2.node_id);
+    let i_p1 = tree.find_index_by_node_id(tab_p1.node_id);
+    let i_p2 = tree.find_index_by_node_id(tab_p2.node_id);
+    let i_split = tree.find_index_by_node_id(root_el.node_id);
+
+    let b_inp0 = tree.nodes.as_slice()[i_inp].binding;
+    let b_chk0 = tree.nodes.as_slice()[i_chk].binding;
+    let b_row0 = tree.nodes.as_slice()[i_row].binding;
+    let slot_inp0 = tree.nodes.as_slice()[i_inp].slot;
+
+    // 1. In-place text/placeholder/checked/selected/expanded/hidden/style_tokens/split_ratio/selection updates
+    if !tree.set_node_text(inp_el.node_id, "更新文本") { return 3; }
+    if tree.set_node_text(inp_el.node_id, "更新文本") { return 4; } // unchanged returns false
+    if !bytes_match(tree.nodes.as_slice()[i_inp].text.as_slice(), "更新文本") { return 5; }
+
+    if !tree.set_node_placeholder(inp_el.node_id, "新提示") { return 6; }
+    if tree.set_node_placeholder(inp_el.node_id, "新提示") { return 7; }
+
+    if !tree.set_node_checked(chk_el.node_id, true) { return 8; }
+    if tree.set_node_checked(chk_el.node_id, true) { return 9; }
+    if !tree.nodes.as_slice()[i_chk].checked { return 10; }
+
+    if !tree.set_node_selected(row_el.node_id, true) { return 11; }
+    if tree.set_node_selected(row_el.node_id, true) { return 12; }
+    if !tree.nodes.as_slice()[i_row].selected { return 13; }
+
+    if !tree.set_node_expanded(chk_el.node_id, true) { return 14; }
+    if !tree.set_node_split_ratio(root_el.node_id, 0.62) { return 15; }
+    if tree.set_node_split_ratio(root_el.node_id, 0.62) { return 16; }
+    if zui_abi.f64_abs(tree.nodes.as_slice()[i_split].split_ratio - 0.62) > 1.0e-6 { return 17; }
+
+    tree.set_node_selection(inp_el.node_id, 0, 6);
+    if tree.nodes.as_slice()[i_inp].sel_start_byte != 0 || tree.nodes.as_slice()[i_inp].sel_end_byte != 6 { return 18; }
+
+    // 2. Active tab toggle & Tabs active key switch in-place
+    if !tree.set_node_active_tab(tab_btn1.node_id, false) { return 19; }
+    if !tree.set_node_active_tab(tab_btn2.node_id, true) { return 20; }
+    if tree.nodes.as_slice()[i_t1].is_active_tab || !tree.nodes.as_slice()[i_t2].is_active_tab { return 21; }
+
+    if !tree.set_tabs_active_key(tabs_el.node_id, 2u32) { return 22; }
+    if tree.set_tabs_active_key(tabs_el.node_id, 2u32) { return 23; }
+    if !tree.nodes.as_slice()[i_p1].hidden || tree.nodes.as_slice()[i_p2].hidden { return 24; }
+
+    // Verify node_id, slot, BindingId, and FocusManager focus are all preserved!
+    if tree.nodes.as_slice()[i_inp].node_id != inp_el.node_id { return 25; }
+    if tree.nodes.as_slice()[i_inp].slot != slot_inp0 { return 26; }
+    if !tree.nodes.as_slice()[i_inp].binding.eq(b_inp0) { return 27; }
+    if !tree.nodes.as_slice()[i_chk].binding.eq(b_chk0) { return 28; }
+    if focus.focused_node_id != inp_el.node_id || !tree.nodes.as_slice()[i_inp].focused { return 29; }
+
+    // 3. set_node_item_key with SAME ItemKey keeps binding_gen untouched
+    if tree.set_node_item_key(row_el.node_id, key_a) { return 30; }
+    if !tree.nodes.as_slice()[i_row].binding.eq(b_row0) { return 31; }
+
+    // 4. set_node_item_key with DIFFERENT ItemKey updates item_key AND bumps binding_gen!
+    if !tree.set_node_item_key(row_el.node_id, key_b) { return 32; }
+    let b_row1 = tree.nodes.as_slice()[i_row].binding;
+    if !tree.nodes.as_slice()[i_row].item_key.eq(key_b) { return 33; }
+    if b_row1.eq(b_row0) || b_row1.binding_gen <= b_row0.binding_gen { return 34; }
+
+    // Stale action using old binding_gen MUST be rejected by ActionRouter!
+    var router = zui_controls.ActionRouter.new();
+    let stale_act = router.dispatch_control_activation(tree^, focus^, row_el.node_id, b_row0, zui_controls.ActionSource.Pointer);
+    let was_stale = stale_act.status match { zui_controls.ActionStatus.RejectedStaleBinding => true, _ => false };
+    if !was_stale { return 35; }
+
+    // Fresh binding succeeds and carries updated ItemKey!
+    let live_act = router.dispatch_control_activation(tree^, focus^, row_el.node_id, b_row1, zui_controls.ActionSource.Pointer);
+    if !zui_controls.action_status_is_ok(live_act.status) || !live_act.item_key.eq(key_b) { return 36; }
+
+    // 5. set_node_hidden & set_node_style_tokens
+    if !tree.set_node_hidden(chk_el.node_id, true) { return 37; }
+    if !tree.nodes.as_slice()[i_chk].hidden { return 38; }
+    if !tree.set_node_style_tokens(chk_el.node_id, "w-160 h-32") { return 39; }
+    if tree.set_node_style_tokens(chk_el.node_id, "w-160 h-32") { return 40; }
+
+    return 0;
+}
+
+// Test 11: update_styles_for_paint re-resolves styles on dark->light switch & caret without mutating rects,
+// and paint_controls emits strictly balanced push_clip/pop_clip with zero bleed outside clipped boxes.
+pub fn test_update_styles_for_paint_and_balanced_clipping() -> i32 {
+    let root = zui_abi.RootId.new(1u64, 1u64);
+    var u = zui_controls.UiBuilder.begin(root, 1u64);
+
+    let narrow_btn = u.btn("Sec w-64 h-30", "这是一段很长很长的中文按钮标题肯定超出64像素", 901u32);
+    let inp_el = u.inp("Ctl w-180 h-32", "中文搜索", "", 902u32);
+    let tab_act = u.tab_btn("w-80 h-28", "概览", true, 903u32);
+    let pop_txt = u.txt("w-120 h-24", "弹窗说明");
+    let pop_el = u.popup("w-150 h-50", narrow_btn.node_id, zui_abi.PopupAnchor.below(zui_abi.RectF.new(10.0, 40.0, 64.0, 30.0)), false, pop_txt);
+    let panel_col = u.col3("Panel p-8 gap-6", narrow_btn, inp_el, tab_act);
+    let root_el = u.stack2("", panel_col, pop_el);
+
+    var tree = u.finish_build(root_el) match {
+        .ok(t) => t,
+        .err(_) => { return 1; }
+    };
+
+    var focus = zui_controls.FocusManager.new();
+    if !focus.focus_node(tree~, inp_el.node_id) { return 2; }
+
+    let env = zui_abi.LayoutEnv.desktop(320.0, 220.0, 1.0, 1u64);
+    var styles = zui_style.StyleRegistry.new();
+    let dark_theme = zui_style.Theme.dark();
+    let light_theme = zui_style.Theme.light();
+    var fonts = zui_text.FontRegistry.with_default_linux_fonts();
+    let provider = zui_text.UnicodeProvider.builtin();
+    var cache = zui_text.GlyphRasterCache.new(1048576);
+
+    zui_controls.layout_controls(tree~, env^, styles~, dark_theme^, fonts~, provider^);
+
+    let i_panel = tree.find_index_by_node_id(panel_col.node_id);
+    let i_btn = tree.find_index_by_node_id(narrow_btn.node_id);
+    let i_inp = tree.find_index_by_node_id(inp_el.node_id);
+    let i_tab = tree.find_index_by_node_id(tab_act.node_id);
+
+    let rect_panel_before = tree.nodes.as_slice()[i_panel].rect;
+    let rect_btn_before = tree.nodes.as_slice()[i_btn].rect;
+    let rect_inp_before = tree.nodes.as_slice()[i_inp].rect;
+    let bg_dark = tree.nodes.as_slice()[i_btn].resolved_style.bg_color;
+    let caret_before = tree.nodes.as_slice()[i_inp].caret_rect;
+
+    // Move selection in TextInput & flip tab_act -> inactive & switch dark -> light theme via update_styles_for_paint
+    tree.set_node_selection(inp_el.node_id, 0, 6);
+    let _ = tree.set_node_active_tab(tab_act.node_id, false);
+    zui_controls.update_styles_for_paint(tree~, env^, styles~, light_theme^);
+
+    // 1. Node rects MUST be completely untouched (zero layout recomputation!)
+    let rect_panel_after = tree.nodes.as_slice()[i_panel].rect;
+    let rect_btn_after = tree.nodes.as_slice()[i_btn].rect;
+    let rect_inp_after = tree.nodes.as_slice()[i_inp].rect;
+    if rect_panel_after.x != rect_panel_before.x || rect_panel_after.w != rect_panel_before.w { return 3; }
+    if rect_btn_after.x != rect_btn_before.x || rect_btn_after.w != rect_btn_before.w { return 4; }
+    if rect_inp_after.x != rect_inp_before.x || rect_inp_after.w != rect_inp_before.w { return 5; }
+
+    // 2. Resolved style updated to light theme & TabIdle!
+    let bg_light = tree.nodes.as_slice()[i_btn].resolved_style.bg_color;
+    if zui_style.linear_rgba_approx_eq(bg_dark, bg_light, 0.05) { return 6; }
+    if !zui_style.linear_rgba_approx_eq(bg_light, light_theme.fore.default_shade(), 0.01) { return 7; }
+    if !zui_style.linear_rgba_approx_eq(tree.nodes.as_slice()[i_tab].resolved_style.bg_color, light_theme.back.default_shade(), 0.01) { return 8; }
+
+    // 3. Caret rect updated on focused TextInput using existing paragraph!
+    if !tree.nodes.as_slice()[i_inp].has_caret { return 9; }
+    if tree.nodes.as_slice()[i_inp].caret_rect.x <= caret_before.x { return 10; }
+
+    // 4. Paint and verify PushClip / PopClip are strictly balanced and non-zero!
+    var dl = zui_2d.DrawList.new();
+    zui_controls.paint_controls(tree^, styles^, light_theme^, fonts~, cache~, dl~);
+
+    var push_count: i64 = 0;
+    var pop_count: i64 = 0;
+    var depth: i64 = 0;
+    var oi: i64 = 0;
+    while oi < dl.ops.len() {
+        dl.ops.as_slice()[oi] match {
+            zui_2d.DrawOp.PushClip(_) => {
+                push_count += 1;
+                depth += 1;
+            }
+            zui_2d.DrawOp.PopClip => {
+                pop_count += 1;
+                depth -= 1;
+                if depth < 0 { return 11; }
+            }
+            _ => {}
+        };
+        oi += 1;
+    }
+    if push_count < 4 || push_count != pop_count || depth != 0 { return 12; }
+
+    // 5. Rasterize ONLY the narrow button (hide popup) and verify long text does NOT bleed past button right edge!
+    let _ = tree.set_node_hidden(pop_el.node_id, true);
+    var dl2 = zui_2d.DrawList.new();
+    let clear_c = zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(250u8, 250u8, 250u8));
+    zui_controls.paint_controls(tree^, styles^, light_theme^, fonts~, cache~, dl2~);
+    var surf = zui_2d.SoftwareSurface.new(320, 220, 1.0, zui_abi.SurfaceId.new(1u64, 1u64));
+    surf.clear(clear_c);
+    surf.rasterize(dl2^);
+
+    // Sample pixels well to the right of `narrow_btn` (at button's vertical center, x = btn.right() + 40),
+    // which is inside `panel_col` background (NOT text ink!) — must match panel bg, not dark text ink!
+    let panel_bg_srgb = tree.nodes.as_slice()[i_panel].resolved_style.bg_color.to_srgb8_straight();
+    let sample_x = i64(rect_btn_before.right() + 40.0);
+    let sample_y = i64(rect_btn_before.y + rect_btn_before.h * 0.5);
+    let px = surf.get_srgb8(sample_x, sample_y);
+    if zui_abi.f64_abs(f64(px.r) - f64(panel_bg_srgb.r)) > 6.0 { return 13; }
+
+    return 0;
+}
+
+// Test 12: SharedTextEditor handles Home, End, Delete (including Shift selection & Chinese+ASCII grapheme forward delete)
+// and set_text cleanly.
+pub fn test_shared_text_editor_home_end_delete_and_set_text() -> i32 {
+    let root = zui_abi.RootId.new(1u64, 1u64);
+    let hv = zui_abi.HostViewId.new(1u64, 1u64);
+    let sid = zui_abi.SessionId.new(root, hv, 20u32, 1u64);
+    let binding = zui_abi.BindingId.new(root, 20u32, 1u64, 1u64);
+    let gesture = zui_abi.GestureToken.new(root, hv, 2u64, 100u64);
+    let provider = zui_text.UnicodeProvider.builtin();
+    var hub = zui_host.AsyncServiceHub.new(root, zui_abi.HostCapabilities.desktop_wayland());
+
+    var ed = zui_controls.SharedTextEditor.open(sid, binding, "旧内容", false);
+
+    // 1. set_text replaces full text cleanly and puts caret at end!
+    let st_set = ed.set_text("中文AB测试", 100u64);
+    let set_ok = st_set match { zui_host.EditStatus.Accepted => true, _ => false };
+    if !set_ok { return 1; }
+    if !bytes_match(ed.committed_bytes(), "中文AB测试") { return 2; }
+    // "中文"(6) + "AB"(2) + "测试"(6) = 14 bytes
+    if ed.caret_byte() != 14 || ed.sel_anchor() != 14 { return 3; }
+
+    // 2. Home key moves caret to byte 0
+    let home_key = zui_abi.KeyEvent {
+        intent: zui_abi.KeyIntent.Home,
+        physical_key: 36u32,
+        pressed: true,
+        repeat: false,
+        modifiers: zui_abi.Modifiers.none(),
+        timestamp_ns: 200u64,
+    };
+    let out_home = ed.handle_key_event(home_key, gesture, hub~, provider^);
+    let home_handled = out_home match { zui_controls.EditorKeyOutcome.Handled => true, _ => false };
+    if !home_handled || ed.caret_byte() != 0 || ed.sel_anchor() != 0 { return 4; }
+
+    // 3. Delete key at byte 0 removes full 3-byte Chinese grapheme "中" -> "文AB测试"
+    let del_key = zui_abi.KeyEvent {
+        intent: zui_abi.KeyIntent.Delete,
+        physical_key: 46u32,
+        pressed: true,
+        repeat: false,
+        modifiers: zui_abi.Modifiers.none(),
+        timestamp_ns: 300u64,
+    };
+    let out_del1 = ed.handle_key_event(del_key, gesture, hub~, provider^);
+    let del1_ok = out_del1 match { zui_controls.EditorKeyOutcome.Handled => true, _ => false };
+    if !del1_ok || !bytes_match(ed.committed_bytes(), "文AB测试") || ed.caret_byte() != 0 { return 5; }
+
+    // 4. Move right 1 grapheme (past "文", byte 3) and Delete removes ASCII "A" -> "文B测试"
+    ed.move_caret(1, false, provider^);
+    if ed.caret_byte() != 3 { return 6; }
+    let _ = ed.handle_key_event(del_key, gesture, hub~, provider^);
+    if !bytes_match(ed.committed_bytes(), "文B测试") || ed.caret_byte() != 3 { return 7; }
+
+    // 5. End key moves caret to end (byte 10); Delete at end is a safe no-op
+    let end_key = zui_abi.KeyEvent {
+        intent: zui_abi.KeyIntent.End,
+        physical_key: 35u32,
+        pressed: true,
+        repeat: false,
+        modifiers: zui_abi.Modifiers.none(),
+        timestamp_ns: 400u64,
+    };
+    let _ = ed.handle_key_event(end_key, gesture, hub~, provider^);
+    if ed.caret_byte() != 10 { return 8; }
+    let _ = ed.handle_key_event(del_key, gesture, hub~, provider^);
+    if !bytes_match(ed.committed_bytes(), "文B测试") { return 9; }
+
+    // 6. Shift+Home selects entire text, then Delete clears it cleanly!
+    let shift_home = zui_abi.KeyEvent {
+        intent: zui_abi.KeyIntent.Home,
+        physical_key: 36u32,
+        pressed: true,
+        repeat: false,
+        modifiers: zui_abi.Modifiers.new(true, false, false, false),
+        timestamp_ns: 500u64,
+    };
+    let _ = ed.handle_key_event(shift_home, gesture, hub~, provider^);
+    if ed.sel_anchor() != 10 || ed.caret_byte() != 0 { return 10; }
+    let _ = ed.handle_key_event(del_key, gesture, hub~, provider^);
+    if ed.committed_bytes().len() != 0 { return 11; }
+
+    // Undo restores "文B测试"!
+    if !ed.undo() || !bytes_match(ed.committed_bytes(), "文B测试") { return 12; }
+
+    return 0;
+}
+
+
