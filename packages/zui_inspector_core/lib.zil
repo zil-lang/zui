@@ -322,7 +322,7 @@ pub fn compute_responsive_layout(
     let toolbar_h = if compact { 32.0 } else { 36.0 };
     // Actual rendered box heights including row/panel vertical padding (p-4 = +8, py-2 = +4, checkbox min_h = 28).
     let toolbar_box_h = toolbar_h + 8.0;
-    let banner_h = if has_error { 32.0 } else { 0.0 };
+    let banner_h = if has_error { 34.0 } else { 0.0 };
     let swap_h = if swap_open { 38.0 } else { 0.0 };
     let filter_h = if filter_open { 34.0 } else { 0.0 };
 
@@ -645,8 +645,25 @@ impl InspectorCore {
                 items[i].is_diff
             };
             items[i].is_diff = is_d;
-            if is_d && !items[i].is_error {
+            if items[i].is_error {
+                items[i].color = zui_abi.LinearRgba.from_straight(0.90f32, 0.22f32, 0.24f32, 0.96f32);
+            } else if is_d {
                 items[i].color = zui_abi.LinearRgba.from_straight(0.95f32, 0.65f32, 0.12f32, 0.96f32);
+            } else {
+                let trk = items[i].track;
+                items[i].color = if trk == 0 {
+                    zui_abi.LinearRgba.from_straight(0.24f32, 0.64f32, 0.95f32, 0.92f32)
+                } else if trk == 1 {
+                    zui_abi.LinearRgba.from_straight(0.32f32, 0.78f32, 0.56f32, 0.92f32)
+                } else if trk == 2 {
+                    zui_abi.LinearRgba.from_straight(0.62f32, 0.44f32, 0.94f32, 0.92f32)
+                } else if trk == 3 {
+                    zui_abi.LinearRgba.from_straight(0.20f32, 0.76f32, 0.80f32, 0.92f32)
+                } else if trk == 4 {
+                    zui_abi.LinearRgba.from_straight(0.86f32, 0.46f32, 0.72f32, 0.92f32)
+                } else {
+                    zui_abi.LinearRgba.from_straight(0.54f32, 0.64f32, 0.76f32, 0.92f32)
+                };
             }
             i += 1;
         }
@@ -1685,50 +1702,56 @@ impl InspectorCore {
         let root = driver.root;
         var u = zui_controls.UiBuilder.begin(root, self.build_round);
 
-        // 1. Toolbar controls (responsive sizing)
-        let sw: i64 = if lm.compact { 126 } else { 200 };
-        let bw_sm: i64 = if lm.compact { 48 } else { 64 };
-        let bw_md: i64 = if lm.compact { 68 } else { 84 };
+        // 1. Toolbar controls (responsive sizing with generous horizontal padding at 640x400 and 960x540)
+        let sw: i64 = if lm.compact { 120 } else { 200 };
+        let bw_sm: i64 = if lm.compact { 46 } else { 64 };
+        let bw_md: i64 = if lm.compact { 70 } else { 84 };
+        let bw_c: i64 = if lm.compact { 52 } else { 84 };
         let th = i64(lm.toolbar_h);
+        let sec_pre = if lm.compact { "Sec px-4" } else { "Sec" };
+        let act_pre = if lm.compact { "Act px-4" } else { "Act" };
 
         let search_tok = make_size_tokens("Ctl", sw, th);
         let search_raw = u.inp(search_tok.as_slice(), "", "搜索事件（中文/编号）", act_search_submit());
         let search_el = u.name(search_raw, "搜索事件");
 
-        let filter_tok = make_size_tokens("Sec", bw_sm, th);
+        let filter_tok = make_size_tokens(sec_pre, bw_sm, th);
         let filter_raw = u.btn(filter_tok.as_slice(), "筛选", act_toggle_filter_bar());
         let filter_exp = u.expanded(filter_raw, self.filter_panel_open);
         let filter_el = u.name(filter_exp, "筛选开关");
 
-        let locate_tok = make_size_tokens("Act", bw_md, th);
+        let locate_tok = make_size_tokens(act_pre, bw_md, th);
         let locate_raw = u.btn(locate_tok.as_slice(), "定位首差", act_locate_first_diff());
         let locate_el = u.name(locate_raw, "定位首差");
 
-        let swap_tok = make_size_tokens("Sec", bw_sm + 8, th);
+        let swap_tok = make_size_tokens(sec_pre, bw_sm + 10, th);
         let swap_raw = u.btn(swap_tok.as_slice(), "切换B", act_open_swap_b());
         let swap_btn_el = u.name(swap_raw, "切换录制B");
 
-        let copy_tok = make_size_tokens("Sec", bw_md, th);
-        let copy_raw = u.btn(copy_tok.as_slice(), "复制位置", act_copy_location());
+        let copy_tok = make_size_tokens(sec_pre, bw_c, th);
+        let copy_lbl = if lm.compact { "复制" } else { "复制位置" };
+        let copy_raw = u.btn(copy_tok.as_slice(), copy_lbl, act_copy_location());
         let copy_el = u.name(copy_raw, "复制位置");
 
-        let theme_tok = make_size_tokens("Sec", bw_md, th);
-        let theme_raw = u.btn(theme_tok.as_slice(), "切换浅色", act_toggle_theme());
+        let theme_tok = make_size_tokens(sec_pre, bw_c, th);
+        let theme_lbl = if lm.compact { "浅色" } else { "切换浅色" };
+        let theme_raw = u.btn(theme_tok.as_slice(), theme_lbl, act_toggle_theme());
         let theme_el = u.name(theme_raw, "切换主题");
 
-        let pop_tok = make_size_tokens("Sec", bw_md, th);
-        let pop_raw = u.btn(pop_tok.as_slice(), "详情弹窗", act_toggle_detail_popup());
+        let pop_tok = make_size_tokens(sec_pre, bw_c, th);
+        let pop_lbl = if lm.compact { "弹窗" } else { "详情弹窗" };
+        let pop_raw = u.btn(pop_tok.as_slice(), pop_lbl, act_toggle_detail_popup());
         let pop_btn_el = u.name(pop_raw, "详情弹窗");
 
-        let badge_tok = make_size_tokens("", if lm.compact { 78 } else { 110 }, th - 4);
+        let badge_tok = make_size_tokens("", if lm.compact { 84 } else { 110 }, th - 4);
         let badge_el = u.txt(badge_tok.as_slice(), "共 0/0 条");
 
         let tb_items: [zui_controls.El; 8] = [search_el, filter_el, locate_el, swap_btn_el, copy_el, theme_el, pop_btn_el, badge_el];
         let tb_gap = if lm.compact { "p-4 gap-4 items-center" } else { "p-4 gap-6 items-center" };
         let toolbar = u.row(tb_gap, tb_items[0..8]^);
 
-        // 2. Visible Error Banner slot (hidden when !has_error)
-        let err_tok = make_size_tokens("Panel", lm.split_w, 26);
+        // 2. Visible Error Banner slot (crisp unclipped text with compact py-4 padding!)
+        let err_tok = make_size_tokens("Ctl px-8 py-4", lm.split_w, 30);
         let error_banner_el = u.txt(err_tok.as_slice(), "");
 
         // 3. Inline Swap-B Path Bar (hidden when !swap_bar_open)
@@ -1866,7 +1889,11 @@ impl InspectorCore {
 
         // 2. Toolbar labels & badge
         let _ = self.tree.set_node_expanded(self.filter_toggle_el.node_id, self.filter_panel_open);
-        let theme_label = if self.dark_theme { "切换浅色" } else { "切换深色" };
+        let theme_label = if lm.compact {
+            if self.dark_theme { "浅色" } else { "深色" }
+        } else {
+            if self.dark_theme { "切换浅色" } else { "切换深色" }
+        };
         let _ = self.tree.set_node_text(self.theme_btn_el.node_id, theme_label);
 
         var badge_buf: Vec<u8> = Vec.new();
@@ -1880,7 +1907,7 @@ impl InspectorCore {
         // 3. Error banner visibility & text
         let _ = self.tree.set_node_hidden(self.error_banner_el.node_id, !self.has_error);
         if self.has_error {
-            let err_tok = make_size_tokens("Panel", lm.split_w, 26);
+            let err_tok = make_size_tokens("Ctl px-8 py-4", lm.split_w, 30);
             let _ = self.tree.set_node_style_tokens(self.error_banner_el.node_id, err_tok.as_slice());
             let _ = self.tree.set_node_text(self.error_banner_el.node_id, string.as_bytes(self.error_banner^));
         }
@@ -2152,6 +2179,10 @@ impl InspectorCore {
             }
             ti += 1;
         }
+        let trk_h = self.timeline.effective_track_h();
+        var trk_style = lbl_style;
+        trk_style.font_size = zui_abi.f64_clamp(trk_h - 2.0, 8.5, 11.0);
+        trk_style.line_height = trk_style.font_size + 1.5;
         var trk: i64 = 0;
         let tc = i64(self.timeline.track_count);
         while trk < tc && trk < 6 {
@@ -2170,7 +2201,7 @@ impl InspectorCore {
             };
             let lp = self.timeline.track_label_pos(trk);
             let l_lay = zui_text.layout_paragraph(
-                tname, 1u64, lbl_style, 48.0,
+                tname, 1u64, trk_style, 48.0,
                 zui_abi.TextDirection.Ltr, self.fonts~, self.unicode^,
             );
             let l_start = dl.glyph_count();

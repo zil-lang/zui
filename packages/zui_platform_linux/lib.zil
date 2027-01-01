@@ -1740,6 +1740,14 @@ fn call_x_connection_number(sym: c_handle, display: c_handle) -> i32 {
     }
 }
 
+fn call_x_refresh_keyboard_mapping(sym: c_handle, ev_buf: [u8]~) -> i32 {
+    var h = sym;
+    trust {
+        let f = (h.^&.cast.<fn(u8~&) -> i32>()).*;
+        return f(ev_buf[0].~&);
+    }
+}
+
 fn call_x_create_image(
     sym: c_handle,
     display: c_handle,
@@ -2064,6 +2072,7 @@ pub struct X11LiveWindow {
     sym_x_next_event: c_handle,
     sym_x_lookup_keysym: c_handle,
     sym_x_lookup_string: c_handle,
+    sym_x_refresh_keyboard_mapping: c_handle,
     sym_x_connection_number: c_handle,
     sym_x_create_image: c_handle,
     sym_x_put_image: c_handle,
@@ -2102,6 +2111,7 @@ impl X11LiveWindow {
         let sym_next_event = x11_dlsym(x11_dl, "XNextEvent");
         let sym_lookup_keysym = x11_dlsym(x11_dl, "XLookupKeysym");
         let sym_lookup_string = x11_dlsym(x11_dl, "XLookupString");
+        let sym_refresh_mapping = x11_dlsym(x11_dl, "XRefreshKeyboardMapping");
         let sym_connection_number = x11_dlsym(x11_dl, "XConnectionNumber");
         let sym_create_image = x11_dlsym(x11_dl, "XCreateImage");
         let sym_put_image = x11_dlsym(x11_dl, "XPutImage");
@@ -2260,6 +2270,7 @@ impl X11LiveWindow {
             sym_x_next_event: sym_next_event,
             sym_x_lookup_keysym: sym_lookup_keysym,
             sym_x_lookup_string: sym_lookup_string,
+            sym_x_refresh_keyboard_mapping: sym_refresh_mapping,
             sym_x_connection_number: sym_connection_number,
             sym_x_create_image: sym_create_image,
             sym_x_put_image: sym_put_image,
@@ -2543,6 +2554,20 @@ impl X11LiveWindow {
                 let l0 = x11_read_u64_le(ev, 56);
                 if fmt == 32 && self.wm_delete_atom != 0u64 && l0 == self.wm_delete_atom {
                     return X11OsEvent.CloseRequested;
+                }
+            }
+
+            // DestroyNotify (17): window destroyed externally (e.g. without WM) -> close cleanly without BadDrawable!
+            if ev_type == 17 {
+                self.window = 0u64;
+                self.is_open = false;
+                return X11OsEvent.CloseRequested;
+            }
+
+            // MappingNotify (34): refresh Xlib client keymap cache on XKB layout switch or dynamic Unicode keymap!
+            if ev_type == 34 {
+                if self.sym_x_refresh_keyboard_mapping != c_null() {
+                    let _ = call_x_refresh_keyboard_mapping(self.sym_x_refresh_keyboard_mapping, self.event_buf.as_mut_slice());
                 }
             }
         }
