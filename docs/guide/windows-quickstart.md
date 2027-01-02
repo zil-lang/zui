@@ -9,16 +9,19 @@
 每次 GitHub Actions `Windows x64` 工作流运行后都会自动产出离线包 **`zui-windows-x64-desktop-kit`**（`.zip`），可在任意干净的 Windows 10/11 x64 机器上直接运行，**无需安装 Visual Studio、LLVM 或 ZIL**：
 
 1. 在仓库 Actions 页面打开最新一次 `ZUI Cross-Platform CI` 运行，下载 Artifact **`zui-windows-x64-desktop-kit`**。
-2. 解压 `zui-windows-x64-desktop-kit.zip`，内含：
-   - `win_starter_app.exe` — 独立 2D 任务工作台 Starter 应用（工具栏 + 实时筛选列表 + 详情表单 + 确认弹层）。
+2. 解压 `zui-windows-x64-desktop-kit.zip`（支持含空格和中文字符的目录路径），内含：
+   - `01-Start-Disk.cmd` — **推荐入口**：以原子磁盘持久化模式启动（`--data-file "%~dp0data\tasks.zdata"`，自动创建 `data\` 目录，关闭重启后完整恢复）。
+   - `02-Start-Memory-Demo.cmd` — 显式内存演示模式启动（仅内存事务保存，不写磁盘）。
+   - `03-Build-Run.cmd` — 源码构建并运行入口（检查 `zil.exe` / `clang` / MSVC Build Tools 缺失依赖，构建后以隔离的 `data\dev-tasks.zdata` 启动）。
+   - `win_starter_app.exe` — 独立 2D 任务工作台 Starter 应用（工具栏 + 实时筛选列表 + 详情表单 + 复核确认弹层 + 未保存更改关闭保护弹层）。
    - `inspector_win32_live.exe` — ZUI 回放对比检查器桌面版。
    - `samples/` — 真实 `.zrec` 回放示例数据。
    - `README-WINDOWS.txt` — 离线运行说明与当前能力边界。
    - `MANIFEST.json` — Git SHA、ZIL 编译器提交号、文件大小与 SHA-256 校验值。
-3. **直接双击 `win_starter_app.exe`** 即可启动 `1024x680` HiDPI 桌面窗口；也可在终端运行自动化实窗验证并导出截图：
+3. **直接双击 `01-Start-Disk.cmd`**（磁盘持久化）或 **`02-Start-Memory-Demo.cmd`**（内存演示）即可启动 `1024x680` HiDPI 桌面窗口；也可在终端运行自动化实窗验证并导出截图：
 
 ```powershell
-.\win_starter_app.exe --data-file .\tasks.zdata
+.\win_starter_app.exe --data-file .\data\tasks.zdata
 .\win_starter_app.exe --smoke-hwnd --out-ppm starter_frame.ppm
 .\win_starter_app.exe --smoke-hwnd --dpi-test-scale 1.5 --out-ppm starter_150dpi.ppm
 ```
@@ -85,7 +88,9 @@ pwsh -File tools/build_win_starter.ps1 -MeasureIncremental
   - 支持真实光标、Backspace、同步 Win32 中文 IME 有序 FIFO 队列（动态缓冲、无 1024B 截断、切焦点自动取消未提交 preedit、候选窗 `CFS_POINT` 跟随）与本地 `Ctrl+Z` 编辑撤销（严格隔离在当前任务当前输入框内，绝不串行或误删其他任务草稿）。
   - 显式点击「撤销」按钮（或在非输入焦点下按 `Ctrl+Z`）回退业务保存快照，若目标任务存在更新的未保存草稿则主动保护草稿不覆盖。
   - 默认不写磁盘（明确提示「当前为内存事务保存，未写磁盘」）；传入 `--data-file <path>` 后自动启用 `ZUI_STARTER_DATA_V1` 独占临时文件 + 原子替换落盘与重启恢复（单文件上限 4096 条任务；原文件损坏或读取失败时严格拒绝覆盖原件，保护用户数据零破坏）。
-- **模态确认弹层**：打开后阻断底层控件点击，按 `Esc` 或点击取消关闭弹层并**自动将焦点恢复到原触发按钮**。
+- **复核确认弹层 & 未保存更改关闭保护**：
+  - 点击「打开确认弹层」打开复核弹层，明确说明确认后**仅更新当前任务的「已复核」标记，不会自动保存未提交的编辑草稿**；按 `Esc` 或点击取消关闭弹层并将焦点归还触发按钮。
+  - 当存在当前行未保存草稿、活动中文 IME 预编辑、其他行挂起草稿或未保存的新建任务时，点击窗口关闭按钮（`WM_CLOSE`）将弹出**「未保存更改提醒」**弹层：可选择**「保存并关闭」**（原子落盘失败或损坏文件受保护时自动回滚并阻止关闭）、**「放弃并关闭」**或**「取消（返回编辑）」**（按 `Esc` 同样取消，精确恢复原输入框焦点、光标/选区与全部未保存草稿）。
 
 修改后即可直接运行跨平台单元测试（Linux / Windows 均支持）：
 

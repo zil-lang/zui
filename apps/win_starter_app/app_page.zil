@@ -46,6 +46,9 @@ pub fn act_modal_cancel() -> u32 { return 7109u32; }
 pub fn act_search_input() -> u32 { return 7110u32; }
 pub fn act_title_input() -> u32 { return 7111u32; }
 pub fn act_note_input() -> u32 { return 7112u32; }
+pub fn act_close_save_all() -> u32 { return 7113u32; }
+pub fn act_close_discard() -> u32 { return 7114u32; }
+pub fn act_close_cancel() -> u32 { return 7115u32; }
 pub fn act_select_slot_base() -> u32 { return 7200u32; }
 
 fn visible_slot_count() -> i64 { return 8; }
@@ -902,8 +905,12 @@ pub struct StarterAppPage {
     pub draft_completed: bool,
     pub draft_priority: i64,
     pub draft_dirty: bool,
+    pub unsaved_new_task_count: i64,
     pub undo_stack: Vec<SavedTaskSnapshot>,
     pub modal_open: bool,
+    pub close_modal_open: bool,
+    pub pre_close_modal_focus_node_id: u64,
+    pub close_confirmed_ready: bool,
     pub status_banner: Vec<u8>,
 
     // Opt-in atomic disk persistence (--data-file <path>)
@@ -984,6 +991,14 @@ pub struct StarterAppPage {
     pub modal_body_node_id: u64,
     pub modal_confirm_btn_node_id: u64,
     pub modal_cancel_btn_node_id: u64,
+    pub close_modal_popup_node_id: u64,
+    pub close_modal_card_node_id: u64,
+    pub close_modal_title_node_id: u64,
+    pub close_modal_body_node_id: u64,
+    pub close_modal_btns_row_node_id: u64,
+    pub close_save_btn_node_id: u64,
+    pub close_discard_btn_node_id: u64,
+    pub close_cancel_btn_node_id: u64,
 
     // Automated HWND smoke state
     pub smoke_checks: StarterSmokeChecks,
@@ -1224,37 +1239,67 @@ impl StarterAppPage {
         let content_row_raw = u.row2("gap-12 shrink-0", left_pane, right_pane);
         let content_row = u.with_dynamic_style(content_row_raw, zui_style.DynamicStyleParams.with_size(1002.0, 598.0));
 
-        // --- 4. Modal / Popup Overlay (initially hidden) ---
+        // --- 4. Modal / Popup Overlay: Review Confirm (initially hidden) ---
         let modal_title_raw = u.txt("tx-ink fs-15 lh-22", "确认操作 · 任务复核弹层");
         let modal_title_el = u.with_dynamic_style(modal_title_raw, zui_style.DynamicStyleParams.with_size(420.0, 26.0));
         let modal_body_raw = u.txt(
             "tx-mut fs-13 lh-18",
-            "确认将当前选中任务标记为已复核？按 Esc 或取消将关闭弹层并恢复焦点。",
+            "确认后仅更新当前任务的「已复核」标记，不会自动保存未提交的标题/备注/状态草稿（按 Esc 或取消将焦点归还触发按钮）。",
         );
-        let modal_body_el = u.with_dynamic_style(modal_body_raw, zui_style.DynamicStyleParams.with_size(420.0, 52.0));
+        let modal_body_el = u.with_dynamic_style(modal_body_raw, zui_style.DynamicStyleParams.with_size(420.0, 56.0));
         let modal_confirm_raw = u.btn("Act px-10 py-6 fs-13 lh-18", "确认执行", act_modal_confirm());
         let modal_confirm_el = u.with_dynamic_style(modal_confirm_raw, zui_style.DynamicStyleParams.with_size(124.0, 34.0));
         let modal_cancel_raw = u.btn("Sec px-10 py-6 fs-13 lh-18", "取消 (Esc)", act_modal_cancel());
         let modal_cancel_el = u.with_dynamic_style(modal_cancel_raw, zui_style.DynamicStyleParams.with_size(124.0, 34.0));
         let modal_btns_row = u.row2("gap-10 items-center", modal_confirm_el, modal_cancel_el);
         let modal_card_raw = u.col3("Panel p-16 gap-12", modal_title_el, modal_body_el, modal_btns_row);
-        let modal_card = u.with_dynamic_style(modal_card_raw, zui_style.DynamicStyleParams.with_size(452.0, 196.0));
+        let modal_card = u.with_dynamic_style(modal_card_raw, zui_style.DynamicStyleParams.with_size(452.0, 200.0));
         let modal_anchor = zui_abi.PopupAnchor.below(zui_abi.RectF.new(180.0, 120.0, 10.0, 10.0));
         let modal_popup_el = u.popup(
-            "Panel min-w-300 min-h-180",
+            "Panel p-4 min-w-464 min-h-212",
             modal_btn_el.node_id,
             modal_anchor,
             true,
             modal_card,
         );
 
-        let root_el = u.col3("Panel p-10 gap-8", toolbar_row, content_row, modal_popup_el);
-        var tree = u.finish_build(root_el) match {
+        // --- 5. Modal / Popup Overlay: Unsaved-Changes Close Confirmation (initially hidden) ---
+        let close_title_raw = u.txt("tx-ink fs-15 lh-22 shrink-0", "未保存更改提醒");
+        let close_title_el = u.with_dynamic_style(close_title_raw, zui_style.DynamicStyleParams.with_size(470.0, 26.0));
+        let close_body_raw = u.txt(
+            "tx-mut fs-13 lh-18 shrink-0",
+            "检测到未保存的编辑草稿或新建任务（共 1 项未保存）。关闭前请选择保存、放弃或取消返回编辑。",
+        );
+        let close_body_el = u.with_dynamic_style(close_body_raw, zui_style.DynamicStyleParams.with_size(470.0, 60.0));
+        let close_save_raw = u.btn("Act px-10 py-6 fs-13 lh-18 shrink-0", "保存并关闭", act_close_save_all());
+        let close_save_el = u.with_dynamic_style(close_save_raw, zui_style.DynamicStyleParams.with_size(128.0, 34.0));
+        let close_discard_raw = u.btn("Sec px-10 py-6 fs-13 lh-18 shrink-0", "放弃并关闭", act_close_discard());
+        let close_discard_el = u.with_dynamic_style(close_discard_raw, zui_style.DynamicStyleParams.with_size(128.0, 34.0));
+        let close_cancel_raw = u.btn("Sec px-10 py-6 fs-13 lh-18 shrink-0", "取消（返回编辑）", act_close_cancel());
+        let close_cancel_el = u.with_dynamic_style(close_cancel_raw, zui_style.DynamicStyleParams.with_size(172.0, 34.0));
+        let close_btns_row_raw = u.row3("gap-8 items-center shrink-0", close_save_el, close_discard_el, close_cancel_el);
+        let close_btns_row = u.with_dynamic_style(close_btns_row_raw, zui_style.DynamicStyleParams.with_size(470.0, 34.0));
+        let close_card_raw = u.col3("Panel p-12 gap-10 shrink-0", close_title_el, close_body_el, close_btns_row);
+        let close_card = u.with_dynamic_style(close_card_raw, zui_style.DynamicStyleParams.with_size(500.0, 204.0));
+        let close_anchor = zui_abi.PopupAnchor.below(zui_abi.RectF.new(120.0, 110.0, 10.0, 10.0));
+        let close_popup_el = u.popup(
+            "Panel p-4 min-w-512 min-h-216",
+            save_btn_el.node_id,
+            close_anchor,
+            true,
+            close_card,
+        );
+
+        let root_el = u.col2("Panel p-10 gap-8", toolbar_row, content_row);
+        let shell_kids: [zui_controls.El; 3] = [root_el, modal_popup_el, close_popup_el];
+        let shell_el = u.stack("", shell_kids[0..3]^);
+        var tree = u.finish_build(shell_el) match {
             .ok(t) => t,
             .err(_) => zui_controls.ControlTree.empty(root_id),
         };
-        // Start with modal hidden & inactive
+        // Start with BOTH modals hidden & inactive
         let _ = tree.set_node_hidden(modal_popup_el.node_id, true);
+        let _ = tree.set_node_hidden(close_popup_el.node_id, true);
         tree.active_modal_idx = -1;
         tree.active_popup_idx = -1;
 
@@ -1302,8 +1347,12 @@ impl StarterAppPage {
             draft_completed: false,
             draft_priority: 90,
             draft_dirty: false,
+            unsaved_new_task_count: 0,
             undo_stack: Vec.new(),
             modal_open: false,
+            close_modal_open: false,
+            pre_close_modal_focus_node_id: 0u64,
+            close_confirmed_ready: false,
             status_banner: init_banner,
             data_file_path: clone_bytes(data_file),
             loaded_from_disk: loaded_from_disk,
@@ -1372,6 +1421,14 @@ impl StarterAppPage {
             modal_body_node_id: modal_body_el.node_id,
             modal_confirm_btn_node_id: modal_confirm_el.node_id,
             modal_cancel_btn_node_id: modal_cancel_el.node_id,
+            close_modal_popup_node_id: close_popup_el.node_id,
+            close_modal_card_node_id: close_card.node_id,
+            close_modal_title_node_id: close_title_el.node_id,
+            close_modal_body_node_id: close_body_el.node_id,
+            close_modal_btns_row_node_id: close_btns_row.node_id,
+            close_save_btn_node_id: close_save_el.node_id,
+            close_discard_btn_node_id: close_discard_el.node_id,
+            close_cancel_btn_node_id: close_cancel_el.node_id,
             smoke_checks: StarterSmokeChecks.new(),
         };
 
@@ -1422,6 +1479,36 @@ impl StarterAppPage {
     pub fn has_pending_draft(self^, task_id: u64) -> bool {
         let didx = self.find_draft_index(task_id);
         return didx >= 0 && self.drafts.as_slice()[didx].dirty;
+    }
+
+    pub fn any_modal_open(self^) -> bool {
+        return self.modal_open || self.close_modal_open;
+    }
+
+    pub fn unsaved_changes_count(self^) -> i64 {
+        var count: i64 = 0;
+        let cur_dirty = self.draft_dirty
+            || self.title_editor.has_preedit()
+            || self.note_editor.has_preedit();
+        if cur_dirty {
+            count += 1;
+        }
+        let ds = self.drafts.as_slice();
+        var i: i64 = 0;
+        while i < ds.len() {
+            if ds[i].dirty && ds[i].task_id != self.selected_task_id {
+                count += 1;
+            }
+            i += 1;
+        }
+        if self.unsaved_new_task_count > 0 {
+            count += self.unsaved_new_task_count;
+        }
+        return count;
+    }
+
+    pub fn has_unsaved_changes(self^) -> bool {
+        return self.unsaved_changes_count() > 0;
     }
 
     pub fn list_slot_text_bytes(self^, slot_index: i64) -> [u8]^ {
@@ -1811,18 +1898,25 @@ impl StarterAppPage {
 
         let _ = self.tree.set_node_text(self.status_banner_node_id, self.status_banner.as_slice());
 
-        // 4. Modal popup body
+        // 4. Review confirm modal popup body (explicitly clarifies review-flag-only update!)
         if self.selected_task_idx >= 0 && self.selected_task_idx < self.tasks.len() {
             var mbody: Vec<u8> = Vec.new();
-            append_bytes(mbody~, "确认将任务 ");
+            append_bytes(mbody~, "确认后仅更新任务 ");
             append_bytes(mbody~, self.tasks.as_slice()[self.selected_task_idx].code.as_slice());
-            if self.is_disk_persistence_enabled() {
-                append_bytes(mbody~, " 标记为已复核？（按 Esc 或取消恢复焦点）");
-            } else {
-                append_bytes(mbody~, " 标记为已复核？（内存操作，按 Esc 或取消恢复焦点）");
-            }
+            append_bytes(mbody~, " 的「已复核」标记，不会自动保存未提交的标题/备注/状态草稿（按 Esc 或取消将焦点归还触发按钮）。");
             let _ = self.tree.set_node_text(self.modal_body_node_id, mbody.as_slice());
         }
+
+        // 5. Unsaved-changes close-confirmation modal popup body
+        var cbody: Vec<u8> = Vec.new();
+        let unsaved_n = self.unsaved_changes_count();
+        append_bytes(cbody~, "检测到未保存的编辑草稿或新建任务（共 ");
+        append_i64(cbody~, if unsaved_n > 0 { unsaved_n } else { 1 });
+        append_bytes(cbody~, " 项未保存）。关闭前请选择保存、放弃或取消返回编辑。");
+        if self.persistence_load_error {
+            append_bytes(cbody~, "（注意：原损坏数据文件受保护，禁止覆盖原件）");
+        }
+        let _ = self.tree.set_node_text(self.close_modal_body_node_id, cbody.as_slice());
 
         self.pending_layout = true;
         self.dirty_paint = true;
@@ -1930,6 +2024,7 @@ impl StarterAppPage {
             72,
         );
         self.tasks.push(item);
+        self.unsaved_new_task_count += 1;
         // Clear search filter so the newly created item is immediately visible
         let _ = self.search_editor.set_text("", ts_ns);
         self.search_undo.clear();
@@ -2053,6 +2148,7 @@ impl StarterAppPage {
         self.title_undo.clear();
         self.note_undo.clear();
         self.draft_dirty = false;
+        self.unsaved_new_task_count = 0;
         self.save_count += 1u64;
 
         if self.is_disk_persistence_enabled() {
@@ -2264,7 +2360,7 @@ impl StarterAppPage {
     }
 
     pub fn open_confirm_modal(self~) {
-        if self.modal_open {
+        if self.any_modal_open() {
             return;
         }
         let _ = self.cancel_all_ime_preedits();
@@ -2273,7 +2369,7 @@ impl StarterAppPage {
         self.modal_open = true;
         self.focus_restored_after_modal = false;
         self.focus.push_modal(self.tree~, self.modal_popup_node_id);
-        self.set_status_banner("确认弹层已打开（按 Esc 或取消将恢复焦点至触发按钮）");
+        self.set_status_banner("复核确认弹层已打开（确认后仅更新复核标记，不自动保存编辑草稿）");
         self.sync_ui_nodes();
     }
 
@@ -2293,17 +2389,17 @@ impl StarterAppPage {
                         self.set_status_banner(err_msg.as_slice());
                     } else {
                         var ok_msg: Vec<u8> = Vec.new();
-                        append_bytes(ok_msg~, "确认弹层已执行 · 已原子保存到磁盘：");
+                        append_bytes(ok_msg~, "已仅更新「已复核」标记（未自动保存编辑草稿） · 已原子保存到磁盘：");
                         append_bytes(ok_msg~, self.data_file_path.as_slice());
                         self.set_status_banner(ok_msg.as_slice());
                     }
                 } else {
-                    self.set_status_banner("确认弹层已执行 · 焦点已返回触发按钮（当前为内存事务保存，未写磁盘）");
+                    self.set_status_banner("已仅更新「已复核」标记（未自动保存编辑草稿） · 焦点已返回触发按钮（当前为内存事务保存，未写磁盘）");
                 }
             }
         } else {
             self.modal_cancel_count += 1u64;
-            self.set_status_banner("已关闭确认弹层 · 焦点已返回触发按钮");
+            self.set_status_banner("已关闭复核确认弹层 · 焦点已返回触发按钮");
         }
         self.modal_open = false;
         let _ = self.focus.pop_modal(self.tree~);
@@ -2311,18 +2407,192 @@ impl StarterAppPage {
         self.sync_ui_nodes();
     }
 
-    fn apply_action_id(self~, action_id: u32, ts_ns: u64) -> bool {
+    pub fn open_close_confirm_modal(self~) {
+        if self.close_modal_open {
+            return;
+        }
+        // If review modal was open, close it cleanly first without losing any unsaved drafts.
+        if self.modal_open {
+            self.modal_open = false;
+            let _ = self.focus.pop_modal(self.tree~);
+        }
+        // Preserve exact previously focused node ID, editor caret/selection, and all unsaved drafts!
+        self.pre_close_modal_focus_node_id = self.focus.focused_node_id;
+        self.close_modal_open = true;
+        self.close_confirmed_ready = false;
+        self.focus.push_modal(self.tree~, self.close_modal_popup_node_id);
+        self.set_status_banner("检测到未保存更改 · 请在关闭确认弹层中选择「保存并关闭」「放弃并关闭」或「取消」");
+        self.sync_ui_nodes();
+    }
+
+    pub fn confirm_close_save_all(self~, ts_ns: u64) -> bool {
+        if !self.close_modal_open {
+            return false;
+        }
+
+        // Snapshot full tasks list before applying any edits so ANY disk error rolls back 100% cleanly!
+        var tasks_backup: Vec<TaskItem> = Vec.new();
+        let _ = tasks_backup.reserve(self.tasks.len());
+        var bi: i64 = 0;
+        while bi < self.tasks.len() {
+            tasks_backup.push(self.tasks.as_slice()[bi].clone_item());
+            bi += 1;
+        }
+
+        // 1. Apply all pending drafts from OTHER rows
+        let ds = self.drafts.as_slice();
+        var di: i64 = 0;
+        while di < ds.len() {
+            let d = ds[di]^;
+            if d.dirty && d.task_id != self.selected_task_id {
+                var ti: i64 = 0;
+                while ti < self.tasks.len() {
+                    if u64(self.tasks.as_slice()[ti].id) == d.task_id {
+                        let new_tag = if d.priority >= 80 {
+                            clone_bytes("P0")
+                        } else if d.priority >= 60 {
+                            clone_bytes("P1")
+                        } else {
+                            clone_bytes("P2")
+                        };
+                        self.tasks.as_mut_slice()[ti].title = clone_bytes(d.title.as_slice());
+                        self.tasks.as_mut_slice()[ti].note = clone_bytes(d.note.as_slice());
+                        self.tasks.as_mut_slice()[ti].completed = d.completed;
+                        self.tasks.as_mut_slice()[ti].priority = d.priority;
+                        self.tasks.as_mut_slice()[ti].tag = new_tag;
+                        break;
+                    }
+                    ti += 1;
+                }
+            }
+            di += 1;
+        }
+
+        // 2. Apply current selected row if dirty or has active IME preedit
+        let cur_has_preedit = self.title_editor.has_preedit() || self.note_editor.has_preedit();
+        if (self.draft_dirty || cur_has_preedit)
+            && self.selected_task_idx >= 0
+            && self.selected_task_idx < self.tasks.len()
+        {
+            let tidx = self.selected_task_idx;
+            let new_title = self.title_editor.display_text_bytes();
+            let new_note = self.note_editor.display_text_bytes();
+            let new_tag = if self.draft_priority >= 80 {
+                clone_bytes("P0")
+            } else if self.draft_priority >= 60 {
+                clone_bytes("P1")
+            } else {
+                clone_bytes("P2")
+            };
+            self.tasks.as_mut_slice()[tidx].title = new_title;
+            self.tasks.as_mut_slice()[tidx].note = new_note;
+            self.tasks.as_mut_slice()[tidx].completed = self.draft_completed;
+            self.tasks.as_mut_slice()[tidx].priority = self.draft_priority;
+            self.tasks.as_mut_slice()[tidx].tag = new_tag;
+        }
+
+        // 3. Persist atomically if disk mode enabled; on failure, roll back completely & block close!
+        if self.is_disk_persistence_enabled() {
+            if !self.persist_tasks_to_disk_if_enabled() {
+                self.tasks = tasks_backup;
+                self.close_modal_open = false;
+                self.close_confirmed_ready = false;
+                let _ = self.focus.pop_modal(self.tree~);
+                if self.pre_close_modal_focus_node_id != 0u64 {
+                    let _ = self.focus.focus_node(self.tree~, self.pre_close_modal_focus_node_id);
+                }
+                let err_msg = self.format_disk_persist_error_banner("关闭前保存失败（已阻止关闭，草稿已保留）：");
+                self.set_status_banner(err_msg.as_slice());
+                self.sync_ui_nodes();
+                return false;
+            }
+        }
+
+        // 4. Save succeeded: commit any active preedits, clear all drafts & unsaved counters, allow close!
+        if self.title_editor.has_preedit() {
+            let tp = clone_bytes(self.title_editor.preedit_bytes());
+            let _ = self.title_editor.commit_ime_preedit(tp.as_slice(), ts_ns);
+        }
+        if self.note_editor.has_preedit() {
+            let np = clone_bytes(self.note_editor.preedit_bytes());
+            let _ = self.note_editor.commit_ime_preedit(np.as_slice(), ts_ns);
+        }
+        self.drafts.clear();
+        self.draft_dirty = false;
+        self.unsaved_new_task_count = 0;
+        self.title_undo.clear();
+        self.note_undo.clear();
+        self.save_count += 1u64;
+        self.close_modal_open = false;
+        let _ = self.focus.pop_modal(self.tree~);
+        self.close_confirmed_ready = true;
+        if self.is_disk_persistence_enabled() {
+            var ok_msg: Vec<u8> = Vec.new();
+            append_bytes(ok_msg~, "已原子保存全部未保存更改并关闭：");
+            append_bytes(ok_msg~, self.data_file_path.as_slice());
+            self.set_status_banner(ok_msg.as_slice());
+        } else {
+            self.set_status_banner("已保存全部未保存更改并关闭（内存模式）");
+        }
+        self.sync_ui_nodes();
+        return true;
+    }
+
+    pub fn confirm_close_discard(self~) {
+        if !self.close_modal_open {
+            return;
+        }
+        let _ = self.cancel_all_ime_preedits();
+        self.drafts.clear();
+        self.draft_dirty = false;
+        self.unsaved_new_task_count = 0;
+        self.close_modal_open = false;
+        let _ = self.focus.pop_modal(self.tree~);
+        self.close_confirmed_ready = true;
+        self.set_status_banner("已放弃未保存更改并关闭窗口");
+        self.sync_ui_nodes();
+    }
+
+    pub fn cancel_close_confirm_modal(self~) {
+        if !self.close_modal_open {
+            return;
+        }
+        self.close_modal_open = false;
+        self.close_confirmed_ready = false;
+        let _ = self.focus.pop_modal(self.tree~);
+        if self.pre_close_modal_focus_node_id != 0u64 {
+            let _ = self.focus.focus_node(self.tree~, self.pre_close_modal_focus_node_id);
+        }
+        self.set_status_banner("已取消关闭 · 已返回编辑并保留全部未保存草稿");
+        self.sync_ui_nodes();
+    }
+
+    fn apply_action_id(self~, action_id: u32, ts_ns: u64) -> desktop.DesktopEventOutcome {
+        if action_id == act_close_save_all() {
+            if self.confirm_close_save_all(ts_ns) {
+                return desktop.DesktopEventOutcome.close();
+            }
+            return desktop.DesktopEventOutcome.redraw();
+        }
+        if action_id == act_close_discard() {
+            self.confirm_close_discard();
+            return desktop.DesktopEventOutcome.close();
+        }
+        if action_id == act_close_cancel() {
+            self.cancel_close_confirm_modal();
+            return desktop.DesktopEventOutcome.redraw();
+        }
         if action_id == act_toggle_theme() {
             self.toggle_theme();
-            return true;
+            return desktop.DesktopEventOutcome.redraw();
         }
         if action_id == act_new_task() {
             self.create_new_task(ts_ns);
-            return true;
+            return desktop.DesktopEventOutcome.redraw();
         }
         if action_id == act_open_modal() {
             self.open_confirm_modal();
-            return true;
+            return desktop.DesktopEventOutcome.redraw();
         }
         if action_id == act_clear_filter() {
             let _ = self.search_editor.set_text("", ts_ns);
@@ -2330,27 +2600,27 @@ impl StarterAppPage {
             self.recompute_filter_and_sync_ui(ts_ns);
             self.set_status_banner("已清空搜索筛选条件");
             self.sync_ui_nodes();
-            return true;
+            return desktop.DesktopEventOutcome.redraw();
         }
         if action_id == act_toggle_completed() {
             self.toggle_draft_completed();
-            return true;
+            return desktop.DesktopEventOutcome.redraw();
         }
         if action_id == act_save_memory() {
             let _ = self.save_draft_in_memory();
-            return true;
+            return desktop.DesktopEventOutcome.redraw();
         }
         if action_id == act_undo_memory() {
             let _ = self.undo_last_memory_save(ts_ns);
-            return true;
+            return desktop.DesktopEventOutcome.redraw();
         }
         if action_id == act_modal_confirm() {
             self.close_confirm_modal(true);
-            return true;
+            return desktop.DesktopEventOutcome.redraw();
         }
         if action_id == act_modal_cancel() {
             self.close_confirm_modal(false);
-            return true;
+            return desktop.DesktopEventOutcome.redraw();
         }
         let base = act_select_slot_base();
         if action_id >= base && action_id < base + u32(visible_slot_count()) {
@@ -2359,10 +2629,10 @@ impl StarterAppPage {
             if fidx >= 0 && fidx < self.filtered_indices.len() {
                 let tidx = self.filtered_indices.as_slice()[fidx];
                 let _ = self.select_task_index(tidx, ts_ns);
-                return true;
+                return desktop.DesktopEventOutcome.redraw();
             }
         }
-        return false;
+        return desktop.DesktopEventOutcome.ignored();
     }
 
     // ========================================================================
@@ -2411,6 +2681,14 @@ impl StarterAppPage {
                 let _ = self.tree.set_node_style_tokens(self.undo_btn_node_id, "Sec px-8 py-3 fs-12 lh-16 shrink-0");
                 let _ = self.tree.set_node_style_tokens(self.clear_filter_btn_node_id, "Sec px-8 py-3 fs-12 lh-16 shrink-0");
                 let _ = self.tree.set_node_style_tokens(self.status_banner_node_id, "Panel px-6 py-4 tx-ink fs-12 lh-16 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.close_modal_popup_node_id, "Panel p-4 min-w-452 min-h-192");
+                let _ = self.tree.set_node_style_tokens(self.close_modal_card_node_id, "Panel p-10 gap-8 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.close_modal_title_node_id, "tx-ink fs-14 lh-20 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.close_modal_body_node_id, "tx-mut fs-12 lh-16 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.close_modal_btns_row_node_id, "gap-6 items-center shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.close_save_btn_node_id, "Act px-8 py-3 fs-12 lh-16 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.close_discard_btn_node_id, "Sec px-8 py-3 fs-12 lh-16 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.close_cancel_btn_node_id, "Sec px-8 py-3 fs-12 lh-16 shrink-0");
                 let slots_c = self.list_slot_node_ids.as_slice();
                 var sc: i64 = 0;
                 while sc < slots_c.len() {
@@ -2442,6 +2720,14 @@ impl StarterAppPage {
                 let _ = self.tree.set_node_style_tokens(self.undo_btn_node_id, "Sec px-10 py-6 fs-13 lh-18 shrink-0");
                 let _ = self.tree.set_node_style_tokens(self.clear_filter_btn_node_id, "Sec px-10 py-6 fs-13 lh-18 shrink-0");
                 let _ = self.tree.set_node_style_tokens(self.status_banner_node_id, "Panel p-8 tx-ink fs-12 lh-18 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.close_modal_popup_node_id, "Panel p-4 min-w-512 min-h-216");
+                let _ = self.tree.set_node_style_tokens(self.close_modal_card_node_id, "Panel p-12 gap-10 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.close_modal_title_node_id, "tx-ink fs-15 lh-22 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.close_modal_body_node_id, "tx-mut fs-13 lh-18 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.close_modal_btns_row_node_id, "gap-8 items-center shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.close_save_btn_node_id, "Act px-10 py-6 fs-13 lh-18 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.close_discard_btn_node_id, "Sec px-10 py-6 fs-13 lh-18 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.close_cancel_btn_node_id, "Sec px-10 py-6 fs-13 lh-18 shrink-0");
                 let slots_n = self.list_slot_node_ids.as_slice();
                 var sn: i64 = 0;
                 while sn < slots_n.len() {
@@ -2551,11 +2837,29 @@ impl StarterAppPage {
 
         // 3. Modal card sizing for 100% / 125% / 150% DPI
         let modal_w = zui_abi.f64_min(452.0, zui_abi.f64_max(280.0, inner_w - 32.0));
-        let modal_h = zui_abi.f64_min(196.0, zui_abi.f64_max(164.0, inner_h - 32.0));
+        let modal_h = zui_abi.f64_min(200.0, zui_abi.f64_max(164.0, inner_h - 32.0));
         let modal_inner_w = zui_abi.f64_max(220.0, modal_w - 34.0);
         let _ = self.tree.set_node_dynamic_style(self.modal_card_node_id, zui_style.DynamicStyleParams.with_size(modal_w, modal_h));
         let _ = self.tree.set_node_dynamic_style(self.modal_title_node_id, zui_style.DynamicStyleParams.with_size(modal_inner_w, 26.0));
-        let _ = self.tree.set_node_dynamic_style(self.modal_body_node_id, zui_style.DynamicStyleParams.with_size(modal_inner_w, 52.0));
+        let _ = self.tree.set_node_dynamic_style(self.modal_body_node_id, zui_style.DynamicStyleParams.with_size(modal_inner_w, 56.0));
+
+        // 4. Close-confirmation modal sizing for 100% / 125% / 150% DPI (zero clipping & zero button overlap!)
+        let cm_w = if compact { 440.0 } else { 500.0 };
+        let cm_h = if compact { 180.0 } else { 204.0 };
+        let cm_inner_w = if compact { 414.0 } else { 470.0 };
+        let cm_title_h = if compact { 22.0 } else { 26.0 };
+        let cm_body_h = if compact { 54.0 } else { 60.0 };
+        let cm_btn_h = if compact { 30.0 } else { 34.0 };
+        let cm_save_w = if compact { 116.0 } else { 128.0 };
+        let cm_disc_w = if compact { 116.0 } else { 128.0 };
+        let cm_canc_w = if compact { 156.0 } else { 172.0 };
+        let _ = self.tree.set_node_dynamic_style(self.close_modal_card_node_id, zui_style.DynamicStyleParams.with_size(cm_w, cm_h));
+        let _ = self.tree.set_node_dynamic_style(self.close_modal_title_node_id, zui_style.DynamicStyleParams.with_size(cm_inner_w, cm_title_h));
+        let _ = self.tree.set_node_dynamic_style(self.close_modal_body_node_id, zui_style.DynamicStyleParams.with_size(cm_inner_w, cm_body_h));
+        let _ = self.tree.set_node_dynamic_style(self.close_modal_btns_row_node_id, zui_style.DynamicStyleParams.with_size(cm_inner_w, cm_btn_h));
+        let _ = self.tree.set_node_dynamic_style(self.close_save_btn_node_id, zui_style.DynamicStyleParams.with_size(cm_save_w, cm_btn_h));
+        let _ = self.tree.set_node_dynamic_style(self.close_discard_btn_node_id, zui_style.DynamicStyleParams.with_size(cm_disc_w, cm_btn_h));
+        let _ = self.tree.set_node_dynamic_style(self.close_cancel_btn_node_id, zui_style.DynamicStyleParams.with_size(cm_canc_w, cm_btn_h));
     }
 
     pub fn ensure_layout(self~) {
@@ -2631,7 +2935,7 @@ impl StarterAppPage {
                 let pos = zui_abi.PointF.new(lx, ly);
 
                 // Interactive priority slider hit check (when no modal active)
-                if btn == 1u32 && !self.modal_open {
+                if btn == 1u32 && !self.any_modal_open() {
                     let hit = zui_controls.hit_test_tree(self.tree^, self.focus^, pos);
                     if hit >= 0 {
                         let hnid = self.tree.nodes.as_slice()[hit].node_id;
@@ -2663,9 +2967,12 @@ impl StarterAppPage {
                 pe.modifiers = mods;
                 let pout = self.arena.process_pointer_event(self.tree~, self.focus~, self.router~, pe);
                 if pout.activated {
-                    let _ = self.apply_action_id(pout.action.action_id, pe.timestamp_ns);
+                    let aout = self.apply_action_id(pout.action.action_id, pe.timestamp_ns);
+                    if aout.should_close {
+                        return desktop.DesktopEventOutcome.close();
+                    }
                 }
-                if self.cancel_inactive_ime_preedits() {
+                if !self.close_modal_open && self.cancel_inactive_ime_preedits() {
                     self.sync_ui_nodes();
                 }
                 self.dirty_paint = true;
@@ -2710,16 +3017,19 @@ impl StarterAppPage {
                 pe.modifiers = mods;
                 let pout = self.arena.process_pointer_event(self.tree~, self.focus~, self.router~, pe);
                 if pout.activated {
-                    let _ = self.apply_action_id(pout.action.action_id, pe.timestamp_ns);
+                    let aout = self.apply_action_id(pout.action.action_id, pe.timestamp_ns);
+                    if aout.should_close {
+                        return desktop.DesktopEventOutcome.close();
+                    }
                 }
-                if self.cancel_inactive_ime_preedits() {
+                if !self.close_modal_open && self.cancel_inactive_ime_preedits() {
                     self.sync_ui_nodes();
                 }
                 self.dirty_paint = true;
                 return desktop.DesktopEventOutcome.redraw();
             }
             desktop.DesktopInputEvent.Wheel(lx, ly, _, dy, _) => {
-                if self.modal_open {
+                if self.any_modal_open() {
                     return desktop.DesktopEventOutcome.ignored();
                 }
                 // Region-scoped Wheel: ONLY scroll/step list when pointer is inside the list pane!
@@ -2734,14 +3044,18 @@ impl StarterAppPage {
                 return desktop.DesktopEventOutcome.ignored();
             }
             desktop.DesktopInputEvent.KeyDown(ke, _) => {
-                // 1. Esc closes active modal & restores focus back to trigger button!
+                // 1. Esc closes active modal & restores focus cleanly!
                 let is_cancel = ke.intent match { zui_abi.KeyIntent.Cancel => true, _ => false };
+                if is_cancel && self.close_modal_open {
+                    self.cancel_close_confirm_modal();
+                    return desktop.DesktopEventOutcome.redraw();
+                }
                 if is_cancel && self.modal_open {
                     self.close_confirm_modal(false);
                     return desktop.DesktopEventOutcome.redraw();
                 }
 
-                // 2. If a TextInput is focused, handle cursor/editing keys on its SharedTextEditor!
+                // 2. If a TextInput is focused (and no modal open), handle cursor/editing keys on its SharedTextEditor!
                 let fnid = self.focus.focused_node_id;
                 let is_text_focused =
                     fnid == self.search_input_node_id
@@ -2754,7 +3068,7 @@ impl StarterAppPage {
                 let is_home = ke.intent match { zui_abi.KeyIntent.Home => true, _ => false };
                 let is_end = ke.intent match { zui_abi.KeyIntent.End => true, _ => false };
 
-                if is_text_focused {
+                if !self.any_modal_open() && is_text_focused {
                     if is_backspace || is_delete || is_left || is_right || is_home || is_end {
                         if fnid == self.search_input_node_id {
                             if is_backspace || is_delete {
@@ -2807,7 +3121,7 @@ impl StarterAppPage {
                 // 3. Up/Down arrow navigation in list (when modal is closed)
                 let is_up = ke.intent match { zui_abi.KeyIntent.ArrowUp => true, _ => false };
                 let is_down = ke.intent match { zui_abi.KeyIntent.ArrowDown => true, _ => false };
-                if !self.modal_open && (is_up || is_down) {
+                if !self.any_modal_open() && (is_up || is_down) {
                     let delta: i64 = if is_down { 1 } else { -1 };
                     if self.step_list_selection(delta, ke.timestamp_ns) {
                         return desktop.DesktopEventOutcome.redraw();
@@ -2820,7 +3134,7 @@ impl StarterAppPage {
                 //      and NEVER deletes/overwrites another task's unsaved draft!).
                 //    - When NO TextInput is focused: invokes draft-protected business save undo.
                 let is_undo = ke.intent match { zui_abi.KeyIntent.Undo => true, _ => false };
-                if is_undo && !self.modal_open {
+                if is_undo && !self.any_modal_open() {
                     if is_text_focused {
                         let _ = self.undo_focused_field_edit(fnid, ke.timestamp_ns);
                     } else {
@@ -2832,16 +3146,19 @@ impl StarterAppPage {
                 // 5. Standard Tab / Enter / Space action routing via zui_controls.ActionRouter
                 let act = self.router.dispatch_key_event(self.tree~, self.focus~, ke, false);
                 if zui_controls.action_status_is_ok(act.status) {
-                    let _ = self.apply_action_id(act.action_id, ke.timestamp_ns);
+                    let aout = self.apply_action_id(act.action_id, ke.timestamp_ns);
+                    if aout.should_close {
+                        return desktop.DesktopEventOutcome.close();
+                    }
                 }
-                if self.cancel_inactive_ime_preedits() {
+                if !self.close_modal_open && self.cancel_inactive_ime_preedits() {
                     self.sync_ui_nodes();
                 }
                 self.dirty_paint = true;
                 return desktop.DesktopEventOutcome.redraw();
             }
             desktop.DesktopInputEvent.TextInput(utf8_bytes) => {
-                if self.modal_open || utf8_bytes.len() == 0 {
+                if self.any_modal_open() || utf8_bytes.len() == 0 {
                     return desktop.DesktopEventOutcome.ignored();
                 }
                 let fnid = self.focus.focused_node_id;
@@ -2877,7 +3194,7 @@ impl StarterAppPage {
                 return desktop.DesktopEventOutcome.ignored();
             }
             desktop.DesktopInputEvent.ImePreedit(preedit_utf8, cursor_byte) => {
-                if self.modal_open {
+                if self.any_modal_open() {
                     return desktop.DesktopEventOutcome.ignored();
                 }
                 let fnid = self.focus.focused_node_id;
@@ -2899,7 +3216,7 @@ impl StarterAppPage {
                 return desktop.DesktopEventOutcome.ignored();
             }
             desktop.DesktopInputEvent.ImeCommit(commit_utf8) => {
-                if self.modal_open || commit_utf8.len() == 0 {
+                if self.any_modal_open() || commit_utf8.len() == 0 {
                     return desktop.DesktopEventOutcome.ignored();
                 }
                 let fnid = self.focus.focused_node_id;
@@ -2973,7 +3290,15 @@ impl StarterAppPage {
                 return desktop.DesktopEventOutcome.redraw();
             }
             desktop.DesktopInputEvent.CloseRequested => {
-                return desktop.DesktopEventOutcome.close();
+                if !self.has_unsaved_changes() {
+                    self.close_confirmed_ready = true;
+                    return desktop.DesktopEventOutcome.close();
+                }
+                if self.close_modal_open {
+                    return desktop.DesktopEventOutcome.redraw();
+                }
+                self.open_close_confirm_modal();
+                return desktop.DesktopEventOutcome.redraw();
             }
         };
     }
@@ -3027,7 +3352,7 @@ impl StarterAppPage {
         self.dirty_paint = false;
 
         var rout = desktop.DesktopRenderOutput.new(surf, self.layout_runs, self.style_evals);
-        if !self.modal_open {
+        if !self.any_modal_open() {
             let fnid = self.focus.focused_node_id;
             if fnid == self.search_input_node_id {
                 self.estimate_caret_logical_for_input(fnid, self.search_editor^) match {
@@ -3150,6 +3475,16 @@ impl StarterAppPage {
             }
             self.smoke_checks.stage = 10;
             return Option.<desktop.SmokeAction>.Some(desktop.SmokeAction.RequestClose);
+        }
+        if st == 10 && self.close_modal_open {
+            // Only reached if Stage 5 Save was intentionally refused (e.g. corrupt-file overwrite guard).
+            // Discard cleanly so the smoke harness exits immediately with saved_in_memory=false (exit 81)
+            // instead of hanging until the watchdog timer expires!
+            self.smoke_checks.stage = 11;
+            return self.node_center_logical(self.close_discard_btn_node_id) match {
+                Option.Some(p) => Option.<desktop.SmokeAction>.Some(desktop.SmokeAction.ClickLogical(p.x, p.y)),
+                Option.None() => Option.<desktop.SmokeAction>.None(),
+            };
         }
         return Option.<desktop.SmokeAction>.None();
     }

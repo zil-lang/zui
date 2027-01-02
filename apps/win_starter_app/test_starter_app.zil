@@ -65,6 +65,22 @@ fn click_node(page: app_page.StarterAppPage~, node_id: u64) -> bool {
     return true;
 }
 
+fn click_node_outcome(page: app_page.StarterAppPage~, node_id: u64) -> Option<desktop.DesktopEventOutcome> {
+    page.ensure_layout();
+    let pt = page.node_center_logical(node_id) match {
+        Option.Some(p) => p,
+        Option.None() => { return Option.<desktop.DesktopEventOutcome>.None(); }
+    };
+    let mods = zui_abi.Modifiers.none();
+    let _ = page.handle_desktop_event(desktop.DesktopInputEvent.PointerMove(pt.x, pt.y, 0u32, mods));
+    let out_dn = page.handle_desktop_event(desktop.DesktopInputEvent.PointerDown(pt.x, pt.y, 1u32, mods));
+    let out_up = page.handle_desktop_event(desktop.DesktopInputEvent.PointerUp(pt.x, pt.y, 1u32, mods));
+    return Option.<desktop.DesktopEventOutcome>.Some(desktop.DesktopEventOutcome {
+        needs_redraw: out_dn.needs_redraw || out_up.needs_redraw,
+        should_close: out_dn.should_close || out_up.should_close,
+    });
+}
+
 // Test 1: Initial render produces valid non-empty SoftwareSurface, BGRA32 DIB, and P6 PPM.
 pub fn test_starter_initial_render_and_dib_packing() -> i32 {
     var page = app_page.StarterAppPage.new();
@@ -211,10 +227,14 @@ pub fn test_starter_modal_esc_and_focus_restoration() -> i32 {
     var page = app_page.StarterAppPage.new();
     let _ = page.render_frame(1024, 680, 1.0);
 
-    // Open modal via trigger button
+    // Open modal via trigger button & verify clarified review-flag-only wording!
     if !click_node(page~, page.modal_trigger_btn_node_id) { return 1; }
     if !page.modal_open { return 2; }
     if page.focus.focused_node_id == page.modal_trigger_btn_node_id { return 3; }
+    let mb_idx = page.tree.find_index_by_node_id(page.modal_body_node_id);
+    if mb_idx < 0 { return 13; }
+    let mb_txt = page.tree.nodes.as_slice()[mb_idx].text.as_slice();
+    if !bytes_contains(mb_txt, "仅更新") || !bytes_contains(mb_txt, "不会自动保存") { return 14; }
 
     // Background click (theme button) MUST be blocked while modal is open!
     let dark_before = page.dark_theme;
@@ -235,6 +255,7 @@ pub fn test_starter_modal_esc_and_focus_restoration() -> i32 {
     if !click_node(page~, page.modal_confirm_btn_node_id) { return 10; }
     if page.modal_open || !page.focus_restored_after_modal { return 11; }
     if page.modal_confirm_count != 1u64 || !page.tasks.as_slice()[0].reviewed { return 12; }
+    if !bytes_contains(page.status_banner.as_slice(), "仅更新「已复核」标记") { return 15; }
     return 0;
 }
 
@@ -297,8 +318,10 @@ pub fn test_starter_full_smoke_script_replay() -> i32 {
                         let _ = smoke_page.handle_desktop_event(desktop.DesktopInputEvent.Wheel(x, y, 0.0, dy, zui_abi.Modifiers.none()));
                     }
                     desktop.SmokeAction.RequestClose => {
-                        let _ = smoke_page.handle_desktop_event(desktop.DesktopInputEvent.CloseRequested);
-                        closed = true;
+                        let cout = smoke_page.handle_desktop_event(desktop.DesktopInputEvent.CloseRequested);
+                        if cout.should_close {
+                            closed = true;
+                        }
                     }
                 };
             }
@@ -528,6 +551,56 @@ fn verify_layout_at_dpi(page: app_page.StarterAppPage~, dpi: u32, scale: f64) ->
         }
         ai += 1;
     }
+
+    // 6. Close-confirmation modal geometry fits strictly inside viewport with ZERO clipping & ZERO button overlap!
+    page.open_close_confirm_modal();
+    page.ensure_layout();
+    let cp_idx = page.tree.find_index_by_node_id(page.close_modal_popup_node_id);
+    if cp_idx < 0 { page.cancel_close_confirm_modal(); return 70; }
+    let cp_r = page.tree.nodes.as_slice()[cp_idx].rect;
+    if cp_r.is_empty() || cp_r.x < 0.0 || cp_r.y < 0.0 || cp_r.right() > lw + 0.05 || cp_r.bottom() > lh + 0.05 {
+        page.cancel_close_confirm_modal();
+        return 71;
+    }
+    if !check_child_inside_parent(page, page.close_modal_popup_node_id, page.close_modal_card_node_id, 140.0) {
+        page.cancel_close_confirm_modal();
+        return 72;
+    }
+    if !check_child_inside_parent(page, page.close_modal_card_node_id, page.close_modal_title_node_id, 18.0) {
+        page.cancel_close_confirm_modal();
+        return 73;
+    }
+    if !check_child_inside_parent(page, page.close_modal_card_node_id, page.close_modal_body_node_id, 40.0) {
+        page.cancel_close_confirm_modal();
+        return 74;
+    }
+    if !check_child_inside_parent(page, page.close_modal_card_node_id, page.close_modal_btns_row_node_id, 24.0) {
+        page.cancel_close_confirm_modal();
+        return 75;
+    }
+    let cm_btns: [u64; 3] = [
+        page.close_save_btn_node_id,
+        page.close_discard_btn_node_id,
+        page.close_cancel_btn_node_id,
+    ];
+    var cm_prev_right: f64 = -1.0;
+    var bi: i64 = 0;
+    while bi < 3 {
+        if !check_child_inside_parent(page, page.close_modal_btns_row_node_id, cm_btns[bi], 24.0) {
+            page.cancel_close_confirm_modal();
+            return 76 + i32(bi);
+        }
+        let bidx = page.tree.find_index_by_node_id(cm_btns[bi]);
+        let br = page.tree.nodes.as_slice()[bidx].rect;
+        if cm_prev_right >= 0.0 && br.x < cm_prev_right - 0.05 {
+            page.cancel_close_confirm_modal();
+            return 80 + i32(bi);
+        }
+        cm_prev_right = br.right();
+        bi += 1;
+    }
+    page.cancel_close_confirm_modal();
+    page.ensure_layout();
     return 0;
 }
 
@@ -952,4 +1025,257 @@ pub fn test_starter_ime_focus_switch_cancels_preedit_and_rapid_commits() -> i32 
     if page.note_editor.has_preedit() { return 8; }
     return 0;
 }
+
+// Test 15: Clean close succeeds immediately; dirty close opens close-confirm modal;
+// Esc AND Cancel restore exact focus, caret/selection, and unsaved draft; active IME preedit also guards close!
+pub fn test_starter_close_guard_clean_and_cancel_restores_focus_and_caret() -> i32 {
+    // 1. Clean app -> CloseRequested returns should_close == true immediately (zero friction!)
+    var clean_page = app_page.StarterAppPage.new();
+    clean_page.ensure_layout();
+    if clean_page.has_unsaved_changes() { return 1; }
+    let clean_out = clean_page.handle_desktop_event(desktop.DesktopInputEvent.CloseRequested);
+    if !clean_out.should_close || clean_page.close_modal_open { return 2; }
+
+    // 2. Dirty title input with caret positioned in the middle (and non-trivial selection)
+    var page = app_page.StarterAppPage.new();
+    page.ensure_layout();
+    if !click_node(page~, page.title_input_node_id) { return 3; }
+    let _ = page.handle_desktop_event(desktop.DesktopInputEvent.TextInput(clone_bytes("ABCDEF")));
+    if !page.draft_dirty || !page.has_unsaved_changes() { return 4; }
+    let want_title = clone_bytes(page.draft_title_bytes());
+
+    let no_mods = zui_abi.Modifiers.none();
+    let shift_mods = zui_abi.Modifiers.new(true, false, false, false);
+    // Move Left twice, then Shift+Left twice -> caret strictly inside text!
+    let (ke_l1, ks_l1) = desktop.translate_vk_to_key_event(37, 1, true, no_mods, 100u64);
+    let (ke_l2, ks_l2) = desktop.translate_vk_to_key_event(37, 1, true, no_mods, 110u64);
+    let (ke_sl1, ks_sl1) = desktop.translate_vk_to_key_event(37, 1, true, shift_mods, 120u64);
+    let (ke_sl2, ks_sl2) = desktop.translate_vk_to_key_event(37, 1, true, shift_mods, 130u64);
+    let _ = page.handle_desktop_event(desktop.DesktopInputEvent.KeyDown(ke_l1, ks_l1));
+    let _ = page.handle_desktop_event(desktop.DesktopInputEvent.KeyDown(ke_l2, ks_l2));
+    let _ = page.handle_desktop_event(desktop.DesktopInputEvent.KeyDown(ke_sl1, ks_sl1));
+    let _ = page.handle_desktop_event(desktop.DesktopInputEvent.KeyDown(ke_sl2, ks_sl2));
+    let want_anchor = page.title_editor.sel_anchor();
+    let want_caret = page.title_editor.caret_byte();
+    if want_caret <= 0 || want_caret >= want_title.len() || want_anchor == want_caret { return 5; }
+    if page.focus.focused_node_id != page.title_input_node_id { return 6; }
+
+    // 3. CloseRequested -> MUST block close & open close-confirmation modal!
+    let block_out = page.handle_desktop_event(desktop.DesktopInputEvent.CloseRequested);
+    if block_out.should_close || !block_out.needs_redraw || !page.close_modal_open { return 7; }
+
+    // Repeated CloseRequested while modal is already open MUST stay guarded!
+    let block_again = page.handle_desktop_event(desktop.DesktopInputEvent.CloseRequested);
+    if block_again.should_close || !page.close_modal_open { return 8; }
+
+    // 4. Press Esc -> closes modal, restores exact focus to title_input_node_id, preserves caret & draft!
+    let (ke_esc, ks_esc) = desktop.translate_vk_to_key_event(27, 1, true, no_mods, 200u64);
+    let esc_out = page.handle_desktop_event(desktop.DesktopInputEvent.KeyDown(ke_esc, ks_esc));
+    if esc_out.should_close || page.close_modal_open { return 9; }
+    if page.focus.focused_node_id != page.title_input_node_id { return 10; }
+    if !page.draft_dirty || !bytes_eq(page.draft_title_bytes(), want_title.as_slice()) { return 11; }
+    if page.title_editor.sel_anchor() != want_anchor || page.title_editor.caret_byte() != want_caret { return 12; }
+
+    // 5. Re-trigger CloseRequested and click "取消（返回编辑）" -> exact same restoration!
+    let block_out2 = page.handle_desktop_event(desktop.DesktopInputEvent.CloseRequested);
+    if block_out2.should_close || !page.close_modal_open { return 13; }
+    let cancel_out = click_node_outcome(page~, page.close_cancel_btn_node_id) match {
+        Option.Some(o) => o,
+        Option.None() => { return 14; }
+    };
+    if cancel_out.should_close || page.close_modal_open { return 15; }
+    if page.focus.focused_node_id != page.title_input_node_id { return 16; }
+    if !page.draft_dirty || !bytes_eq(page.draft_title_bytes(), want_title.as_slice()) { return 17; }
+    if page.title_editor.sel_anchor() != want_anchor || page.title_editor.caret_byte() != want_caret { return 18; }
+
+    // 6. Active IME preedit on an otherwise clean row ALSO blocks close!
+    var ime_page = app_page.StarterAppPage.new();
+    ime_page.ensure_layout();
+    if !click_node(ime_page~, ime_page.title_input_node_id) { return 19; }
+    let _ = ime_page.handle_desktop_event(desktop.DesktopInputEvent.ImePreedit(clone_bytes("ceshi"), 5));
+    if !ime_page.has_unsaved_changes() { return 20; }
+    let ime_block = ime_page.handle_desktop_event(desktop.DesktopInputEvent.CloseRequested);
+    if ime_block.should_close || !ime_page.close_modal_open { return 21; }
+    let _ = click_node_outcome(ime_page~, ime_page.close_cancel_btn_node_id);
+    if ime_page.close_modal_open || !ime_page.title_editor.has_preedit() { return 22; }
+    if ime_page.focus.focused_node_id != ime_page.title_input_node_id { return 23; }
+
+    // 7. If review confirm modal was open while a draft is dirty, CloseRequested cleanly switches to close modal!
+    page.open_confirm_modal();
+    if !page.modal_open { return 24; }
+    let sw_out = page.handle_desktop_event(desktop.DesktopInputEvent.CloseRequested);
+    if sw_out.should_close || page.modal_open || !page.close_modal_open { return 25; }
+    if !page.draft_dirty || !bytes_eq(page.draft_title_bytes(), want_title.as_slice()) { return 26; }
+    return 0;
+}
+
+// Test 16: Multi-row pending draft (while viewing a clean row!) + unsaved new task BOTH block close,
+// and clicking "保存并关闭" atomically persists BOTH to disk and survives fresh process restart!
+pub fn test_starter_close_guard_multi_row_draft_and_new_task_save_and_reopen() -> i32 {
+    let tmp_dir = resolve_test_temp_dir();
+    let stamp = i64(time.monotonic_ns());
+
+    var data_path: Vec<u8> = Vec.new();
+    append_bytes(data_path~, tmp_dir.as_slice());
+    append_bytes(data_path~, "/zui_starter_r27_close_save_");
+    append_i64(data_path~, stamp);
+    append_bytes(data_path~, ".zdata");
+    let _ = fs.remove_file(data_path.as_slice());
+
+    // 1. Verify standalone unsaved "+ 新建任务" (without editing its title!) blocks close!
+    var new_only_page = app_page.StarterAppPage.new_with_data_file(data_path.as_slice());
+    new_only_page.ensure_layout();
+    if !click_node(new_only_page~, new_only_page.new_task_btn_node_id) { return 1; }
+    if new_only_page.unsaved_new_task_count != 1 || new_only_page.draft_dirty { return 2; }
+    if !new_only_page.has_unsaved_changes() { return 3; }
+    let new_block = new_only_page.handle_desktop_event(desktop.DesktopInputEvent.CloseRequested);
+    if new_block.should_close || !new_only_page.close_modal_open { return 4; }
+
+    // 2. Full multi-row draft + unsaved new task flow on --data-file:
+    var page = app_page.StarterAppPage.new_with_data_file(data_path.as_slice());
+    page.ensure_layout();
+
+    // Edit Row 0 (T-101) unsaved
+    if !click_node(page~, page.title_input_node_id) { return 5; }
+    let _ = page.handle_desktop_event(desktop.DesktopInputEvent.TextInput(clone_bytes(" [跨行草稿]")));
+    if !page.draft_dirty { return 6; }
+    let want_row0_title = clone_bytes(page.draft_title_bytes());
+
+    // Switch to Row 1 (T-102, CLEAN!)
+    let slot1 = page.list_slot_node_ids.as_slice()[1];
+    if !click_node(page~, slot1) { return 7; }
+    if page.selected_task_idx != 1 || page.draft_dirty { return 8; }
+    if !page.has_pending_draft(101u64) || !page.has_unsaved_changes() { return 9; }
+
+    // Send CloseRequested while on clean Row 1 -> MUST block close because Row 0 has pending draft!
+    let r1_block = page.handle_desktop_event(desktop.DesktopInputEvent.CloseRequested);
+    if r1_block.should_close || !page.close_modal_open { return 10; }
+
+    // Cancel via Esc, then click "+ 新建任务" (brand-new T-108, never saved!)
+    let (ke_esc, ks_esc) = desktop.translate_vk_to_key_event(27, 1, true, zui_abi.Modifiers.none(), 300u64);
+    let _ = page.handle_desktop_event(desktop.DesktopInputEvent.KeyDown(ke_esc, ks_esc));
+    if page.close_modal_open { return 11; }
+
+    if !click_node(page~, page.new_task_btn_node_id) { return 12; }
+    if page.tasks.len() != 8 || page.unsaved_new_task_count != 1 { return 13; }
+    if !page.has_pending_draft(101u64) || !page.has_unsaved_changes() { return 14; }
+    let want_new_code = clone_bytes(page.tasks.as_slice()[7].code.as_slice());
+
+    // Send CloseRequested -> opens close-confirm modal -> click "保存并关闭"!
+    let close_req = page.handle_desktop_event(desktop.DesktopInputEvent.CloseRequested);
+    if close_req.should_close || !page.close_modal_open { return 15; }
+
+    let save_close_out = click_node_outcome(page~, page.close_save_btn_node_id) match {
+        Option.Some(o) => o,
+        Option.None() => { return 16; }
+    };
+    if !save_close_out.should_close || page.close_modal_open || !page.close_confirmed_ready { return 17; }
+    if page.has_unsaved_changes() || page.unsaved_new_task_count != 0 || page.drafts.len() != 0 { return 18; }
+    if !fs.exists(data_path.as_slice()) { return 19; }
+
+    // Fresh restart from disk verifies BOTH Row 0's cross-row draft AND new T-108 survived!
+    var reopened = app_page.StarterAppPage.new_with_data_file(data_path.as_slice());
+    if !reopened.loaded_from_disk || reopened.persistence_load_error { return 20; }
+    if reopened.tasks.len() != 8 { return 21; }
+    if !bytes_eq(reopened.tasks.as_slice()[0].title.as_slice(), want_row0_title.as_slice()) { return 22; }
+    if !bytes_eq(reopened.tasks.as_slice()[7].code.as_slice(), want_new_code.as_slice()) { return 23; }
+
+    let _ = fs.remove_file(data_path.as_slice());
+    return 0;
+}
+
+// Test 17: Save failure on "保存并关闭" (corrupt-file guard AND nonexistent parent dir) MUST block close,
+// roll back in-memory tasks, preserve drafts & damaged file bytes; "放弃并关闭" closes cleanly!
+pub fn test_starter_close_guard_save_failure_blocks_close_and_discard_closes() -> i32 {
+    let tmp_dir = resolve_test_temp_dir();
+    let stamp = i64(time.monotonic_ns());
+
+    var corrupt_path: Vec<u8> = Vec.new();
+    append_bytes(corrupt_path~, tmp_dir.as_slice());
+    append_bytes(corrupt_path~, "/zui_starter_r27_corrupt_close_");
+    append_i64(corrupt_path~, stamp);
+    append_bytes(corrupt_path~, ".zdata");
+
+    var bad_dir_path: Vec<u8> = Vec.new();
+    append_bytes(bad_dir_path~, tmp_dir.as_slice());
+    append_bytes(bad_dir_path~, "/zui_r27_nonexistent_dir_");
+    append_i64(bad_dir_path~, stamp);
+    append_bytes(bad_dir_path~, "/tasks.zdata");
+
+    let _ = fs.remove_file(corrupt_path.as_slice());
+
+    // 1. Corrupt truncated file: "保存并关闭" MUST refuse overwrite, block close, preserve draft & damaged file!
+    var seed = app_page.StarterAppPage.new();
+    let valid_bytes = app_page.serialize_starter_tasks_v1(seed.tasks.as_slice(), seed.next_task_id);
+    let damaged_bytes = clone_bytes(valid_bytes.as_slice()[0..(valid_bytes.len() - 12)]^);
+    let wrote = fs.write_bytes(corrupt_path.as_slice(), damaged_bytes.as_slice()) match {
+        .ok(_) => true,
+        .err(_) => false,
+    };
+    if !wrote { return 1; }
+
+    var page_corrupt = app_page.StarterAppPage.new_with_data_file(corrupt_path.as_slice());
+    page_corrupt.ensure_layout();
+    if !page_corrupt.persistence_load_error { return 2; }
+    let orig_t0_title = clone_bytes(page_corrupt.tasks.as_slice()[0].title.as_slice());
+
+    if !click_node(page_corrupt~, page_corrupt.title_input_node_id) { return 3; }
+    let _ = page_corrupt.handle_desktop_event(desktop.DesktopInputEvent.TextInput(clone_bytes(" [受保护]")));
+    if !page_corrupt.draft_dirty { return 4; }
+    let draft_t0 = clone_bytes(page_corrupt.draft_title_bytes());
+
+    let c_req = page_corrupt.handle_desktop_event(desktop.DesktopInputEvent.CloseRequested);
+    if c_req.should_close || !page_corrupt.close_modal_open { return 5; }
+
+    let c_save_out = click_node_outcome(page_corrupt~, page_corrupt.close_save_btn_node_id) match {
+        Option.Some(o) => o,
+        Option.None() => { return 6; }
+    };
+    if c_save_out.should_close || page_corrupt.close_modal_open || page_corrupt.close_confirmed_ready { return 7; }
+    if !page_corrupt.draft_dirty || !bytes_eq(page_corrupt.draft_title_bytes(), draft_t0.as_slice()) { return 8; }
+    if !bytes_eq(page_corrupt.tasks.as_slice()[0].title.as_slice(), orig_t0_title.as_slice()) { return 9; }
+    if page_corrupt.focus.focused_node_id != page_corrupt.title_input_node_id { return 10; }
+    if !bytes_contains(page_corrupt.status_banner.as_slice(), "禁止覆盖原件") { return 11; }
+
+    let after_bytes = fs.read_to_bytes(corrupt_path.as_slice()) match {
+        .ok(b) => b,
+        .err(_) => { return 12; }
+    };
+    if !bytes_eq(after_bytes.as_slice(), damaged_bytes.as_slice()) { return 13; }
+
+    // 2. Nonexistent parent directory: "保存并关闭" MUST ALSO fail cleanly, block close, & preserve draft!
+    var page_bad = app_page.StarterAppPage.new_with_data_file(bad_dir_path.as_slice());
+    page_bad.ensure_layout();
+    let bad_orig_t0 = clone_bytes(page_bad.tasks.as_slice()[0].title.as_slice());
+    if !click_node(page_bad~, page_bad.title_input_node_id) { return 14; }
+    let _ = page_bad.handle_desktop_event(desktop.DesktopInputEvent.TextInput(clone_bytes(" [写盘失败]")));
+    if !page_bad.draft_dirty { return 15; }
+    let bad_draft_t0 = clone_bytes(page_bad.draft_title_bytes());
+
+    let b_req = page_bad.handle_desktop_event(desktop.DesktopInputEvent.CloseRequested);
+    if b_req.should_close || !page_bad.close_modal_open { return 16; }
+
+    let b_save_out = click_node_outcome(page_bad~, page_bad.close_save_btn_node_id) match {
+        Option.Some(o) => o,
+        Option.None() => { return 17; }
+    };
+    if b_save_out.should_close || page_bad.close_modal_open || page_bad.close_confirmed_ready { return 18; }
+    if !page_bad.draft_dirty || !bytes_eq(page_bad.draft_title_bytes(), bad_draft_t0.as_slice()) { return 19; }
+    if !bytes_eq(page_bad.tasks.as_slice()[0].title.as_slice(), bad_orig_t0.as_slice()) { return 20; }
+    if !bytes_contains(page_bad.status_banner.as_slice(), "关闭前保存失败") { return 21; }
+
+    // 3. Re-trigger CloseRequested and click "放弃并关闭" -> returns should_close == true!
+    let d_req = page_bad.handle_desktop_event(desktop.DesktopInputEvent.CloseRequested);
+    if d_req.should_close || !page_bad.close_modal_open { return 22; }
+    let disc_out = click_node_outcome(page_bad~, page_bad.close_discard_btn_node_id) match {
+        Option.Some(o) => o,
+        Option.None() => { return 23; }
+    };
+    if !disc_out.should_close || page_bad.close_modal_open || !page_bad.close_confirmed_ready { return 24; }
+    if page_bad.has_unsaved_changes() { return 25; }
+
+    let _ = fs.remove_file(corrupt_path.as_slice());
+    return 0;
+}
+
 
