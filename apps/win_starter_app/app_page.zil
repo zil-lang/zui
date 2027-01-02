@@ -1264,26 +1264,42 @@ impl StarterAppPage {
         );
 
         // --- 5. Modal / Popup Overlay: Unsaved-Changes Close Confirmation (initially hidden) ---
-        let close_title_raw = u.txt("tx-ink fs-15 lh-22 shrink-0", "未保存更改提醒");
-        let close_title_el = u.with_dynamic_style(close_title_raw, zui_style.DynamicStyleParams.with_size(470.0, 26.0));
-        let close_body_raw = u.txt(
-            "tx-mut fs-13 lh-18 shrink-0",
-            "检测到未保存的编辑草稿或新建任务（共 1 项未保存）。关闭前请选择保存、放弃或取消返回编辑。",
-        );
-        let close_body_el = u.with_dynamic_style(close_body_raw, zui_style.DynamicStyleParams.with_size(470.0, 60.0));
-        let close_save_raw = u.btn("Act px-10 py-6 fs-13 lh-18 shrink-0", "保存并关闭", act_close_save_all());
-        let close_save_el = u.with_dynamic_style(close_save_raw, zui_style.DynamicStyleParams.with_size(128.0, 34.0));
+        let is_disk_mode = data_file.len() > 0;
+        let close_title_init = if is_disk_mode {
+            "未保存更改提醒"
+        } else {
+            "未保存更改提醒（内存演示模式 · 不写盘）"
+        };
+        let close_body_init = if is_disk_mode {
+            "检测到未保存的编辑草稿或新建任务（共 1 项未保存）。关闭前请选择「保存并关闭」「放弃并关闭」或「取消（返回编辑）」。"
+        } else {
+            "当前为内存演示模式，不会写入磁盘，关闭退出后所有更改均不保留（共 1 项未保存）。请选择「仅更新内存并关闭（退出后不保留）」「放弃并关闭」或「取消（返回编辑）」。"
+        };
+        let close_save_label_init = if is_disk_mode {
+            "保存并关闭"
+        } else {
+            "仅更新内存并关闭（退出后不保留）"
+        };
+        let close_save_w_init = if is_disk_mode { 128.0 } else { 254.0 };
+        let close_disc_w_init = if is_disk_mode { 128.0 } else { 104.0 };
+        let close_canc_w_init = if is_disk_mode { 172.0 } else { 134.0 };
+        let close_title_raw = u.txt("tx-ink fs-15 lh-22 shrink-0", close_title_init);
+        let close_title_el = u.with_dynamic_style(close_title_raw, zui_style.DynamicStyleParams.with_size(510.0, 26.0));
+        let close_body_raw = u.txt("tx-mut fs-13 lh-18 shrink-0", close_body_init);
+        let close_body_el = u.with_dynamic_style(close_body_raw, zui_style.DynamicStyleParams.with_size(510.0, 60.0));
+        let close_save_raw = u.btn("Act px-10 py-6 fs-13 lh-18 shrink-0", close_save_label_init, act_close_save_all());
+        let close_save_el = u.with_dynamic_style(close_save_raw, zui_style.DynamicStyleParams.with_size(close_save_w_init, 34.0));
         let close_discard_raw = u.btn("Sec px-10 py-6 fs-13 lh-18 shrink-0", "放弃并关闭", act_close_discard());
-        let close_discard_el = u.with_dynamic_style(close_discard_raw, zui_style.DynamicStyleParams.with_size(128.0, 34.0));
+        let close_discard_el = u.with_dynamic_style(close_discard_raw, zui_style.DynamicStyleParams.with_size(close_disc_w_init, 34.0));
         let close_cancel_raw = u.btn("Sec px-10 py-6 fs-13 lh-18 shrink-0", "取消（返回编辑）", act_close_cancel());
-        let close_cancel_el = u.with_dynamic_style(close_cancel_raw, zui_style.DynamicStyleParams.with_size(172.0, 34.0));
+        let close_cancel_el = u.with_dynamic_style(close_cancel_raw, zui_style.DynamicStyleParams.with_size(close_canc_w_init, 34.0));
         let close_btns_row_raw = u.row3("gap-8 items-center shrink-0", close_save_el, close_discard_el, close_cancel_el);
-        let close_btns_row = u.with_dynamic_style(close_btns_row_raw, zui_style.DynamicStyleParams.with_size(470.0, 34.0));
+        let close_btns_row = u.with_dynamic_style(close_btns_row_raw, zui_style.DynamicStyleParams.with_size(510.0, 34.0));
         let close_card_raw = u.col3("Panel p-12 gap-10 shrink-0", close_title_el, close_body_el, close_btns_row);
-        let close_card = u.with_dynamic_style(close_card_raw, zui_style.DynamicStyleParams.with_size(500.0, 204.0));
+        let close_card = u.with_dynamic_style(close_card_raw, zui_style.DynamicStyleParams.with_size(540.0, 204.0));
         let close_anchor = zui_abi.PopupAnchor.below(zui_abi.RectF.new(120.0, 110.0, 10.0, 10.0));
         let close_popup_el = u.popup(
-            "Panel p-4 min-w-512 min-h-216",
+            "Panel p-4 min-w-552 min-h-216",
             save_btn_el.node_id,
             close_anchor,
             true,
@@ -1907,14 +1923,32 @@ impl StarterAppPage {
             let _ = self.tree.set_node_text(self.modal_body_node_id, mbody.as_slice());
         }
 
-        // 5. Unsaved-changes close-confirmation modal popup body
-        var cbody: Vec<u8> = Vec.new();
+        // 5. Unsaved-changes close-confirmation modal popup title, body, and primary button label
         let unsaved_n = self.unsaved_changes_count();
-        append_bytes(cbody~, "检测到未保存的编辑草稿或新建任务（共 ");
-        append_i64(cbody~, if unsaved_n > 0 { unsaved_n } else { 1 });
-        append_bytes(cbody~, " 项未保存）。关闭前请选择保存、放弃或取消返回编辑。");
-        if self.persistence_load_error {
-            append_bytes(cbody~, "（注意：原损坏数据文件受保护，禁止覆盖原件）");
+        let display_n = if unsaved_n > 0 { unsaved_n } else { 1 };
+        let has_edit_preedit = self.title_editor.has_preedit() || self.note_editor.has_preedit();
+        var cbody: Vec<u8> = Vec.new();
+        if self.is_disk_persistence_enabled() {
+            let _ = self.tree.set_node_text(self.close_modal_title_node_id, "未保存更改提醒");
+            let _ = self.tree.set_node_text(self.close_save_btn_node_id, "保存并关闭");
+            append_bytes(cbody~, "检测到未保存的编辑草稿或新建任务（共 ");
+            append_i64(cbody~, display_n);
+            append_bytes(cbody~, " 项未保存）。关闭前请选择「保存并关闭」「放弃并关闭」或「取消（返回编辑）」。");
+            if has_edit_preedit {
+                append_bytes(cbody~, "（存在未确认的输入法预编辑，不会自动落盘，点击保存将返回编辑以先确认或取消）");
+            }
+            if self.persistence_load_error {
+                append_bytes(cbody~, "（注意：原损坏数据文件受保护，禁止覆盖原件）");
+            }
+        } else {
+            let _ = self.tree.set_node_text(self.close_modal_title_node_id, "未保存更改提醒（内存演示模式 · 不写盘）");
+            let _ = self.tree.set_node_text(self.close_save_btn_node_id, "仅更新内存并关闭（退出后不保留）");
+            append_bytes(cbody~, "当前为内存演示模式，不会写入磁盘，关闭退出后所有更改均不保留（共 ");
+            append_i64(cbody~, display_n);
+            append_bytes(cbody~, " 项未保存）。请选择「仅更新内存并关闭（退出后不保留）」「放弃并关闭」或「取消（返回编辑）」。");
+            if has_edit_preedit {
+                append_bytes(cbody~, "（存在未确认的输入法预编辑，点击后将返回编辑以先确认或取消）");
+            }
         }
         let _ = self.tree.set_node_text(self.close_modal_body_node_id, cbody.as_slice());
 
@@ -2421,12 +2455,47 @@ impl StarterAppPage {
         self.close_modal_open = true;
         self.close_confirmed_ready = false;
         self.focus.push_modal(self.tree~, self.close_modal_popup_node_id);
-        self.set_status_banner("检测到未保存更改 · 请在关闭确认弹层中选择「保存并关闭」「放弃并关闭」或「取消」");
+        if self.is_disk_persistence_enabled() {
+            self.set_status_banner("检测到未保存更改 · 请在关闭确认弹层中选择「保存并关闭」「放弃并关闭」或「取消（返回编辑）」");
+        } else {
+            self.set_status_banner("检测到未保存更改（内存演示模式，不写磁盘、退出后不保留） · 请在关闭确认弹层中选择「仅更新内存并关闭（退出后不保留）」「放弃并关闭」或「取消（返回编辑）」");
+        }
         self.sync_ui_nodes();
     }
 
     pub fn confirm_close_save_all(self~, ts_ns: u64) -> bool {
         if !self.close_modal_open {
+            return false;
+        }
+        let _ = ts_ns;
+
+        // P0 IME negotiation guard: uncommitted IME preedit MUST NEVER be persisted to disk or auto-committed!
+        // When composition is unresolved, dismiss the close modal and return focus to the active editor so
+        // the user can explicitly commit (`ImeCommit`) or cancel (`ImeCancel`) with the IME first.
+        if self.title_editor.has_preedit() || self.note_editor.has_preedit() {
+            self.close_modal_open = false;
+            self.close_confirmed_ready = false;
+            let _ = self.focus.pop_modal(self.tree~);
+            let target_focus = if self.pre_close_modal_focus_node_id == self.title_input_node_id
+                && self.title_editor.has_preedit()
+            {
+                self.title_input_node_id
+            } else if self.pre_close_modal_focus_node_id == self.note_input_node_id
+                && self.note_editor.has_preedit()
+            {
+                self.note_input_node_id
+            } else if self.title_editor.has_preedit() {
+                self.title_input_node_id
+            } else {
+                self.note_input_node_id
+            };
+            let _ = self.focus.focus_node(self.tree~, target_focus);
+            if self.is_disk_persistence_enabled() {
+                self.set_status_banner("存在未确认的输入法预编辑，请先确认或取消输入后再保存并关闭（已返回编辑，原文件未改动）");
+            } else {
+                self.set_status_banner("存在未确认的输入法预编辑，请先确认或取消输入后再关闭（已返回编辑，未写磁盘）");
+            }
+            self.sync_ui_nodes();
             return false;
         }
 
@@ -2468,15 +2537,14 @@ impl StarterAppPage {
             di += 1;
         }
 
-        // 2. Apply current selected row if dirty or has active IME preedit
-        let cur_has_preedit = self.title_editor.has_preedit() || self.note_editor.has_preedit();
-        if (self.draft_dirty || cur_has_preedit)
+        // 2. Apply current selected row if dirty (committed text ONLY — NEVER display_text_bytes!)
+        if self.draft_dirty
             && self.selected_task_idx >= 0
             && self.selected_task_idx < self.tasks.len()
         {
             let tidx = self.selected_task_idx;
-            let new_title = self.title_editor.display_text_bytes();
-            let new_note = self.note_editor.display_text_bytes();
+            let new_title = clone_bytes(self.title_editor.committed_bytes());
+            let new_note = clone_bytes(self.note_editor.committed_bytes());
             let new_tag = if self.draft_priority >= 80 {
                 clone_bytes("P0")
             } else if self.draft_priority >= 60 {
@@ -2508,15 +2576,7 @@ impl StarterAppPage {
             }
         }
 
-        // 4. Save succeeded: commit any active preedits, clear all drafts & unsaved counters, allow close!
-        if self.title_editor.has_preedit() {
-            let tp = clone_bytes(self.title_editor.preedit_bytes());
-            let _ = self.title_editor.commit_ime_preedit(tp.as_slice(), ts_ns);
-        }
-        if self.note_editor.has_preedit() {
-            let np = clone_bytes(self.note_editor.preedit_bytes());
-            let _ = self.note_editor.commit_ime_preedit(np.as_slice(), ts_ns);
-        }
+        // 4. Save succeeded: clear all drafts & unsaved counters, allow close!
         self.drafts.clear();
         self.draft_dirty = false;
         self.unsaved_new_task_count = 0;
@@ -2532,7 +2592,7 @@ impl StarterAppPage {
             append_bytes(ok_msg~, self.data_file_path.as_slice());
             self.set_status_banner(ok_msg.as_slice());
         } else {
-            self.set_status_banner("已保存全部未保存更改并关闭（内存模式）");
+            self.set_status_banner("已仅更新内存并关闭（内存演示模式，未写磁盘，退出后不保留）");
         }
         self.sync_ui_nodes();
         return true;
@@ -2681,7 +2741,7 @@ impl StarterAppPage {
                 let _ = self.tree.set_node_style_tokens(self.undo_btn_node_id, "Sec px-8 py-3 fs-12 lh-16 shrink-0");
                 let _ = self.tree.set_node_style_tokens(self.clear_filter_btn_node_id, "Sec px-8 py-3 fs-12 lh-16 shrink-0");
                 let _ = self.tree.set_node_style_tokens(self.status_banner_node_id, "Panel px-6 py-4 tx-ink fs-12 lh-16 shrink-0");
-                let _ = self.tree.set_node_style_tokens(self.close_modal_popup_node_id, "Panel p-4 min-w-452 min-h-192");
+                let _ = self.tree.set_node_style_tokens(self.close_modal_popup_node_id, "Panel p-4 min-w-492 min-h-192");
                 let _ = self.tree.set_node_style_tokens(self.close_modal_card_node_id, "Panel p-10 gap-8 shrink-0");
                 let _ = self.tree.set_node_style_tokens(self.close_modal_title_node_id, "tx-ink fs-14 lh-20 shrink-0");
                 let _ = self.tree.set_node_style_tokens(self.close_modal_body_node_id, "tx-mut fs-12 lh-16 shrink-0");
@@ -2720,7 +2780,7 @@ impl StarterAppPage {
                 let _ = self.tree.set_node_style_tokens(self.undo_btn_node_id, "Sec px-10 py-6 fs-13 lh-18 shrink-0");
                 let _ = self.tree.set_node_style_tokens(self.clear_filter_btn_node_id, "Sec px-10 py-6 fs-13 lh-18 shrink-0");
                 let _ = self.tree.set_node_style_tokens(self.status_banner_node_id, "Panel p-8 tx-ink fs-12 lh-18 shrink-0");
-                let _ = self.tree.set_node_style_tokens(self.close_modal_popup_node_id, "Panel p-4 min-w-512 min-h-216");
+                let _ = self.tree.set_node_style_tokens(self.close_modal_popup_node_id, "Panel p-4 min-w-552 min-h-216");
                 let _ = self.tree.set_node_style_tokens(self.close_modal_card_node_id, "Panel p-12 gap-10 shrink-0");
                 let _ = self.tree.set_node_style_tokens(self.close_modal_title_node_id, "tx-ink fs-15 lh-22 shrink-0");
                 let _ = self.tree.set_node_style_tokens(self.close_modal_body_node_id, "tx-mut fs-13 lh-18 shrink-0");
@@ -2844,15 +2904,27 @@ impl StarterAppPage {
         let _ = self.tree.set_node_dynamic_style(self.modal_body_node_id, zui_style.DynamicStyleParams.with_size(modal_inner_w, 56.0));
 
         // 4. Close-confirmation modal sizing for 100% / 125% / 150% DPI (zero clipping & zero button overlap!)
-        let cm_w = if compact { 440.0 } else { 500.0 };
+        let cm_w = if compact { 480.0 } else { 540.0 };
         let cm_h = if compact { 180.0 } else { 204.0 };
-        let cm_inner_w = if compact { 414.0 } else { 470.0 };
+        let cm_inner_w = if compact { 454.0 } else { 510.0 };
         let cm_title_h = if compact { 22.0 } else { 26.0 };
         let cm_body_h = if compact { 54.0 } else { 60.0 };
         let cm_btn_h = if compact { 30.0 } else { 34.0 };
-        let cm_save_w = if compact { 116.0 } else { 128.0 };
-        let cm_disc_w = if compact { 116.0 } else { 128.0 };
-        let cm_canc_w = if compact { 156.0 } else { 172.0 };
+        let cm_save_w = if self.is_disk_persistence_enabled() {
+            if compact { 116.0 } else { 128.0 }
+        } else {
+            if compact { 222.0 } else { 254.0 }
+        };
+        let cm_disc_w = if self.is_disk_persistence_enabled() {
+            if compact { 116.0 } else { 128.0 }
+        } else {
+            if compact { 92.0 } else { 104.0 }
+        };
+        let cm_canc_w = if self.is_disk_persistence_enabled() {
+            if compact { 156.0 } else { 172.0 }
+        } else {
+            if compact { 124.0 } else { 134.0 }
+        };
         let _ = self.tree.set_node_dynamic_style(self.close_modal_card_node_id, zui_style.DynamicStyleParams.with_size(cm_w, cm_h));
         let _ = self.tree.set_node_dynamic_style(self.close_modal_title_node_id, zui_style.DynamicStyleParams.with_size(cm_inner_w, cm_title_h));
         let _ = self.tree.set_node_dynamic_style(self.close_modal_body_node_id, zui_style.DynamicStyleParams.with_size(cm_inner_w, cm_body_h));

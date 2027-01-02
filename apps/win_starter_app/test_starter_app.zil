@@ -1278,4 +1278,177 @@ pub fn test_starter_close_guard_save_failure_blocks_close_and_discard_closes() -
     return 0;
 }
 
+fn node_text_bytes(page: app_page.StarterAppPage^, node_id: u64) -> [u8]^ {
+    let idx = page.tree.find_index_by_node_id(node_id);
+    if idx < 0 {
+        return "";
+    }
+    return page.tree.nodes.as_slice()[idx].text.as_slice();
+}
 
+// Test 18: GPT-6 Round-27 P0 regression — uncommitted IME preedit MUST NEVER be persisted to disk!
+// SaveAndClose while IME preedit is unresolved dismisses modal, returns focus to active editor,
+// preserves disk file untouched; ImeCancel closes cleanly; ImeCommit("确认") + SaveAndClose persists committed text.
+pub fn test_starter_close_guard_uncommitted_ime_preedit_never_persisted() -> i32 {
+    let tmp_dir = resolve_test_temp_dir();
+    let stamp = i64(time.monotonic_ns());
+
+    var data_path: Vec<u8> = Vec.new();
+    append_bytes(data_path~, tmp_dir.as_slice());
+    append_bytes(data_path~, "/zui_starter_r27_ime_preedit_close_");
+    append_i64(data_path~, stamp);
+    append_bytes(data_path~, ".zdata");
+    let _ = fs.remove_file(data_path.as_slice());
+
+    // Seed initial clean file on disk with default Row 0 title "渲染管线 DPI 自适应校验"
+    var seed = app_page.StarterAppPage.new_with_data_file(data_path.as_slice());
+    seed.ensure_layout();
+    if !seed.save_draft_in_memory() { return 1; }
+    if !fs.exists(data_path.as_slice()) { return 2; }
+    let orig_disk_bytes = fs.read_to_bytes(data_path.as_slice()) match {
+        .ok(b) => b,
+        .err(_) => { return 3; }
+    };
+
+    // 1. Exact GPT-6 repro: disk mode -> focus row 0 title -> ImePreedit("ceshi", 5) WITHOUT ImeCommit ->
+    //    CloseRequested -> click "保存并关闭" -> MUST stay open, return focus to editor, and NOT persist "ceshi"!
+    var page = app_page.StarterAppPage.new_with_data_file(data_path.as_slice());
+    page.ensure_layout();
+    if !page.loaded_from_disk || page.persistence_load_error { return 4; }
+    if !bytes_eq(page.tasks.as_slice()[0].title.as_slice(), "渲染管线 DPI 自适应校验") { return 5; }
+
+    if !click_node(page~, page.title_input_node_id) { return 6; }
+    let _ = page.handle_desktop_event(desktop.DesktopInputEvent.ImePreedit(clone_bytes("ceshi"), 5));
+    if !page.title_editor.has_preedit() { return 7; }
+    if !bytes_eq(page.draft_title_bytes(), "渲染管线 DPI 自适应校验") { return 8; }
+    if !page.has_unsaved_changes() { return 9; }
+
+    let close_req = page.handle_desktop_event(desktop.DesktopInputEvent.CloseRequested);
+    if close_req.should_close || !page.close_modal_open { return 10; }
+
+    let save_out = click_node_outcome(page~, page.close_save_btn_node_id) match {
+        Option.Some(o) => o,
+        Option.None() => { return 11; }
+    };
+    // MUST stay open (returned to editing), modal dismissed, focus back on title editor with preedit intact!
+    if save_out.should_close || page.close_modal_open || page.close_confirmed_ready { return 12; }
+    if page.focus.focused_node_id != page.title_input_node_id { return 13; }
+    if !page.title_editor.has_preedit() { return 14; }
+    if !bytes_contains(page.status_banner.as_slice(), "输入法预编辑") { return 15; }
+    if !bytes_eq(page.tasks.as_slice()[0].title.as_slice(), "渲染管线 DPI 自适应校验") { return 16; }
+
+    // Disk file MUST be byte-for-byte untouched and contain NO "ceshi"!
+    let disk_after_blocked = fs.read_to_bytes(data_path.as_slice()) match {
+        .ok(b) => b,
+        .err(_) => { return 17; }
+    };
+    if !bytes_eq(disk_after_blocked.as_slice(), orig_disk_bytes.as_slice()) { return 18; }
+    if bytes_contains(disk_after_blocked.as_slice(), "ceshi") { return 19; }
+
+    // Fresh instance reopened from disk MUST read exact committed title "渲染管线 DPI 自适应校验" without "ceshi"!
+    var reopened = app_page.StarterAppPage.new_with_data_file(data_path.as_slice());
+    if !reopened.loaded_from_disk || reopened.persistence_load_error { return 20; }
+    if !bytes_eq(reopened.tasks.as_slice()[0].title.as_slice(), "渲染管线 DPI 自适应校验") { return 21; }
+
+    // 2. Also verify note_editor uncommitted preedit blocks SaveAndClose & returns focus to note_input_node_id!
+    if !click_node(page~, page.note_input_node_id) { return 22; }
+    if page.title_editor.has_preedit() { return 23; }
+    let _ = page.handle_desktop_event(desktop.DesktopInputEvent.ImePreedit(clone_bytes("beizhu"), 6));
+    if !page.note_editor.has_preedit() { return 24; }
+    let n_req = page.handle_desktop_event(desktop.DesktopInputEvent.CloseRequested);
+    if n_req.should_close || !page.close_modal_open { return 25; }
+    let n_save_out = click_node_outcome(page~, page.close_save_btn_node_id) match {
+        Option.Some(o) => o,
+        Option.None() => { return 26; }
+    };
+    if n_save_out.should_close || page.close_modal_open || page.close_confirmed_ready { return 27; }
+    if page.focus.focused_node_id != page.note_input_node_id || !page.note_editor.has_preedit() { return 28; }
+
+    // 3. Send ImeCancel -> clears preedit cleanly -> CloseRequested closes immediately!
+    let _ = page.handle_desktop_event(desktop.DesktopInputEvent.ImeCancel);
+    if page.note_editor.has_preedit() || page.title_editor.has_preedit() || page.has_unsaved_changes() { return 29; }
+    let clean_close = page.handle_desktop_event(desktop.DesktopInputEvent.CloseRequested);
+    if !clean_close.should_close || page.close_modal_open { return 30; }
+
+    // 4. Commit preedit via ImeCommit("确认") -> SaveAndClose persists committed text ONLY ("确认", NOT raw preedit)!
+    var page2 = app_page.StarterAppPage.new_with_data_file(data_path.as_slice());
+    page2.ensure_layout();
+    if !click_node(page2~, page2.title_input_node_id) { return 31; }
+    let _ = page2.handle_desktop_event(desktop.DesktopInputEvent.ImePreedit(clone_bytes("queren"), 6));
+    let _ = page2.handle_desktop_event(desktop.DesktopInputEvent.ImeCommit(clone_bytes("确认")));
+    if page2.title_editor.has_preedit() || !page2.draft_dirty { return 32; }
+    if !bytes_eq(page2.draft_title_bytes(), "渲染管线 DPI 自适应校验确认") { return 33; }
+
+    let c_req2 = page2.handle_desktop_event(desktop.DesktopInputEvent.CloseRequested);
+    if c_req2.should_close || !page2.close_modal_open { return 34; }
+    let save_out2 = click_node_outcome(page2~, page2.close_save_btn_node_id) match {
+        Option.Some(o) => o,
+        Option.None() => { return 35; }
+    };
+    if !save_out2.should_close || page2.close_modal_open || !page2.close_confirmed_ready { return 36; }
+
+    var reopened2 = app_page.StarterAppPage.new_with_data_file(data_path.as_slice());
+    if !reopened2.loaded_from_disk || reopened2.persistence_load_error { return 37; }
+    if !bytes_eq(reopened2.tasks.as_slice()[0].title.as_slice(), "渲染管线 DPI 自适应校验确认") { return 38; }
+
+    let _ = fs.remove_file(data_path.as_slice());
+    return 0;
+}
+
+// Test 19: Memory-demo mode (`!disk_mode`) close modal MUST explicitly clarify changes do NOT write to disk
+// and will NOT persist after closing (never says "保存并关闭"), whereas disk mode uses "保存并关闭".
+pub fn test_starter_close_guard_memory_demo_modal_wording_explicit() -> i32 {
+    // 1. Memory-demo mode
+    var mem_page = app_page.StarterAppPage.new();
+    mem_page.ensure_layout();
+    if mem_page.is_disk_persistence_enabled() { return 1; }
+
+    if !click_node(mem_page~, mem_page.title_input_node_id) { return 2; }
+    let _ = mem_page.handle_desktop_event(desktop.DesktopInputEvent.TextInput(clone_bytes(" [演示]")));
+    if !mem_page.draft_dirty { return 3; }
+
+    let m_req = mem_page.handle_desktop_event(desktop.DesktopInputEvent.CloseRequested);
+    if m_req.should_close || !mem_page.close_modal_open { return 4; }
+
+    let m_title = node_text_bytes(mem_page^, mem_page.close_modal_title_node_id);
+    let m_body = node_text_bytes(mem_page^, mem_page.close_modal_body_node_id);
+    let m_btn = node_text_bytes(mem_page^, mem_page.close_save_btn_node_id);
+
+    if !bytes_contains(m_title, "内存演示") || !bytes_contains(m_title, "不写盘") { return 5; }
+    if bytes_contains(m_btn, "保存并关闭") { return 6; }
+    if !bytes_contains(m_btn, "退出后不保留") { return 7; }
+    if bytes_contains(m_body, "保存并关闭") { return 8; }
+    if !bytes_contains(m_body, "不会写入磁盘") || !bytes_contains(m_body, "不保留") { return 9; }
+    if bytes_contains(mem_page.status_banner.as_slice(), "保存并关闭") { return 10; }
+    if !bytes_contains(mem_page.status_banner.as_slice(), "退出后不保留") { return 11; }
+
+    // Clicking the primary close button in memory-demo mode closes cleanly with explicit no-disk banner!
+    let m_close_out = click_node_outcome(mem_page~, mem_page.close_save_btn_node_id) match {
+        Option.Some(o) => o,
+        Option.None() => { return 12; }
+    };
+    if !m_close_out.should_close || !mem_page.close_confirmed_ready { return 13; }
+    if !bytes_contains(mem_page.status_banner.as_slice(), "未写磁盘")
+        || !bytes_contains(mem_page.status_banner.as_slice(), "退出后不保留")
+    {
+        return 14;
+    }
+
+    // 2. Contrast with disk mode: primary button IS "保存并关闭"
+    let tmp_dir = resolve_test_temp_dir();
+    var disk_path: Vec<u8> = Vec.new();
+    append_bytes(disk_path~, tmp_dir.as_slice());
+    append_bytes(disk_path~, "/zui_starter_r27_disk_wording.zdata");
+    var disk_page = app_page.StarterAppPage.new_with_data_file(disk_path.as_slice());
+    disk_page.ensure_layout();
+    if !disk_page.is_disk_persistence_enabled() { return 15; }
+    disk_page.toggle_draft_completed();
+    let d_req = disk_page.handle_desktop_event(desktop.DesktopInputEvent.CloseRequested);
+    if d_req.should_close || !disk_page.close_modal_open { return 16; }
+
+    let d_btn = node_text_bytes(disk_page^, disk_page.close_save_btn_node_id);
+    let d_body = node_text_bytes(disk_page^, disk_page.close_modal_body_node_id);
+    if !bytes_eq(d_btn, "保存并关闭") { return 17; }
+    if !bytes_contains(d_body, "保存并关闭") { return 18; }
+    return 0;
+}
