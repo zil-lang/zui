@@ -1,0 +1,6 @@
+[package]
+root = "main.zil"
+
+[dependencies]
+zui_ts_host_core = { path = "../../packages/zui_ts_host_core" }
+zui_win32_font = { path = "../../packages/zui_win32_font" }

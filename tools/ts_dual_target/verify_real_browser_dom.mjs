@@ -40,6 +40,10 @@ export function findChromeBinary() {
     '/usr/bin/google-chrome-stable',
     '/usr/bin/chromium',
     '/usr/bin/chromium-browser',
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
   ].filter(Boolean);
   for (const c of candidates) {
     if (fs.existsSync(c)) return c;
@@ -158,7 +162,11 @@ function startSameSourceHttpServer(repoRoot, tsComponentPath) {
 
     const safeRel = path.normalize(urlPath).replace(/^(\.\.[/\\])+/, '').replace(/^[/\\]+/, '');
     const absFile = path.resolve(repoRoot, safeRel);
-    if (!absFile.startsWith(repoRoot + path.sep) || !fs.existsSync(absFile)) {
+    const rootPrefix = repoRoot + path.sep;
+    const inRoot = process.platform === 'win32'
+      ? absFile.toLowerCase().startsWith(rootPrefix.toLowerCase())
+      : absFile.startsWith(rootPrefix);
+    if (!inRoot || !fs.existsSync(absFile)) {
       res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
       res.end(`Not found: ${urlPath}`);
       return;
@@ -495,14 +503,23 @@ export async function runRealBrowserDomScript(tsComponentPath, steps, { screensh
       trace,
     };
   } finally {
-    if (cdp) cdp.close();
+    if (cdp) {
+      try { await cdp.send('Browser.close'); } catch {}
+      cdp.close();
+    }
     if (chrome && chrome.proc) {
-      chrome.proc.kill('SIGTERM');
-      await new Promise((r) => setTimeout(r, 150));
-      if (chrome.proc.exitCode === null) chrome.proc.kill('SIGKILL');
+      try { chrome.proc.kill('SIGTERM'); } catch {}
+      await new Promise((r) => setTimeout(r, 200));
+      if (chrome.proc.exitCode === null) {
+        try { chrome.proc.kill('SIGKILL'); } catch {}
+      }
     }
     await new Promise((resolve) => server.close(() => resolve()));
-    fs.rmSync(profileDir, { recursive: true, force: true });
+    try {
+      fs.rmSync(profileDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    } catch {
+      // Ignore transient Windows file-lock on headless Chrome temp profile
+    }
   }
 }
 

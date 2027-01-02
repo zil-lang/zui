@@ -1,4 +1,5 @@
 import main as host_app;
+import zui_ts_host_core as host_core;
 import std.fs;
 
 fn bytes_contains(hay: [u8]^, needle: [u8]^) -> bool {
@@ -22,7 +23,7 @@ fn bytes_contains(hay: [u8]^, needle: [u8]^) -> bool {
 }
 
 pub fn test_native_host_mount_render_click_lock_and_cjk_input() -> i32 {
-    var host = host_app.TsNativeHost.new(600.0, 400.0);
+    var host = host_app.new_linux_host(600.0, 400.0);
 
     // 1. Mount batch matching portable SettingsCard subset
     let _ = host.handle_line("{\"cmd\":\"BEGIN_BATCH\",\"base_rev\":0,\"next_rev\":1,\"handler_gen\":1,\"root_node_id\":1}");
@@ -118,7 +119,7 @@ pub fn test_native_host_mount_render_click_lock_and_cjk_input() -> i32 {
 }
 
 pub fn test_native_host_preserves_focus_and_caret_on_unrelated_update_and_revokes_on_disable() -> i32 {
-    var host = host_app.TsNativeHost.new(600.0, 400.0);
+    var host = host_app.new_linux_host(600.0, 400.0);
 
     // 1. Initial mount with switch (3), filter_input (4), and stepper_bar (5)
     let _ = host.handle_line("{\"cmd\":\"BEGIN_BATCH\",\"base_rev\":0,\"next_rev\":1,\"handler_gen\":1,\"root_node_id\":1}");
@@ -224,8 +225,8 @@ pub fn test_native_host_preserves_focus_and_caret_on_unrelated_update_and_revoke
     return 0;
 }
 
-fn mount_single_input_host() -> host_app.TsNativeHost {
-    var host = host_app.TsNativeHost.new(600.0, 400.0);
+fn mount_single_input_host() -> host_core.TsNativeHost {
+    var host = host_app.new_linux_host(600.0, 400.0);
     let _ = host.handle_line("{\"cmd\":\"BEGIN_BATCH\",\"base_rev\":0,\"next_rev\":1,\"handler_gen\":1,\"root_node_id\":1}");
     let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"CreateNode\",\"node_id\":1,\"tag\":\"Section\",\"file_id\":1,\"line\":1,\"col\":1}");
     let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":1,\"prop\":\"NodeKey\",\"kind\":\"Utf8\",\"s\":\"settings_root\",\"file_id\":1,\"line\":2,\"col\":1}");
@@ -440,7 +441,7 @@ fn make_begin_batch_cmd(base_rev: u64, next_rev: u64, handler_gen: u64) -> Vec<u
 }
 
 fn run_replace_input_case(reuse_same_node_id: bool) -> i32 {
-    var host = host_app.TsNativeHost.new(600.0, 400.0);
+    var host = host_app.new_linux_host(600.0, 400.0);
 
     // Batch 1: mount root (1) + field A (node_id=4, key="filter_input", Value="", handler_id=202)
     let _ = host.handle_line("{\"cmd\":\"BEGIN_BATCH\",\"base_rev\":0,\"next_rev\":1,\"handler_gen\":1,\"root_node_id\":1}");

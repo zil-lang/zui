@@ -11,3 +11,4 @@ zui_2d = { path = "../../packages/zui_2d" }
 zui_controls = { path = "../../packages/zui_controls" }
 zui_host = { path = "../../packages/zui_host" }
 zui_win32_desktop = { path = "../../packages/zui_win32_desktop" }
+zui_win32_font = { path = "../../packages/zui_win32_font" }

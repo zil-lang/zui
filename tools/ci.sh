@@ -259,9 +259,21 @@ verify_win64_target() {
 verify_win64_target "apps/inspector_win32"
 
 if [[ -f "$ROOT/apps/inspector_win32_live/Zil.toml" ]]; then
-  verify_win64_target "apps/inspector_win32_live" CreateWindowExW StretchDIBits GetFileInformationByHandle GetFullPathNameW CompareStringOrdinal GetFileAttributesW
+  verify_win64_target "apps/inspector_win32_live" CreateWindowExW StretchDIBits GetFileInformationByHandle GetFullPathNameW CompareStringOrdinal GetFileAttributesW CreateFontIndirectW GetGlyphOutlineW GetGlyphIndicesW
 else
   echo "--- Win64 Cross-Check (apps/inspector_win32_live): skipped (apps/inspector_win32_live/Zil.toml not present) ---"
+fi
+
+if [[ -f "$ROOT/apps/win_starter_app/Zil.toml" ]]; then
+  verify_win64_target "apps/win_starter_app" CreateWindowExW StretchDIBits WaitMessage CreateFontIndirectW GetGlyphOutlineW GetGlyphIndicesW
+fi
+
+if [[ -f "$ROOT/apps/win32_font_probe/Zil.toml" ]]; then
+  verify_win64_target "apps/win32_font_probe" CreateCompatibleDC CreateFontIndirectW GetGlyphOutlineW GetGlyphIndicesW GetTextFaceW
+fi
+
+if [[ -f "$ROOT/apps/ts_native_host_win/Zil.toml" ]]; then
+  verify_win64_target "apps/ts_native_host_win" GetStdHandle ReadFile WriteFile CreateFontIndirectW GetGlyphOutlineW GetGlyphIndicesW
 fi
 
 echo "=== ALL ZUI CHECKS PASSED ==="

@@ -7,6 +7,7 @@ import std.io;
 import zui_abi;
 import zui_win32_desktop as desktop;
 import zui_win32_desktop.win32_hwnd_runner as win32_runner;
+import zui_win32_font.gdi32_win_bindings as win_fonts;
 import app_page;
 
 fn bytes_eq(a: [u8]^, b: [u8]^) -> bool {
@@ -82,7 +83,7 @@ pub fn main() -> i32 {
         i += 1;
     }
 
-    var page = app_page.StarterAppPage.new();
+    var page = app_page.StarterAppPage.new_with_fonts(win_fonts.create_native_win32_gdi_font_registry());
     let (rc, stats) = win32_runner.run_win32_desktop_app(
         cfg^,
         page~,
@@ -115,6 +116,8 @@ pub fn main() -> i32 {
         let _ = io.print_i64(stats.height_px);
         let _ = io.print(" dpi_scale=");
         print_scale_2dp(stats.last_dpi_scale);
+        let _ = io.print(" gdi32_fonts=");
+        let _ = io.print_i64(if page.fonts.has_system_glyph_backend() { 1 } else { 0 });
         let _ = io.print(" app_title=");
         let _ = io.println(page.current_app_title_bytes());
     }

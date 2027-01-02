@@ -244,9 +244,9 @@ jobs:
           echo "PASS: Headless Weston Wayland live window smoke verified (frames=$committed_frames, releases=$released_buffers, client_proto_errors=0, server_proto_errors=0, filtered=$filtered_events, internal_smoke=$smoke_events, external_pointer=$ext_pointer_events)."
 
   windows-x64:
-    name: Windows x64 (inspector_win32_live + win_starter_app O2 + HWND smoke + desktop kit .zip)
+    name: Windows x64 (GDI32 fonts + starter/inspector + 100%/125%/150% DPI + TS 11-step parity + desktop kit .zip)
     runs-on: windows-latest
-    timeout-minutes: 35
+    timeout-minutes: 40
     steps:
       - name: Checkout ZUI repository
         uses: actions/checkout@v4
@@ -363,7 +363,10 @@ jobs:
           if ($out -notmatch "ZUI_INSPECTOR_WIN32_LIVE_OK") {
             throw "Expected ZUI_INSPECTOR_WIN32_LIVE_OK in smoke output, got: $out"
           }
-          Write-Host "PASS: Native Windows x64 HWND smoke verified (exit=0, ZUI_INSPECTOR_WIN32_LIVE_OK)."
+          if ($out -notmatch "gdi32_fonts=1") {
+            throw "Expected gdi32_fonts=1 in inspector_win32_live.exe smoke output, got: $out"
+          }
+          Write-Host "PASS: Native Windows x64 HWND smoke verified (exit=0, ZUI_INSPECTOR_WIN32_LIVE_OK, gdi32_fonts=1)."
 
       - name: Run Windows x64 UI-4 output path conflict protection tests
         shell: pwsh
@@ -566,7 +569,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Run zui_win32_desktop and win_starter_app unit tests (Windows x64)
+      - name: Run zui_text, zui_win32_font, zui_win32_desktop and win_starter_app unit tests (Windows x64)
         shell: pwsh
         working-directory: zui
         run: |
@@ -574,7 +577,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
           $zil = Join-Path $env:GITHUB_WORKSPACE "zil\target\release\zil.exe"
-          python tools/verify_ci_tests.py --zil $zil --test-timeout-ms 30000 packages/zui_win32_desktop apps/win_starter_app
+          python tools/verify_ci_tests.py --zil $zil --test-timeout-ms 30000 packages/zui_text packages/zui_win32_font packages/zui_win32_desktop apps/win_starter_app
 
       - name: Build win_starter_app (O2) and measure first-build vs 1-line UI edit rebuild time
         shell: pwsh
@@ -599,7 +602,7 @@ jobs:
           $starterSize = (Get-Item "win_starter_app.exe").Length
           Write-Host "BUILD_TIMING win_starter_app first_build_ms=$firstMs size_bytes=$starterSize"
 
-          # Genuine 1-line UI label edit -> rebuild -> launch -> observe new title proof (restored cleanly in finally).
+          # Genuine 1-line UI label edit -> rebuild -> launch -> observe new title + GDI32 fonts + keys + save proof (restored cleanly in finally).
           $pagePath = (Resolve-Path "apps\win_starter_app\app_page.zil").Path
           $origBytes = [System.IO.File]::ReadAllBytes($pagePath)
           $origText = [System.Text.Encoding]::UTF8.GetString($origBytes)
@@ -621,7 +624,7 @@ jobs:
             }
             $incrMs = [int64]$swIncr.ElapsedMilliseconds
 
-            # Launch the rebuilt binary and prove the 1-line edit took live runtime effect!
+            # Launch the rebuilt binary and prove the 1-line edit took live runtime effect with real GDI32 fonts + keys + save!
             $PSNativeCommandUseErrorActionPreference = $false
             $editOut = (& $tmpEditExe --smoke-hwnd 2>&1 | Out-String)
             $editRc = $LASTEXITCODE
@@ -633,10 +636,16 @@ jobs:
             if ($editOut -notmatch "ZUI_WIN_STARTER_HWND_SMOKE_PASS") {
               throw "Expected ZUI_WIN_STARTER_HWND_SMOKE_PASS in edited binary smoke output, got: $editOut"
             }
+            if ($editOut -notmatch "gdi32_fonts=1") {
+              throw "Expected gdi32_fonts=1 in edited binary smoke output, got: $editOut"
+            }
+            if ($editOut -notmatch "saves=1") {
+              throw "Expected saves=1 in edited binary smoke output, got: $editOut"
+            }
             if (-not $editOut.Contains("app_title=$editedTitle")) {
               throw "Expected edited binary stdout to contain 'app_title=$editedTitle', got: $editOut"
             }
-            Write-Host "PASS: 1-line edit live rebuild->launch->observe verified (app_title=$editedTitle)."
+            Write-Host "PASS: 1-line edit live rebuild->launch->observe verified (app_title=$editedTitle, gdi32_fonts=1, saves=1)."
           } finally {
             [System.IO.File]::WriteAllBytes($pagePath, $origBytes)
             Remove-Item -Force $tmpEditExe -ErrorAction SilentlyContinue
@@ -648,7 +657,7 @@ jobs:
           "ZUI_STARTER_FIRST_BUILD_MS=$firstMs" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "ZUI_STARTER_INCR_BUILD_MS=$incrMs" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-      - name: Run live Windows x64 HWND smoke test on win_starter_app.exe (100% / 125% / 150% DPI)
+      - name: Run live Windows x64 HWND smoke test on win_starter_app.exe (100% / 125% / 150% DPI) and save GDI32 screenshots
         shell: pwsh
         working-directory: zui
         run: |
@@ -656,13 +665,17 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $false
           [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
           $expectedTitle = "ZUI 任务工作台 · Starter"
+          $shotDir = Join-Path (Get-Location).Path "dist\dpi_screenshots"
+          Remove-Item -Recurse -Force $shotDir -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path $shotDir -Force | Out-Null
+
           $scales = @(
-            @{ arg = "1.0";  expect = "dpi_scale=1.00" },
-            @{ arg = "1.25"; expect = "dpi_scale=1.25" },
-            @{ arg = "1.5";  expect = "dpi_scale=1.50" }
+            @{ arg = "1.0";  expect = "dpi_scale=1.00"; file = "starter_100pct_1024x680.ppm" },
+            @{ arg = "1.25"; expect = "dpi_scale=1.25"; file = "starter_125pct_1024x680.ppm" },
+            @{ arg = "1.5";  expect = "dpi_scale=1.50"; file = "starter_150pct_1024x680.ppm" }
           )
           foreach ($sc in $scales) {
-            $smokePpm = Join-Path $env:RUNNER_TEMP ("win_starter_smoke_" + $sc.arg.Replace(".", "_") + ".ppm")
+            $smokePpm = Join-Path $shotDir $sc.file
             Remove-Item -Force $smokePpm -ErrorAction SilentlyContinue
             $out = (& .\win_starter_app.exe --smoke-hwnd --dpi-test-scale $sc.arg --out-ppm $smokePpm 2>&1 | Out-String)
             $exitCode = $LASTEXITCODE
@@ -672,6 +685,12 @@ jobs:
             }
             if ($out -notmatch "ZUI_WIN_STARTER_HWND_SMOKE_PASS") {
               throw "Expected ZUI_WIN_STARTER_HWND_SMOKE_PASS in smoke output ($($sc.arg)), got: $out"
+            }
+            if ($out -notmatch "gdi32_fonts=1") {
+              throw "Expected gdi32_fonts=1 in smoke output ($($sc.arg)), got: $out"
+            }
+            if ($out -notmatch "saves=1") {
+              throw "Expected saves=1 in smoke output ($($sc.arg)), got: $out"
             }
             if (-not $out.Contains($sc.expect)) {
               throw "Expected '$($sc.expect)' in smoke output, got: $out"
@@ -683,9 +702,76 @@ jobs:
               throw "Expected non-empty PPM screenshot at $smokePpm"
             }
             $ppmBytes = (Get-Item $smokePpm).Length
-            Remove-Item -Force $smokePpm -ErrorAction SilentlyContinue
-            Write-Host "PASS: win_starter_app.exe live HWND smoke verified (scale=$($sc.arg), exit=0, ppm_bytes=$ppmBytes)."
+            Write-Host "PASS: win_starter_app.exe live HWND smoke verified (scale=$($sc.arg), exit=0, gdi32_fonts=1, file=$($sc.file), ppm_bytes=$ppmBytes)."
           }
+
+      - name: Upload 100% / 125% / 150% real Windows GDI32 starter DPI screenshots
+        uses: actions/upload-artifact@v4
+        with:
+          name: win-starter-gdi32-dpi-screenshots
+          path: zui/dist/dpi_screenshots
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Setup Node.js 22 for Windows x64 same-source TS 11-step parity verification
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Build ts_native_host_win.exe (O2) and run 11-step same-source TS parity check (Windows x64 + Browser)
+        shell: pwsh
+        working-directory: zui
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+
+          $zil = Join-Path $env:GITHUB_WORKSPACE "zil\target\release\zil.exe"
+          if (-not (Test-Path "apps\ts_native_host_win\Zil.toml")) {
+            throw "Expected apps/ts_native_host_win/Zil.toml to exist"
+          }
+          & $zil lock apps/ts_native_host_win
+          & $zil build apps/ts_native_host_win --opt O2 -o ts_native_host_win.exe
+          if (-not (Test-Path "ts_native_host_win.exe")) {
+            throw "Expected ts_native_host_win.exe to be created"
+          }
+
+          $parityDir = Join-Path (Get-Location).Path "dist\ts_win_parity_artifacts"
+          Remove-Item -Recurse -Force $parityDir -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path $parityDir -Force | Out-Null
+
+          $nodeArgs = @(
+            "--experimental-strip-types",
+            "tools/ts_dual_target/verify_dual_target.mjs",
+            "--native-bin",
+            ".\ts_native_host_win.exe",
+            "--keep-artifacts",
+            $parityDir
+          )
+          $browserCandidates = @(
+            "C:\Program Files\Google\Chrome\Application\chrome.exe",
+            "C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+            "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            "C:\Program Files\Microsoft\Edge\Application\msedge.exe"
+          )
+          $foundBrowser = $browserCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if ($foundBrowser) {
+            Write-Host "Detected Windows browser for Layer 2 live Chrome/Edge DOM parity: $foundBrowser"
+            $nodeArgs += "--require-browser"
+          } else {
+            Write-Host "No Chrome/Edge detected on runner; running Layer 1 DOM model === Layer 3 Windows Native parity."
+          }
+
+          & node @nodeArgs
+          Write-Host "PASS: Windows x64 same-source TS (settings_card.ts) 11-step parity check verified."
+
+      - name: Upload Windows x64 same-source TS 11-step parity artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: win-ts-same-source-11step-parity
+          path: zui/dist/ts_win_parity_artifacts
+          retention-days: 14
+          if-no-files-found: error
 
       - name: Package downloadable Windows x64 desktop kit (.zip) with SHA-256 MANIFEST.json
         shell: pwsh
@@ -732,15 +818,23 @@ jobs:
             "     .\win_starter_app.exe --smoke-hwnd --out-ppm starter_frame.ppm",
             "     .\inspector_win32_live.exe --a samples\baseline_a.zrec --b samples\candidate_b_diff42.zrec",
             "",
-            "2. HONEST CAPABILITY BOUNDARIES",
-            "   - Font rasterization: Currently renders with ZUI built-in procedural",
-            "     fallback glyphs on Windows x64 (zero dlopen, zero third-party DLLs)",
-            "     until the native Win32 GDI32/DirectWrite system font PR merges.",
+            "2. VERIFIED CAPABILITIES & HONEST BOUNDARIES",
+            "   - Font rasterization: Native Windows GDI32 system fonts via gdi32.dll",
+            "     (Segoe UI + Microsoft YaHei UI + SimSun + Consolas, GetGlyphOutlineW",
+            "     + GetGlyphIndicesW, zero dlopen, zero third-party DLLs).",
             "   - Save behavior (win_starter_app.exe): Clicking '保存修改（内存）'",
             "     commits transactional snapshots in memory with Undo support and does",
             "     NOT write to disk.",
             "   - Rendering backend: Linear-light software 2D rasterizer presented via",
             "     top-down BGRA32 StretchDIBits + idle WaitMessage() 0% CPU loop.",
+            "   - Unverified OS / platform capabilities (explicitly NOT claimed ready):",
+            "       * Native Windows IME composition (WM_IME_STARTCOMPOSITION /",
+            "         WM_IME_COMPOSITION / candidate window positioning).",
+            "       * Windows UI Automation (UIA) / screen reader accessibility bridge.",
+            "       * OS native file/print dialogs, system tray, drag-and-drop,",
+            "         multi-window management, and GPU swapchain presentation.",
+            "       * Persistent disk save for win_starter_app.exe (in-memory only;",
+            "         inspector_win32_live.exe supports atomic --prefs/--ppm disk files).",
             "",
             "3. BUILD FROM SOURCE (1 COMMAND ON WINDOWS)",
             "   pwsh -File tools/build_win_starter.ps1 -Run",
@@ -777,10 +871,16 @@ jobs:
               win_starter_app_incremental_1line_rebuild_ms = if ($env:ZUI_STARTER_INCR_BUILD_MS) { [int64]$env:ZUI_STARTER_INCR_BUILD_MS } else { 0 }
             }
             capability_boundaries = [ordered]@{
-              font_backend = "procedural_fallback_until_win2_gdi32_system_fonts"
+              font_backend = "win32_gdi32_system_fonts (Segoe UI + Microsoft YaHei UI + SimSun + Consolas, zero dlopen, zero third-party DLLs)"
               starter_app_persistence = "in_memory_transactional_save_no_disk_write"
               presentation = "win32_hwnd_topdown_bgra32_stretchdibits_waitmessage_idle"
               external_dll_dependencies = @("user32.dll", "gdi32.dll", "kernel32.dll")
+              unverified_platform_capabilities = @(
+                "win32_ime_composition_wm_ime_candidate_window",
+                "windows_ui_automation_screen_reader_bridge",
+                "os_native_file_dialogs_tray_drag_drop_gpu_swapchain",
+                "starter_app_disk_persistence"
+              )
             }
             files = $manifestFiles
           }
