@@ -33,6 +33,7 @@ extern "C" fn GetGlyphIndicesW(
     pgi: c_handle,
     fl: u32,
 ) -> u32;
+extern "C" fn GetTextFaceW(hdc: c_handle, c: i32, lp_name: c_handle) -> i32;
 
 fn gdi_create_compatible_dc_thunk(hdc: c_handle) -> c_handle {
     trust { return CreateCompatibleDC(hdc); }
@@ -80,6 +81,26 @@ fn gdi_get_glyph_indices_w_thunk(
     fl: u32,
 ) -> u32 {
     trust { return GetGlyphIndicesW(hdc, lpstr, c, pgi, fl); }
+}
+
+// Query the actual realized GDI32 font face name currently selected into `hdc` via `GetTextFaceW`.
+// Used to detect silent Windows font mapper substitution when a requested font is absent on the machine.
+pub fn native_get_text_face_utf8(hdc: c_handle) -> Vec<u8> {
+    if hdc == c_null() {
+        return Vec.new();
+    }
+    var buf: [u16; 64] = [0u16; 64];
+    var copied: i32 = 0;
+    trust {
+        var bp = buf[0].~&;
+        let bh = (bp.^&.cast.<c_handle>()).*;
+        copied = GetTextFaceW(hdc, 64, bh);
+    }
+    if copied <= 0 {
+        return Vec.new();
+    }
+    let lim = if i64(copied) < 64 { i64(copied) } else { 64 };
+    return win_font.utf16le_to_utf8(buf[0..64]^, lim);
 }
 
 // Build the live Windows `Gdi32FunctionTable` bound directly to `gdi32.dll`.

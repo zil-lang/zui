@@ -40,10 +40,24 @@ pub fn test_gdi32_abi_layouts_and_logfontw_encoding() -> i32 {
         return 8;
     }
 
-    // Verify UTF-16LE encoding of Chinese face name ("微软雅黑": U+5FAE U+8F6F U+96C5 U+9ED1)
+    // Verify UTF-16LE encoding + decoding roundtrip for ASCII and Chinese face names
     let cn = win_font.utf8_to_utf16le_fixed_32("微软雅黑");
     if cn[0] != 0x5FAEu16 || cn[1] != 0x8F6Fu16 || cn[2] != 0x96C5u16 || cn[3] != 0x9ED1u16 || cn[4] != 0u16 {
         return 9;
+    }
+    let cn_back = win_font.utf16le_to_utf8(cn[0..32]^, 32);
+    if !bytes_eq(cn_back.as_slice(), "微软雅黑") {
+        return 17;
+    }
+    let en_back = win_font.utf16le_to_utf8(lf.lf_face_name[0..32]^, 32);
+    if !bytes_eq(en_back.as_slice(), "Microsoft YaHei UI") {
+        return 18;
+    }
+    if !win_font.ascii_eq_ignore_case(en_back.as_slice(), "microsoft yahei ui") {
+        return 19;
+    }
+    if win_font.ascii_eq_ignore_case(en_back.as_slice(), "Arial") {
+        return 20;
     }
 
     // Verify truncation at 31 UTF-16 code units never overflows and always NUL-terminates [31]
@@ -557,6 +571,8 @@ pub fn test_mock_gdi32_end_to_end_cjk_fallback_and_hidpi_caching() -> i32 {
         let f_latin = lay100.glyphs.as_slice()[0].font;
         let f_cjk = lay100.glyphs.as_slice()[4].font;
         if f_latin.eq(f_cjk) { return 5; }
+        if !bytes_eq(fonts.face_family_name(f_latin).as_slice(), "Segoe UI") { return 23; }
+        if !bytes_eq(fonts.face_family_name(f_cjk).as_slice(), "Microsoft YaHei UI") { return 24; }
         // '1' (idx 7) routes back to Segoe UI, '置' (idx 5) stays on Microsoft YaHei UI
         if !lay100.glyphs.as_slice()[7].font.eq(f_latin) { return 6; }
         if !lay100.glyphs.as_slice()[5].font.eq(f_cjk) { return 7; }

@@ -2158,6 +2158,14 @@ impl FontRegistry {
     pub fn face_count(self^) -> i64 { return self.faces.len(); }
     pub fn missing_font_count(self^) -> i64 { return self.missing_codepoints.len(); }
 
+    pub fn face_family_name(self^, id: zui_abi.FontFaceId) -> Vec<u8> {
+        let idx = self.find_face_index(id);
+        if idx < 0 {
+            return Vec.new();
+        }
+        return clone_bytes(self.faces.as_slice()[idx].family.as_slice());
+    }
+
     pub fn register_font_file(self~, family: [u8]^, path: [u8]^, weight: u16, italic: bool) -> zui_abi.FontFaceId!FontLoadError {
         if !self.ft_available {
             return .err(FontLoadError.LibraryUnavailable);

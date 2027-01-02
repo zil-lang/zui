@@ -359,6 +359,70 @@ pub fn utf8_to_utf16le_fixed_32(utf8_name: [u8]^) -> [u16; 32] {
     return out;
 }
 
+fn push_utf8_cp(out: Vec<u8>~, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push(u8(cp));
+    } else if cp <= 0x7FFu32 {
+        out.push(u8(0xC0u32 | (cp >> 6u32)));
+        out.push(u8(0x80u32 | (cp & 0x3Fu32)));
+    } else if cp <= 0xFFFFu32 {
+        out.push(u8(0xE0u32 | (cp >> 12u32)));
+        out.push(u8(0x80u32 | ((cp >> 6u32) & 0x3Fu32)));
+        out.push(u8(0x80u32 | (cp & 0x3Fu32)));
+    } else if cp <= 0x10FFFFu32 {
+        out.push(u8(0xF0u32 | (cp >> 18u32)));
+        out.push(u8(0x80u32 | ((cp >> 12u32) & 0x3Fu32)));
+        out.push(u8(0x80u32 | ((cp >> 6u32) & 0x3Fu32)));
+        out.push(u8(0x80u32 | (cp & 0x3Fu32)));
+    }
+}
+
+// Decodes NUL-terminated or length-bounded UTF-16LE code units (e.g. from `GetTextFaceW`)
+// into UTF-8 bytes without losing BMP/supplementary characters.
+pub fn utf16le_to_utf8(units: [u16]^, max_units: i64) -> Vec<u8> {
+    var out: Vec<u8> = Vec.new();
+    let lim = if max_units < units.len() { max_units } else { units.len() };
+    var i: i64 = 0;
+    while i < lim {
+        let u = units[i];
+        if u == 0u16 {
+            break;
+        }
+        let u32_val = u32(u);
+        if u32_val >= 0xD800u32 && u32_val <= 0xDBFFu32 && i + 1 < lim {
+            let lo = u32(units[i + 1]);
+            if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
+                let cp = 0x10000u32 + ((u32_val - 0xD800u32) << 10u32) + (lo - 0xDC00u32);
+                push_utf8_cp(out~, cp);
+                i += 2;
+                continue;
+            }
+        }
+        push_utf8_cp(out~, u32_val);
+        i += 1;
+    }
+    return out;
+}
+
+// Case-insensitive ASCII comparison for comparing requested vs realized Win32 font face names.
+pub fn ascii_eq_ignore_case(a: [u8]^, b: [u8]^) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    var i: i64 = 0;
+    while i < a.len() {
+        var ca = a[i];
+        var cb = b[i];
+        if ca >= 65u8 && ca <= 90u8 { ca += 32u8; }
+        if cb >= 65u8 && cb <= 90u8 { cb += 32u8; }
+        if ca != cb {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
 // Builds exact 92-byte Win32 `LOGFONTW` with negative `lfHeight = -i32(px_size)`
 // (exact character em-height matching CSS/FreeType px!), `ANTIALIASED_QUALITY` (4),
 // and `DEFAULT_CHARSET` (1).
@@ -762,7 +826,7 @@ fn win32_gdi_has_glyph_cb(ctx: c_handle, face_slot: u32, codepoint: u32) -> i32 
             u16_mut_ptr_to_handle(gi.~&),
             ggi_mark_nonexisting_glyphs(),
         );
-        if rc == gdi_error() || rc != 1u32 || gi == 0xFFFFu16 {
+        if rc == gdi_error() || rc != 1u32 || gi == 0xFFFFu16 || gi == 0u16 {
             return 0;
         }
     }
