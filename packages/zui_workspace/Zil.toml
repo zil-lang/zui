@@ -1,0 +1,8 @@
+[package]
+root = "lib.zil"
+tests = ["test_workspace.zil"]
+
+[dependencies]
+zui_abi = { path = "../zui_abi" }
+zui_style = { path = "../zui_style" }
+zui_data = { path = "../zui_data" }
