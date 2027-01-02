@@ -2227,3 +2227,1739 @@ pub fn test_r11_wayland_bounded_release_wait_delayed_eof_and_error() -> i32 {
     zlinux.wl_close_fd(s_fd5);
     return 0;
 }
+
+pub fn test_w3_wayland_zwp_text_input_v3_unix_socketpair_roundtrip() -> i32 {
+    // Real AF_UNIX SOCK_STREAM socketpair: client runs full Wayland registry bind +
+    // zwp_text_input_manager_v3.get_text_input + enable/surrounding/content_type/cursor_rect/commit
+    // and receives real binary Wayland wire events (enter -> preedit -> done -> stale done reject ->
+    // delete+commit+clear preedit -> done -> preedit -> leave) applied to zui_host.TextSession!
+    let (client_fd, server_fd) = zlinux.wl_create_unix_socketpair();
+    if client_fd < 0 || server_fd < 0 { return 1; }
+
+    var win = zlinux.WaylandLiveWindow.attach_connected_socket_for_registry_test(client_fd, 800, 600);
+    if !win.send_get_registry() {
+        win.close();
+        zlinux.wl_close_fd(server_fd);
+        return 2;
+    }
+
+    // 1. Server verifies real wl_display(1).get_registry(2) request bytes from AF_UNIX socket!
+    var srv_rx: Vec<u8> = Vec.new();
+    let n0 = zlinux.wl_recv_wire_bytes_poll(server_fd, srv_rx~, 100);
+    if n0 != 12 {
+        win.close();
+        zlinux.wl_close_fd(server_fd);
+        return 3;
+    }
+    let rx0 = srv_rx.as_slice();
+    let req_obj0 = zlinux.wl_read_wire_u32_le(rx0, 0);
+    let req_w1_0 = zlinux.wl_read_wire_u32_le(rx0, 4);
+    let req_new_reg = zlinux.wl_read_wire_u32_le(rx0, 8);
+    if req_obj0 != 1u32 || (req_w1_0 >> 16u32) != 12u32 || (req_w1_0 & 65535u32) != 1u32 || req_new_reg != 2u32 {
+        win.close();
+        zlinux.wl_close_fd(server_fd);
+        return 4;
+    }
+
+    // 2. Server advertises wl_compositor, zwp_text_input_manager_v3 (BEFORE wl_seat!), and wl_seat.
+    var globals_pkt: Vec<u8> = Vec.new();
+    zlinux.wl_encode_event_registry_global(globals_pkt~, 1u32, "wl_compositor", 4u32);
+    zlinux.wl_encode_event_registry_global(globals_pkt~, 17u32, "zwp_text_input_manager_v3", 1u32);
+    zlinux.wl_encode_event_registry_global(globals_pkt~, 5u32, "wl_seat", 5u32);
+    if !zlinux.wl_send_wire_packet(server_fd, globals_pkt.as_slice()) {
+        win.close();
+        zlinux.wl_close_fd(server_fd);
+        return 5;
+    }
+
+    // Client drains globals -> automatically binds all 3 and emits get_text_input(ti_id, seat_id)!
+    let _ = win.wait_for_event(50);
+    if !win.text_input_v3_advertised() || !win.has_text_input_v3() {
+        win.close();
+        zlinux.wl_close_fd(server_fd);
+        return 6;
+    }
+    if win.text_input_manager_v3_global_name != 17u32 || win.text_input_manager_v3_global_version != 1u32 {
+        win.close();
+        zlinux.wl_close_fd(server_fd);
+        return 7;
+    }
+    let mgr_id = win.text_input_manager_v3_id;
+    let ti_id = win.text_input_v3_id;
+    if mgr_id == 0u32 || ti_id == 0u32 {
+        win.close();
+        zlinux.wl_close_fd(server_fd);
+        return 8;
+    }
+
+    // Server reads client's bind + get_text_input wire messages and verifies exact opcodes & IDs!
+    srv_rx.clear();
+    let n1 = zlinux.wl_recv_wire_bytes_poll(server_fd, srv_rx~, 100);
+    if n1 <= 0 {
+        win.close();
+        zlinux.wl_close_fd(server_fd);
+        return 9;
+    }
+    var saw_bind_ti_mgr = false;
+    var saw_get_text_input = false;
+    {
+        let buf = srv_rx.as_slice();
+        var off: i64 = 0;
+        while off + 8 <= buf.len() {
+            let oid = zlinux.wl_read_wire_u32_le(buf, off);
+            let w1 = zlinux.wl_read_wire_u32_le(buf, off + 4);
+            let sz = i64(w1 >> 16u32);
+            let op = w1 & 65535u32;
+            if sz < 8 || off + sz > buf.len() {
+                win.close();
+                zlinux.wl_close_fd(server_fd);
+                return 10;
+            }
+            if oid == 2u32 && op == 0u32 {
+                // wl_registry.bind(name, interface, version, new_id)
+                let bname = zlinux.wl_read_wire_u32_le(buf, off + 8);
+                var is_null = false;
+                var iface_s = string.empty();
+                let after_s = zlinux.wl_decode_wire_str(buf, off + 12, off + sz, is_null~, iface_s~);
+                if after_s >= 0 && after_s + 8 <= off + sz && !is_null {
+                    if bytes_eq(string.as_bytes(iface_s^), "zwp_text_input_manager_v3") {
+                        let bver = zlinux.wl_read_wire_u32_le(buf, after_s);
+                        let bnid = zlinux.wl_read_wire_u32_le(buf, after_s + 4);
+                        if bname == 17u32 && bver == 1u32 && bnid == mgr_id {
+                            saw_bind_ti_mgr = true;
+                        }
+                    }
+                }
+            } else if oid == mgr_id && op == 1u32 && sz == 16 {
+                // zwp_text_input_manager_v3.get_text_input(new_id, seat)
+                let new_ti = zlinux.wl_read_wire_u32_le(buf, off + 8);
+                let seat_arg = zlinux.wl_read_wire_u32_le(buf, off + 12);
+                if new_ti == ti_id && seat_arg != 0u32 {
+                    saw_get_text_input = true;
+                }
+            }
+            off += sz;
+        }
+    }
+    if !saw_bind_ti_mgr || !saw_get_text_input {
+        win.close();
+        zlinux.wl_close_fd(server_fd);
+        return 11;
+    }
+
+    // 3. Client opens real zui_host.TextSession and sends enable + set_surrounding_text +
+    //    set_content_type + set_cursor_rectangle + commit over AF_UNIX!
+    let root = zui_abi.RootId.new(1u64, 1u64);
+    let hview = zui_abi.HostViewId.new(1u64, 1u64);
+    let sid = zui_abi.SessionId.new(root, hview, 1u32, 1u64);
+    let binding = zui_abi.BindingId.new(root, 1u32, 1u64, 1u64);
+    var session = zui_host.TextSession.open(sid, binding, "你好!", 1u64, false);
+    session.update_caret_geometry(zui_abi.RectF.new(120.0, 48.0, 2.0, 18.0), 1u64);
+
+    if !win.text_input_enable() { win.close(); zlinux.wl_close_fd(server_fd); return 12; }
+    if !win.text_input_sync_from_session(
+        session^,
+        1u64,
+        zlinux.wl_ti_hint_completion() | zlinux.wl_ti_hint_spellcheck(),
+        zlinux.wl_ti_purpose_normal()
+    ) {
+        win.close();
+        zlinux.wl_close_fd(server_fd);
+        return 13;
+    }
+    if win.text_input_commit_serial != 1u32 {
+        win.close();
+        zlinux.wl_close_fd(server_fd);
+        return 14;
+    }
+
+    // Server reads and validates EVERY single zwp_text_input_v3 request byte-for-byte!
+    srv_rx.clear();
+    let n2 = zlinux.wl_recv_wire_bytes_poll(server_fd, srv_rx~, 100);
+    if n2 <= 0 {
+        win.close();
+        zlinux.wl_close_fd(server_fd);
+        return 15;
+    }
+    var saw_enable = false;
+    var saw_surrounding = false;
+    var saw_content_type = false;
+    var saw_cursor_rect = false;
+    var saw_commit = false;
+    {
+        let buf = srv_rx.as_slice();
+        var off: i64 = 0;
+        while off + 8 <= buf.len() {
+            let oid = zlinux.wl_read_wire_u32_le(buf, off);
+            let w1 = zlinux.wl_read_wire_u32_le(buf, off + 4);
+            let sz = i64(w1 >> 16u32);
+            let op = w1 & 65535u32;
+            if oid != ti_id || sz < 8 || off + sz > buf.len() {
+                win.close();
+                zlinux.wl_close_fd(server_fd);
+                return 16;
+            }
+            if op == 1u32 && sz == 8 {
+                saw_enable = true;
+            } else if op == 3u32 {
+                // set_surrounding_text("你好!", cursor=7, anchor=7)
+                var is_null = false;
+                var txt = string.empty();
+                let after_s = zlinux.wl_decode_wire_str(buf, off + 8, off + sz, is_null~, txt~);
+                if after_s >= 0 && after_s + 8 == off + sz && !is_null {
+                    let cur = zlinux.wl_read_wire_i32_le(buf, after_s);
+                    let anc = zlinux.wl_read_wire_i32_le(buf, after_s + 4);
+                    if bytes_eq(string.as_bytes(txt^), "你好!") && cur == 7 && anc == 7 {
+                        saw_surrounding = true;
+                    }
+                }
+            } else if op == 5u32 && sz == 16 {
+                let hint = zlinux.wl_read_wire_u32_le(buf, off + 8);
+                let purp = zlinux.wl_read_wire_u32_le(buf, off + 12);
+                if hint == (zlinux.wl_ti_hint_completion() | zlinux.wl_ti_hint_spellcheck())
+                    && purp == zlinux.wl_ti_purpose_normal()
+                {
+                    saw_content_type = true;
+                }
+            } else if op == 6u32 && sz == 24 {
+                let rx = zlinux.wl_read_wire_i32_le(buf, off + 8);
+                let ry = zlinux.wl_read_wire_i32_le(buf, off + 12);
+                let rw = zlinux.wl_read_wire_i32_le(buf, off + 16);
+                let rh = zlinux.wl_read_wire_i32_le(buf, off + 20);
+                if rx == 120 && ry == 48 && rw == 2 && rh == 18 {
+                    saw_cursor_rect = true;
+                }
+            } else if op == 7u32 && sz == 8 {
+                saw_commit = true;
+            }
+            off += sz;
+        }
+    }
+    if !saw_enable || !saw_surrounding || !saw_content_type || !saw_cursor_rect || !saw_commit {
+        win.close();
+        zlinux.wl_close_fd(server_fd);
+        return 17;
+    }
+
+    // 4. Server sends enter(surface=5) -> preedit_string("拼音", 0, 6) -> done(1)!
+    var ev1: Vec<u8> = Vec.new();
+    zlinux.wl_ti_encode_event_enter(ev1~, ti_id, 5u32);
+    zlinux.wl_ti_encode_event_preedit_string(ev1~, ti_id, false, "拼音", 0, 6);
+    zlinux.wl_ti_encode_event_done(ev1~, ti_id, 1u32);
+    if !zlinux.wl_send_wire_packet(server_fd, ev1.as_slice()) {
+        win.close();
+        zlinux.wl_close_fd(server_fd);
+        return 18;
+    }
+
+    let _ = win.wait_for_event(50);
+    let applied1 = win.pump_text_input_session(session~);
+    if applied1 != 1 || !win.text_input_focused || win.text_input_entered_surface_id != 5u32 {
+        win.close();
+        zlinux.wl_close_fd(server_fd);
+        return 19;
+    }
+    if !session.preedit_active || !bytes_eq(session.preedit_bytes(), "拼音") {
+        win.close();
+        zlinux.wl_close_fd(server_fd);
+        return 20;
+    }
+    if session.preedit_cursor_byte != 0 || win.text_input_last_preedit_cursor_end != 6 {
+        win.close();
+        zlinux.wl_close_fd(server_fd);
+        return 21;
+    }
+    if session.doc_rev != 1u64 || win.text_input_last_cursor_rect.x != 120 || win.text_input_last_cursor_rect.y != 48 {
+        win.close();
+        zlinux.wl_close_fd(server_fd);
+        return 22;
+    }
+
+    // 5. Client issues commit #2 (serial=2); server sends done(1) (serial != commit_serial) on SAME active session.
+    //    Per wayland-protocols 1.36 zwp_text_input_v3.done (L422-L433): MUST STILL apply user text input,
+    //    increment text_input_serial_mismatch_count, set awaiting_serial_sync = true, and defer state sync
+    //    until a subsequent done(serial == commit_serial) arrives!
+    if !win.text_input_commit() || win.text_input_commit_serial != 2u32 {
+        win.close();
+        zlinux.wl_close_fd(server_fd);
+        return 23;
+    }
+    var mismatch_ev: Vec<u8> = Vec.new();
+    zlinux.wl_ti_encode_event_commit_string(mismatch_ev~, ti_id, false, "同步");
+    zlinux.wl_ti_encode_event_done(mismatch_ev~, ti_id, 1u32);
+    if !zlinux.wl_send_wire_packet(server_fd, mismatch_ev.as_slice()) {
+        win.close();
+        zlinux.wl_close_fd(server_fd);
+        return 24;
+    }
+    let _ = win.wait_for_event(50);
+    let applied_mismatch = win.pump_text_input_session(session~);
+    if applied_mismatch != 1
+        || win.text_input_serial_mismatch_count != 1u64
+        || !win.text_input_awaiting_serial_sync
+    {
+        win.close();
+        zlinux.wl_close_fd(server_fd);
+        return 25;
+    }
+    if !bytes_eq(session.committed_bytes(), "你好!同步") || session.preedit_active {
+        win.close();
+        zlinux.wl_close_fd(server_fd);
+        return 26;
+    }
+    // Compositor-side state re-sync for the same session MUST be deferred while awaiting_serial_sync == true.
+    if win.text_input_sync_from_session(
+        session^,
+        1u64,
+        zlinux.wl_ti_hint_completion(),
+        zlinux.wl_ti_purpose_normal()
+    ) || win.text_input_commit_serial != 2u32 {
+        win.close();
+        zlinux.wl_close_fd(server_fd);
+        return 260;
+    }
+
+    // 6. Server sends delete_surrounding_text(7, 0) (deletes "!同步") + commit_string("中文输入")
+    //    + preedit_string("", 0, 0) + done(2) (matching commit_serial=2) -> clears awaiting_serial_sync!
+    var ev2: Vec<u8> = Vec.new();
+    zlinux.wl_ti_encode_event_delete_surrounding_text(ev2~, ti_id, 7u32, 0u32);
+    zlinux.wl_ti_encode_event_commit_string(ev2~, ti_id, false, "中文输入");
+    zlinux.wl_ti_encode_event_preedit_string(ev2~, ti_id, false, "", 0, 0);
+    zlinux.wl_ti_encode_event_done(ev2~, ti_id, 2u32);
+    if !zlinux.wl_send_wire_packet(server_fd, ev2.as_slice()) {
+        win.close();
+        zlinux.wl_close_fd(server_fd);
+        return 27;
+    }
+    let _ = win.wait_for_event(50);
+    let applied2 = win.pump_text_input_session(session~);
+    if applied2 != 1 || session.preedit_active || win.text_input_awaiting_serial_sync {
+        win.close();
+        zlinux.wl_close_fd(server_fd);
+        return 28;
+    }
+    if !bytes_eq(session.committed_bytes(), "你好中文输入") || session.sel_active_byte != 18 {
+        win.close();
+        zlinux.wl_close_fd(server_fd);
+        return 29;
+    }
+
+    // 7. Active preedit followed by leave(5) -> MUST clear preedit WITHOUT auto-committing,
+    //    and any post-leave done event MUST be strictly rejected!
+    var ev3a: Vec<u8> = Vec.new();
+    zlinux.wl_ti_encode_event_preedit_string(ev3a~, ti_id, false, "未提交", 0, 9);
+    zlinux.wl_ti_encode_event_done(ev3a~, ti_id, 2u32);
+    if !zlinux.wl_send_wire_packet(server_fd, ev3a.as_slice()) {
+        win.close();
+        zlinux.wl_close_fd(server_fd);
+        return 30;
+    }
+    let _ = win.wait_for_event(50);
+    let applied3a = win.pump_text_input_session(session~);
+    if applied3a != 1 || !session.preedit_active || !bytes_eq(session.preedit_bytes(), "未提交") {
+        win.close();
+        zlinux.wl_close_fd(server_fd);
+        return 300;
+    }
+    var ev3b: Vec<u8> = Vec.new();
+    zlinux.wl_ti_encode_event_leave(ev3b~, ti_id, 5u32);
+    zlinux.wl_ti_encode_event_commit_string(ev3b~, ti_id, false, "离开后脏数据");
+    zlinux.wl_ti_encode_event_done(ev3b~, ti_id, 2u32);
+    if !zlinux.wl_send_wire_packet(server_fd, ev3b.as_slice()) {
+        win.close();
+        zlinux.wl_close_fd(server_fd);
+        return 301;
+    }
+    let _ = win.wait_for_event(50);
+    let applied3b = win.pump_text_input_session(session~);
+    if applied3b != 0 || session.preedit_active || win.text_input_focused || win.text_input_enabled {
+        win.close();
+        zlinux.wl_close_fd(server_fd);
+        return 31;
+    }
+    if !bytes_eq(session.committed_bytes(), "你好中文输入")
+        || win.text_input_leave_count != 1u64
+        || win.text_input_stale_done_rejected_count != 1u64
+        || win.dropped_stale_session_events != 1u64
+    {
+        win.close();
+        zlinux.wl_close_fd(server_fd);
+        return 32;
+    }
+
+    // 8. Clean close emits destroy on zwp_text_input_v3 -> zwp_text_input_manager_v3 with 0 protocol errors!
+    srv_rx.clear();
+    let _ = zlinux.wl_recv_wire_bytes_poll(server_fd, srv_rx~, 10); // drain commit #2
+    srv_rx.clear();
+    win.close();
+    let n_close = zlinux.wl_recv_wire_bytes_poll(server_fd, srv_rx~, 100);
+    var saw_ti_destroy = false;
+    var saw_mgr_destroy = false;
+    if n_close > 0 {
+        let buf = srv_rx.as_slice();
+        var off: i64 = 0;
+        while off + 8 <= buf.len() {
+            let oid = zlinux.wl_read_wire_u32_le(buf, off);
+            let w1 = zlinux.wl_read_wire_u32_le(buf, off + 4);
+            let sz = i64(w1 >> 16u32);
+            let op = w1 & 65535u32;
+            if oid == ti_id && op == 0u32 && sz == 8 { saw_ti_destroy = true; }
+            if oid == mgr_id && op == 0u32 && sz == 8 { saw_mgr_destroy = true; }
+            off += sz;
+        }
+    }
+    zlinux.wl_close_fd(server_fd);
+    if !saw_ti_destroy || !saw_mgr_destroy || win.protocol_errors_count != 0u64 {
+        return 33;
+    }
+    return 0;
+}
+
+fn setup_text_input_v3_socketpair_win(
+    client_fd: i32,
+    server_fd: i32,
+    out_win: zlinux.WaylandLiveWindow~
+) -> bool {
+    let _ = client_fd;
+    if !out_win.send_get_registry() { return false; }
+    var rx: Vec<u8> = Vec.new();
+    if zlinux.wl_recv_wire_bytes_poll(server_fd, rx~, 100) <= 0 { return false; }
+    var globals_pkt: Vec<u8> = Vec.new();
+    zlinux.wl_encode_event_registry_global(globals_pkt~, 1u32, "wl_compositor", 4u32);
+    zlinux.wl_encode_event_registry_global(globals_pkt~, 17u32, "zwp_text_input_manager_v3", 1u32);
+    zlinux.wl_encode_event_registry_global(globals_pkt~, 5u32, "wl_seat", 5u32);
+    if !zlinux.wl_send_wire_packet(server_fd, globals_pkt.as_slice()) { return false; }
+    let _ = out_win.wait_for_event(50);
+    rx.clear();
+    let _ = zlinux.wl_recv_wire_bytes_poll(server_fd, rx~, 50);
+    return out_win.has_text_input_v3();
+}
+
+pub fn test_w3_wayland_text_input_v3_cross_field_isolation_and_serial_sync() -> i32 {
+    let (client_fd, server_fd) = zlinux.wl_create_unix_socketpair();
+    if client_fd < 0 || server_fd < 0 { return 1; }
+    var win = zlinux.WaylandLiveWindow.attach_connected_socket_for_registry_test(client_fd, 800, 600);
+    if !setup_text_input_v3_socketpair_win(client_fd, server_fd, win~) {
+        win.close();
+        zlinux.wl_close_fd(server_fd);
+        return 2;
+    }
+    let ti_id = win.text_input_v3_id;
+    var srv_rx: Vec<u8> = Vec.new();
+
+    let root = zui_abi.RootId.new(1u64, 1u64);
+    let hview = zui_abi.HostViewId.new(1u64, 1u64);
+    let sid_a = zui_abi.SessionId.new(root, hview, 1u32, 1u64);
+    let bind_a = zui_abi.BindingId.new(root, 1u32, 1u64, 1u64);
+    var field_a = zui_host.TextSession.open(sid_a, bind_a, "", 1u64, false);
+
+    let sid_b = zui_abi.SessionId.new(root, hview, 2u32, 2u64);
+    let bind_b = zui_abi.BindingId.new(root, 2u32, 2u64, 2u64);
+    var field_b = zui_host.TextSession.open(sid_b, bind_b, "乙", 1u64, false);
+
+    // 1. Exact GPT-6 Round-15 P0 repro:
+    //    Field A is enabled/synced and receives enter -> commit_string("甲") -> done(1) (decoded & queued).
+    //    Client disables & commits A, then enables & syncs Field B ("乙", distinct SessionId & BindingId).
+    //    pump_text_input_session(B) MUST return applied == 0, B MUST remain strictly "乙" (NEVER "乙甲"),
+    //    and the stale queued event MUST be counted as rejected!
+    if !win.text_input_enable() { win.close(); zlinux.wl_close_fd(server_fd); return 3; }
+    if !win.text_input_sync_from_session(field_a^, 1u64, 0u32, 0u32) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 4;
+    }
+    let _ = zlinux.wl_recv_wire_bytes_poll(server_fd, srv_rx~, 50);
+
+    var ev_a: Vec<u8> = Vec.new();
+    zlinux.wl_ti_encode_event_enter(ev_a~, ti_id, 5u32);
+    zlinux.wl_ti_encode_event_commit_string(ev_a~, ti_id, false, "甲");
+    zlinux.wl_ti_encode_event_done(ev_a~, ti_id, 1u32);
+    if !zlinux.wl_send_wire_packet(server_fd, ev_a.as_slice()) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 5;
+    }
+    // Decode and queue Field A's "甲" without pumping into Field A yet.
+    let _ = win.wait_for_event(50);
+
+    // Disable & commit Field A, then enable & sync Field B!
+    if !win.text_input_disable() || !win.text_input_commit() {
+        win.close(); zlinux.wl_close_fd(server_fd); return 6;
+    }
+    if !win.text_input_enable() || !win.text_input_sync_from_session(field_b^, 1u64, 0u32, 0u32) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 7;
+    }
+    srv_rx.clear();
+    let _ = zlinux.wl_recv_wire_bytes_poll(server_fd, srv_rx~, 50);
+
+    let applied_b = win.pump_text_input_session(field_b~);
+    if applied_b != 0 {
+        win.close(); zlinux.wl_close_fd(server_fd); return 8;
+    }
+    if !bytes_eq(field_b.committed_bytes(), "乙") || !bytes_eq(field_a.committed_bytes(), "") {
+        win.close(); zlinux.wl_close_fd(server_fd); return 9;
+    }
+    if win.dropped_stale_session_events != 1u64 || win.text_input_stale_done_rejected_count != 1u64 {
+        win.close(); zlinux.wl_close_fd(server_fd); return 10;
+    }
+
+    // 2. Direct field switch via text_input_sync_from_session(C) without disable():
+    //    Queued commit for Field B ("丙") MUST NOT leak into Field C ("丁")!
+    let sid_c = zui_abi.SessionId.new(root, hview, 3u32, 3u64);
+    let bind_c = zui_abi.BindingId.new(root, 3u32, 3u64, 3u64);
+    var field_c = zui_host.TextSession.open(sid_c, bind_c, "丁", 1u64, false);
+
+    var ev_b: Vec<u8> = Vec.new();
+    zlinux.wl_ti_encode_event_commit_string(ev_b~, ti_id, false, "丙");
+    zlinux.wl_ti_encode_event_done(ev_b~, ti_id, win.text_input_commit_serial);
+    if !zlinux.wl_send_wire_packet(server_fd, ev_b.as_slice()) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 11;
+    }
+    let _ = win.wait_for_event(50);
+
+    if !win.text_input_sync_from_session(field_c^, 1u64, 0u32, 0u32) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 12;
+    }
+    srv_rx.clear();
+    let _ = zlinux.wl_recv_wire_bytes_poll(server_fd, srv_rx~, 50);
+
+    let applied_c = win.pump_text_input_session(field_c~);
+    if applied_c != 0 || !bytes_eq(field_c.committed_bytes(), "丁") || win.dropped_stale_session_events != 2u64 {
+        win.close(); zlinux.wl_close_fd(server_fd); return 13;
+    }
+
+    // 3. Mismatched target passed directly to pump_text_input_session (Field C active, caller passes B):
+    //    MUST reject & drop, leaving B strictly "乙"!
+    var ev_c_wrong_target: Vec<u8> = Vec.new();
+    zlinux.wl_ti_encode_event_commit_string(ev_c_wrong_target~, ti_id, false, "戊");
+    zlinux.wl_ti_encode_event_done(ev_c_wrong_target~, ti_id, win.text_input_commit_serial);
+    if !zlinux.wl_send_wire_packet(server_fd, ev_c_wrong_target.as_slice()) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 14;
+    }
+    let _ = win.wait_for_event(50);
+    let applied_wrong = win.pump_text_input_session(field_b~);
+    if applied_wrong != 0 || !bytes_eq(field_b.committed_bytes(), "乙") || win.dropped_stale_session_events != 3u64 {
+        win.close(); zlinux.wl_close_fd(server_fd); return 15;
+    }
+
+    // 4. Same active session (Field C) with done(serial != commit_serial) -> MUST STILL APPLY edit,
+    //    set awaiting_serial_sync = true, then subsequent done(commit_serial) clears awaiting_serial_sync = false!
+    let prev_serial = win.text_input_commit_serial;
+    if !win.text_input_commit() || win.text_input_commit_serial != (prev_serial +% 1u32) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 16;
+    }
+    srv_rx.clear();
+    let _ = zlinux.wl_recv_wire_bytes_poll(server_fd, srv_rx~, 50);
+
+    var ev_c_mismatch: Vec<u8> = Vec.new();
+    zlinux.wl_ti_encode_event_commit_string(ev_c_mismatch~, ti_id, false, "续");
+    zlinux.wl_ti_encode_event_done(ev_c_mismatch~, ti_id, prev_serial);
+    if !zlinux.wl_send_wire_packet(server_fd, ev_c_mismatch.as_slice()) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 17;
+    }
+    let _ = win.wait_for_event(50);
+    let applied_same_mismatch = win.pump_text_input_session(field_c~);
+    if applied_same_mismatch != 1
+        || !bytes_eq(field_c.committed_bytes(), "丁续")
+        || !win.text_input_awaiting_serial_sync
+        || win.text_input_serial_mismatch_count != 1u64
+    {
+        win.close(); zlinux.wl_close_fd(server_fd); return 18;
+    }
+    // Re-sync for same session deferred while awaiting_serial_sync == true
+    if win.text_input_sync_from_session(field_c^, 1u64, 0u32, 0u32) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 19;
+    }
+    // Subsequent done(commit_serial) clears awaiting_serial_sync and re-enables state sync!
+    var ev_c_sync: Vec<u8> = Vec.new();
+    zlinux.wl_ti_encode_event_done(ev_c_sync~, ti_id, win.text_input_commit_serial);
+    if !zlinux.wl_send_wire_packet(server_fd, ev_c_sync.as_slice()) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 20;
+    }
+    let _ = win.wait_for_event(50);
+    let applied_sync = win.pump_text_input_session(field_c~);
+    if applied_sync != 1 || win.text_input_awaiting_serial_sync {
+        win.close(); zlinux.wl_close_fd(server_fd); return 21;
+    }
+    if !win.text_input_sync_from_session(field_c^, 1u64, 0u32, 0u32) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 22;
+    }
+    srv_rx.clear();
+    let _ = zlinux.wl_recv_wire_bytes_poll(server_fd, srv_rx~, 50);
+
+    // 5. Revoked session MUST reject queued events even with matching enable_gen!
+    var ev_c_revoked: Vec<u8> = Vec.new();
+    zlinux.wl_ti_encode_event_commit_string(ev_c_revoked~, ti_id, false, "已撤销");
+    zlinux.wl_ti_encode_event_done(ev_c_revoked~, ti_id, win.text_input_commit_serial);
+    if !zlinux.wl_send_wire_packet(server_fd, ev_c_revoked.as_slice()) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 23;
+    }
+    let _ = win.wait_for_event(50);
+    field_c.revoke();
+    let applied_rev = win.pump_text_input_session(field_c~);
+    if applied_rev != 0 || !bytes_eq(field_c.committed_bytes(), "丁续") || win.dropped_stale_session_events != 4u64 {
+        win.close(); zlinux.wl_close_fd(server_fd); return 24;
+    }
+
+    // 6. In-flight unread socket buffer race:
+    //    Compositor sends commit_string("旧在途") + done(old_serial) BEFORE client switches to Field D ("新"),
+    //    and client switches without reading socket first -> pump_text_input_session(D) MUST reject it!
+    let old_serial = win.text_input_commit_serial;
+    var ev_inflight: Vec<u8> = Vec.new();
+    zlinux.wl_ti_encode_event_commit_string(ev_inflight~, ti_id, false, "旧在途");
+    zlinux.wl_ti_encode_event_done(ev_inflight~, ti_id, old_serial);
+    if !zlinux.wl_send_wire_packet(server_fd, ev_inflight.as_slice()) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 25;
+    }
+    let sid_d = zui_abi.SessionId.new(root, hview, 4u32, 4u64);
+    let bind_d = zui_abi.BindingId.new(root, 4u32, 4u64, 4u64);
+    var field_d = zui_host.TextSession.open(sid_d, bind_d, "新", 1u64, false);
+    if !win.text_input_disable() || !win.text_input_commit() {
+        win.close(); zlinux.wl_close_fd(server_fd); return 26;
+    }
+    if !win.text_input_enable() || !win.text_input_sync_from_session(field_d^, 1u64, 0u32, 0u32) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 27;
+    }
+    srv_rx.clear();
+    let _ = zlinux.wl_recv_wire_bytes_poll(server_fd, srv_rx~, 50);
+
+    let applied_d = win.pump_text_input_session(field_d~);
+    if applied_d != 0 || !bytes_eq(field_d.committed_bytes(), "新") || win.dropped_stale_session_events != 5u64 {
+        win.close(); zlinux.wl_close_fd(server_fd); return 28;
+    }
+
+    win.close();
+    zlinux.wl_close_fd(server_fd);
+    return 0;
+}
+
+fn is_valid_utf8_bytes(bs: [u8]^) -> bool {
+    var i: i64 = 0;
+    let n = bs.len();
+    while i < n {
+        let b0 = bs[i];
+        if (b0 & 128u8) == 0u8 {
+            i += 1;
+        } else if (b0 & 224u8) == 192u8 {
+            if i + 1 >= n || (bs[i + 1] & 192u8) != 128u8 { return false; }
+            i += 2;
+        } else if (b0 & 240u8) == 224u8 {
+            if i + 2 >= n || (bs[i + 1] & 192u8) != 128u8 || (bs[i + 2] & 192u8) != 128u8 { return false; }
+            i += 3;
+        } else if (b0 & 248u8) == 240u8 {
+            if i + 3 >= n || (bs[i + 1] & 192u8) != 128u8 || (bs[i + 2] & 192u8) != 128u8 || (bs[i + 3] & 192u8) != 128u8 { return false; }
+            i += 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn slice_eq(buf: [u8]^, start: i64, end: i64, expected: [u8]^) -> bool {
+    if start < 0 || end < start || end > buf.len() { return false; }
+    if (end - start) != expected.len() { return false; }
+    var i: i64 = 0;
+    while i < expected.len() {
+        if buf[start + i] != expected[i] { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+pub fn test_w3_wayland_set_surrounding_text_4000_byte_utf8_boundary_and_password_redaction() -> i32 {
+    // Construct >5000 bytes of multi-byte Chinese UTF-8 text:
+    // 160 * "中文测试样例" (2880 bytes) + "【中段定位】" (18 bytes) + 150 * "汉字边界验证" (2700 bytes) + "【尾部定位】" (18 bytes)
+    // Total = 5616 bytes (all 3-byte UTF-8 CJK codepoints!).
+    var big = string.empty();
+    var i: i64 = 0;
+    while i < 160 {
+        string.append(big~, "中文测试样例", 16384) match { .ok(_) => {} .err(_) => {} };
+        i += 1;
+    }
+    let mid_start = string.byte_len(big^);
+    string.append(big~, "【中段定位】", 16384) match { .ok(_) => {} .err(_) => {} };
+    let mid_end = string.byte_len(big^);
+
+    i = 0;
+    while i < 150 {
+        string.append(big~, "汉字边界验证", 16384) match { .ok(_) => {} .err(_) => {} };
+        i += 1;
+    }
+    let tail_start = string.byte_len(big^);
+    string.append(big~, "【尾部定位】", 16384) match { .ok(_) => {} .err(_) => {} };
+    let tail_end = string.byte_len(big^);
+
+    let full = string.as_bytes(big^);
+    if full.len() != 5616 || !is_valid_utf8_bytes(full) {
+        return 1;
+    }
+
+    // 1. Middle cursor & anchor around "【中段定位】" (2880..2898)
+    let sw_mid = zlinux.slice_surrounding_text_4000(full, mid_end, mid_start);
+    let mid_out = string.as_bytes(sw_mid.text^);
+    if !sw_mid.truncated || mid_out.len() > 4000 || mid_out.len() < 3990 {
+        return 2;
+    }
+    if (mid_out[0] & 192u8) == 128u8 || !is_valid_utf8_bytes(mid_out) {
+        return 3;
+    }
+    if sw_mid.anchor < 0 || sw_mid.cursor < 0 || i64(sw_mid.cursor) > mid_out.len() || i64(sw_mid.anchor) > mid_out.len() {
+        return 4;
+    }
+    if !slice_eq(mid_out, i64(sw_mid.anchor), i64(sw_mid.cursor), "【中段定位】") {
+        return 5;
+    }
+
+    // 2. End cursor & anchor around "【尾部定位】" (5598..5616)
+    let sw_tail = zlinux.slice_surrounding_text_4000(full, tail_end, tail_start);
+    let tail_out = string.as_bytes(sw_tail.text^);
+    if !sw_tail.truncated || tail_out.len() > 4000 || tail_out.len() < 3990 {
+        return 6;
+    }
+    if (tail_out[0] & 192u8) == 128u8 || !is_valid_utf8_bytes(tail_out) {
+        return 7;
+    }
+    if sw_tail.window_end_byte != full.len() {
+        return 8;
+    }
+    if !slice_eq(tail_out, i64(sw_tail.anchor), i64(sw_tail.cursor), "【尾部定位】") {
+        return 9;
+    }
+
+    // 3. Oversized selection (>4000 bytes: anchor=0, cursor=5616): output <= 4000, valid UTF-8, anchor clamped cleanly
+    let sw_wide = zlinux.slice_surrounding_text_4000(full, tail_end, 0);
+    let wide_out = string.as_bytes(sw_wide.text^);
+    if !sw_wide.truncated || wide_out.len() > 4000 || !is_valid_utf8_bytes(wide_out) {
+        return 10;
+    }
+    if sw_wide.anchor != 0 || i64(sw_wide.cursor) != wide_out.len() {
+        return 11;
+    }
+
+    // 4. End-to-end wire verification over AF_UNIX socketpair for >5000B Chinese text AND password redaction!
+    let (client_fd, server_fd) = zlinux.wl_create_unix_socketpair();
+    if client_fd < 0 || server_fd < 0 { return 12; }
+    var win = zlinux.WaylandLiveWindow.attach_connected_socket_for_registry_test(client_fd, 800, 600);
+    if !setup_text_input_v3_socketpair_win(client_fd, server_fd, win~) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 13;
+    }
+    let ti_id = win.text_input_v3_id;
+
+    let root = zui_abi.RootId.new(1u64, 1u64);
+    let hview = zui_abi.HostViewId.new(1u64, 1u64);
+    let sid_long = zui_abi.SessionId.new(root, hview, 10u32, 1u64);
+    let bind_long = zui_abi.BindingId.new(root, 10u32, 1u64, 1u64);
+    var long_session = zui_host.TextSession.open(sid_long, bind_long, full, 1u64, false);
+    let _ = long_session.set_selection(
+        sid_long,
+        long_session.doc_rev,
+        1u64,
+        zui_host.TextIndexUnit.Utf8Byte,
+        mid_start,
+        mid_end
+    );
+
+    if !win.text_input_enable() || !win.text_input_sync_from_session(long_session^, 1u64, 0u32, 0u32) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 14;
+    }
+    var srv_rx: Vec<u8> = Vec.new();
+    let n_long = zlinux.wl_recv_wire_bytes_poll(server_fd, srv_rx~, 100);
+    if n_long <= 0 {
+        win.close(); zlinux.wl_close_fd(server_fd); return 15;
+    }
+    var saw_long_surr = false;
+    {
+        let buf = srv_rx.as_slice();
+        var off: i64 = 0;
+        while off + 8 <= buf.len() {
+            let oid = zlinux.wl_read_wire_u32_le(buf, off);
+            let w1 = zlinux.wl_read_wire_u32_le(buf, off + 4);
+            let sz = i64(w1 >> 16u32);
+            let op = w1 & 65535u32;
+            if oid == ti_id && op == 3u32 && sz >= 16 && off + sz <= buf.len() {
+                var is_null = false;
+                var txt = string.empty();
+                let after_s = zlinux.wl_decode_wire_str(buf, off + 8, off + sz, is_null~, txt~);
+                if after_s >= 0 && after_s + 8 == off + sz && !is_null {
+                    let cur = zlinux.wl_read_wire_i32_le(buf, after_s);
+                    let anc = zlinux.wl_read_wire_i32_le(buf, after_s + 4);
+                    let tbs = string.as_bytes(txt^);
+                    if tbs.len() <= 4000
+                        && is_valid_utf8_bytes(tbs)
+                        && slice_eq(tbs, i64(anc), i64(cur), "【中段定位】")
+                    {
+                        saw_long_surr = true;
+                    }
+                }
+            }
+            off += sz;
+        }
+    }
+    if !saw_long_surr {
+        win.close(); zlinux.wl_close_fd(server_fd); return 16;
+    }
+
+    // Password session MUST redact surrounding_text to "" (cursor=0, anchor=0) and set password purpose!
+    let sid_pw = zui_abi.SessionId.new(root, hview, 11u32, 2u64);
+    let bind_pw = zui_abi.BindingId.new(root, 11u32, 2u64, 2u64);
+    var pw_session = zui_host.TextSession.open(sid_pw, bind_pw, "绝密口令Secret123!", 1u64, true);
+    if !win.text_input_sync_from_session(pw_session^, 1u64, 0u32, 0u32) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 17;
+    }
+    srv_rx.clear();
+    let n_pw = zlinux.wl_recv_wire_bytes_poll(server_fd, srv_rx~, 100);
+    if n_pw <= 0 {
+        win.close(); zlinux.wl_close_fd(server_fd); return 18;
+    }
+    var saw_pw_redacted_surr = false;
+    var saw_pw_purpose = false;
+    {
+        let buf = srv_rx.as_slice();
+        var off: i64 = 0;
+        while off + 8 <= buf.len() {
+            let oid = zlinux.wl_read_wire_u32_le(buf, off);
+            let w1 = zlinux.wl_read_wire_u32_le(buf, off + 4);
+            let sz = i64(w1 >> 16u32);
+            let op = w1 & 65535u32;
+            if oid == ti_id && op == 3u32 && sz >= 16 && off + sz <= buf.len() {
+                var is_null = false;
+                var txt = string.empty();
+                let after_s = zlinux.wl_decode_wire_str(buf, off + 8, off + sz, is_null~, txt~);
+                if after_s >= 0 && after_s + 8 == off + sz && !is_null {
+                    let cur = zlinux.wl_read_wire_i32_le(buf, after_s);
+                    let anc = zlinux.wl_read_wire_i32_le(buf, after_s + 4);
+                    if bytes_eq(string.as_bytes(txt^), "") && cur == 0 && anc == 0 {
+                        saw_pw_redacted_surr = true;
+                    }
+                }
+            } else if oid == ti_id && op == 5u32 && sz == 16 && off + sz <= buf.len() {
+                let purp = zlinux.wl_read_wire_u32_le(buf, off + 12);
+                if purp == zlinux.wl_ti_purpose_password() {
+                    saw_pw_purpose = true;
+                }
+            }
+            off += sz;
+        }
+    }
+    win.close();
+    zlinux.wl_close_fd(server_fd);
+    if !saw_pw_redacted_surr || !saw_pw_purpose {
+        return 19;
+    }
+    return 0;
+}
+
+pub fn test_w3_wayland_live_weston_text_input_probe() -> i32 {
+    let rt_probe = zlinux.probe_linux_runtime();
+    if !rt_probe.wayland_display_env_set {
+        return 0;
+    }
+    var win = zlinux.WaylandLiveWindow.open("ZUI W3 TextInput Live Probe", 640, 480) match {
+        Option.Some(w) => w,
+        Option.None() => { return 1; }
+    };
+    let ti_probe = win.probe_text_input_capability();
+    if !ti_probe.connected || ti_probe.protocol_errors != 0u64 {
+        win.close();
+        return 2;
+    }
+    // If the live compositor advertises zwp_text_input_manager_v3, verify binding & zero protocol errors!
+    if ti_probe.v3_advertised {
+        if !ti_probe.v3_bound {
+            win.close();
+            return 3;
+        }
+        if ti_probe.v3_object_created {
+            if !win.text_input_enable() { win.close(); return 4; }
+            if !win.text_input_set_cursor_rectangle(24, 32, 2, 18) { win.close(); return 5; }
+            if !win.text_input_commit() { win.close(); return 6; }
+            if !win.roundtrip() || win.protocol_errors_count != 0u64 { win.close(); return 7; }
+        }
+    }
+    win.close();
+    if win.protocol_errors_count != 0u64 { return 8; }
+    return 0;
+}
+
+pub fn test_w3_atspi_env_probe_and_real_unix_abstract_socket_probe() -> i32 {
+    // 1. Live environment probe MUST NEVER crash in headless CI (with or without AT-SPI/DBus daemon).
+    let env_probe = zlinux.probe_atspi_bus();
+    if !env_probe.atspi_env_set && !env_probe.session_bus_env_set && env_probe.socket_reachable {
+        return 1;
+    }
+
+    // 2. Verify D-Bus Unix transport address parser (path, abstract, guid, semicolon fallback, %XX escape).
+    var is_abs = false;
+    var parsed_path = string.empty();
+    if !zlinux.dbus_parse_unix_address("unix:path=/run/user/1000/at-spi/bus_0,guid=abc123", is_abs~, parsed_path~) {
+        return 2;
+    }
+    if is_abs || !bytes_eq(string.as_bytes(parsed_path^), "/run/user/1000/at-spi/bus_0") {
+        return 3;
+    }
+    if !zlinux.dbus_parse_unix_address("tcp:host=127.0.0.1;unix:abstract=/tmp/dbus-zui%20bus,guid=def", is_abs~, parsed_path~) {
+        return 4;
+    }
+    if !is_abs || !bytes_eq(string.as_bytes(parsed_path^), "/tmp/dbus-zui bus") {
+        return 5;
+    }
+
+    // 3. Nonexistent socket path -> socket_reachable == false cleanly.
+    let miss = zlinux.probe_dbus_unix_address("unix:path=/tmp/zui-w3-nonexistent-atspi-999999");
+    if miss.socket_reachable || miss.selected_is_abstract {
+        return 6;
+    }
+
+    // 4. Real Linux abstract AF_UNIX listener -> connect(2) probe succeeds -> close -> fails cleanly!
+    let abs_name = "/tmp/zui-w3-atspi-abstract-probe";
+    let abs_fd = zlinux.dbus_create_test_unix_listener(true, abs_name);
+    if abs_fd < 0 { return 7; }
+    let abs_hit = zlinux.probe_dbus_unix_address("unix:abstract=/tmp/zui-w3-atspi-abstract-probe,guid=0001");
+    zlinux.wl_close_fd(abs_fd);
+    if !abs_hit.socket_reachable || !abs_hit.selected_is_abstract || abs_hit.last_errno != 0 {
+        return 8;
+    }
+    let abs_after = zlinux.probe_dbus_unix_address("unix:abstract=/tmp/zui-w3-atspi-abstract-probe,guid=0001");
+    if abs_after.socket_reachable {
+        return 9;
+    }
+
+    // 5. Real Linux filesystem AF_UNIX listener -> connect(2) probe succeeds -> close+unlink -> fails cleanly!
+    let fs_path = "/tmp/zui-w3-atspi-fs-probe.sock";
+    let fs_fd = zlinux.dbus_create_test_unix_listener(false, fs_path);
+    if fs_fd < 0 { return 10; }
+    let fs_hit = zlinux.probe_dbus_unix_address("unix:path=/tmp/zui-w3-atspi-fs-probe.sock,guid=0002");
+    zlinux.wl_close_fd(fs_fd);
+    zlinux.dbus_unlink_path(fs_path);
+    if !fs_hit.socket_reachable || fs_hit.selected_is_abstract || fs_hit.last_errno != 0 {
+        return 11;
+    }
+    let fs_after = zlinux.probe_dbus_unix_address("unix:path=/tmp/zui-w3-atspi-fs-probe.sock,guid=0002");
+    if fs_after.socket_reachable {
+        return 12;
+    }
+    return 0;
+}
+
+fn send_and_serve_dbus_call(
+    client_fd: i32,
+    server_fd: i32,
+    atspi: zlinux.AtSpiBridge~,
+    tree: zui_host.SemanticsTree^,
+    req: zlinux.DbusMessage^
+) -> Option<zlinux.DbusMessage> {
+    if !zlinux.dbus_send_message(client_fd, req) {
+        return Option.<zlinux.DbusMessage>.None();
+    }
+    if !atspi.serve_one_dbus_call_on_fd(server_fd, tree, 200) {
+        return Option.<zlinux.DbusMessage>.None();
+    }
+    return zlinux.dbus_recv_message(client_fd, 200);
+}
+
+pub fn test_w3_atspi_dbus_v1_wire_framing_and_unix_socketpair_loopback() -> i32 {
+    let root = zui_abi.RootId.new(1u64, 1u64);
+    var tree = zui_host.SemanticsTree.new(root);
+
+    // Populate authentic AT-SPI2 node hierarchy covering all major roles & state flags.
+    let b_root = zui_abi.BindingId.new(root, 1u32, 1u64, 1u64);
+    var f_root = zui_host.SemanticsFlags.default_flags();
+    var n_root = zui_host.SemanticsNode.new(1u64, b_root, zui_host.SemanticsRole.Root, "ZUI 主窗口", "", f_root, 0u32, 0u64);
+    n_root.has_bounds = true;
+    n_root.bounds = zui_abi.RectF.new(0.0, 0.0, 800.0, 600.0);
+    tree.push_node(n_root);
+
+    let b_panel = zui_abi.BindingId.new(root, 2u32, 1u64, 1u64);
+    tree.push_node(zui_host.SemanticsNode.new(2u64, b_panel, zui_host.SemanticsRole.Panel, "工具栏", "", f_root, 0u32, 1u64));
+
+    let b_btn = zui_abi.BindingId.new(root, 3u32, 1u64, 1u64);
+    var f_btn = zui_host.SemanticsFlags.default_flags();
+    f_btn.focusable = true;
+    var n_btn = zui_host.SemanticsNode.new(
+        3u64, b_btn, zui_host.SemanticsRole.Button, "提交表单", "", f_btn,
+        zui_host.act_click() | zui_host.act_focus(), 2u64
+    );
+    n_btn.has_bounds = true;
+    n_btn.bounds = zui_abi.RectF.new(20.0, 30.0, 120.0, 36.0);
+    tree.push_node(n_btn);
+
+    let b_chk = zui_abi.BindingId.new(root, 4u32, 1u64, 1u64);
+    var f_chk = zui_host.SemanticsFlags.default_flags();
+    f_chk.focusable = true;
+    f_chk.checked = true;
+    var n_chk = zui_host.SemanticsNode.new(
+        4u64, b_chk, zui_host.SemanticsRole.Checkbox, "启用输入法", "", f_chk,
+        zui_host.act_toggle() | zui_host.act_focus(), 2u64
+    );
+    n_chk.has_bounds = true;
+    n_chk.bounds = zui_abi.RectF.new(20.0, 76.0, 140.0, 24.0);
+    tree.push_node(n_chk);
+
+    let b_tog = zui_abi.BindingId.new(root, 5u32, 1u64, 1u64);
+    tree.push_node(zui_host.SemanticsNode.new(
+        5u64, b_tog, zui_host.SemanticsRole.Button, "深色主题", "", f_chk,
+        zui_host.act_toggle(), 2u64
+    ));
+
+    let b_txt = zui_abi.BindingId.new(root, 6u32, 1u64, 1u64);
+    var f_txt = zui_host.SemanticsFlags.default_flags();
+    f_txt.focusable = true;
+    f_txt.focused = true;
+    var n_txt = zui_host.SemanticsNode.new(
+        6u64, b_txt, zui_host.SemanticsRole.TextInput, "搜索框", "初始", f_txt,
+        zui_host.act_set_value() | zui_host.act_focus(), 2u64
+    );
+    n_txt.has_bounds = true;
+    n_txt.bounds = zui_abi.RectF.new(20.0, 110.0, 260.0, 32.0);
+    tree.push_node(n_txt);
+
+    let b_sld = zui_abi.BindingId.new(root, 7u32, 1u64, 1u64);
+    tree.push_node(zui_host.SemanticsNode.new(
+        7u64, b_sld, zui_host.SemanticsRole.Panel, "音量滑块", "0.5", f_btn,
+        zui_host.act_set_value(), 2u64
+    ));
+
+    let b_lbl = zui_abi.BindingId.new(root, 8u32, 1u64, 1u64);
+    var f_lbl = zui_host.SemanticsFlags.default_flags();
+    f_lbl.read_only = true;
+    tree.push_node(zui_host.SemanticsNode.new(
+        8u64, b_lbl, zui_host.SemanticsRole.Status, "状态标签", "", f_lbl, 0u32, 1u64
+    ));
+
+    let b_list = zui_abi.BindingId.new(root, 9u32, 1u64, 1u64);
+    tree.push_node(zui_host.SemanticsNode.new(
+        9u64, b_list, zui_host.SemanticsRole.List, "事件列表", "", f_root, 0u32, 1u64
+    ));
+    let b_item = zui_abi.BindingId.new(root, 10u32, 1u64, 1u64);
+    var f_item = zui_host.SemanticsFlags.default_flags();
+    f_item.selected = true;
+    tree.push_node(zui_host.SemanticsNode.new(
+        10u64, b_item, zui_host.SemanticsRole.ListItem, "条目 #1", "", f_item, zui_host.act_click(), 9u64
+    ));
+
+    let b_dis = zui_abi.BindingId.new(root, 11u32, 1u64, 1u64);
+    var f_dis = zui_host.SemanticsFlags.default_flags();
+    f_dis.enabled = false;
+    tree.push_node(zui_host.SemanticsNode.new(
+        11u64, b_dis, zui_host.SemanticsRole.Button, "禁用按钮", "", f_dis, zui_host.act_click(), 2u64
+    ));
+
+    let summary = tree.publish_snapshot();
+    var atspi = zlinux.AtSpiBridge.new(root);
+    atspi.sync_from_tree(tree^, summary);
+    if atspi.node_count() != 11 { return 1; }
+
+    // Real AF_UNIX SOCK_STREAM socketpair for D-Bus v1 binary wire framing loopback!
+    let (c_fd, s_fd) = zlinux.wl_create_unix_socketpair();
+    if c_fd < 0 || s_fd < 0 { return 2; }
+
+    // Helper checks: verify exact AT-SPI2 roles over real D-Bus v1 binary frames!
+    let role_checks: [u64; 10] = [1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 10u64];
+    let expected_roles: [u32; 10] = [
+        zlinux.atspi_role_frame(),
+        zlinux.atspi_role_panel(),
+        zlinux.atspi_role_push_button(),
+        zlinux.atspi_role_check_box(),
+        zlinux.atspi_role_toggle_button(),
+        zlinux.atspi_role_text(),
+        zlinux.atspi_role_slider(),
+        zlinux.atspi_role_label(),
+        zlinux.atspi_role_list(),
+        zlinux.atspi_role_list_item(),
+    ];
+    var ser: u32 = 1u32;
+    var ri: i64 = 0;
+    while ri < 10 {
+        let p = zlinux.build_atspi_object_path(role_checks[ri]);
+        let req = zlinux.DbusMessage.method_call(
+            ser, string.as_bytes(p^), "org.a11y.atspi.Accessible", "GetRole", "", Vec.new()
+        );
+        let rep = send_and_serve_dbus_call(c_fd, s_fd, atspi~, tree^, req^) match {
+            Option.Some(m) => m,
+            Option.None() => { zlinux.wl_close_fd(c_fd); zlinux.wl_close_fd(s_fd); return 3; }
+        };
+        if rep.msg_type != zlinux.dbus_msg_type_method_return() || rep.reply_serial != ser {
+            zlinux.wl_close_fd(c_fd); zlinux.wl_close_fd(s_fd); return 4;
+        }
+        var got_role: u32 = 0u32;
+        if zlinux.dbus_read_u32(rep.body.as_slice(), 0, rep.body.len(), got_role~) < 0 || got_role != expected_roles[ri] {
+            zlinux.wl_close_fd(c_fd); zlinux.wl_close_fd(s_fd); return 5;
+        }
+        ser += 1u32;
+        ri += 1;
+    }
+
+    // Verify GetName (UTF-8 Chinese) & GetChildCount on toolbar (node 2 -> 6 children: 3,4,5,6,7,11).
+    let req_name = zlinux.DbusMessage.method_call(
+        ser, "/org/a11y/atspi/accessible/3", "org.a11y.atspi.Accessible", "GetName", "", Vec.new()
+    );
+    let rep_name = send_and_serve_dbus_call(c_fd, s_fd, atspi~, tree^, req_name^) match {
+        Option.Some(m) => m,
+        Option.None() => { zlinux.wl_close_fd(c_fd); zlinux.wl_close_fd(s_fd); return 6; }
+    };
+    var got_name = string.empty();
+    if zlinux.dbus_read_str(rep_name.body.as_slice(), 0, rep_name.body.len(), got_name~) < 0
+        || !bytes_eq(string.as_bytes(got_name^), "提交表单")
+    {
+        zlinux.wl_close_fd(c_fd); zlinux.wl_close_fd(s_fd); return 7;
+    }
+    ser += 1u32;
+
+    let req_cc = zlinux.DbusMessage.method_call(
+        ser, "/org/a11y/atspi/accessible/2", "org.a11y.atspi.Accessible", "GetChildCount", "", Vec.new()
+    );
+    let rep_cc = send_and_serve_dbus_call(c_fd, s_fd, atspi~, tree^, req_cc^) match {
+        Option.Some(m) => m,
+        Option.None() => { zlinux.wl_close_fd(c_fd); zlinux.wl_close_fd(s_fd); return 8; }
+    };
+    var got_cc: i32 = 0;
+    if zlinux.dbus_read_i32(rep_cc.body.as_slice(), 0, rep_cc.body.len(), got_cc~) < 0 || got_cc != 6 {
+        zlinux.wl_close_fd(c_fd); zlinux.wl_close_fd(s_fd); return 9;
+    }
+    ser += 1u32;
+
+    // Verify GetState `au` bitset on focused editable TextInput (node 6) & checked Checkbox (node 4).
+    let req_st_txt = zlinux.DbusMessage.method_call(
+        ser, "/org/a11y/atspi/accessible/6", "org.a11y.atspi.Accessible", "GetState", "", Vec.new()
+    );
+    let rep_st_txt = send_and_serve_dbus_call(c_fd, s_fd, atspi~, tree^, req_st_txt^) match {
+        Option.Some(m) => m,
+        Option.None() => { zlinux.wl_close_fd(c_fd); zlinux.wl_close_fd(s_fd); return 10; }
+    };
+    var words_txt: Vec<u32> = Vec.new();
+    if zlinux.dbus_read_u32_array(rep_st_txt.body.as_slice(), 0, rep_st_txt.body.len(), words_txt~) < 0 || words_txt.len() != 2 {
+        zlinux.wl_close_fd(c_fd); zlinux.wl_close_fd(s_fd); return 11;
+    }
+    let bits_txt = u64(words_txt.as_slice()[0]) | (u64(words_txt.as_slice()[1]) << 32u64);
+    let want_txt = zlinux.atspi_state_enabled()
+        | zlinux.atspi_state_sensitive()
+        | zlinux.atspi_state_visible()
+        | zlinux.atspi_state_showing()
+        | zlinux.atspi_state_focusable()
+        | zlinux.atspi_state_focused()
+        | zlinux.atspi_state_editable();
+    if (bits_txt & want_txt) != want_txt || (bits_txt & zlinux.atspi_state_defunct()) != 0u64 {
+        zlinux.wl_close_fd(c_fd); zlinux.wl_close_fd(s_fd); return 12;
+    }
+    ser += 1u32;
+
+    let req_st_chk = zlinux.DbusMessage.method_call(
+        ser, "/org/a11y/atspi/accessible/4", "org.a11y.atspi.Accessible", "GetState", "", Vec.new()
+    );
+    let rep_st_chk = send_and_serve_dbus_call(c_fd, s_fd, atspi~, tree^, req_st_chk^) match {
+        Option.Some(m) => m,
+        Option.None() => { zlinux.wl_close_fd(c_fd); zlinux.wl_close_fd(s_fd); return 13; }
+    };
+    var words_chk: Vec<u32> = Vec.new();
+    if zlinux.dbus_read_u32_array(rep_st_chk.body.as_slice(), 0, rep_st_chk.body.len(), words_chk~) < 0 || words_chk.len() != 2 {
+        zlinux.wl_close_fd(c_fd); zlinux.wl_close_fd(s_fd); return 14;
+    }
+    let bits_chk = u64(words_chk.as_slice()[0]) | (u64(words_chk.as_slice()[1]) << 32u64);
+    if (bits_chk & zlinux.atspi_state_checked()) == 0u64 {
+        zlinux.wl_close_fd(c_fd); zlinux.wl_close_fd(s_fd); return 15;
+    }
+    ser += 1u32;
+
+    // Action.DoAction(0) on live enabled button (node 3) -> Accepted (true)!
+    var do_body: Vec<u8> = Vec.new();
+    zlinux.dbus_append_i32(do_body~, 0);
+    let req_act_ok = zlinux.DbusMessage.method_call(
+        ser, "/org/a11y/atspi/accessible/3", "org.a11y.atspi.Action", "DoAction", "i", do_body
+    );
+    let rep_act_ok = send_and_serve_dbus_call(c_fd, s_fd, atspi~, tree^, req_act_ok^) match {
+        Option.Some(m) => m,
+        Option.None() => { zlinux.wl_close_fd(c_fd); zlinux.wl_close_fd(s_fd); return 16; }
+    };
+    var act_b = false;
+    if rep_act_ok.msg_type != zlinux.dbus_msg_type_method_return()
+        || zlinux.dbus_read_bool(rep_act_ok.body.as_slice(), 0, rep_act_ok.body.len(), act_b~) < 0
+        || !act_b
+    {
+        zlinux.wl_close_fd(c_fd); zlinux.wl_close_fd(s_fd); return 17;
+    }
+    ser += 1u32;
+
+    // Action.DoAction(0) on DISABLED button (node 11) -> ERROR org.a11y.atspi.Error.Disabled!
+    var do_dis_body: Vec<u8> = Vec.new();
+    zlinux.dbus_append_i32(do_dis_body~, 0);
+    let req_act_dis = zlinux.DbusMessage.method_call(
+        ser, "/org/a11y/atspi/accessible/11", "org.a11y.atspi.Action", "DoAction", "i", do_dis_body
+    );
+    let rep_act_dis = send_and_serve_dbus_call(c_fd, s_fd, atspi~, tree^, req_act_dis^) match {
+        Option.Some(m) => m,
+        Option.None() => { zlinux.wl_close_fd(c_fd); zlinux.wl_close_fd(s_fd); return 18; }
+    };
+    if rep_act_dis.msg_type != zlinux.dbus_msg_type_error()
+        || !bytes_eq(string.as_bytes(rep_act_dis.error_name^), "org.a11y.atspi.Error.Disabled")
+    {
+        zlinux.wl_close_fd(c_fd); zlinux.wl_close_fd(s_fd); return 19;
+    }
+    ser += 1u32;
+
+    // Component.GrabFocus + Component.GetExtents on node 3!
+    let req_gf = zlinux.DbusMessage.method_call(
+        ser, "/org/a11y/atspi/accessible/3", "org.a11y.atspi.Component", "GrabFocus", "", Vec.new()
+    );
+    let rep_gf = send_and_serve_dbus_call(c_fd, s_fd, atspi~, tree^, req_gf^) match {
+        Option.Some(m) => m,
+        Option.None() => { zlinux.wl_close_fd(c_fd); zlinux.wl_close_fd(s_fd); return 20; }
+    };
+    if rep_gf.msg_type != zlinux.dbus_msg_type_method_return() {
+        zlinux.wl_close_fd(c_fd); zlinux.wl_close_fd(s_fd); return 21;
+    }
+    ser += 1u32;
+
+    var ext_body: Vec<u8> = Vec.new();
+    zlinux.dbus_append_u32(ext_body~, 0u32);
+    let req_ext = zlinux.DbusMessage.method_call(
+        ser, "/org/a11y/atspi/accessible/3", "org.a11y.atspi.Component", "GetExtents", "u", ext_body
+    );
+    let rep_ext = send_and_serve_dbus_call(c_fd, s_fd, atspi~, tree^, req_ext^) match {
+        Option.Some(m) => m,
+        Option.None() => { zlinux.wl_close_fd(c_fd); zlinux.wl_close_fd(s_fd); return 22; }
+    };
+    var ex: i32 = 0; var ey: i32 = 0; var ew: i32 = 0; var eh: i32 = 0;
+    let eb = rep_ext.body.as_slice();
+    let e1 = zlinux.dbus_read_i32(eb, 0, eb.len(), ex~);
+    let e2 = zlinux.dbus_read_i32(eb, e1, eb.len(), ey~);
+    let e3 = zlinux.dbus_read_i32(eb, e2, eb.len(), ew~);
+    let e4 = zlinux.dbus_read_i32(eb, e3, eb.len(), eh~);
+    if e4 < 0 || ex != 20 || ey != 30 || ew != 120 || eh != 36 {
+        zlinux.wl_close_fd(c_fd); zlinux.wl_close_fd(s_fd); return 23;
+    }
+    ser += 1u32;
+
+    // EditableText.SetTextContents("中文无障碍输入") on node 6!
+    var st_body: Vec<u8> = Vec.new();
+    zlinux.dbus_append_str(st_body~, "中文无障碍输入");
+    let req_et = zlinux.DbusMessage.method_call(
+        ser, "/org/a11y/atspi/accessible/6", "org.a11y.atspi.EditableText", "SetTextContents", "s", st_body
+    );
+    let rep_et = send_and_serve_dbus_call(c_fd, s_fd, atspi~, tree^, req_et^) match {
+        Option.Some(m) => m,
+        Option.None() => { zlinux.wl_close_fd(c_fd); zlinux.wl_close_fd(s_fd); return 24; }
+    };
+    if rep_et.msg_type != zlinux.dbus_msg_type_method_return()
+        || !bytes_eq(string.as_bytes(atspi.last_set_text_payload^), "中文无障碍输入")
+    {
+        zlinux.wl_close_fd(c_fd); zlinux.wl_close_fd(s_fd); return 25;
+    }
+    ser += 1u32;
+
+    // Value.SetCurrentValue(0.75) + GetCurrentValue() on slider (node 7)!
+    var val_body: Vec<u8> = Vec.new();
+    zlinux.dbus_append_f64(val_body~, 0.75);
+    let req_sv = zlinux.DbusMessage.method_call(
+        ser, "/org/a11y/atspi/accessible/7", "org.a11y.atspi.Value", "SetCurrentValue", "d", val_body
+    );
+    let rep_sv = send_and_serve_dbus_call(c_fd, s_fd, atspi~, tree^, req_sv^) match {
+        Option.Some(m) => m,
+        Option.None() => { zlinux.wl_close_fd(c_fd); zlinux.wl_close_fd(s_fd); return 26; }
+    };
+    if rep_sv.msg_type != zlinux.dbus_msg_type_method_return() {
+        zlinux.wl_close_fd(c_fd); zlinux.wl_close_fd(s_fd); return 27;
+    }
+    ser += 1u32;
+
+    let req_gv = zlinux.DbusMessage.method_call(
+        ser, "/org/a11y/atspi/accessible/7", "org.a11y.atspi.Value", "GetCurrentValue", "", Vec.new()
+    );
+    let rep_gv = send_and_serve_dbus_call(c_fd, s_fd, atspi~, tree^, req_gv^) match {
+        Option.Some(m) => m,
+        Option.None() => { zlinux.wl_close_fd(c_fd); zlinux.wl_close_fd(s_fd); return 28; }
+    };
+    var got_val: f64 = 0.0;
+    if zlinux.dbus_read_f64(rep_gv.body.as_slice(), 0, rep_gv.body.len(), got_val~) < 0
+        || got_val < 0.749 || got_val > 0.751
+    {
+        zlinux.wl_close_fd(c_fd); zlinux.wl_close_fd(s_fd); return 29;
+    }
+    ser += 1u32;
+
+    // Rotate tree_gen (HostView swap) -> DoAction MUST return StaleTree error & GetState MUST report DEFUNCT!
+    tree.rotate_generation();
+    var stale_do_body: Vec<u8> = Vec.new();
+    zlinux.dbus_append_i32(stale_do_body~, 0);
+    let req_stale = zlinux.DbusMessage.method_call(
+        ser, "/org/a11y/atspi/accessible/3", "org.a11y.atspi.Action", "DoAction", "i", stale_do_body
+    );
+    let rep_stale = send_and_serve_dbus_call(c_fd, s_fd, atspi~, tree^, req_stale^) match {
+        Option.Some(m) => m,
+        Option.None() => { zlinux.wl_close_fd(c_fd); zlinux.wl_close_fd(s_fd); return 30; }
+    };
+    if rep_stale.msg_type != zlinux.dbus_msg_type_error()
+        || !bytes_eq(string.as_bytes(rep_stale.error_name^), "org.a11y.atspi.Error.StaleTree")
+    {
+        zlinux.wl_close_fd(c_fd); zlinux.wl_close_fd(s_fd); return 31;
+    }
+    ser += 1u32;
+
+    let req_defunct = zlinux.DbusMessage.method_call(
+        ser, "/org/a11y/atspi/accessible/6", "org.a11y.atspi.Accessible", "GetState", "", Vec.new()
+    );
+    let rep_defunct = send_and_serve_dbus_call(c_fd, s_fd, atspi~, tree^, req_defunct^) match {
+        Option.Some(m) => m,
+        Option.None() => { zlinux.wl_close_fd(c_fd); zlinux.wl_close_fd(s_fd); return 32; }
+    };
+    var words_def: Vec<u32> = Vec.new();
+    if zlinux.dbus_read_u32_array(rep_defunct.body.as_slice(), 0, rep_defunct.body.len(), words_def~) < 0 || words_def.len() != 2 {
+        zlinux.wl_close_fd(c_fd); zlinux.wl_close_fd(s_fd); return 33;
+    }
+    let bits_def = u64(words_def.as_slice()[0]) | (u64(words_def.as_slice()[1]) << 32u64);
+    if (bits_def & zlinux.atspi_state_defunct()) == 0u64 {
+        zlinux.wl_close_fd(c_fd); zlinux.wl_close_fd(s_fd); return 34;
+    }
+
+    zlinux.wl_close_fd(c_fd);
+    zlinux.wl_close_fd(s_fd);
+    if atspi.dispatched_actions_count != 4u64 || atspi.rejected_actions_count != 2u64 {
+        return 35;
+    }
+    return 0;
+}
+
+pub fn test_r17_wayland_text_input_v3_delete_surrounding_selection_forward_and_reverse() -> i32 {
+    // 1. GPT-6 exact repro (forward selection):
+    //    Text "a你b" (UTF-8: 0:'a', 1..4:'你', 4:'b', len=5), selection [1..4) (anchor=1, cursor=4).
+    //    Compositor sends enter -> delete_surrounding_text(1, 1) -> commit_string("好") -> done(serial).
+    //    Expected: applied == 1, text == "好", caret == byte 3.
+    let (client_fd, server_fd) = zlinux.wl_create_unix_socketpair();
+    if client_fd < 0 || server_fd < 0 { return 1; }
+    var win = zlinux.WaylandLiveWindow.attach_connected_socket_for_registry_test(client_fd, 800, 600);
+    if !setup_text_input_v3_socketpair_win(client_fd, server_fd, win~) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 2;
+    }
+    let ti_id = win.text_input_v3_id;
+
+    let root = zui_abi.RootId.new(1u64, 1u64);
+    let hview = zui_abi.HostViewId.new(1u64, 1u64);
+    let sid_fwd = zui_abi.SessionId.new(root, hview, 71u32, 1u64);
+    let bind_fwd = zui_abi.BindingId.new(root, 71u32, 1u64, 1u64);
+    var sess_fwd = zui_host.TextSession.open(sid_fwd, bind_fwd, "a你b", 1u64, false);
+    let sel_st1 = sess_fwd.set_selection(
+        sid_fwd, sess_fwd.doc_rev, 1u64, zui_host.TextIndexUnit.Utf8Byte, 1, 4
+    );
+    let sel_ok1 = sel_st1 match { zui_host.EditStatus.Accepted => true, _ => false };
+    if !sel_ok1 || sess_fwd.sel_anchor_byte != 1 || sess_fwd.sel_active_byte != 4 {
+        win.close(); zlinux.wl_close_fd(server_fd); return 3;
+    }
+
+    if !win.text_input_enable() || !win.text_input_sync_from_session(sess_fwd^, 1u64, 0u32, 0u32) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 4;
+    }
+    var drain: Vec<u8> = Vec.new();
+    let _ = zlinux.wl_recv_wire_bytes_poll(server_fd, drain~, 50);
+
+    var ev1: Vec<u8> = Vec.new();
+    zlinux.wl_ti_encode_event_enter(ev1~, ti_id, 5u32);
+    zlinux.wl_ti_encode_event_delete_surrounding_text(ev1~, ti_id, 1u32, 1u32);
+    zlinux.wl_ti_encode_event_commit_string(ev1~, ti_id, false, "好");
+    zlinux.wl_ti_encode_event_done(ev1~, ti_id, win.text_input_commit_serial);
+    if !zlinux.wl_send_wire_packet(server_fd, ev1.as_slice()) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 5;
+    }
+    let _ = win.wait_for_event(50);
+    let applied_fwd = win.pump_text_input_session(sess_fwd~);
+    if applied_fwd != 1 {
+        win.close(); zlinux.wl_close_fd(server_fd); return 6;
+    }
+    if !bytes_eq(sess_fwd.committed_bytes(), "好")
+        || sess_fwd.sel_anchor_byte != 3
+        || sess_fwd.sel_active_byte != 3
+        || sess_fwd.doc_rev != 2u64
+    {
+        win.close(); zlinux.wl_close_fd(server_fd); return 7;
+    }
+
+    // 2. Reverse selection: "a你b", anchor=4, cursor=1 (reverse selecting "你"),
+    //    delete_surrounding_text(1, 1) + commit_string("好") + done -> applied == 1, "好", caret == 3.
+    let sid_rev = zui_abi.SessionId.new(root, hview, 72u32, 2u64);
+    let bind_rev = zui_abi.BindingId.new(root, 72u32, 2u64, 2u64);
+    var sess_rev = zui_host.TextSession.open(sid_rev, bind_rev, "a你b", 1u64, false);
+    let sel_st2 = sess_rev.set_selection(
+        sid_rev, sess_rev.doc_rev, 1u64, zui_host.TextIndexUnit.Utf8Byte, 4, 1
+    );
+    let sel_ok2 = sel_st2 match { zui_host.EditStatus.Accepted => true, _ => false };
+    if !sel_ok2 || sess_rev.sel_anchor_byte != 4 || sess_rev.sel_active_byte != 1 {
+        win.close(); zlinux.wl_close_fd(server_fd); return 8;
+    }
+    if !win.text_input_sync_from_session(sess_rev^, 1u64, 0u32, 0u32) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 9;
+    }
+    drain.clear();
+    let _ = zlinux.wl_recv_wire_bytes_poll(server_fd, drain~, 50);
+
+    var ev2: Vec<u8> = Vec.new();
+    zlinux.wl_ti_encode_event_delete_surrounding_text(ev2~, ti_id, 1u32, 1u32);
+    zlinux.wl_ti_encode_event_commit_string(ev2~, ti_id, false, "好");
+    zlinux.wl_ti_encode_event_done(ev2~, ti_id, win.text_input_commit_serial);
+    if !zlinux.wl_send_wire_packet(server_fd, ev2.as_slice()) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 10;
+    }
+    let _ = win.wait_for_event(50);
+    let applied_rev = win.pump_text_input_session(sess_rev~);
+    win.close();
+    zlinux.wl_close_fd(server_fd);
+    if applied_rev != 1
+        || !bytes_eq(sess_rev.committed_bytes(), "好")
+        || sess_rev.sel_anchor_byte != 3
+        || sess_rev.sel_active_byte != 3
+        || sess_rev.doc_rev != 2u64
+    {
+        return 11;
+    }
+
+    // 3. Also verify LinuxTextInputAdapter.on_done matches identical selection-aware semantics.
+    let probe = zlinux.probe_linux_runtime();
+    var host = zlinux.WaylandHost.new_desktop_wayland(1u64, 800.0, 600.0, 1.0, probe);
+    let sid_ad = host.driver.mint_text_session_id(73u32);
+    let bind_ad = zui_abi.BindingId.new(host.driver.root, 73u32, 1u64, 1u64);
+    var sess_ad = zui_host.TextSession.open(sid_ad, bind_ad, "a你b", 1u64, false);
+    let _ = sess_ad.set_selection(sid_ad, sess_ad.doc_rev, 1u64, zui_host.TextIndexUnit.Utf8Byte, 1, 4);
+    host.text_input.enter(sid_ad);
+    host.text_input.on_delete_surrounding_text(1, 1);
+    host.text_input.on_commit_string("好");
+    let st_ad = host.text_input.on_done(1u32, sess_ad~);
+    let ok_ad = st_ad match { zui_host.EditStatus.Accepted => true, _ => false };
+    if !ok_ad
+        || !bytes_eq(sess_ad.committed_bytes(), "好")
+        || sess_ad.sel_anchor_byte != 3
+        || sess_ad.sel_active_byte != 3
+    {
+        return 12;
+    }
+    return 0;
+}
+
+pub fn test_r17_wayland_text_input_v3_delete_surrounding_without_commit_preserves_selection() -> i32 {
+    let (client_fd, server_fd) = zlinux.wl_create_unix_socketpair();
+    if client_fd < 0 || server_fd < 0 { return 1; }
+    var win = zlinux.WaylandLiveWindow.attach_connected_socket_for_registry_test(client_fd, 800, 600);
+    if !setup_text_input_v3_socketpair_win(client_fd, server_fd, win~) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 2;
+    }
+    let ti_id = win.text_input_v3_id;
+    let root = zui_abi.RootId.new(1u64, 1u64);
+    let hview = zui_abi.HostViewId.new(1u64, 1u64);
+
+    // 1. Forward selection [1..4) on "a你b", delete_surrounding_text(1, 1) only -> "你" selected at [0..3).
+    let sid1 = zui_abi.SessionId.new(root, hview, 81u32, 1u64);
+    let bind1 = zui_abi.BindingId.new(root, 81u32, 1u64, 1u64);
+    var s1 = zui_host.TextSession.open(sid1, bind1, "a你b", 1u64, false);
+    let _ = s1.set_selection(sid1, s1.doc_rev, 1u64, zui_host.TextIndexUnit.Utf8Byte, 1, 4);
+    if !win.text_input_enable() || !win.text_input_sync_from_session(s1^, 1u64, 0u32, 0u32) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 3;
+    }
+    var drain: Vec<u8> = Vec.new();
+    let _ = zlinux.wl_recv_wire_bytes_poll(server_fd, drain~, 50);
+
+    var ev1: Vec<u8> = Vec.new();
+    zlinux.wl_ti_encode_event_enter(ev1~, ti_id, 5u32);
+    zlinux.wl_ti_encode_event_delete_surrounding_text(ev1~, ti_id, 1u32, 1u32);
+    zlinux.wl_ti_encode_event_done(ev1~, ti_id, win.text_input_commit_serial);
+    if !zlinux.wl_send_wire_packet(server_fd, ev1.as_slice()) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 4;
+    }
+    let _ = win.wait_for_event(50);
+    let app1 = win.pump_text_input_session(s1~);
+    if app1 != 1
+        || !bytes_eq(s1.committed_bytes(), "你")
+        || s1.sel_anchor_byte != 0
+        || s1.sel_active_byte != 3
+        || s1.doc_rev != 2u64
+    {
+        win.close(); zlinux.wl_close_fd(server_fd); return 5;
+    }
+
+    // 2. Reverse selection (anchor=4, active=1) on "a你b", delete_surrounding_text(1, 1) only
+    //    -> "你" selected in reverse (anchor=3, active=0).
+    let sid2 = zui_abi.SessionId.new(root, hview, 82u32, 2u64);
+    let bind2 = zui_abi.BindingId.new(root, 82u32, 2u64, 2u64);
+    var s2 = zui_host.TextSession.open(sid2, bind2, "a你b", 1u64, false);
+    let _ = s2.set_selection(sid2, s2.doc_rev, 1u64, zui_host.TextIndexUnit.Utf8Byte, 4, 1);
+    if !win.text_input_sync_from_session(s2^, 1u64, 0u32, 0u32) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 6;
+    }
+    drain.clear();
+    let _ = zlinux.wl_recv_wire_bytes_poll(server_fd, drain~, 50);
+
+    var ev2: Vec<u8> = Vec.new();
+    zlinux.wl_ti_encode_event_delete_surrounding_text(ev2~, ti_id, 1u32, 1u32);
+    zlinux.wl_ti_encode_event_done(ev2~, ti_id, win.text_input_commit_serial);
+    if !zlinux.wl_send_wire_packet(server_fd, ev2.as_slice()) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 7;
+    }
+    let _ = win.wait_for_event(50);
+    let app2 = win.pump_text_input_session(s2~);
+    if app2 != 1
+        || !bytes_eq(s2.committed_bytes(), "你")
+        || s2.sel_anchor_byte != 3
+        || s2.sel_active_byte != 0
+    {
+        win.close(); zlinux.wl_close_fd(server_fd); return 8;
+    }
+
+    // 3. Before-only delete_surrounding_text(1, 0) on "a你b" [1..4) -> "你b" with selection [0..3),
+    //    then after-only delete_surrounding_text(0, 1) -> "你" with selection [0..3).
+    let sid3 = zui_abi.SessionId.new(root, hview, 83u32, 3u64);
+    let bind3 = zui_abi.BindingId.new(root, 83u32, 3u64, 3u64);
+    var s3 = zui_host.TextSession.open(sid3, bind3, "a你b", 1u64, false);
+    let _ = s3.set_selection(sid3, s3.doc_rev, 1u64, zui_host.TextIndexUnit.Utf8Byte, 1, 4);
+    if !win.text_input_sync_from_session(s3^, 1u64, 0u32, 0u32) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 9;
+    }
+    drain.clear();
+    let _ = zlinux.wl_recv_wire_bytes_poll(server_fd, drain~, 50);
+
+    var ev3: Vec<u8> = Vec.new();
+    zlinux.wl_ti_encode_event_delete_surrounding_text(ev3~, ti_id, 1u32, 0u32);
+    zlinux.wl_ti_encode_event_done(ev3~, ti_id, win.text_input_commit_serial);
+    if !zlinux.wl_send_wire_packet(server_fd, ev3.as_slice()) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 10;
+    }
+    let _ = win.wait_for_event(50);
+    let app3 = win.pump_text_input_session(s3~);
+    if app3 != 1
+        || !bytes_eq(s3.committed_bytes(), "你b")
+        || s3.sel_anchor_byte != 0
+        || s3.sel_active_byte != 3
+    {
+        win.close(); zlinux.wl_close_fd(server_fd); return 11;
+    }
+
+    var ev4: Vec<u8> = Vec.new();
+    zlinux.wl_ti_encode_event_delete_surrounding_text(ev4~, ti_id, 0u32, 1u32);
+    zlinux.wl_ti_encode_event_done(ev4~, ti_id, win.text_input_commit_serial);
+    if !zlinux.wl_send_wire_packet(server_fd, ev4.as_slice()) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 12;
+    }
+    let _ = win.wait_for_event(50);
+    let app4 = win.pump_text_input_session(s3~);
+    win.close();
+    zlinux.wl_close_fd(server_fd);
+    if app4 != 1
+        || !bytes_eq(s3.committed_bytes(), "你")
+        || s3.sel_anchor_byte != 0
+        || s3.sel_active_byte != 3
+    {
+        return 13;
+    }
+    return 0;
+}
+
+pub fn test_r17_wayland_text_input_v3_preedit_selection_delete_commit_new_preedit_order() -> i32 {
+    // Active preedit "pin" on "a你b" with selection [1..4), followed by:
+    //   delete_surrounding_text(1, 1) + commit_string("好") + preedit_string("音", 0, 3) + done
+    // Expected: old preedit removed cleanly, "a你b" replaced by "好", caret at byte 3,
+    //           new preedit "音" active at byte 3 (preedit_replace_start == 3, end == 3).
+    let (client_fd, server_fd) = zlinux.wl_create_unix_socketpair();
+    if client_fd < 0 || server_fd < 0 { return 1; }
+    var win = zlinux.WaylandLiveWindow.attach_connected_socket_for_registry_test(client_fd, 800, 600);
+    if !setup_text_input_v3_socketpair_win(client_fd, server_fd, win~) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 2;
+    }
+    let ti_id = win.text_input_v3_id;
+    let root = zui_abi.RootId.new(1u64, 1u64);
+    let hview = zui_abi.HostViewId.new(1u64, 1u64);
+    let sid = zui_abi.SessionId.new(root, hview, 91u32, 1u64);
+    let bind = zui_abi.BindingId.new(root, 91u32, 1u64, 1u64);
+    var session = zui_host.TextSession.open(sid, bind, "a你b", 1u64, false);
+    let _ = session.set_selection(sid, session.doc_rev, 1u64, zui_host.TextIndexUnit.Utf8Byte, 1, 4);
+
+    if !win.text_input_enable() || !win.text_input_sync_from_session(session^, 1u64, 0u32, 0u32) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 3;
+    }
+    var drain: Vec<u8> = Vec.new();
+    let _ = zlinux.wl_recv_wire_bytes_poll(server_fd, drain~, 50);
+
+    // First set active preedit "pin" over selection [1..4) via wire roundtrip.
+    var ev_pre: Vec<u8> = Vec.new();
+    zlinux.wl_ti_encode_event_enter(ev_pre~, ti_id, 5u32);
+    zlinux.wl_ti_encode_event_preedit_string(ev_pre~, ti_id, false, "pin", 0, 3);
+    zlinux.wl_ti_encode_event_done(ev_pre~, ti_id, win.text_input_commit_serial);
+    if !zlinux.wl_send_wire_packet(server_fd, ev_pre.as_slice()) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 4;
+    }
+    let _ = win.wait_for_event(50);
+    let app_pre = win.pump_text_input_session(session~);
+    if app_pre != 1
+        || !session.preedit_active
+        || !bytes_eq(session.preedit_bytes(), "pin")
+        || session.preedit_replace_start != 1
+        || session.preedit_replace_end != 4
+    {
+        win.close(); zlinux.wl_close_fd(server_fd); return 5;
+    }
+
+    // Now send delete_surrounding_text(1, 1) + commit_string("好") + preedit_string("音", 0, 3) + done.
+    var ev_tx: Vec<u8> = Vec.new();
+    zlinux.wl_ti_encode_event_delete_surrounding_text(ev_tx~, ti_id, 1u32, 1u32);
+    zlinux.wl_ti_encode_event_commit_string(ev_tx~, ti_id, false, "好");
+    zlinux.wl_ti_encode_event_preedit_string(ev_tx~, ti_id, false, "音", 0, 3);
+    zlinux.wl_ti_encode_event_done(ev_tx~, ti_id, win.text_input_commit_serial);
+    if !zlinux.wl_send_wire_packet(server_fd, ev_tx.as_slice()) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 6;
+    }
+    let _ = win.wait_for_event(50);
+    let app_tx = win.pump_text_input_session(session~);
+    win.close();
+    zlinux.wl_close_fd(server_fd);
+    if app_tx != 1
+        || !bytes_eq(session.committed_bytes(), "好")
+        || session.sel_anchor_byte != 3
+        || session.sel_active_byte != 3
+        || session.doc_rev != 2u64
+        || !session.preedit_active
+        || !bytes_eq(session.preedit_bytes(), "音")
+        || session.preedit_replace_start != 3
+        || session.preedit_replace_end != 3
+        || session.preedit_cursor_byte != 0
+    {
+        return 7;
+    }
+    return 0;
+}
+
+pub fn test_r17_wayland_text_input_v3_atomic_utf8_boundary_rejection() -> i32 {
+    let (client_fd, server_fd) = zlinux.wl_create_unix_socketpair();
+    if client_fd < 0 || server_fd < 0 { return 1; }
+    var win = zlinux.WaylandLiveWindow.attach_connected_socket_for_registry_test(client_fd, 800, 600);
+    if !setup_text_input_v3_socketpair_win(client_fd, server_fd, win~) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 2;
+    }
+    let ti_id = win.text_input_v3_id;
+    let root = zui_abi.RootId.new(1u64, 1u64);
+    let hview = zui_abi.HostViewId.new(1u64, 1u64);
+
+    // 1. "你a你b" (0..3:'你', 3:'a', 4..7:'你', 7:'b'), selection [3..4) ("a"), active preedit "pin".
+    //    delete_surrounding_text(1, 1) cuts inside first '你' (byte 2) and second '你' (byte 5)
+    //    + commit_string("好") -> MUST reject atomically (applied == 0), leaving text, selection,
+    //    active preedit, doc_rev, and edit_seq 100% untouched!
+    let sid1 = zui_abi.SessionId.new(root, hview, 101u32, 1u64);
+    let bind1 = zui_abi.BindingId.new(root, 101u32, 1u64, 1u64);
+    var s1 = zui_host.TextSession.open(sid1, bind1, "你a你b", 1u64, false);
+    let _ = s1.set_selection(sid1, s1.doc_rev, 1u64, zui_host.TextIndexUnit.Utf8Byte, 3, 4);
+    let _ = s1.set_preedit(sid1, s1.doc_rev, 2u64, "pin", 3);
+    let rev1_before = s1.doc_rev;
+    let eseq1_before = s1.edit_seq;
+
+    if !win.text_input_enable() || !win.text_input_sync_from_session(s1^, 1u64, 0u32, 0u32) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 3;
+    }
+    var drain: Vec<u8> = Vec.new();
+    let _ = zlinux.wl_recv_wire_bytes_poll(server_fd, drain~, 50);
+
+    var ev1: Vec<u8> = Vec.new();
+    zlinux.wl_ti_encode_event_enter(ev1~, ti_id, 5u32);
+    zlinux.wl_ti_encode_event_delete_surrounding_text(ev1~, ti_id, 1u32, 1u32);
+    zlinux.wl_ti_encode_event_commit_string(ev1~, ti_id, false, "好");
+    zlinux.wl_ti_encode_event_done(ev1~, ti_id, win.text_input_commit_serial);
+    if !zlinux.wl_send_wire_packet(server_fd, ev1.as_slice()) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 4;
+    }
+    let _ = win.wait_for_event(50);
+    let app1 = win.pump_text_input_session(s1~);
+    if app1 != 0
+        || !bytes_eq(s1.committed_bytes(), "你a你b")
+        || s1.sel_anchor_byte != 3
+        || s1.sel_active_byte != 4
+        || !s1.preedit_active
+        || !bytes_eq(s1.preedit_bytes(), "pin")
+        || s1.doc_rev != rev1_before
+        || s1.edit_seq != eseq1_before
+    {
+        win.close(); zlinux.wl_close_fd(server_fd); return 5;
+    }
+
+    // 2. Valid before_length + invalid after_length (must NEVER half-delete before-bytes!):
+    //    "a你b" with caret at byte 1 ([1..1)): before=1 ("a", valid!) and after=1 (byte 2 inside '你', invalid!).
+    let sid2 = zui_abi.SessionId.new(root, hview, 102u32, 2u64);
+    let bind2 = zui_abi.BindingId.new(root, 102u32, 2u64, 2u64);
+    var s2 = zui_host.TextSession.open(sid2, bind2, "a你b", 1u64, false);
+    let _ = s2.set_selection(sid2, s2.doc_rev, 1u64, zui_host.TextIndexUnit.Utf8Byte, 1, 1);
+    let _ = s2.set_preedit(sid2, s2.doc_rev, 2u64, "pin", 3);
+    let rev2_before = s2.doc_rev;
+    let eseq2_before = s2.edit_seq;
+    if !win.text_input_sync_from_session(s2^, 1u64, 0u32, 0u32) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 6;
+    }
+    drain.clear();
+    let _ = zlinux.wl_recv_wire_bytes_poll(server_fd, drain~, 50);
+
+    var ev2: Vec<u8> = Vec.new();
+    zlinux.wl_ti_encode_event_delete_surrounding_text(ev2~, ti_id, 1u32, 1u32);
+    zlinux.wl_ti_encode_event_commit_string(ev2~, ti_id, false, "好");
+    zlinux.wl_ti_encode_event_done(ev2~, ti_id, win.text_input_commit_serial);
+    if !zlinux.wl_send_wire_packet(server_fd, ev2.as_slice()) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 7;
+    }
+    let _ = win.wait_for_event(50);
+    let app2 = win.pump_text_input_session(s2~);
+    if app2 != 0
+        || !bytes_eq(s2.committed_bytes(), "a你b")
+        || s2.sel_anchor_byte != 1
+        || s2.sel_active_byte != 1
+        || !s2.preedit_active
+        || !bytes_eq(s2.preedit_bytes(), "pin")
+        || s2.doc_rev != rev2_before
+        || s2.edit_seq != eseq2_before
+    {
+        win.close(); zlinux.wl_close_fd(server_fd); return 8;
+    }
+
+    // 3. Valid delete + valid commit + invalid preedit cursor boundary (cursor_begin=1 inside 3B '音')
+    //    AND out-of-range delete_surrounding_text underflow/overflow -> BOTH rejected atomically!
+    let sid3 = zui_abi.SessionId.new(root, hview, 103u32, 3u64);
+    let bind3 = zui_abi.BindingId.new(root, 103u32, 3u64, 3u64);
+    var s3 = zui_host.TextSession.open(sid3, bind3, "a你b", 1u64, false);
+    let _ = s3.set_selection(sid3, s3.doc_rev, 1u64, zui_host.TextIndexUnit.Utf8Byte, 1, 4);
+    let rev3_before = s3.doc_rev;
+    if !win.text_input_sync_from_session(s3^, 1u64, 0u32, 0u32) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 9;
+    }
+    drain.clear();
+    let _ = zlinux.wl_recv_wire_bytes_poll(server_fd, drain~, 50);
+
+    var ev3: Vec<u8> = Vec.new();
+    zlinux.wl_ti_encode_event_delete_surrounding_text(ev3~, ti_id, 1u32, 1u32);
+    zlinux.wl_ti_encode_event_commit_string(ev3~, ti_id, false, "好");
+    zlinux.wl_ti_encode_event_preedit_string(ev3~, ti_id, false, "音", 1, 3);
+    zlinux.wl_ti_encode_event_done(ev3~, ti_id, win.text_input_commit_serial);
+    if !zlinux.wl_send_wire_packet(server_fd, ev3.as_slice()) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 10;
+    }
+    let _ = win.wait_for_event(50);
+    let app3 = win.pump_text_input_session(s3~);
+    if app3 != 0
+        || !bytes_eq(s3.committed_bytes(), "a你b")
+        || s3.sel_anchor_byte != 1
+        || s3.sel_active_byte != 4
+        || s3.doc_rev != rev3_before
+    {
+        win.close(); zlinux.wl_close_fd(server_fd); return 11;
+    }
+
+    // Underflow (before=2 > sel_lo=1) & overflow (after=2 > doc_len-sel_hi=1) rejected atomically.
+    var ev4: Vec<u8> = Vec.new();
+    zlinux.wl_ti_encode_event_delete_surrounding_text(ev4~, ti_id, 2u32, 0u32);
+    zlinux.wl_ti_encode_event_commit_string(ev4~, ti_id, false, "好");
+    zlinux.wl_ti_encode_event_done(ev4~, ti_id, win.text_input_commit_serial);
+    zlinux.wl_ti_encode_event_delete_surrounding_text(ev4~, ti_id, 0u32, 2u32);
+    zlinux.wl_ti_encode_event_commit_string(ev4~, ti_id, false, "好");
+    zlinux.wl_ti_encode_event_done(ev4~, ti_id, win.text_input_commit_serial);
+    if !zlinux.wl_send_wire_packet(server_fd, ev4.as_slice()) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 12;
+    }
+    let _ = win.wait_for_event(50);
+    let app4 = win.pump_text_input_session(s3~);
+    win.close();
+    zlinux.wl_close_fd(server_fd);
+    if app4 != 0
+        || !bytes_eq(s3.committed_bytes(), "a你b")
+        || s3.sel_anchor_byte != 1
+        || s3.sel_active_byte != 4
+        || s3.doc_rev != rev3_before
+    {
+        return 13;
+    }
+    return 0;
+}
+
+
