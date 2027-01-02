@@ -1101,4 +1101,131 @@ pub fn test_shared_prepare_gpu_batches_clipping_ordering_and_overflow() -> i32 {
     return 0;
 }
 
+pub fn test_gpu_instance_align16_direct_memory_identity() -> i32 {
+    if !zui_gfx.host_is_little_endian() { return 1; }
+    if !zui_gfx.verify_gpu_instance_abi_layout() { return 2; }
+
+    // 1. Verify Vec<GpuRectInstanceV1>: 16B pointer alignment, 64B stride, and 128/128 exact byte identity.
+    let c0 = zui_abi.LinearRgba.from_straight(1.0f32, 0.25f32, 0.5f32, 0.5f32);
+    let c1 = zui_abi.LinearRgba.from_straight(0.2f32, 0.8f32, 0.4f32, 1.0f32);
+    let r0 = zui_gfx.GpuRectInstanceV1.from_rect(
+        zui_abi.RectF.new(12.5, 24.25, 120.0, 60.0),
+        zui_abi.CornerRadiiF { tl: 4.0, tr: 6.0, br: 8.0, bl: 10.0 },
+        c0,
+        2.5f32,
+        305419896u32
+    );
+    let r1 = zui_gfx.GpuRectInstanceV1.from_rect(
+        zui_abi.RectF.new(99.5, 1.0, 2.0, 3.0),
+        zui_abi.CornerRadiiF.zero(),
+        c1,
+        0.0f32,
+        3405691582u32
+    );
+    var rects: Vec<zui_gfx.GpuRectInstanceV1> = Vec.new();
+    rects.push(r0);
+    rects.push(r1);
+
+    var ref_rect_bytes: Vec<u8> = Vec.new();
+    zui_gfx.pack_rect_instance_bytes(r0, ref_rect_bytes~);
+    zui_gfx.pack_rect_instance_bytes(r1, ref_rect_bytes~);
+    if ref_rect_bytes.len() != 128 { return 3; }
+
+    let r_sl = rects.as_slice();
+    let rr_sl = ref_rect_bytes.as_slice();
+    var ra0: u64 = 0u64;
+    var ra1: u64 = 0u64;
+    trust {
+        var rp0 = r_sl[0].^&;
+        var rp1 = r_sl[1].^&;
+        ra0 = (rp0.^&.cast.<u64>()).*;
+        ra1 = (rp1.^&.cast.<u64>()).*;
+    }
+    if (ra0 & 15u64) != 0u64 || (ra1 & 15u64) != 0u64 { return 4; }
+    if (ra1 - ra0) != 64u64 { return 5; }
+
+    var bi: i64 = 0;
+    while bi < 128 {
+        var mem_b: u8 = 0u8;
+        trust {
+            let base = (r_sl[0].^&).cast.<u8>();
+            mem_b = base.add(usize(bi)).*;
+        }
+        if mem_b != rr_sl[bi] { return 6; }
+        bi += 1;
+    }
+    // Explicitly verify zero-initialized _pad0/_pad1 bytes at 56..64 and 120..128.
+    var pi: i64 = 56;
+    while pi < 64 {
+        var b0: u8 = 1u8;
+        var b1: u8 = 1u8;
+        trust {
+            let base = (r_sl[0].^&).cast.<u8>();
+            b0 = base.add(usize(pi)).*;
+            b1 = base.add(usize(64 + pi)).*;
+        }
+        if b0 != 0u8 || b1 != 0u8 { return 7; }
+        pi += 1;
+    }
+
+    // 2. Verify Vec<GpuGlyphInstanceV1>: 16B pointer alignment, 64B stride, and 128/128 exact byte identity.
+    let g0 = zui_gfx.GpuGlyphInstanceV1.new(
+        zui_abi.RectF.new(30.0, 40.0, 14.0, 18.0),
+        0.125f32, 0.25f32, 0.375f32, 0.5f32,
+        c0,
+        2u32,
+        3u32
+    );
+    let g1 = zui_gfx.GpuGlyphInstanceV1.degraded_fallback(
+        zui_abi.RectF.new(10.0, 20.0, 12.0, 16.0),
+        c1
+    );
+    var glyphs: Vec<zui_gfx.GpuGlyphInstanceV1> = Vec.new();
+    glyphs.push(g0);
+    glyphs.push(g1);
+
+    var ref_glyph_bytes: Vec<u8> = Vec.new();
+    zui_gfx.pack_glyph_instance_bytes(g0, ref_glyph_bytes~);
+    zui_gfx.pack_glyph_instance_bytes(g1, ref_glyph_bytes~);
+    if ref_glyph_bytes.len() != 128 { return 8; }
+
+    let g_sl = glyphs.as_slice();
+    let rg_sl = ref_glyph_bytes.as_slice();
+    var ga0: u64 = 0u64;
+    var ga1: u64 = 0u64;
+    trust {
+        var gp0 = g_sl[0].^&;
+        var gp1 = g_sl[1].^&;
+        ga0 = (gp0.^&.cast.<u64>()).*;
+        ga1 = (gp1.^&.cast.<u64>()).*;
+    }
+    if (ga0 & 15u64) != 0u64 || (ga1 & 15u64) != 0u64 { return 9; }
+    if (ga1 - ga0) != 64u64 { return 10; }
+
+    bi = 0;
+    while bi < 128 {
+        var mem_b: u8 = 0u8;
+        trust {
+            let base = (g_sl[0].^&).cast.<u8>();
+            mem_b = base.add(usize(bi)).*;
+        }
+        if mem_b != rg_sl[bi] { return 11; }
+        bi += 1;
+    }
+    pi = 56;
+    while pi < 64 {
+        var b0: u8 = 1u8;
+        var b1: u8 = 1u8;
+        trust {
+            let base = (g_sl[0].^&).cast.<u8>();
+            b0 = base.add(usize(pi)).*;
+            b1 = base.add(usize(64 + pi)).*;
+        }
+        if b0 != 0u8 || b1 != 0u8 { return 12; }
+        pi += 1;
+    }
+
+    return 0;
+}
+
 
