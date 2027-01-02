@@ -1321,7 +1321,993 @@ pub fn test_w3_tsf_composition_utf16_acp_and_uia_patterns_liveness() -> i32 {
     return 0;
 }
 
+pub fn test_r22_w3_win32_utf16_cjk_ext_b_surrogate_and_lone_surrogates() -> i32 {
+    // 1. BMP CJK + supplementary emoji + CJK Extension B (U+20000 '𠀀' = UTF-8 F0 A0 80 80, UTF-16LE D840 DC00)
+    let sample = "高刷新渲染剪贴板😀𠀀";
+    let wide = win32.encode_utf16_le_nul(sample);
+    let ws = wide.as_slice();
+    // 8 BMP CJK (8 units) + 😀 (2 units) + 𠀀 (2 units) + NUL (1 unit) = 13 units = 26 bytes!
+    if ws.len() != 26 { return 1; }
+    // Verify NUL terminator
+    if ws[24] != 0u8 || ws[25] != 0u8 { return 2; }
+    // Verify U+20000 surrogate pair at unit indices 10..12 (byte offsets 20..24): 0xD840 (0x40, 0xD8), 0xDC00 (0x00, 0xDC)
+    if ws[20] != 64u8 || ws[21] != 216u8 || ws[22] != 0u8 || ws[23] != 220u8 { return 3; }
 
+    let rt = win32.decode_utf16_le_nul(ws);
+    if !bytes_eq_local(rt.as_slice(), sample) { return 4; }
 
+    // 2. Malformed lone high surrogate (0xD83D) followed by 'A' (0x0041) -> U+FFFD + "A"
+    var bad_hi: Vec<u8> = Vec.new();
+    bad_hi.push(61u8); bad_hi.push(216u8); // 0xD83D (lone high surrogate)
+    bad_hi.push(65u8); bad_hi.push(0u8);   // 'A'
+    bad_hi.push(0u8);  bad_hi.push(0u8);   // NUL
+    let dec_hi = win32.decode_utf16_le_nul(bad_hi.as_slice());
+    // U+FFFD = EF BF BD + 'A' (41)
+    let dh = dec_hi.as_slice();
+    if dh.len() != 4 || dh[0] != 239u8 || dh[1] != 191u8 || dh[2] != 189u8 || dh[3] != 65u8 { return 5; }
 
+    // 3. Malformed lone low surrogate (0xDE00) + trailing lone high surrogate (0xD800) -> U+FFFD + U+FFFD
+    var bad_both: Vec<u8> = Vec.new();
+    bad_both.push(0u8); bad_both.push(222u8); // 0xDE00
+    bad_both.push(0u8); bad_both.push(216u8); // 0xD800
+    bad_both.push(0u8); bad_both.push(0u8);   // NUL
+    let dec_both = win32.decode_utf16_le_nul(bad_both.as_slice());
+    let db = dec_both.as_slice();
+    if db.len() != 6 || db[0] != 239u8 || db[1] != 191u8 || db[2] != 189u8 || db[3] != 239u8 || db[4] != 191u8 || db[5] != 189u8 {
+        return 6;
+    }
 
+    // 4. CF_UNICODETEXT stops strictly at first NUL even if trailing junk follows in HGLOBAL buffer!
+    var with_tail: Vec<u8> = Vec.new();
+    with_tail.push(45u8); with_tail.push(78u8); // '中' (U+4E2D)
+    with_tail.push(0u8);  with_tail.push(0u8);  // NUL
+    with_tail.push(88u8); with_tail.push(0u8);  // trailing 'X' after NUL
+    let dec_nul = win32.win32_clipboard_decode_cf_unicodetext(with_tail.as_slice());
+    if !bytes_eq_local(dec_nul.as_slice(), "中") { return 7; }
+    return 0;
+}
+
+pub fn test_r22_w3_win32_wm_char_surrogate_pair_and_vk_shortcuts() -> i32 {
+    var acc = win32.Win32CharSurrogateAccumulator.new();
+    let none_mod = zui_abi.Modifiers.none();
+    let ctrl_mod = zui_abi.Modifiers.new(false, true, false, false);
+    let shift_mod = zui_abi.Modifiers.new(true, false, false, false);
+
+    // 1. WM_CHAR high surrogate 0xD83D (55357) stashes and emits None; low surrogate 0xDE00 (56832) emits "😀"!
+    win32.translate_win32_key_msg_stateful(acc~, win32.wm_char(), 55357, 0, none_mod, 100u64) match {
+        Option.None() => {}
+        Option.Some(_) => { return 1; }
+    };
+    if acc.pending_high_surrogate != 55357u32 { return 2; }
+
+    let emoji_ki = win32.translate_win32_key_msg_stateful(acc~, win32.wm_char(), 56832, 0, none_mod, 101u64) match {
+        Option.Some(k) => k,
+        Option.None() => { return 3; }
+    };
+    if !bytes_eq_local(emoji_ki.text_utf8.as_slice(), "😀")
+        || emoji_ki.keysym != 128512u64
+        || acc.pending_high_surrogate != 0u32
+        || acc.assembled_pairs_count != 1u64
+    {
+        return 4;
+    }
+
+    // 2. CJK Extension B (U+20000 '𠀀'): 0xD840 (55360) + 0xDC00 (56320) -> "𠀀"
+    win32.translate_win32_key_msg_stateful(acc~, win32.wm_char(), 55360, 0, none_mod, 102u64) match {
+        Option.None() => {}
+        Option.Some(_) => { return 5; }
+    };
+    let extb_ki = win32.translate_win32_key_msg_stateful(acc~, win32.wm_char(), 56320, 0, none_mod, 103u64) match {
+        Option.Some(k) => k,
+        Option.None() => { return 6; }
+    };
+    if !bytes_eq_local(extb_ki.text_utf8.as_slice(), "𠀀") || acc.assembled_pairs_count != 2u64 { return 7; }
+
+    // 3. Orphan low surrogate (0xDC00) -> emits U+FFFD & counts malformed
+    let orph_ki = win32.translate_win32_key_msg_stateful(acc~, win32.wm_char(), 56320, 0, none_mod, 104u64) match {
+        Option.Some(k) => k,
+        Option.None() => { return 8; }
+    };
+    let os = orph_ki.text_utf8.as_slice();
+    if os.len() != 3 || os[0] != 239u8 || os[1] != 191u8 || os[2] != 189u8 || acc.malformed_surrogates_count != 1u64 {
+        return 9;
+    }
+
+    // 4. Unpaired high surrogate followed by BMP '中' (0x4E2D = 20013) -> clears stale high & emits "中"
+    let _ = win32.translate_win32_key_msg_stateful(acc~, win32.wm_char(), 55357, 0, none_mod, 105u64);
+    let zh_ki = win32.translate_win32_key_msg_stateful(acc~, win32.wm_char(), 20013, 0, none_mod, 106u64) match {
+        Option.Some(k) => k,
+        Option.None() => { return 10; }
+    };
+    if !bytes_eq_local(zh_ki.text_utf8.as_slice(), "中") || acc.malformed_surrogates_count != 2u64 { return 11; }
+
+    // 5. Verify virtual keys (HOME, END, DELETE, Shift+Tab) & Ctrl+C/V/X/A/Z/Y
+    let k_home = win32.translate_win32_key_msg_stateful(acc~, win32.wm_keydown(), 36, 0, none_mod, 107u64) match {
+        Option.Some(k) => k, Option.None() => { return 12; }
+    };
+    if !(k_home.key.intent match { zui_abi.KeyIntent.Home => true, _ => false }) { return 13; }
+    let k_end = win32.translate_win32_key_msg_stateful(acc~, win32.wm_keydown(), 35, 0, none_mod, 108u64) match {
+        Option.Some(k) => k, Option.None() => { return 14; }
+    };
+    if !(k_end.key.intent match { zui_abi.KeyIntent.End => true, _ => false }) { return 15; }
+    let k_del = win32.translate_win32_key_msg_stateful(acc~, win32.wm_keydown(), 46, 0, none_mod, 109u64) match {
+        Option.Some(k) => k, Option.None() => { return 16; }
+    };
+    if !(k_del.key.intent match { zui_abi.KeyIntent.Delete => true, _ => false }) { return 17; }
+    let k_stab = win32.translate_win32_key_msg_stateful(acc~, win32.wm_keydown(), 9, 0, shift_mod, 110u64) match {
+        Option.Some(k) => k, Option.None() => { return 18; }
+    };
+    if !(k_stab.key.intent match { zui_abi.KeyIntent.TabPrev => true, _ => false }) { return 19; }
+
+    let k_cc = win32.translate_win32_key_msg_stateful(acc~, win32.wm_keydown(), 67, 0, ctrl_mod, 111u64) match {
+        Option.Some(k) => k, Option.None() => { return 20; }
+    };
+    if !(k_cc.key.intent match { zui_abi.KeyIntent.Copy => true, _ => false }) { return 21; }
+    let k_cv = win32.translate_win32_key_msg_stateful(acc~, win32.wm_keydown(), 86, 0, ctrl_mod, 112u64) match {
+        Option.Some(k) => k, Option.None() => { return 22; }
+    };
+    if !(k_cv.key.intent match { zui_abi.KeyIntent.Paste => true, _ => false }) { return 23; }
+    let k_cx = win32.translate_win32_key_msg_stateful(acc~, win32.wm_keydown(), 88, 0, ctrl_mod, 113u64) match {
+        Option.Some(k) => k, Option.None() => { return 24; }
+    };
+    if !(k_cx.key.intent match { zui_abi.KeyIntent.Cut => true, _ => false }) { return 25; }
+    let k_ca = win32.translate_win32_key_msg_stateful(acc~, win32.wm_keydown(), 65, 0, ctrl_mod, 114u64) match {
+        Option.Some(k) => k, Option.None() => { return 26; }
+    };
+    if !(k_ca.key.intent match { zui_abi.KeyIntent.SelectAll => true, _ => false }) { return 27; }
+    let k_cz = win32.translate_win32_key_msg_stateful(acc~, win32.wm_keydown(), 90, 0, ctrl_mod, 115u64) match {
+        Option.Some(k) => k, Option.None() => { return 28; }
+    };
+    if !(k_cz.key.intent match { zui_abi.KeyIntent.Undo => true, _ => false }) { return 29; }
+    return 0;
+}
+
+pub fn test_r22_w3_win32_wm_ime_composition_preedit_commit_cancel() -> i32 {
+    var host = win32.Win32Host.new(1u64, 960.0, 540.0, 96u32);
+    let binding = zui_abi.BindingId.new(host.driver.root, 7u32, 1u64, 1u64);
+    let sid = host.driver.mint_text_session_id(7u32);
+    var ts = zui_host.TextSession.open(sid, binding, "前", 1u64, false);
+    var ime = win32.Win32ImeCompositionState.new();
+    var req_seq: u64 = 1u64;
+
+    // 1. WM_IME_STARTCOMPOSITION
+    let ev_start = ime.on_start_composition();
+    if !ev_start.kind.eq(win32.Win32ImeEventKind.StartComposition) || !ime.composing { return 1; }
+
+    // 2. WM_IME_COMPOSITION(GCS_COMPSTR | GCS_CURSORPOS) with UTF-16LE "拼音" (2 UTF-16 units) -> UpdatePreedit
+    let w_pre1 = win32.encode_utf16_le_nul("拼音");
+    let ev_pre1 = ime.on_composition_utf16(
+        win32.gcs_compstr() | win32.gcs_cursorpos(),
+        w_pre1.as_slice(),
+        2,
+        2,
+        "",
+        0,
+    );
+    if !ev_pre1.kind.eq(win32.Win32ImeEventKind.UpdatePreedit)
+        || !bytes_eq_local(ev_pre1.preedit_utf8.as_slice(), "拼音")
+        || ev_pre1.preedit_cursor_utf8_byte != 6
+    {
+        return 2;
+    }
+    let st_pre1 = ime.apply_to_text_session(ts~, sid, req_seq~, ev_pre1^);
+    if !(st_pre1 match { zui_host.EditStatus.Accepted => true, _ => false })
+        || !ts.preedit_active
+        || !bytes_eq_local(ts.preedit_bytes(), "拼音")
+        || ts.doc_rev != 1u64
+    {
+        return 3;
+    }
+
+    // 3. Simultaneous GCS_RESULTSTR | GCS_COMPSTR -> CommitAndPreedit ("中文" committed + "输入" preedit!)
+    let w_res1 = win32.encode_utf16_le_nul("中文");
+    let w_pre2 = win32.encode_utf16_le_nul("输入");
+    let ev_both = ime.on_composition_utf16(
+        win32.gcs_resultstr() | win32.gcs_compstr() | win32.gcs_cursorpos(),
+        w_pre2.as_slice(),
+        2,
+        1,
+        w_res1.as_slice(),
+        2,
+    );
+    if !ev_both.kind.eq(win32.Win32ImeEventKind.CommitAndPreedit)
+        || !bytes_eq_local(ev_both.result_utf8.as_slice(), "中文")
+        || !bytes_eq_local(ev_both.preedit_utf8.as_slice(), "输入")
+        || ev_both.preedit_cursor_utf8_byte != 3
+    {
+        return 4;
+    }
+    let st_both = ime.apply_to_text_session(ts~, sid, req_seq~, ev_both^);
+    if !(st_both match { zui_host.EditStatus.Accepted => true, _ => false })
+        || !bytes_eq_local(ts.committed_bytes(), "前中文")
+        || !ts.preedit_active
+        || !bytes_eq_local(ts.preedit_bytes(), "输入")
+        || ts.doc_rev != 2u64
+    {
+        return 5;
+    }
+
+    // 4. Final GCS_RESULTSTR commit ("法") -> committed text becomes "前中文法", preedit cleared!
+    let w_res2 = win32.encode_utf16_le_nul("法");
+    let ev_commit = ime.on_composition_utf16(win32.gcs_resultstr(), "", 0, 0, w_res2.as_slice(), 1);
+    if !ev_commit.kind.eq(win32.Win32ImeEventKind.CommitResult) { return 6; }
+    let _ = ime.apply_to_text_session(ts~, sid, req_seq~, ev_commit^);
+    if ts.preedit_active || !bytes_eq_local(ts.committed_bytes(), "前中文法") || ts.doc_rev != 3u64 { return 7; }
+
+    let ev_end_ok = ime.on_end_composition();
+    if !ev_end_ok.kind.eq(win32.Win32ImeEventKind.EndComposition) || ime.composing { return 8; }
+
+    // 5. Cancel sequence: preedit "取消中" -> WM_IME_COMPOSITION(lParam=0) cancels cleanly without bumping doc_rev!
+    let _ = ime.on_start_composition();
+    let w_pre3 = win32.encode_utf16_le_nul("取消中");
+    let ev_pre3 = ime.on_composition_utf16(win32.gcs_compstr(), w_pre3.as_slice(), 3, 3, "", 0);
+    let _ = ime.apply_to_text_session(ts~, sid, req_seq~, ev_pre3^);
+    if !ts.preedit_active { return 9; }
+
+    let ev_cancel1 = ime.on_composition_utf16(0u32, "", 0, 0, "", 0);
+    if !ev_cancel1.kind.eq(win32.Win32ImeEventKind.CancelComposition) { return 10; }
+    let _ = ime.apply_to_text_session(ts~, sid, req_seq~, ev_cancel1^);
+    if ts.preedit_active || !bytes_eq_local(ts.committed_bytes(), "前中文法") || ts.doc_rev != 3u64 { return 11; }
+
+    // 6. Uncommitted preedit ended by WM_IME_ENDCOMPOSITION -> CancelComposition without auto-committing!
+    let ev_pre4 = ime.on_composition_utf16(win32.gcs_compstr(), w_pre3.as_slice(), 3, 3, "", 0);
+    let _ = ime.apply_to_text_session(ts~, sid, req_seq~, ev_pre4^);
+    let ev_cancel2 = ime.on_end_composition();
+    if !ev_cancel2.kind.eq(win32.Win32ImeEventKind.CancelComposition) { return 12; }
+    let _ = ime.apply_to_text_session(ts~, sid, req_seq~, ev_cancel2^);
+    if ts.preedit_active || !bytes_eq_local(ts.committed_bytes(), "前中文法") || ts.doc_rev != 3u64 { return 13; }
+    if ime.commits_count != 2u64 || ime.cancels_count != 2u64 { return 14; }
+    return 0;
+}
+
+pub fn test_r22_w3_win32_wm_dpichanged_and_token_guarded_cf_unicodetext_clipboard() -> i32 {
+    // 1. WM_DPICHANGED at 125% (120 DPI), 150% (144 DPI), and 200% (192 DPI)
+    var host = win32.Win32Host.new(1u64, 800.0, 600.0, 96u32);
+    let rev0 = host.driver.env.rev;
+
+    // 125% (120 DPI): wParam = (120 << 16) | 120, suggested rect = 1000x750 px -> 800x600 logical
+    let ev125 = win32.translate_win32_dpi_changed((120 << 16) | 120, 100, 80, 1100, 830);
+    if ev125.dpi_x != 120u32 || ev125.dpi_y != 120u32 || zui_abi.f64_abs(ev125.scale - 1.25) > 0.0001 { return 1; }
+    if zui_abi.f64_abs(ev125.logical_w - 800.0) > 0.01 || zui_abi.f64_abs(ev125.logical_h - 600.0) > 0.01 { return 2; }
+    host.apply_dpi_change_event(ev125);
+    if host.dpi.dpi_x != 120u32 || zui_abi.f64_abs(host.driver.env.scale - 1.25) > 0.0001 || host.driver.env.rev <= rev0 {
+        return 3;
+    }
+
+    // 150% (144 DPI): suggested rect = 1200x900 px -> 800x600 logical
+    let ev150 = win32.translate_win32_dpi_changed((144 << 16) | 144, 0, 0, 1200, 900);
+    if zui_abi.f64_abs(ev150.scale - 1.5) > 0.0001 || zui_abi.f64_abs(ev150.logical_w - 800.0) > 0.01 { return 4; }
+    host.apply_dpi_change_event(ev150);
+    if host.dpi.dpi_x != 144u32 || zui_abi.f64_abs(host.driver.env.scale - 1.5) > 0.0001 { return 5; }
+
+    // 200% (192 DPI): suggested rect = 1600x1200 px -> 800x600 logical
+    let ev200 = win32.translate_win32_dpi_changed((192 << 16) | 192, 50, 50, 1650, 1250);
+    if zui_abi.f64_abs(ev200.scale - 2.0) > 0.0001 || ev200.suggested_rect_px.w != 1600 || ev200.suggested_rect_px.h != 1200 {
+        return 6;
+    }
+    host.apply_dpi_change_event(ev200);
+    if host.dpi.dpi_x != 192u32 || zui_abi.f64_abs(host.driver.env.scale - 2.0) > 0.0001 { return 7; }
+
+    // 2. Token-guarded CF_UNICODETEXT clipboard write -> read roundtrip (CJK + emoji surrogate pair)
+    let gesture = host.driver.mint_gesture_token(5000u64);
+    let w_rcpt = host.request_clipboard_write(gesture, 10u64, 1u32, 1u64, "高刷新渲染剪贴板🚀");
+    let w_pend = w_rcpt.status match { zui_host.ServiceStatus.Pending => true, _ => false };
+    if !w_pend { return 8; }
+
+    let (w_tkt, wide_bytes) = host.peek_pending_clipboard_write_utf16le() match {
+        Option.Some(p) => p,
+        Option.None() => { return 9; }
+    };
+    if !w_tkt.eq(w_rcpt.ticket) || wide_bytes.len() < 20 { return 10; }
+    if !host.driver.services.fulfill(w_tkt, "", true) { return 11; }
+
+    // Read with valid gesture -> fulfill from CF_UNICODETEXT UTF-16LE bytes -> exact UTF-8 payload!
+    let r_rcpt = host.request_clipboard_read(gesture, 11u64, 2u32, 1u64);
+    let r_tkt = host.peek_pending_clipboard_read_ticket() match {
+        Option.Some(t) => t,
+        Option.None() => { return 12; }
+    };
+    if !r_tkt.eq(r_rcpt.ticket) { return 13; }
+    if !host.fulfill_clipboard_read_utf16le(r_tkt, wide_bytes.as_slice(), true) { return 14; }
+    let got = host.driver.services.read_fulfilled_bytes(r_tkt) match {
+        Option.Some(s) => s,
+        Option.None() => { return 15; }
+    };
+    if !bytes_eq_local(string.as_bytes(got^), "高刷新渲染剪贴板🚀") { return 16; }
+
+    // 3. No gesture -> DeniedNoGesture!
+    let bad_rcpt = host.request_clipboard_read(zui_abi.GestureToken.none(), 12u64, 3u32, 1u64);
+    let denied_no_g = bad_rcpt.status match { zui_host.ServiceStatus.DeniedNoGesture => true, _ => false };
+    if !denied_no_g { return 17; }
+
+    // 4. Dead-scope revocation: revoke owner_gen=55 BEFORE CF_UNICODETEXT completion -> ZERO delivery!
+    let dead_rcpt = host.request_clipboard_read(gesture, 55u64, 4u32, 1u64);
+    host.revoke_clipboard_owner(55u64);
+    if host.fulfill_clipboard_read_utf16le(dead_rcpt.ticket, wide_bytes.as_slice(), true) { return 18; }
+    let dead_st = host.driver.services.poll_status(dead_rcpt.ticket) match {
+        zui_host.ServiceStatus.Revoked => true,
+        _ => false,
+    };
+    if !dead_st || host.driver.services.discarded_stale_completions < 1 { return 19; }
+    host.driver.services.read_fulfilled_bytes(dead_rcpt.ticket) match {
+        Option.None() => {}
+        Option.Some(_) => { return 20; }
+    };
+
+    // 5. RootId revocation: revoke_clipboard_root BEFORE completion -> ZERO delivery!
+    let root_rcpt = host.request_clipboard_read(gesture, 66u64, 5u32, 1u64);
+    let root_id = host.driver.root;
+    host.revoke_clipboard_root(root_id);
+    if host.fulfill_clipboard_read_utf16le(root_rcpt.ticket, wide_bytes.as_slice(), true) { return 21; }
+    let root_st = host.driver.services.poll_status(root_rcpt.ticket) match {
+        zui_host.ServiceStatus.Revoked => true,
+        _ => false,
+    };
+    if !root_st { return 22; }
+    return 0;
+}
+
+// Round-24 Finding 1: Non-destructive Win32 clipboard write ordering & handle cleanup FSM test.
+// Verifies every single failure point (`invalid_payload`, `alloc_fail`, `lock_fail`, `open_fail`,
+// `empty_fail`, `set_data_fail`) AND `success`, proving:
+//  - Old clipboard is NEVER emptied before GlobalAlloc/GlobalLock/Copy/GlobalUnlock/OpenClipboard succeed.
+//  - EmptyClipboard() return value is checked (`!= 0`).
+//  - Every un-transferred HGLOBAL is freed cleanly; on SetClipboardData success, OS owns it (never freed).
+pub fn test_r24_win32_clipboard_write_non_destructive_ordering_and_cleanup() -> i32 {
+    let initial_utf8 = "KEEP_ME_旧剪贴板";
+    let new_utf8 = "NEW_CLIP_剪贴板🚀";
+    let new_wide = win32.win32_clipboard_encode_cf_unicodetext(new_utf8);
+
+    // 1. Invalid payloads (empty, odd length, missing NUL) -> rejected before any Win32 call
+    var os_inv = win32.Win32ClipboardWriteMockOs.with_initial_utf8(initial_utf8);
+    var bad_unterm: Vec<u8> = Vec.new();
+    bad_unterm.push(65u8);
+    bad_unterm.push(0u8);
+    let out_inv = win32.win32_clipboard_write_utf16le_with_mock(os_inv~, bad_unterm.as_slice());
+    if !out_inv.eq(win32.Win32ClipboardWriteOutcome.InvalidPayload)
+        || os_inv.trace.len() != 0
+        || os_inv.clipboard_emptied
+        || os_inv.live_handles != 0
+        || os_inv.freed_handles != 0
+    {
+        return 1;
+    }
+
+    // 2. GlobalAlloc failure -> old clipboard 100% untouched, Open/Empty NEVER called, 0 live handles
+    var os_alloc = win32.Win32ClipboardWriteMockOs.with_initial_utf8(initial_utf8);
+    os_alloc.fail_alloc = true;
+    let out_alloc = win32.win32_clipboard_write_utf16le_with_mock(os_alloc~, new_wide.as_slice());
+    if !out_alloc.eq(win32.Win32ClipboardWriteOutcome.AllocFailed)
+        || os_alloc.clipboard_emptied
+        || os_alloc.clipboard_open
+        || os_alloc.live_handles != 0
+        || os_alloc.freed_handles != 0
+        || os_alloc.trace.len() != 1
+        || !os_alloc.trace.as_slice()[0].eq(win32.Win32ClipboardWriteStep.GlobalAlloc)
+    {
+        return 2;
+    }
+    if !bytes_eq_local(win32.decode_utf16_le_nul(os_alloc.clipboard_bytes.as_slice()).as_slice(), initial_utf8) {
+        return 3;
+    }
+
+    // 3. GlobalLock failure -> GlobalFree(hmem) called, old clipboard 100% untouched, Open/Empty NEVER called
+    var os_lock = win32.Win32ClipboardWriteMockOs.with_initial_utf8(initial_utf8);
+    os_lock.fail_lock = true;
+    let out_lock = win32.win32_clipboard_write_utf16le_with_mock(os_lock~, new_wide.as_slice());
+    if !out_lock.eq(win32.Win32ClipboardWriteOutcome.LockFailed)
+        || os_lock.clipboard_emptied
+        || os_lock.clipboard_open
+        || os_lock.live_handles != 0
+        || os_lock.freed_handles != 1
+        || os_lock.trace.len() != 3
+        || !os_lock.trace.as_slice()[0].eq(win32.Win32ClipboardWriteStep.GlobalAlloc)
+        || !os_lock.trace.as_slice()[1].eq(win32.Win32ClipboardWriteStep.GlobalLock)
+        || !os_lock.trace.as_slice()[2].eq(win32.Win32ClipboardWriteStep.GlobalFree)
+    {
+        return 4;
+    }
+    if !bytes_eq_local(win32.decode_utf16_le_nul(os_lock.clipboard_bytes.as_slice()).as_slice(), initial_utf8) {
+        return 5;
+    }
+
+    // 4. OpenClipboard failure -> GlobalFree(hmem) called, Empty/Close NEVER called, old clipboard untouched
+    var os_open = win32.Win32ClipboardWriteMockOs.with_initial_utf8(initial_utf8);
+    os_open.fail_open = true;
+    let out_open = win32.win32_clipboard_write_utf16le_with_mock(os_open~, new_wide.as_slice());
+    if !out_open.eq(win32.Win32ClipboardWriteOutcome.OpenFailed)
+        || os_open.clipboard_emptied
+        || os_open.clipboard_open
+        || os_open.locked
+        || os_open.live_handles != 0
+        || os_open.freed_handles != 1
+        || os_open.trace.len() != 6
+        || !os_open.trace.as_slice()[4].eq(win32.Win32ClipboardWriteStep.OpenClipboard)
+        || !os_open.trace.as_slice()[5].eq(win32.Win32ClipboardWriteStep.GlobalFree)
+    {
+        return 6;
+    }
+    if !bytes_eq_local(win32.decode_utf16_le_nul(os_open.clipboard_bytes.as_slice()).as_slice(), initial_utf8) {
+        return 7;
+    }
+
+    // 5. EmptyClipboard failure -> return value checked! GlobalFree(hmem) + CloseClipboard(), old clipboard untouched
+    var os_empty = win32.Win32ClipboardWriteMockOs.with_initial_utf8(initial_utf8);
+    os_empty.fail_empty = true;
+    let out_empty = win32.win32_clipboard_write_utf16le_with_mock(os_empty~, new_wide.as_slice());
+    if !out_empty.eq(win32.Win32ClipboardWriteOutcome.EmptyFailed)
+        || os_empty.clipboard_emptied
+        || os_empty.clipboard_open
+        || os_empty.live_handles != 0
+        || os_empty.freed_handles != 1
+        || os_empty.trace.len() != 8
+        || !os_empty.trace.as_slice()[5].eq(win32.Win32ClipboardWriteStep.EmptyClipboard)
+        || !os_empty.trace.as_slice()[6].eq(win32.Win32ClipboardWriteStep.GlobalFree)
+        || !os_empty.trace.as_slice()[7].eq(win32.Win32ClipboardWriteStep.CloseClipboard)
+    {
+        return 8;
+    }
+    if !bytes_eq_local(win32.decode_utf16_le_nul(os_empty.clipboard_bytes.as_slice()).as_slice(), initial_utf8) {
+        return 9;
+    }
+
+    // 6. SetClipboardData failure -> GlobalFree(hmem) + CloseClipboard(), os_owned_handle == 0
+    var os_set = win32.Win32ClipboardWriteMockOs.with_initial_utf8(initial_utf8);
+    os_set.fail_set_data = true;
+    let out_set = win32.win32_clipboard_write_utf16le_with_mock(os_set~, new_wide.as_slice());
+    if !out_set.eq(win32.Win32ClipboardWriteOutcome.SetDataFailed)
+        || os_set.clipboard_open
+        || os_set.live_handles != 0
+        || os_set.freed_handles != 1
+        || os_set.os_owned_handle != 0u64
+        || os_set.trace.len() != 9
+        || !os_set.trace.as_slice()[6].eq(win32.Win32ClipboardWriteStep.SetClipboardData)
+        || !os_set.trace.as_slice()[7].eq(win32.Win32ClipboardWriteStep.GlobalFree)
+        || !os_set.trace.as_slice()[8].eq(win32.Win32ClipboardWriteStep.CloseClipboard)
+    {
+        return 10;
+    }
+
+    // 7. Full success -> exact safe 8-step order, OS owns handle (freed_handles == 0), new payload committed
+    var os_ok = win32.Win32ClipboardWriteMockOs.with_initial_utf8(initial_utf8);
+    let out_ok = win32.win32_clipboard_write_utf16le_with_mock(os_ok~, new_wide.as_slice());
+    if !out_ok.is_ok()
+        || os_ok.clipboard_open
+        || !os_ok.clipboard_emptied
+        || os_ok.locked
+        || os_ok.live_handles != 0
+        || os_ok.freed_handles != 0
+        || os_ok.os_owned_handle == 0u64
+        || os_ok.trace.len() != 8
+    {
+        return 11;
+    }
+    let tr = os_ok.trace.as_slice();
+    if !tr[0].eq(win32.Win32ClipboardWriteStep.GlobalAlloc)
+        || !tr[1].eq(win32.Win32ClipboardWriteStep.GlobalLock)
+        || !tr[2].eq(win32.Win32ClipboardWriteStep.CopyBytes)
+        || !tr[3].eq(win32.Win32ClipboardWriteStep.GlobalUnlock)
+        || !tr[4].eq(win32.Win32ClipboardWriteStep.OpenClipboard)
+        || !tr[5].eq(win32.Win32ClipboardWriteStep.EmptyClipboard)
+        || !tr[6].eq(win32.Win32ClipboardWriteStep.SetClipboardData)
+        || !tr[7].eq(win32.Win32ClipboardWriteStep.CloseClipboard)
+    {
+        return 12;
+    }
+    if !bytes_eq_local(win32.decode_utf16_le_nul(os_ok.clipboard_bytes.as_slice()).as_slice(), new_utf8) {
+        return 13;
+    }
+    return 0;
+}
+
+// Round-24 Finding 2: Checked Win32 CF_UNICODETEXT NUL-termination & cap validation test.
+// Proves >2 MiB (or >max_bytes) payloads without an in-bounds 2-byte-aligned UTF-16LE NUL terminator
+// are explicitly rejected with PayloadTooLarge instead of silently pasting a truncated prefix.
+pub fn test_r24_win32_clipboard_read_checked_nul_and_cap_rejection() -> i32 {
+    // 1. Valid in-bounds NUL-terminated UTF-16LE (CJK + emoji) decodes cleanly
+    let ok_wide = win32.encode_utf16_le_nul("检查剪贴板😀");
+    let r_ok = win32.win32_clipboard_decode_cf_unicodetext_checked(
+        ok_wide.as_slice(),
+        ok_wide.len(),
+        win32.win32_clipboard_max_utf16_bytes(),
+    );
+    if !r_ok.is_ok() || !bytes_eq_local(r_ok.utf8_bytes.as_slice(), "检查剪贴板😀") {
+        return 1;
+    }
+
+    // 2. Empty NUL-only string (`[0x00, 0x00]`) decodes cleanly to ""
+    var empty_nul: Vec<u8> = Vec.new();
+    empty_nul.push(0u8);
+    empty_nul.push(0u8);
+    let r_empty = win32.win32_clipboard_decode_cf_unicodetext_checked(empty_nul.as_slice(), 2, 64);
+    if !r_empty.is_ok() || r_empty.utf8_bytes.len() != 0 {
+        return 2;
+    }
+
+    // 3. Over-allocated HGLOBAL (`total_global_size > max_bytes`) WITH an in-bounds NUL succeeds cleanly!
+    let r_overall = win32.win32_clipboard_decode_cf_unicodetext_checked(
+        ok_wide.as_slice(),
+        3 * 1024 * 1024,
+        win32.win32_clipboard_max_utf16_bytes(),
+    );
+    if !r_overall.is_ok() || !bytes_eq_local(r_overall.utf8_bytes.as_slice(), "检查剪贴板😀") {
+        return 3;
+    }
+
+    // 4. Over-cap (`total_global_size > max_bytes`) WITHOUT an in-bounds UTF-16LE NUL -> PayloadTooLarge!
+    //    Also places misaligned adjacent `0x00, 0x00` bytes across a 2-byte boundary (0x0041 followed by 0x4200)
+    //    to prove ONLY 2-byte-aligned `0x0000` counts as a UTF-16LE NUL terminator!
+    var no_nul_64: Vec<u8> = Vec.new();
+    var k: i64 = 0;
+    while k < 16 {
+        no_nul_64.push(65u8); no_nul_64.push(0u8);  // 0x0041 ('A')
+        no_nul_64.push(0u8);  no_nul_64.push(66u8); // 0x4200 (misaligned 0x00 adjacent to previous high byte!)
+        k += 1;
+    }
+    let r_big = win32.win32_clipboard_decode_cf_unicodetext_checked(no_nul_64.as_slice(), 4096, 64);
+    if r_big.is_ok() || !r_big.err.eq(win32.Win32ClipboardDecodeError.PayloadTooLarge) || r_big.utf8_bytes.len() != 0 {
+        return 4;
+    }
+
+    // 5. Within-cap (`total_global_size <= max_bytes`) WITHOUT NUL -> UnterminatedUtf16!
+    let r_unterm = win32.win32_clipboard_decode_cf_unicodetext_checked(no_nul_64.as_slice(), 64, 64);
+    if r_unterm.is_ok() || !r_unterm.err.eq(win32.Win32ClipboardDecodeError.UnterminatedUtf16) {
+        return 5;
+    }
+
+    // 6. Odd byte length -> OddByteLength!
+    var odd_buf: Vec<u8> = Vec.new();
+    odd_buf.push(65u8); odd_buf.push(0u8); odd_buf.push(0u8); odd_buf.push(0u8); odd_buf.push(66u8);
+    let r_odd = win32.win32_clipboard_decode_cf_unicodetext_checked(odd_buf.as_slice(), 5, 64);
+    if r_odd.is_ok() || !r_odd.err.eq(win32.Win32ClipboardDecodeError.OddByteLength) {
+        return 6;
+    }
+
+    // 7. UTF-8 expansion exceeding 1 MiB cap (350,000 BMP CJK units = 700,002 UTF-16 bytes <= 2 MiB,
+    //    but decodes to 1,050,000 UTF-8 bytes > 1 MiB) -> PayloadTooLarge (never silently dropped)!
+    var cjk_big: Vec<u8> = Vec.new();
+    let _ = cjk_big.reserve(700002);
+    var c: i64 = 0;
+    while c < 350000 {
+        cjk_big.push(45u8); // '中' (U+4E2D) LE low byte
+        cjk_big.push(78u8); // '中' (U+4E2D) LE high byte
+        c += 1;
+    }
+    cjk_big.push(0u8);
+    cjk_big.push(0u8);
+    let r_utf8_cap = win32.win32_clipboard_decode_cf_unicodetext_checked(
+        cjk_big.as_slice(),
+        cjk_big.len(),
+        win32.win32_clipboard_max_utf16_bytes(),
+    );
+    if r_utf8_cap.is_ok() || !r_utf8_cap.err.eq(win32.Win32ClipboardDecodeError.PayloadTooLarge) {
+        return 7;
+    }
+
+    // 8. End-to-end Win32Host ticket rejection: pre-seed os_clipboard_utf8, submit read, fail with PayloadTooLarge
+    var host = win32.Win32Host.new(1u64, 800.0, 600.0, 96u32);
+    let gesture = host.driver.mint_gesture_token(1000u64);
+    let rcpt1 = host.request_clipboard_read(gesture, 10u64, 1u32, 1u64);
+    let (ok1, err1) = host.fulfill_clipboard_read_utf16le_checked(
+        rcpt1.ticket,
+        ok_wide.as_slice(),
+        ok_wide.len(),
+        win32.win32_clipboard_max_utf16_bytes(),
+        true,
+    );
+    if !ok1 || !err1.is_ok() { return 8; }
+
+    let rcpt2 = host.request_clipboard_read(gesture, 10u64, 1u32, 1u64);
+    let (ok2, err2) = host.fulfill_clipboard_read_utf16le_checked(
+        rcpt2.ticket,
+        no_nul_64.as_slice(),
+        4096,
+        64,
+        true,
+    );
+    if ok2 || !err2.eq(win32.Win32ClipboardDecodeError.PayloadTooLarge) { return 9; }
+    if !host.last_clipboard_read_error.eq(win32.Win32ClipboardDecodeError.PayloadTooLarge) { return 10; }
+    let st2_denied = host.driver.services.poll_status(rcpt2.ticket) match {
+        zui_host.ServiceStatus.DeniedPermission => true,
+        _ => false,
+    };
+    if !st2_denied { return 11; }
+    // Ticket must NEVER return a truncated prefix from read_fulfilled_bytes!
+    host.driver.services.read_fulfilled_bytes(rcpt2.ticket) match {
+        Option.None() => {}
+        Option.Some(_) => { return 12; }
+    };
+    // Previous cached os_clipboard_utf8 must remain untouched!
+    if !bytes_eq_local(string.as_bytes(host.os_clipboard_utf8^), "检查剪贴板😀") {
+        return 13;
+    }
+    return 0;
+}
+
+// Round-24 Finding 3: Synchronous WndProc IMM32 extraction & ordered immutable QueuedImeEvent queue test.
+// Verifies rapid `Start -> Preedit("zhong") -> Commit("中") + Preedit("wen") -> Commit("文") -> End`
+// enqueued synchronously BEFORE the main loop drains preserves exact FIFO order with ZERO dropped
+// or duplicated characters.
+pub fn test_r24_win32_ime_wndproc_sync_extraction_queue_ordering() -> i32 {
+    var host = win32.Win32Host.new(1u64, 960.0, 540.0, 96u32);
+    let binding = zui_abi.BindingId.new(host.driver.root, 9u32, 1u64, 1u64);
+    let sid = host.driver.mint_text_session_id(9u32);
+    var ts = zui_host.TextSession.open(sid, binding, "", 1u64, false);
+    var queue = win32.Win32ImeEventQueue.new();
+    var ime = win32.Win32ImeCompositionState.new();
+    var req_seq: u64 = 1u64;
+
+    // --- Burst 1: rapid Start -> Preedit("zhong") -> Commit("中")+Preedit("wen") -> Commit("文") -> End ---
+    // ALL extracted synchronously inside WndProc BEFORE the main loop drains a single event!
+    queue.enqueue_start();
+
+    let w_zhong = win32.encode_utf16_le_nul("zhong");
+    let n1 = queue.enqueue_composition_utf16(
+        win32.gcs_compstr() | win32.gcs_cursorpos(),
+        w_zhong.as_slice(),
+        5,
+        5,
+        "",
+        0,
+    );
+    if n1 != 1 { return 1; }
+
+    let w_zhong_han = win32.encode_utf16_le_nul("中");
+    let w_wen = win32.encode_utf16_le_nul("wen");
+    let n2 = queue.enqueue_composition_utf16(
+        win32.gcs_resultstr() | win32.gcs_compstr() | win32.gcs_cursorpos(),
+        w_wen.as_slice(),
+        3,
+        3,
+        w_zhong_han.as_slice(),
+        1,
+    );
+    if n2 != 2 { return 2; }
+
+    let w_wen_han = win32.encode_utf16_le_nul("文");
+    let n3 = queue.enqueue_composition_utf16(
+        win32.gcs_resultstr(),
+        "",
+        0,
+        0,
+        w_wen_han.as_slice(),
+        1,
+    );
+    if n3 != 1 { return 3; }
+
+    queue.enqueue_end();
+
+    if queue.pending_len() != 6 || queue.total_enqueued != 6u64 { return 4; }
+
+    // Now drain in exact FIFO order and verify every single step!
+    // Step 1: Start
+    let q0 = queue.pop_front() match { Option.Some(e) => e, Option.None() => { return 5; } };
+    if !q0.kind.eq(win32.QueuedImeEventKind.Start) { return 6; }
+    let ev0 = ime.on_queued_event(q0);
+    if !ev0.kind.eq(win32.Win32ImeEventKind.StartComposition) || !ime.composing { return 7; }
+
+    // Step 2: Preedit("zhong", cursor=5)
+    let q1 = queue.pop_front() match { Option.Some(e) => e, Option.None() => { return 8; } };
+    if !q1.kind.eq(win32.QueuedImeEventKind.Preedit)
+        || !bytes_eq_local(q1.text_utf8.as_slice(), "zhong")
+        || q1.cursor_utf16 != 5
+        || q1.cursor_utf8_byte != 5
+    {
+        return 9;
+    }
+    let ev1 = ime.on_queued_event(q1);
+    let _ = ime.apply_to_text_session(ts~, sid, req_seq~, ev1^);
+    if !ts.preedit_active || !bytes_eq_local(ts.preedit_bytes(), "zhong") || ts.doc_rev != 1u64 {
+        return 10;
+    }
+
+    // Step 3: Commit("中") (MUST come strictly BEFORE Preedit("wen")!)
+    let q2 = queue.pop_front() match { Option.Some(e) => e, Option.None() => { return 11; } };
+    if !q2.kind.eq(win32.QueuedImeEventKind.Commit) || !bytes_eq_local(q2.text_utf8.as_slice(), "中") {
+        return 12;
+    }
+    let ev2 = ime.on_queued_event(q2);
+    let _ = ime.apply_to_text_session(ts~, sid, req_seq~, ev2^);
+    if ts.preedit_active || !bytes_eq_local(ts.committed_bytes(), "中") || ts.doc_rev != 2u64 {
+        return 13;
+    }
+
+    // Step 4: Preedit("wen", cursor=3)
+    let q3 = queue.pop_front() match { Option.Some(e) => e, Option.None() => { return 14; } };
+    if !q3.kind.eq(win32.QueuedImeEventKind.Preedit)
+        || !bytes_eq_local(q3.text_utf8.as_slice(), "wen")
+        || q3.cursor_utf8_byte != 3
+    {
+        return 15;
+    }
+    let ev3 = ime.on_queued_event(q3);
+    let _ = ime.apply_to_text_session(ts~, sid, req_seq~, ev3^);
+    if !ts.preedit_active || !bytes_eq_local(ts.preedit_bytes(), "wen") || ts.doc_rev != 2u64 {
+        return 16;
+    }
+
+    // Step 5: Commit("文") -> committed text becomes exact "中文"
+    let q4 = queue.pop_front() match { Option.Some(e) => e, Option.None() => { return 17; } };
+    if !q4.kind.eq(win32.QueuedImeEventKind.Commit) || !bytes_eq_local(q4.text_utf8.as_slice(), "文") {
+        return 18;
+    }
+    let ev4 = ime.on_queued_event(q4);
+    let _ = ime.apply_to_text_session(ts~, sid, req_seq~, ev4^);
+    if ts.preedit_active || !bytes_eq_local(ts.committed_bytes(), "中文") || ts.doc_rev != 3u64 {
+        return 19;
+    }
+
+    // Step 6: End
+    let q5 = queue.pop_front() match { Option.Some(e) => e, Option.None() => { return 20; } };
+    if !q5.kind.eq(win32.QueuedImeEventKind.End) { return 21; }
+    let ev5 = ime.on_queued_event(q5);
+    if !ev5.kind.eq(win32.Win32ImeEventKind.EndComposition) || ime.composing || !queue.is_empty() {
+        return 22;
+    }
+
+    // --- Burst 2: Supplementary surrogate pair commit + GCS_RESULTSTR|GCS_COMPSTR(empty) + cancel on End ---
+    queue.enqueue_start();
+    let w_sup = win32.encode_utf16_le_nul("😀𠀀");
+    // Simultaneous GCS_RESULTSTR | GCS_COMPSTR with 0 comp_units -> enqueues ONLY Commit (no spurious cancel!)
+    let n4 = queue.enqueue_composition_utf16(
+        win32.gcs_resultstr() | win32.gcs_compstr(),
+        "",
+        0,
+        0,
+        w_sup.as_slice(),
+        4,
+    );
+    if n4 != 1 { return 23; }
+    // Start a preedit "未提交" and end without committing -> MUST cancel without auto-committing!
+    let w_uncom = win32.encode_utf16_le_nul("未提交");
+    let n5 = queue.enqueue_composition_utf16(
+        win32.gcs_compstr() | win32.gcs_cursorpos(),
+        w_uncom.as_slice(),
+        3,
+        2,
+        "",
+        0,
+    );
+    if n5 != 1 { return 24; }
+    queue.enqueue_end();
+
+    while !queue.is_empty() {
+        queue.pop_front() match {
+            Option.Some(ev) => {
+                let tr_ev = ime.on_queued_event(ev);
+                let _ = ime.apply_to_text_session(ts~, sid, req_seq~, tr_ev^);
+            }
+            Option.None() => { break; }
+        };
+    }
+
+    if ts.preedit_active
+        || ime.composing
+        || !bytes_eq_local(ts.committed_bytes(), "中文😀𠀀")
+        || ts.doc_rev != 4u64
+        || ime.commits_count != 3u64
+        || ime.cancels_count != 1u64
+        || queue.total_enqueued != queue.total_drained
+    {
+        return 25;
+    }
+    return 0;
+}
+
+// Round-25 Finding: Pre-queue over-cap rejection, exact 2-byte UTF-16LE NUL budget roundtrip,
+// and honest pre-Empty vs post-Empty error semantics.
+pub fn test_r25_win32_clipboard_overcap_prequeue_rejection_and_nul_budget() -> i32 {
+    if win32.win32_clipboard_max_utf8_bytes() != 1048576 { return 1; }
+    if win32.win32_clipboard_max_utf16_payload_bytes() != 2097152 { return 2; }
+    if win32.win32_clipboard_utf16_nul_bytes() != 2 { return 3; }
+    if win32.win32_clipboard_max_utf16_bytes() != 2097154 { return 4; }
+
+    let initial_utf8 = "KEEP_ME_旧剪贴板";
+    var host = win32.Win32Host.new(1u64, 800.0, 600.0, 96u32);
+    let gesture = host.driver.mint_gesture_token(1000u64);
+
+    // Build 1,048,577-byte ASCII payload (1 MiB + 1 byte = exact GPT-6 counterexample).
+    var ascii_over: Vec<u8> = Vec.new();
+    let _ = ascii_over.reserve(1048577);
+    var i: i64 = 0;
+    while i < 1048577 {
+        ascii_over.push(65u8); // 'A'
+        i += 1;
+    }
+
+    // 1. Exact GPT-6 counterexample: 1,048,577-byte ASCII via Win32Host.request_clipboard_write
+    //    with valid gesture MUST be rejected BEFORE queueing, take_pending returns None,
+    //    open_calls == 0, empty_calls == 0, and existing OS clipboard stays 100% untouched!
+    var os_keep = win32.Win32ClipboardWriteMockOs.with_initial_utf8(initial_utf8);
+    let r_over = host.request_clipboard_write(gesture, 10u64, 1u32, 1u64, ascii_over.as_slice());
+    let over_rej = r_over.status match { zui_host.ServiceStatus.PayloadTooLarge => true, _ => false };
+    if !over_rej { return 5; }
+    if !host.last_clipboard_write_error.eq(win32.Win32ClipboardDecodeError.PayloadTooLarge) { return 6; }
+    if host.driver.services.pending_count() != 0 || host.driver.services.entries.len() != 0 { return 7; }
+    host.take_pending_clipboard_write_utf16le() match {
+        Option.None() => {}
+        Option.Some(_) => { return 8; }
+    };
+    host.peek_pending_clipboard_write_utf16le() match {
+        Option.None() => {}
+        Option.Some(_) => { return 9; }
+    };
+    if os_keep.open_calls != 0
+        || os_keep.empty_calls != 0
+        || os_keep.trace.len() != 0
+        || os_keep.clipboard_emptied
+        || !bytes_eq_local(win32.decode_utf16_le_nul(os_keep.clipboard_bytes.as_slice()).as_slice(), initial_utf8)
+    {
+        return 10;
+    }
+
+    // 2. Exact-at-limit payload: 1,048,576 ASCII bytes -> 2,097,154 UTF-16LE bytes (2 MiB + 2-byte NUL)
+    //    MUST be accepted, written cleanly through Win32ClipboardWriteFsm, AND roundtrip 100% cleanly
+    //    through win32_clipboard_decode_cf_unicodetext_checked!
+    let exact_limit = ascii_over.as_slice()[0..1048576];
+    let r_max = host.request_clipboard_write(gesture, 10u64, 1u32, 1u64, exact_limit);
+    let max_pend = r_max.status match { zui_host.ServiceStatus.Pending => true, _ => false };
+    if !max_pend || host.driver.services.pending_count() != 1 { return 11; }
+    let (max_tkt, max_wide) = host.take_pending_clipboard_write_utf16le() match {
+        Option.Some(pair) => pair,
+        Option.None() => { return 12; }
+    };
+    if max_wide.len() != 2097154 { return 13; }
+    if max_wide.as_slice()[2097152] != 0u8 || max_wide.as_slice()[2097153] != 0u8 { return 14; }
+
+    var os_max = win32.Win32ClipboardWriteMockOs.with_initial_utf8(initial_utf8);
+    let out_max = win32.win32_clipboard_write_utf16le_with_mock(os_max~, max_wide.as_slice());
+    if !out_max.is_ok()
+        || os_max.open_calls != 1
+        || os_max.empty_calls != 1
+        || os_max.clipboard_bytes.len() != 2097154
+    {
+        return 15;
+    }
+    if !host.driver.services.fulfill(max_tkt, "", true) { return 16; }
+
+    let dec_max = win32.win32_clipboard_decode_cf_unicodetext_checked(
+        os_max.clipboard_bytes.as_slice(),
+        os_max.clipboard_bytes.len(),
+        win32.win32_clipboard_max_utf16_bytes(),
+    );
+    if !dec_max.is_ok() || dec_max.utf8_bytes.len() != 1048576 { return 17; }
+    let dec_max_s = dec_max.utf8_bytes.as_slice();
+    if dec_max_s[0] != 65u8 || dec_max_s[524288] != 65u8 || dec_max_s[1048575] != 65u8 { return 18; }
+
+    // 3. Exact-at-limit + 1 byte directly against checked encoder, FSM, AND checked decoder:
+    let enc_over = win32.win32_clipboard_encode_cf_unicodetext_checked(ascii_over.as_slice());
+    if enc_over.is_ok()
+        || !enc_over.err.eq(win32.Win32ClipboardDecodeError.PayloadTooLarge)
+        || enc_over.wide_nul.len() != 0
+    {
+        return 19;
+    }
+    // Raw 2,097,156-byte UTF-16LE (1,048,577 'A' + NUL = max_utf16_bytes + 2) passed directly to FSM:
+    var raw_over_wide: Vec<u8> = Vec.new();
+    let _ = raw_over_wide.reserve(2097156);
+    var k: i64 = 0;
+    while k < 1048577 {
+        raw_over_wide.push(65u8);
+        raw_over_wide.push(0u8);
+        k += 1;
+    }
+    raw_over_wide.push(0u8);
+    raw_over_wide.push(0u8);
+    var os_over_fsm = win32.Win32ClipboardWriteMockOs.with_initial_utf8(initial_utf8);
+    let out_over_fsm = win32.win32_clipboard_write_utf16le_with_mock(os_over_fsm~, raw_over_wide.as_slice());
+    if !out_over_fsm.eq(win32.Win32ClipboardWriteOutcome.PayloadTooLarge)
+        || !out_over_fsm.old_clipboard_preserved()
+        || os_over_fsm.open_calls != 0
+        || os_over_fsm.empty_calls != 0
+        || os_over_fsm.trace.len() != 0
+        || !bytes_eq_local(win32.decode_utf16_le_nul(os_over_fsm.clipboard_bytes.as_slice()).as_slice(), initial_utf8)
+    {
+        return 20;
+    }
+    let dec_over = win32.win32_clipboard_decode_cf_unicodetext_checked(
+        raw_over_wide.as_slice()[0..win32.win32_clipboard_max_utf16_bytes()],
+        raw_over_wide.len(),
+        win32.win32_clipboard_max_utf16_bytes(),
+    );
+    if dec_over.is_ok() || !dec_over.err.eq(win32.Win32ClipboardDecodeError.PayloadTooLarge) {
+        return 21;
+    }
+
+    // 4. Normal "A中" (4 UTF-8 bytes -> 6 UTF-16LE bytes [0x41, 0x00, 0x2D, 0x4E, 0x00, 0x00]) -> roundtrips cleanly!
+    let r_norm = host.request_clipboard_write(gesture, 10u64, 1u32, 1u64, "A中");
+    let norm_pend = r_norm.status match { zui_host.ServiceStatus.Pending => true, _ => false };
+    if !norm_pend { return 22; }
+    let (norm_tkt, norm_wide) = host.take_pending_clipboard_write_utf16le() match {
+        Option.Some(pair) => pair,
+        Option.None() => { return 23; }
+    };
+    if norm_wide.len() != 6 { return 24; }
+    let nw = norm_wide.as_slice();
+    if nw[0] != 65u8 || nw[1] != 0u8 || nw[2] != 45u8 || nw[3] != 78u8 || nw[4] != 0u8 || nw[5] != 0u8 {
+        return 25;
+    }
+    var os_norm = win32.Win32ClipboardWriteMockOs.with_initial_utf8(initial_utf8);
+    let out_norm = win32.win32_clipboard_write_utf16le_with_mock(os_norm~, norm_wide.as_slice());
+    if !out_norm.is_ok() || os_norm.open_calls != 1 || os_norm.empty_calls != 1 { return 26; }
+    if !host.driver.services.fulfill(norm_tkt, "", true) { return 27; }
+    let dec_norm = win32.win32_clipboard_decode_cf_unicodetext_checked(
+        os_norm.clipboard_bytes.as_slice(),
+        os_norm.clipboard_bytes.len(),
+        win32.win32_clipboard_max_utf16_bytes(),
+    );
+    if !dec_norm.is_ok() || !bytes_eq_local(dec_norm.utf8_bytes.as_slice(), "A中") { return 28; }
+
+    // 5. Intentional empty string "" (0 UTF-8 bytes -> 2 UTF-16LE bytes [0x00, 0x00]) -> accepted & roundtrips to ""!
+    let r_empty = host.request_clipboard_write(gesture, 10u64, 1u32, 1u64, "");
+    let empty_pend = r_empty.status match { zui_host.ServiceStatus.Pending => true, _ => false };
+    if !empty_pend { return 29; }
+    let (empty_tkt, empty_wide) = host.take_pending_clipboard_write_utf16le() match {
+        Option.Some(pair) => pair,
+        Option.None() => { return 30; }
+    };
+    if empty_wide.len() != 2 || empty_wide.as_slice()[0] != 0u8 || empty_wide.as_slice()[1] != 0u8 {
+        return 31;
+    }
+    var os_empty_str = win32.Win32ClipboardWriteMockOs.with_initial_utf8(initial_utf8);
+    let out_empty_str = win32.win32_clipboard_write_utf16le_with_mock(os_empty_str~, empty_wide.as_slice());
+    if !out_empty_str.is_ok() || os_empty_str.open_calls != 1 || os_empty_str.empty_calls != 1 {
+        return 32;
+    }
+    if !host.driver.services.fulfill(empty_tkt, "", true) { return 33; }
+    let dec_empty = win32.win32_clipboard_decode_cf_unicodetext_checked(
+        os_empty_str.clipboard_bytes.as_slice(),
+        os_empty_str.clipboard_bytes.len(),
+        win32.win32_clipboard_max_utf16_bytes(),
+    );
+    if !dec_empty.is_ok() || dec_empty.utf8_bytes.len() != 0 { return 34; }
+
+    // 6. Honest pre-Empty vs post-Empty SetClipboardData error distinction:
+    let o_inv = win32.Win32ClipboardWriteOutcome.InvalidPayload;
+    let o_big = win32.Win32ClipboardWriteOutcome.PayloadTooLarge;
+    let o_alloc = win32.Win32ClipboardWriteOutcome.AllocFailed;
+    let o_lock = win32.Win32ClipboardWriteOutcome.LockFailed;
+    let o_open = win32.Win32ClipboardWriteOutcome.OpenFailed;
+    let o_empty = win32.Win32ClipboardWriteOutcome.EmptyFailed;
+    let o_set = win32.Win32ClipboardWriteOutcome.SetDataFailed;
+    let o_ok = win32.Win32ClipboardWriteOutcome.Success;
+    if !o_inv.old_clipboard_preserved()
+        || !o_big.old_clipboard_preserved()
+        || !o_alloc.old_clipboard_preserved()
+        || !o_lock.old_clipboard_preserved()
+        || !o_open.old_clipboard_preserved()
+        || !o_empty.old_clipboard_preserved()
+        || o_set.old_clipboard_preserved()
+        || o_ok.old_clipboard_preserved()
+    {
+        return 35;
+    }
+
+    // 7. Defense-in-depth: even if an over-cap PendingServiceReq is manually present in
+    //    `host.driver.services.entries`, `take_pending_clipboard_write_utf16le` MUST reject it
+    //    with `ServiceStatus.PayloadTooLarge` and return `None` (NEVER emitting `[0x00, 0x00]`)!
+    var raw_over_str = string.empty();
+    let _ = string.append(raw_over_str~, ascii_over.as_slice(), 2097152);
+    let injected_tkt = zui_abi.AsyncReqTicket.new(host.driver.root, 99u64, 1u32, 1u64, 9999u64);
+    host.driver.services.entries.push(zui_host.PendingServiceReq {
+        ticket: injected_tkt,
+        kind: zui_host.ServiceKind.ClipboardWriteText,
+        status: zui_host.ServiceStatus.Pending,
+        payload: raw_over_str,
+    });
+    host.take_pending_clipboard_write_utf16le() match {
+        Option.None() => {}
+        Option.Some(_) => { return 36; }
+    };
+    let injected_rej = host.driver.services.poll_status(injected_tkt) match {
+        zui_host.ServiceStatus.PayloadTooLarge => true,
+        _ => false,
+    };
+    if !injected_rej
+        || !host.last_clipboard_write_error.eq(win32.Win32ClipboardDecodeError.PayloadTooLarge)
+        || host.driver.services.pending_count() != 0
+    {
+        return 37;
+    }
+    return 0;
+}
