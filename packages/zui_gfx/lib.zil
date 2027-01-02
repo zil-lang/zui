@@ -2123,6 +2123,13 @@ pub fn gpu_glyph_instance_stride() -> u32 { return 64u32; }
 pub fn gpu_glyph_instance_align() -> u32 { return 16u32; }
 pub fn gpu_glyph_degraded_atlas_page() -> u32 { return 4294967295u32; } // 0xFFFFFFFFu
 
+pub fn host_is_little_endian() -> bool {
+    var probe: u32 = 1u32;
+    trust {
+        return (probe.^&.cast.<u8>()).* == 1u8;
+    }
+}
+
 pub fn f32_to_le_bits(v: f32) -> u32 {
     var x = v;
     trust {
@@ -2159,13 +2166,17 @@ pub fn read_packed_f32_le(buf: [u8]^, off: i64) -> f32 {
     return f32_from_le_bits(read_packed_u32_le(buf, off));
 }
 
-// 64-byte packed GPU instance matching `manifest_rect_sdf()`:
+// 64-byte #[align(16)] GPU instance matching `manifest_rect_sdf()` & C11/GLSL 450/WGSL byte-for-byte:
 //   offset  0 (16B): vec4  bounds       (x, y, w, h in physical px)
 //   offset 16 (16B): vec4  radii        (tl, tr, br, bl in physical px)
 //   offset 32 (16B): vec4  color        (premultiplied RGBA)
 //   offset 48 ( 4B): float stroke_width (0 = fill, >0 = stroke px)
 //   offset 52 ( 4B): uint  flags
-//   offset 56 ( 8B): padding (u32 _pad0, u32 _pad1)
+//   offset 56 ( 8B): explicit zero-initialized padding (u32 _pad0, u32 _pad1)
+//
+// Keeping explicit `_pad0`/`_pad1` guarantees all 64 bytes are deterministically initialized
+// for direct little-endian `memcpy` into mapped GPU vertex buffers (verified by `verify_gpu_instance_abi_layout()`).
+#[align(16)]
 pub struct GpuRectInstanceV1 {
     pub x: f32,
     pub y: f32,
@@ -2218,17 +2229,18 @@ impl GpuRectInstanceV1 {
     }
 }
 
-// 64-byte packed GPU instance matching `manifest_glyph_quad()` & `shaders/zui_glyph_quad.vert` byte-for-byte:
+// 64-byte #[align(16)] GPU instance matching `manifest_glyph_quad()` & `shaders/zui_glyph_quad.vert` byte-for-byte:
 //   location 0, offset  0 (16B): vec4 dst_rect   (x, y, w, h in physical px)
 //   location 1, offset 16 (16B): vec4 uv_rect    (u0, v0, u1, v1 in atlas UV)
 //   location 2, offset 32 (16B): vec4 color      (premultiplied tint RGBA)
 //   location 3, offset 48 ( 4B): uint atlas_page (page index; 0xFFFFFFFFu = degraded fallback box)
 //   location 4, offset 52 ( 4B): uint flags      (bit 0 = degraded fallback box)
-//   padding,    offset 56 ( 8B): u32 _pad0, u32 _pad1 (64B total GPU stride, 16B WGSL struct align)
+//   padding,    offset 56 ( 8B): explicit zero-initialized u32 _pad0, u32 _pad1 (64B stride, 16B align)
 //
-// Alignment note (#344): ZIL host struct layout may differ from GPU 16B-aligned 64B vertex-input stride;
-// therefore GPU upload buffers MUST ALWAYS be populated via `pack_glyph_instance_bytes()` /
-// `pack_rect_instance_bytes()` rather than raw pointer casts of host structs.
+// With ZIL #[align(16)] (#346) + explicit zeroed `_pad0`/`_pad1`, little-endian GPU backends may
+// directly `memcpy` slices of `GpuRectInstanceV1` / `GpuGlyphInstanceV1` after explicitly asserting
+// `verify_gpu_instance_abi_layout()`. `pack_*_instance_bytes()` remains the reference LE serializer.
+#[align(16)]
 pub struct GpuGlyphInstanceV1 {
     pub dst_x: f32,
     pub dst_y: f32,
@@ -2246,6 +2258,49 @@ pub struct GpuGlyphInstanceV1 {
     pub flags: u32,
     pub _pad0: u32,
     pub _pad1: u32,
+}
+
+// Runtime ABI guard: verifies little-endian byte order, 64-byte element stride, and 16-byte
+// alignment for both `GpuRectInstanceV1` and `GpuGlyphInstanceV1` before direct GPU `memcpy`.
+pub fn verify_gpu_instance_abi_layout() -> bool {
+    if !host_is_little_endian() {
+        return false;
+    }
+    let zero_r = GpuRectInstanceV1 {
+        x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32,
+        radius_tl: 0.0f32, radius_tr: 0.0f32, radius_br: 0.0f32, radius_bl: 0.0f32,
+        color_r: 0.0f32, color_g: 0.0f32, color_b: 0.0f32, color_a: 0.0f32,
+        stroke_width: 0.0f32, flags: 0u32, _pad0: 0u32, _pad1: 0u32,
+    };
+    let zero_g = GpuGlyphInstanceV1 {
+        dst_x: 0.0f32, dst_y: 0.0f32, dst_w: 0.0f32, dst_h: 0.0f32,
+        uv_x0: 0.0f32, uv_y0: 0.0f32, uv_x1: 0.0f32, uv_y1: 0.0f32,
+        color_r: 0.0f32, color_g: 0.0f32, color_b: 0.0f32, color_a: 0.0f32,
+        atlas_page: 0u32, flags: 0u32, _pad0: 0u32, _pad1: 0u32,
+    };
+    var rs: [GpuRectInstanceV1; 2] = [zero_r, zero_r];
+    var gs: [GpuGlyphInstanceV1; 2] = [zero_g, zero_g];
+    var ra0: u64 = 0u64;
+    var ra1: u64 = 0u64;
+    var ga0: u64 = 0u64;
+    var ga1: u64 = 0u64;
+    trust {
+        var rp0 = rs[0].^&;
+        var rp1 = rs[1].^&;
+        ra0 = (rp0.^&.cast.<u64>()).*;
+        ra1 = (rp1.^&.cast.<u64>()).*;
+        var gp0 = gs[0].^&;
+        var gp1 = gs[1].^&;
+        ga0 = (gp0.^&.cast.<u64>()).*;
+        ga1 = (gp1.^&.cast.<u64>()).*;
+    }
+    if (ra0 & 15u64) != 0u64 || (ra1 - ra0) != 64u64 {
+        return false;
+    }
+    if (ga0 & 15u64) != 0u64 || (ga1 - ga0) != 64u64 {
+        return false;
+    }
+    return true;
 }
 
 impl GpuGlyphInstanceV1 {

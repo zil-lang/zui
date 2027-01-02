@@ -15,7 +15,9 @@ concurrency:
 
 env:
   ZIL_REPO: zil-lang/zil
-  ZIL_COMMIT: 13c7834924255cf44cd15470f91b2196c4891b33
+  # ZIL main pin with #345 (extern "C" fn), #346 (#[align(N)]), #347 (StagedFile), #348 (GPU C-ABI lock-in).
+  # Rollback path: revert this commit + restore ZIL_COMMIT to 13c7834924255cf44cd15470f91b2196c4891b33 (v0.10.0).
+  ZIL_COMMIT: ec3727197c4422e3c93e40998a63caefb2ac2cd0
   CARGO_INCREMENTAL: '0'
   CARGO_TERM_COLOR: always
 

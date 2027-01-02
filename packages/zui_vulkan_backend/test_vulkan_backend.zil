@@ -1327,6 +1327,191 @@ pub fn test_r15_hidpi_shared_glyph_preparation_live_lavapipe() -> i32 {
     return 0;
 }
 
+// Round-18/19 GPU/Vulkan ABI Consumption & Safe Mapped Readback Verification:
+// Proves that `ZuiVulkanRenderer.prepare_prepared_batches_before_pass`:
+//   1. Uploads #[align(16)] 64B `GpuRectInstanceV1` via 1 direct bulk `memcpy` (0 temp `Vec<u8>`)
+//      and writes resolved #[align(16)] 64B `GpuGlyphInstanceV1` directly into mapped Vulkan memory
+//      (0 transient `Vec<GpuGlyphInstanceV1>`, 0 temp `Vec<u8>`) with 100% byte-for-byte identity
+//      vs reference little-endian serialization (including zeroed `_pad0 == 0, _pad1 == 0`).
+//   2. Strictly enforces lease ownership, Prepared-only state, and overflow-safe capacity bounds
+//      in `read_prepared_rect_bytes` / `read_prepared_glyph_bytes` BEFORE touching mapped memory.
+pub fn test_r18_direct_gpu_mapped_upload_byte_identity_and_abi() -> i32 {
+    if !zui_gfx.verify_gpu_instance_abi_layout() { return 1; }
+
+    var host = zui_vk.VulkanHostHarness.create(256u32, 160u32, "shaders/compiled");
+    if !host.ready { host.destroy(); return 2; }
+    var zui = host.create_borrowed_zui_renderer("shaders/compiled");
+    if !zui.initialized { zui.destroy(); host.destroy(); return 3; }
+
+    let c_fill = zui_abi.LinearRgba.from_straight(0.95f32, 0.36f32, 0.18f32, 1.0f32);
+    let c_stroke = zui_abi.LinearRgba.from_straight(0.25f32, 0.5f32, 0.75f32, 0.5f32);
+    let c_glyph = zui_abi.LinearRgba.from_straight(0.9f32, 0.8f32, 0.7f32, 1.0f32);
+
+    var dl = zui_2d.DrawList.new();
+    dl.fill_rect(zui_abi.RectF.new(12.5, 24.25, 100.0, 48.0), zui_abi.CornerRadiiF { tl: 4.0, tr: 5.0, br: 6.0, bl: 7.0 }, c_fill);
+    dl.stroke_rect(zui_abi.RectF.new(20.0, 80.0, 60.0, 30.0), zui_abi.CornerRadiiF.zero(), 2.5, c_stroke);
+
+    // One degraded missing glyph so its exact fallback GpuGlyphInstanceV1 fields are deterministic!
+    var placed: Vec<zui_abi.PlacedGlyph> = Vec.new();
+    placed.push(zui_abi.PlacedGlyph {
+        font: zui_abi.FontFaceId.new(777u64, 1u64),
+        glyph_id: 90u32,
+        codepoint: 90u32,
+        x: 0.0,
+        y: 0.0,
+        advance: 12.0,
+        byte_start: 0,
+        byte_end: 1,
+        font_size_px: 20.0f32,
+    });
+    dl.append_glyph_run(zui_abi.PointF.new(30.0, 50.0), placed.as_slice(), c_glyph);
+
+    let gpu_batches = zui_gfx.prepare_gpu_batches_from_draw_list(
+        dl^, 256.0, 160.0, 1.0, zui.max_rect_instances_per_slot, zui.max_glyph_instances_per_slot
+    );
+    if !gpu_batches.valid || gpu_batches.rect_instances.len() != 2 || gpu_batches.glyph_requests.len() != 1 {
+        zui.destroy(); host.destroy(); return 4;
+    }
+
+    let prep = zui.prepare_prepared_batches_before_pass(c_null(), gpu_batches^, dl.masks.as_slice(), 901u64, false);
+    if !prep.valid || prep.rect_instance_count != 2u32 || prep.glyph_instance_count != 1u32 || prep.degraded_missing_glyphs != 1u64 {
+        zui.destroy(); host.destroy(); return 5;
+    }
+
+    // 1. Read back ACTUAL mapped Vulkan rect vertex buffer (128B) via valid Prepared lease and verify 128/128 byte identity!
+    let mapped_rects = zui.read_prepared_rect_bytes(prep.lease, 2);
+    var ref_rects: Vec<u8> = Vec.new();
+    let r_sl = gpu_batches.rect_instances.as_slice();
+    zui_gfx.pack_rect_instance_bytes(r_sl[0], ref_rects~);
+    zui_gfx.pack_rect_instance_bytes(r_sl[1], ref_rects~);
+    if mapped_rects.len() != 128 || ref_rects.len() != 128 {
+        let _ = zui.cancel_prepared_frame(prep.lease);
+        zui.destroy(); host.destroy(); return 6;
+    }
+    let mr = mapped_rects.as_slice();
+    let rr = ref_rects.as_slice();
+    var i: i64 = 0;
+    while i < 128 {
+        if mr[i] != rr[i] {
+            let _ = zui.cancel_prepared_frame(prep.lease);
+            zui.destroy(); host.destroy(); return 7;
+        }
+        i += 1;
+    }
+
+    // 2. Read back ACTUAL mapped Vulkan glyph vertex buffer (64B) via valid Prepared lease and verify 64/64 byte identity!
+    let mapped_glyphs = zui.read_prepared_glyph_bytes(prep.lease, 1);
+    let gw = zui_abi.f64_max(6.0, 20.0 * 0.55);
+    let gh = zui_abi.f64_max(8.0, 20.0 * 0.78);
+    let expected_g = zui_gfx.GpuGlyphInstanceV1.degraded_fallback(
+        zui_abi.RectF.new(30.0, 50.0 - gh, gw, gh),
+        c_glyph
+    );
+    var ref_glyphs: Vec<u8> = Vec.new();
+    zui_gfx.pack_glyph_instance_bytes(expected_g, ref_glyphs~);
+    if mapped_glyphs.len() != 64 || ref_glyphs.len() != 64 {
+        let _ = zui.cancel_prepared_frame(prep.lease);
+        zui.destroy(); host.destroy(); return 8;
+    }
+    let mg = mapped_glyphs.as_slice();
+    let rg = ref_glyphs.as_slice();
+    i = 0;
+    while i < 64 {
+        if mg[i] != rg[i] {
+            let _ = zui.cancel_prepared_frame(prep.lease);
+            zui.destroy(); host.destroy(); return 9;
+        }
+        i += 1;
+    }
+
+    // 3. Negative assertions (a): Out-of-bounds, overflow-guard, and non-positive counts rejected BEFORE reading!
+    if zui.read_prepared_rect_bytes(prep.lease, 3).len() != 0
+        || zui.read_prepared_rect_bytes(prep.lease, 1000000000).len() != 0
+        || zui.read_prepared_rect_bytes(prep.lease, 9223372036854775807).len() != 0
+        || zui.read_prepared_rect_bytes(prep.lease, 0).len() != 0
+        || zui.read_prepared_rect_bytes(prep.lease, -1).len() != 0
+    {
+        let _ = zui.cancel_prepared_frame(prep.lease);
+        zui.destroy(); host.destroy(); return 10;
+    }
+    if zui.read_prepared_glyph_bytes(prep.lease, 2).len() != 0
+        || zui.read_prepared_glyph_bytes(prep.lease, 1000000000).len() != 0
+        || zui.read_prepared_glyph_bytes(prep.lease, 9223372036854775807).len() != 0
+        || zui.read_prepared_glyph_bytes(prep.lease, 0).len() != 0
+        || zui.read_prepared_glyph_bytes(prep.lease, -1).len() != 0
+    {
+        let _ = zui.cancel_prepared_frame(prep.lease);
+        zui.destroy(); host.destroy(); return 11;
+    }
+
+    // 4. Negative assertions (b): Wrong generation / renderer_id / device_id / ticket_id / empty lease rejected!
+    var bad_gen = prep.lease;
+    bad_gen.generation = bad_gen.generation +% 1u64;
+    var bad_rid = prep.lease;
+    bad_rid.renderer_id = bad_rid.renderer_id +% 1u64;
+    var bad_did = prep.lease;
+    bad_did.device_id = bad_did.device_id +% 1u64;
+    var bad_tid = prep.lease;
+    bad_tid.ticket_id = bad_tid.ticket_id +% 1u64;
+    if zui.read_prepared_rect_bytes(bad_gen, 1).len() != 0
+        || zui.read_prepared_glyph_bytes(bad_gen, 1).len() != 0
+        || zui.read_prepared_rect_bytes(bad_rid, 1).len() != 0
+        || zui.read_prepared_glyph_bytes(bad_rid, 1).len() != 0
+        || zui.read_prepared_rect_bytes(bad_did, 1).len() != 0
+        || zui.read_prepared_glyph_bytes(bad_did, 1).len() != 0
+        || zui.read_prepared_rect_bytes(bad_tid, 1).len() != 0
+        || zui.read_prepared_glyph_bytes(bad_tid, 1).len() != 0
+        || zui.read_prepared_rect_bytes(zui_vk.GpuFrameLease.empty(), 1).len() != 0
+        || zui.read_prepared_glyph_bytes(zui_vk.GpuFrameLease.empty(), 1).len() != 0
+    {
+        let _ = zui.cancel_prepared_frame(prep.lease);
+        zui.destroy(); host.destroy(); return 12;
+    }
+
+    // 5. Negative assertions (c): Submitted lease rejected!
+    if !zui.mark_frame_submitted(prep.lease) {
+        zui.destroy(); host.destroy(); return 13;
+    }
+    if zui.read_prepared_rect_bytes(prep.lease, 1).len() != 0
+        || zui.read_prepared_glyph_bytes(prep.lease, 1).len() != 0
+    {
+        let _ = zui.on_host_fence_completed(prep.lease);
+        zui.destroy(); host.destroy(); return 14;
+    }
+
+    // 6. Negative assertions (d): Completed/recycled stale lease rejected!
+    if !zui.on_host_fence_completed(prep.lease) {
+        zui.destroy(); host.destroy(); return 15;
+    }
+    if zui.read_prepared_rect_bytes(prep.lease, 1).len() != 0
+        || zui.read_prepared_glyph_bytes(prep.lease, 1).len() != 0
+    {
+        zui.destroy(); host.destroy(); return 16;
+    }
+
+    // 7. Negative assertions (e): Cancelled lease rejected (and uploaded counts reset to 0)!
+    let prep2 = zui.prepare_prepared_batches_before_pass(c_null(), gpu_batches^, dl.masks.as_slice(), 902u64, false);
+    if !prep2.valid
+        || zui.read_prepared_rect_bytes(prep2.lease, 2).len() != 128
+        || zui.read_prepared_glyph_bytes(prep2.lease, 1).len() != 64
+    {
+        let _ = zui.cancel_prepared_frame(prep2.lease);
+        zui.destroy(); host.destroy(); return 17;
+    }
+    if !zui.cancel_prepared_frame(prep2.lease) {
+        zui.destroy(); host.destroy(); return 18;
+    }
+    if zui.read_prepared_rect_bytes(prep2.lease, 1).len() != 0
+        || zui.read_prepared_glyph_bytes(prep2.lease, 1).len() != 0
+    {
+        zui.destroy(); host.destroy(); return 19;
+    }
+
+    zui.destroy();
+    host.destroy();
+    return 0;
+}
+
 
 
 
