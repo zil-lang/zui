@@ -524,6 +524,48 @@ jobs:
           }
           Write-Host "PASS: All 11 Windows x64 UI-4 output path conflict protection tests verified."
 
+      - name: Build and run native Windows x64 GDI32 system font live probe (O2)
+        shell: pwsh
+        working-directory: zui
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+
+          $zil = Join-Path $env:GITHUB_WORKSPACE "zil\target\release\zil.exe"
+          if (-not (Test-Path "apps\win32_font_probe\Zil.toml")) {
+            throw "Expected apps/win32_font_probe/Zil.toml to exist"
+          }
+          & $zil lock apps/win32_font_probe
+          & $zil build apps/win32_font_probe --opt O2 -o win32_font_probe.exe
+          if (-not (Test-Path "win32_font_probe.exe")) {
+            throw "Expected win32_font_probe.exe to be created"
+          }
+
+          $PSNativeCommandUseErrorActionPreference = $false
+          $out = (& .\win32_font_probe.exe --out-ppm win32_gdi_specimen.ppm 2>&1 | Out-String)
+          $exitCode = $LASTEXITCODE
+          Write-Host $out
+          if ($exitCode -ne 0) {
+            throw "win32_font_probe.exe failed with exit code $exitCode"
+          }
+          if ($out -notmatch "ZUI_WIN32_GDI_FONT_PROBE_PASS") {
+            throw "Expected ZUI_WIN32_GDI_FONT_PROBE_PASS in probe output, got: $out"
+          }
+          if (-not (Test-Path "win32_gdi_specimen.ppm") -or (Get-Item "win32_gdi_specimen.ppm").Length -le 0) {
+            throw "Expected non-empty win32_gdi_specimen.ppm to be generated"
+          }
+          $ppmBytes = (Get-Item "win32_gdi_specimen.ppm").Length
+          Write-Host "PASS: Real Windows x64 GDI32 system font live probe verified (exit=0, ZUI_WIN32_GDI_FONT_PROBE_PASS, ppm=$ppmBytes bytes)."
+
+      - name: Upload real Windows x64 GDI32 font specimen PPM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: win32-gdi-font-specimen
+          path: zui/win32_gdi_specimen.ppm
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Run zui_win32_desktop and win_starter_app unit tests (Windows x64)
         shell: pwsh
         working-directory: zui
@@ -761,4 +803,5 @@ jobs:
           path: zui/dist/zui-windows-x64-desktop-kit.zip
           retention-days: 30
           if-no-files-found: error
+
 
