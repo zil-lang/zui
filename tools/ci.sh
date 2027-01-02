@@ -116,6 +116,7 @@ python3 "$ROOT/tools/verify_ci_tests.py" \
   packages/zui_platform_win32 \
   packages/zui_timeline \
   packages/zui_ts_bridge \
+  packages/zui_ts_host_core \
   packages/zui_web_mobile \
   packages/zui_devtools \
   packages/zui_inspector_core \
@@ -273,6 +274,10 @@ if [[ -f "$ROOT/apps/win_starter_app/Zil.toml" ]]; then
     packages/zui_win32_desktop \
     apps/win_starter_app
   verify_win64_target "apps/win_starter_app" CreateWindowExW StretchDIBits GetGlyphOutlineW CreateFontIndirectW LoadLibraryA GetProcAddress
+fi
+
+if [[ -f "$ROOT/apps/ts_native_host_win/Zil.toml" ]]; then
+  verify_win64_target "apps/ts_native_host_win" GetStdHandle ReadFile WriteFile GetGlyphOutlineW CreateFontIndirectW
 fi
 
 echo "=== ALL ZUI CHECKS PASSED ==="

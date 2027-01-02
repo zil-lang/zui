@@ -390,6 +390,21 @@ export async function runRealBrowserDomScript(tsComponentPath, steps, { screensh
         } else {
           eventResult = { accepted: false, reason: 'no_effect', key: step.key };
         }
+      } else if (step.action === 'focus') {
+        const wasDisabled = Boolean(before.snapshot.disabled[step.key]);
+        if (wasDisabled) {
+          eventResult = { accepted: false, reason: 'disabled', key: step.key };
+        } else {
+          const ok = await cdp.evalJson(`(() => {
+            const rec = window.__ZUI_REAL_DOM__.mount.findByKey(${JSON.stringify(step.key)});
+            if (!rec || rec.controlEl.disabled) return false;
+            rec.controlEl.focus();
+            return document.activeElement === rec.controlEl;
+          })()`);
+          eventResult = ok
+            ? { accepted: true, reason: 'ok', key: step.key }
+            : { accepted: false, reason: 'disabled', key: step.key };
+        }
       } else if (step.action === 'input') {
         const rect = before.rects[step.key];
         assert.ok(rect && rect.w > 0 && rect.h > 0, `Real Chrome DOM missing valid rect for "${step.key}"`);
@@ -456,6 +471,102 @@ export async function runRealBrowserDomScript(tsComponentPath, steps, { screensh
           }
           eventResult = { accepted: true, reason: 'ok', key: step.key, char_index: step.charIndex };
         }
+      } else if (step.action === 'key_edit') {
+        const wasDisabled = Boolean(before.snapshot.disabled[step.key]);
+        if (wasDisabled) {
+          eventResult = { accepted: false, reason: 'disabled', key: step.key };
+        } else {
+          if (before.focused_key !== step.key) {
+            await cdp.evalJson(`(() => {
+              const rec = window.__ZUI_REAL_DOM__.mount.findByKey(${JSON.stringify(step.key)});
+              if (rec) rec.controlEl.focus();
+            })()`);
+          }
+          const vkMap = {
+            Home: 36,
+            End: 35,
+            ArrowLeft: 37,
+            ArrowRight: 39,
+            Backspace: 8,
+            Delete: 46,
+          };
+          const vk = vkMap[step.editKey];
+          assert.ok(vk !== undefined, `Unsupported key_edit key "${step.editKey}"`);
+          const modifiers = step.shift ? 8 : 0; // CDP Shift modifier bit = 8
+          const repeat = step.repeat || 1;
+          for (let r = 0; r < repeat; r++) {
+            await cdp.send('Input.dispatchKeyEvent', {
+              type: 'keyDown',
+              key: step.editKey,
+              code: step.editKey,
+              windowsVirtualKeyCode: vk,
+              nativeVirtualKeyCode: vk,
+              modifiers,
+            });
+            await cdp.send('Input.dispatchKeyEvent', {
+              type: 'keyUp',
+              key: step.editKey,
+              code: step.editKey,
+              windowsVirtualKeyCode: vk,
+              nativeVirtualKeyCode: vk,
+              modifiers,
+            });
+          }
+          eventResult = { accepted: true, reason: 'ok', key: step.key };
+        }
+      } else if (step.action === 'ime_preedit') {
+        const wasDisabled = Boolean(before.snapshot.disabled[step.key]);
+        if (wasDisabled) {
+          eventResult = { accepted: false, reason: 'disabled', key: step.key };
+        } else {
+          if (before.focused_key !== step.key) {
+            await cdp.evalJson(`(() => {
+              const rec = window.__ZUI_REAL_DOM__.mount.findByKey(${JSON.stringify(step.key)});
+              if (rec) rec.controlEl.focus();
+            })()`);
+          }
+          // Drive REAL browser IME composition via CDP Input.imeSetComposition!
+          await cdp.send('Input.imeSetComposition', {
+            text: step.text,
+            selectionStart: step.text.length,
+            selectionEnd: step.text.length,
+          });
+          eventResult = { accepted: true, reason: 'ok', key: step.key };
+        }
+      } else if (step.action === 'ime_cancel') {
+        const wasDisabled = Boolean(before.snapshot.disabled[step.key]);
+        if (wasDisabled) {
+          eventResult = { accepted: false, reason: 'disabled', key: step.key };
+        } else {
+          // Cancel active real browser IME composition via empty Input.imeSetComposition!
+          await cdp.send('Input.imeSetComposition', {
+            text: '',
+            selectionStart: 0,
+            selectionEnd: 0,
+          });
+          eventResult = { accepted: true, reason: 'ok', key: step.key };
+        }
+      } else if (step.action === 'ime_commit') {
+        const wasDisabled = Boolean(before.snapshot.disabled[step.key]);
+        if (wasDisabled) {
+          eventResult = { accepted: false, reason: 'disabled', key: step.key };
+        } else {
+          if (before.focused_key !== step.key) {
+            await cdp.evalJson(`(() => {
+              const rec = window.__ZUI_REAL_DOM__.mount.findByKey(${JSON.stringify(step.key)});
+              if (rec) rec.controlEl.focus();
+            })()`);
+          }
+          // Commit active real browser IME composition via CDP Input.insertText!
+          await cdp.send('Input.insertText', { text: step.text });
+          const afterCommit = await readLiveState();
+          if (afterCommit.snapshot.published_rev > before.snapshot.published_rev) {
+            const editSeq = await cdp.evalJson('window.__ZUI_REAL_DOM__.mount.editSeq');
+            eventResult = { accepted: true, reason: 'ok', key: step.key, edit_seq: editSeq };
+          } else {
+            eventResult = { accepted: false, reason: 'no_effect', key: step.key };
+          }
+        }
       }
 
       if (pageErrors.length > 0) {
@@ -487,6 +598,8 @@ export async function runRealBrowserDomScript(tsComponentPath, steps, { screensh
         rects: live.rects,
         focused_key: live.focused_key,
         selections: live.selections,
+        preedits: live.preedits || {},
+        raw_dom_values: live.raw_dom_values || {},
         dom_creates: live.dom_creates,
         dom_patches: live.dom_patches,
         screenshot: screenshotInfo,

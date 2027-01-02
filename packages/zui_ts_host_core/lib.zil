@@ -4,7 +4,7 @@
 // ZERO OS-specific FFI, ZERO `dlopen`, ZERO POSIX/Win32 bindings!
 // Font rasterizer is injected via `TsNativeHost.new_with_fonts(width, height, fonts)`:
 //   - Linux:   `zui_platform_linux.create_linux_font_registry()` (FreeType + HarfBuzz)
-//   - Windows: injected `zui_text.FontRegistry` (procedural fallback by default; ready for Win32 GDI32 backend)
+//   - Windows: `zui_win32_font.gdi32_win_bindings.create_native_win32_gdi_font_registry()` (Win32 GDI32)
 
 import std.fs;
 import std.string;
@@ -508,6 +508,31 @@ fn utf8_char_index_at_byte(s: [u8]^, byte_off: i64) -> i64 {
     return zui_ts_bridge.utf8_char_index_at_byte(s, byte_off);
 }
 
+fn utf8_prev_char_boundary(s: [u8]^, byte_off: i64) -> i64 {
+    var pos = zui_ts_bridge.clamp_to_utf8_boundary(s, byte_off);
+    if pos <= 0 {
+        return 0;
+    }
+    pos -= 1;
+    while pos > 0 && (s[pos] & 0xC0u8) == 0x80u8 {
+        pos -= 1;
+    }
+    return pos;
+}
+
+fn utf8_next_char_boundary(s: [u8]^, byte_off: i64) -> i64 {
+    var pos = zui_ts_bridge.clamp_to_utf8_boundary(s, byte_off);
+    let n = s.len();
+    if pos >= n {
+        return n;
+    }
+    pos += 1;
+    while pos < n && (s[pos] & 0xC0u8) == 0x80u8 {
+        pos += 1;
+    }
+    return pos;
+}
+
 impl TsNativeHost {
     pub fn new_with_fonts(width: f64, height: f64, fonts: zui_text.FontRegistry) -> TsNativeHost {
         let root_id = zui_abi.RootId.new(10u64, 1u64);
@@ -654,8 +679,9 @@ impl TsNativeHost {
         return self.input_sessions.len() - 1;
     }
 
-    // Project text & UTF-8 selection for `node_id` strictly FROM its canonical editing session
-    // into `self.tree` (never allowing `ControlTree` to diverge from `ControlledSearchInput`).
+    // Project text & ordered UTF-8 selection [lo, hi] for `node_id` strictly FROM its canonical
+    // editing session into `self.tree` (never allowing `ControlTree` to diverge from `ControlledSearchInput`,
+    // while preserving directed `sel_anchor_byte`/`sel_active_byte` inside `TextSession` for Shift+Arrow).
     fn project_input_node_from_session(self~, node_id: u64) {
         let sidx = self.find_input_session(node_id);
         let tidx = self.tree.find_index_by_node_id(node_id);
@@ -663,8 +689,10 @@ impl TsNativeHost {
             return;
         }
         let txt_copy = clone_bytes(self.input_sessions.as_slice()[sidx].session.visible_committed_bytes());
-        let sb = self.input_sessions.as_slice()[sidx].session.selection_start_byte();
-        let eb = self.input_sessions.as_slice()[sidx].session.selection_end_byte();
+        let raw_sb = self.input_sessions.as_slice()[sidx].session.selection_start_byte();
+        let raw_eb = self.input_sessions.as_slice()[sidx].session.selection_end_byte();
+        let sb = zui_abi.i64_min(raw_sb, raw_eb);
+        let eb = zui_abi.i64_max(raw_sb, raw_eb);
         let _ = self.tree.set_node_text_and_selection_at(tidx, txt_copy.as_slice(), sb, eb);
     }
 
@@ -877,14 +905,16 @@ impl TsNativeHost {
                 if sess_idx >= 0 {
                     let sess = self.input_sessions.as_slice()[sess_idx].session^;
                     let canonical_txt = sess.visible_committed_bytes();
-                    next_sel_start = zui_ts_bridge.clamp_to_utf8_boundary(
+                    let raw_sb = zui_ts_bridge.clamp_to_utf8_boundary(
                         canonical_txt,
                         sess.selection_start_byte(),
                     );
-                    next_sel_end = zui_ts_bridge.clamp_to_utf8_boundary(
+                    let raw_eb = zui_ts_bridge.clamp_to_utf8_boundary(
                         canonical_txt,
                         sess.selection_end_byte(),
                     );
+                    next_sel_start = zui_abi.i64_min(raw_sb, raw_eb);
+                    next_sel_end = zui_abi.i64_max(raw_sb, raw_eb);
                     let _ = self.tree.update_projected_node_at(
                         i,
                         bn.binding,
@@ -983,14 +1013,16 @@ impl TsNativeHost {
                 if sess_idx >= 0 {
                     let sess = self.input_sessions.as_slice()[sess_idx].session^;
                     txt_vec = clone_bytes(sess.visible_committed_bytes());
-                    preserved_sel_start = zui_ts_bridge.clamp_to_utf8_boundary(
+                    let raw_sb = zui_ts_bridge.clamp_to_utf8_boundary(
                         txt_vec.as_slice(),
                         sess.selection_start_byte(),
                     );
-                    preserved_sel_end = zui_ts_bridge.clamp_to_utf8_boundary(
+                    let raw_eb = zui_ts_bridge.clamp_to_utf8_boundary(
                         txt_vec.as_slice(),
                         sess.selection_end_byte(),
                     );
+                    preserved_sel_start = zui_abi.i64_min(raw_sb, raw_eb);
+                    preserved_sel_end = zui_abi.i64_max(raw_sb, raw_eb);
                 } else {
                     txt_vec = if is_input {
                         clone_bytes(bn.value_text.as_slice())
@@ -1288,6 +1320,35 @@ impl TsNativeHost {
         }
         out.push(125u8);
 
+        // preedits (active IME composition state per TextInput node)
+        push_bytes(out~, ",\"preedits\":{");
+        var first_pre = true;
+        i = 0;
+        while i < tnodes.len() {
+            let cn = tnodes[i]^;
+            if zui_controls.control_kind_tag(cn.kind) == 7 {
+                if !first_pre { out.push(44u8); }
+                first_pre = false;
+                let k = self.key_bytes_for_node(cn.node_id);
+                json_push_str(out~, k.as_slice());
+                let sidx = self.find_input_session(cn.node_id);
+                var pre_active = false;
+                var pre_bytes: Vec<u8> = Vec.new();
+                if sidx >= 0 {
+                    let sess = self.input_sessions.as_slice()[sidx].session^;
+                    pre_active = sess.session.preedit_active;
+                    pre_bytes = clone_bytes(sess.visible_preedit_bytes());
+                }
+                push_bytes(out~, ":{\"active\":");
+                push_bytes(out~, if pre_active { "true" } else { "false" });
+                push_bytes(out~, ",\"text\":");
+                json_push_str(out~, pre_bytes.as_slice());
+                out.push(125u8);
+            }
+            i += 1;
+        }
+        out.push(125u8);
+
         out.push(125u8);
         return out;
     }
@@ -1481,8 +1542,9 @@ impl TsNativeHost {
             push_bytes(out~, ",\"harfbuzz\":");
             push_bytes(out~, if self.fonts.has_harfbuzz() { "true" } else { "false" });
             push_bytes(out~, ",\"system_glyph_backend\":");
-            // 1-line hook: switch to `self.fonts.has_system_glyph_backend()` once #20 lands on main.
-            push_bytes(out~, "false");
+            push_bytes(out~, if self.fonts.has_system_glyph_backend() { "true" } else { "false" });
+            push_bytes(out~, ",\"system_glyphs\":");
+            push_bytes(out~, if self.fonts.has_system_glyphs() { "true" } else { "false" });
             push_bytes(out~, ",\"checksum\":");
             push_u64_dec(out~, checksum);
             push_bytes(out~, ",\"ppm_written\":");
@@ -1559,13 +1621,17 @@ impl TsNativeHost {
                     raw_start,
                     raw_end,
                 );
-                sb = self.input_sessions.as_slice()[sess_idx].session.selection_start_byte();
-                eb = self.input_sessions.as_slice()[sess_idx].session.selection_end_byte();
+                let raw_sb = self.input_sessions.as_slice()[sess_idx].session.selection_start_byte();
+                let raw_eb = self.input_sessions.as_slice()[sess_idx].session.selection_end_byte();
+                sb = zui_abi.i64_min(raw_sb, raw_eb);
+                eb = zui_abi.i64_max(raw_sb, raw_eb);
                 self.project_input_node_from_session(nid);
             } else {
                 let txt_sl = self.tree.nodes.as_slice()[tidx].text.as_slice();
-                sb = zui_ts_bridge.clamp_to_utf8_boundary(txt_sl, raw_start);
-                eb = zui_ts_bridge.clamp_to_utf8_boundary(txt_sl, raw_end);
+                let raw_sb = zui_ts_bridge.clamp_to_utf8_boundary(txt_sl, raw_start);
+                let raw_eb = zui_ts_bridge.clamp_to_utf8_boundary(txt_sl, raw_end);
+                sb = zui_abi.i64_min(raw_sb, raw_eb);
+                eb = zui_abi.i64_max(raw_sb, raw_eb);
                 let _ = self.tree.set_node_selection_at(tidx, sb, eb);
             }
             zui_controls.layout_controls(
@@ -1695,6 +1761,323 @@ impl TsNativeHost {
             push_bytes(out~, ",\"edit_seq\":");
             push_u64_dec(out~, edit_seq);
             push_bytes(out~, ",\"value\":");
+            json_push_str(out~, committed.as_slice());
+            push_bytes(out~, ",\"start_byte\":");
+            push_i64_dec(out~, sb);
+            push_bytes(out~, ",\"end_byte\":");
+            push_i64_dec(out~, eb);
+            push_bytes(out~, ",\"char_start\":");
+            push_i64_dec(out~, cs);
+            push_bytes(out~, ",\"char_end\":");
+            push_i64_dec(out~, ce);
+            out.push(125u8);
+            return (true, out);
+        }
+
+        if bytes_eq(cmd, "KEY_EDIT") {
+            let (_, key_vec) = json_get_string(line, "key");
+            let (_, edit_key_vec) = json_get_string(line, "edit_key");
+            let (_, shift_flag) = json_get_bool(line, "shift");
+            let nid = self.bridge.find_node_by_key(key_vec.as_slice());
+            if nid == 0u64 {
+                return (true, clone_bytes("{\"ok\":true,\"event\":\"key_edit\",\"accepted\":false,\"reason\":\"not_found\",\"mutated\":false,\"handler_id\":0}"));
+            }
+            let tidx = self.tree.find_index_by_node_id(nid);
+            if tidx < 0 || self.tree.is_effectively_disabled(tidx) {
+                var out: Vec<u8> = Vec.new();
+                push_bytes(out~, "{\"ok\":true,\"event\":\"key_edit\",\"hit_node_id\":");
+                push_u64_dec(out~, nid);
+                push_bytes(out~, ",\"key\":");
+                json_push_str(out~, key_vec.as_slice());
+                push_bytes(out~, ",\"accepted\":false,\"reason\":\"disabled\",\"mutated\":false,\"handler_id\":0}");
+                return (true, out);
+            }
+            let _ = self.focus.focus_node(self.tree~, nid);
+            let sess_idx = self.ensure_input_session(nid);
+            if sess_idx < 0 {
+                return (true, clone_bytes("{\"ok\":true,\"event\":\"key_edit\",\"accepted\":false,\"reason\":\"not_found\",\"mutated\":false,\"handler_id\":0}"));
+            }
+            let cur_bytes = clone_bytes(self.input_sessions.as_slice()[sess_idx].session.visible_committed_bytes());
+            let anchor = self.input_sessions.as_slice()[sess_idx].session.selection_start_byte();
+            let active = self.input_sessions.as_slice()[sess_idx].session.selection_end_byte();
+            let lo = zui_abi.i64_min(anchor, active);
+            let hi = zui_abi.i64_max(anchor, active);
+            let ek = edit_key_vec.as_slice();
+            var mutated = false;
+            var handled = true;
+
+            if bytes_eq(ek, "Home") {
+                if shift_flag {
+                    let _ = self.input_sessions.as_mut_slice()[sess_idx].session.set_native_selection(self.search_session_id, anchor, 0);
+                } else {
+                    let _ = self.input_sessions.as_mut_slice()[sess_idx].session.set_native_selection(self.search_session_id, 0, 0);
+                }
+            } else if bytes_eq(ek, "End") {
+                let end_pos = cur_bytes.len();
+                if shift_flag {
+                    let _ = self.input_sessions.as_mut_slice()[sess_idx].session.set_native_selection(self.search_session_id, anchor, end_pos);
+                } else {
+                    let _ = self.input_sessions.as_mut_slice()[sess_idx].session.set_native_selection(self.search_session_id, end_pos, end_pos);
+                }
+            } else if bytes_eq(ek, "ArrowLeft") {
+                if shift_flag {
+                    let next_active = utf8_prev_char_boundary(cur_bytes.as_slice(), active);
+                    let _ = self.input_sessions.as_mut_slice()[sess_idx].session.set_native_selection(self.search_session_id, anchor, next_active);
+                } else if lo != hi {
+                    let _ = self.input_sessions.as_mut_slice()[sess_idx].session.set_native_selection(self.search_session_id, lo, lo);
+                } else {
+                    let prev_pos = utf8_prev_char_boundary(cur_bytes.as_slice(), lo);
+                    let _ = self.input_sessions.as_mut_slice()[sess_idx].session.set_native_selection(self.search_session_id, prev_pos, prev_pos);
+                }
+            } else if bytes_eq(ek, "ArrowRight") {
+                if shift_flag {
+                    let next_active = utf8_next_char_boundary(cur_bytes.as_slice(), active);
+                    let _ = self.input_sessions.as_mut_slice()[sess_idx].session.set_native_selection(self.search_session_id, anchor, next_active);
+                } else if lo != hi {
+                    let _ = self.input_sessions.as_mut_slice()[sess_idx].session.set_native_selection(self.search_session_id, hi, hi);
+                } else {
+                    let next_pos = utf8_next_char_boundary(cur_bytes.as_slice(), hi);
+                    let _ = self.input_sessions.as_mut_slice()[sess_idx].session.set_native_selection(self.search_session_id, next_pos, next_pos);
+                }
+            } else if bytes_eq(ek, "Backspace") {
+                var del_lo: i64 = 0;
+                var del_hi: i64 = 0;
+                if lo < hi {
+                    del_lo = lo;
+                    del_hi = hi;
+                } else if lo > 0 {
+                    del_lo = utf8_prev_char_boundary(cur_bytes.as_slice(), lo);
+                    del_hi = lo;
+                }
+                if del_lo < del_hi {
+                    let rev = self.input_sessions.as_slice()[sess_idx].session.session.doc_rev;
+                    let rseq = self.next_req_seq;
+                    self.next_req_seq += 1u64;
+                    let st = self.input_sessions.as_mut_slice()[sess_idx].session.session.replace_range(
+                        self.search_session_id,
+                        rev,
+                        rseq,
+                        zui_host.TextIndexUnit.Utf8Byte,
+                        del_lo,
+                        del_hi,
+                        "",
+                    );
+                    st match {
+                        zui_host.EditStatus.Accepted => { mutated = true; }
+                        _ => {}
+                    };
+                }
+            } else if bytes_eq(ek, "Delete") {
+                var del_lo: i64 = 0;
+                var del_hi: i64 = 0;
+                if lo < hi {
+                    del_lo = lo;
+                    del_hi = hi;
+                } else if hi < cur_bytes.len() {
+                    del_lo = hi;
+                    del_hi = utf8_next_char_boundary(cur_bytes.as_slice(), hi);
+                }
+                if del_lo < del_hi {
+                    let rev = self.input_sessions.as_slice()[sess_idx].session.session.doc_rev;
+                    let rseq = self.next_req_seq;
+                    self.next_req_seq += 1u64;
+                    let st = self.input_sessions.as_mut_slice()[sess_idx].session.session.replace_range(
+                        self.search_session_id,
+                        rev,
+                        rseq,
+                        zui_host.TextIndexUnit.Utf8Byte,
+                        del_lo,
+                        del_hi,
+                        "",
+                    );
+                    st match {
+                        zui_host.EditStatus.Accepted => { mutated = true; }
+                        _ => {}
+                    };
+                }
+            } else {
+                handled = false;
+            }
+
+            if !handled {
+                return (true, clone_bytes("{\"ok\":true,\"event\":\"key_edit\",\"accepted\":false,\"reason\":\"unsupported_key\",\"mutated\":false,\"handler_id\":0}"));
+            }
+
+            let hid = self.bridge.input_handler_of(nid);
+            let edit_seq = self.input_sessions.as_slice()[sess_idx].session.current_edit_seq();
+            let committed = clone_bytes(self.input_sessions.as_slice()[sess_idx].session.visible_committed_bytes());
+            let raw_sb = self.input_sessions.as_slice()[sess_idx].session.selection_start_byte();
+            let raw_eb = self.input_sessions.as_slice()[sess_idx].session.selection_end_byte();
+            let sb = zui_abi.i64_min(raw_sb, raw_eb);
+            let eb = zui_abi.i64_max(raw_sb, raw_eb);
+            let cs = utf8_char_index_at_byte(committed.as_slice(), sb);
+            let ce = utf8_char_index_at_byte(committed.as_slice(), eb);
+
+            self.project_input_node_from_session(nid);
+            zui_controls.layout_controls(
+                self.tree~,
+                self.env^,
+                self.styles~,
+                self.theme^,
+                self.fonts~,
+                self.unicode^,
+            );
+            let _ = zui_controls.sync_semantics_live(self.tree^, self.a11y_tree~);
+
+            var out: Vec<u8> = Vec.new();
+            push_bytes(out~, "{\"ok\":true,\"event\":\"key_edit\",\"hit_node_id\":");
+            push_u64_dec(out~, nid);
+            push_bytes(out~, ",\"key\":");
+            json_push_str(out~, key_vec.as_slice());
+            push_bytes(out~, ",\"accepted\":true,\"reason\":\"ok\",\"mutated\":");
+            push_bytes(out~, if mutated { "true" } else { "false" });
+            push_bytes(out~, ",\"handler_id\":");
+            push_u64_dec(out~, hid);
+            push_bytes(out~, ",\"edit_seq\":");
+            push_u64_dec(out~, edit_seq);
+            push_bytes(out~, ",\"value\":");
+            json_push_str(out~, committed.as_slice());
+            push_bytes(out~, ",\"start_byte\":");
+            push_i64_dec(out~, sb);
+            push_bytes(out~, ",\"end_byte\":");
+            push_i64_dec(out~, eb);
+            push_bytes(out~, ",\"char_start\":");
+            push_i64_dec(out~, cs);
+            push_bytes(out~, ",\"char_end\":");
+            push_i64_dec(out~, ce);
+            out.push(125u8);
+            return (true, out);
+        }
+
+        if bytes_eq(cmd, "IME_PREEDIT") {
+            let (_, key_vec) = json_get_string(line, "key");
+            let (_, pre_vec) = json_get_string(line, "text");
+            let nid = self.bridge.find_node_by_key(key_vec.as_slice());
+            if nid == 0u64 {
+                return (true, clone_bytes("{\"ok\":true,\"event\":\"ime_preedit\",\"accepted\":false,\"reason\":\"not_found\"}"));
+            }
+            let tidx = self.tree.find_index_by_node_id(nid);
+            if tidx < 0 || self.tree.is_effectively_disabled(tidx) {
+                var out: Vec<u8> = Vec.new();
+                push_bytes(out~, "{\"ok\":true,\"event\":\"ime_preedit\",\"key\":");
+                json_push_str(out~, key_vec.as_slice());
+                push_bytes(out~, ",\"accepted\":false,\"reason\":\"disabled\"}");
+                return (true, out);
+            }
+            let _ = self.focus.focus_node(self.tree~, nid);
+            let sess_idx = self.ensure_input_session(nid);
+            if sess_idx < 0 {
+                return (true, clone_bytes("{\"ok\":true,\"event\":\"ime_preedit\",\"accepted\":false,\"reason\":\"not_found\"}"));
+            }
+            let rseq = self.next_req_seq;
+            self.next_req_seq += 1u64;
+            let _ = self.input_sessions.as_mut_slice()[sess_idx].session.on_native_preedit(
+                self.search_session_id,
+                rseq,
+                pre_vec.as_slice(),
+                pre_vec.len(),
+            );
+            let committed = clone_bytes(self.input_sessions.as_slice()[sess_idx].session.visible_committed_bytes());
+            let preedit = clone_bytes(self.input_sessions.as_slice()[sess_idx].session.visible_preedit_bytes());
+            let pre_active = self.input_sessions.as_slice()[sess_idx].session.session.preedit_active;
+            let raw_sb = self.input_sessions.as_slice()[sess_idx].session.selection_start_byte();
+            let raw_eb = self.input_sessions.as_slice()[sess_idx].session.selection_end_byte();
+            let sb = zui_abi.i64_min(raw_sb, raw_eb);
+            let eb = zui_abi.i64_max(raw_sb, raw_eb);
+            let cs = utf8_char_index_at_byte(committed.as_slice(), sb);
+            let ce = utf8_char_index_at_byte(committed.as_slice(), eb);
+
+            self.project_input_node_from_session(nid);
+            zui_controls.layout_controls(
+                self.tree~,
+                self.env^,
+                self.styles~,
+                self.theme^,
+                self.fonts~,
+                self.unicode^,
+            );
+            let _ = zui_controls.sync_semantics_live(self.tree^, self.a11y_tree~);
+
+            var out: Vec<u8> = Vec.new();
+            push_bytes(out~, "{\"ok\":true,\"event\":\"ime_preedit\",\"key\":");
+            json_push_str(out~, key_vec.as_slice());
+            push_bytes(out~, ",\"accepted\":true,\"reason\":\"ok\",\"preedit_active\":");
+            push_bytes(out~, if pre_active { "true" } else { "false" });
+            push_bytes(out~, ",\"preedit\":");
+            json_push_str(out~, preedit.as_slice());
+            push_bytes(out~, ",\"value\":");
+            json_push_str(out~, committed.as_slice());
+            push_bytes(out~, ",\"start_byte\":");
+            push_i64_dec(out~, sb);
+            push_bytes(out~, ",\"end_byte\":");
+            push_i64_dec(out~, eb);
+            push_bytes(out~, ",\"char_start\":");
+            push_i64_dec(out~, cs);
+            push_bytes(out~, ",\"char_end\":");
+            push_i64_dec(out~, ce);
+            out.push(125u8);
+            return (true, out);
+        }
+
+        if bytes_eq(cmd, "IME_CANCEL") {
+            let (_, key_vec) = json_get_string(line, "key");
+            let nid = self.bridge.find_node_by_key(key_vec.as_slice());
+            if nid == 0u64 {
+                return (true, clone_bytes("{\"ok\":true,\"event\":\"ime_cancel\",\"accepted\":false,\"reason\":\"not_found\"}"));
+            }
+            let tidx = self.tree.find_index_by_node_id(nid);
+            if tidx < 0 || self.tree.is_effectively_disabled(tidx) {
+                var out: Vec<u8> = Vec.new();
+                push_bytes(out~, "{\"ok\":true,\"event\":\"ime_cancel\",\"key\":");
+                json_push_str(out~, key_vec.as_slice());
+                push_bytes(out~, ",\"accepted\":false,\"reason\":\"disabled\"}");
+                return (true, out);
+            }
+            let sess_idx = self.ensure_input_session(nid);
+            if sess_idx < 0 {
+                return (true, clone_bytes("{\"ok\":true,\"event\":\"ime_cancel\",\"accepted\":false,\"reason\":\"not_found\"}"));
+            }
+            let rseq = self.next_req_seq;
+            self.next_req_seq += 1u64;
+            let _ = self.input_sessions.as_mut_slice()[sess_idx].session.session.cancel_preedit(
+                self.search_session_id,
+                rseq,
+            );
+            // Cancelling uncommitted composition does NOT mutate committed text: if committed text
+            // already matches `ts_confirmed_value`, realign `last_ts_ack_seq` so no phantom unacked
+            // local edit lingers after cancel (while preserving real unacked edits if they differ).
+            let committed = clone_bytes(self.input_sessions.as_slice()[sess_idx].session.visible_committed_bytes());
+            if !self.input_sessions.as_slice()[sess_idx].session.session.preedit_active
+                && bytes_eq(
+                    committed.as_slice(),
+                    self.input_sessions.as_slice()[sess_idx].session.ts_confirmed_value.as_slice(),
+                )
+            {
+                let cur_seq = self.input_sessions.as_slice()[sess_idx].session.session.edit_seq;
+                self.input_sessions.as_mut_slice()[sess_idx].session.last_ts_ack_seq = cur_seq;
+            }
+            let raw_sb = self.input_sessions.as_slice()[sess_idx].session.selection_start_byte();
+            let raw_eb = self.input_sessions.as_slice()[sess_idx].session.selection_end_byte();
+            let sb = zui_abi.i64_min(raw_sb, raw_eb);
+            let eb = zui_abi.i64_max(raw_sb, raw_eb);
+            let cs = utf8_char_index_at_byte(committed.as_slice(), sb);
+            let ce = utf8_char_index_at_byte(committed.as_slice(), eb);
+
+            self.project_input_node_from_session(nid);
+            zui_controls.layout_controls(
+                self.tree~,
+                self.env^,
+                self.styles~,
+                self.theme^,
+                self.fonts~,
+                self.unicode^,
+            );
+            let _ = zui_controls.sync_semantics_live(self.tree^, self.a11y_tree~);
+
+            var out: Vec<u8> = Vec.new();
+            push_bytes(out~, "{\"ok\":true,\"event\":\"ime_cancel\",\"key\":");
+            json_push_str(out~, key_vec.as_slice());
+            push_bytes(out~, ",\"accepted\":true,\"reason\":\"ok\",\"preedit_active\":false,\"preedit\":\"\",\"value\":");
             json_push_str(out~, committed.as_slice());
             push_bytes(out~, ",\"start_byte\":");
             push_i64_dec(out~, sb);

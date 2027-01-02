@@ -1,5 +1,6 @@
 [package]
 root = "lib.zil"
+tests = ["test_ts_host_core.zil"]
 
 [dependencies]
 zui_abi = { path = "../zui_abi" }

@@ -144,10 +144,10 @@ function runNegativeSupportLevelAuditTests() {
   );
 }
 
-// Exact same 11-step interaction script executed on ALL THREE layers:
+// Exact same 24-step interaction script executed on ALL THREE layers:
 //   (1) In-memory DOM model fast-check
 //   (2) Real headless Google Chrome / Chromium browser DOM
-//   (3) Zero-WebView Native ZUI Desktop (`apps/ts_native_host`)
+//   (3) Zero-WebView Native ZUI Desktop (`apps/ts_native_host` / `apps/ts_native_host_win`)
 const SHARED_INTERACTION_STEPS = [
   { name: 'step_0_initial', action: 'observe', ppmName: 'frame_0_initial.ppm', pngName: 'chrome_0_initial.png' },
   { name: 'step_1_toggle_high_refresh', action: 'click', key: 'high_refresh_switch' },
@@ -160,6 +160,20 @@ const SHARED_INTERACTION_STEPS = [
   { name: 'step_8_locked_input_rejected', action: 'input', key: 'filter_input', text: '非法修改' },
   { name: 'step_9_unlock_power_lock', action: 'click', key: 'power_lock_switch' },
   { name: 'step_10_stepper_inc_final', action: 'click', key: 'stepper_inc', ppmName: 'frame_10_final.ppm', pngName: 'chrome_10_final.png' },
+  // Round-27 Extended Real Desktop DOM Text-Editing & IME Parity Suite (steps 11..23):
+  { name: 'step_11_focus_filter_input', action: 'focus', key: 'filter_input' },
+  { name: 'step_12_move_caret_end', action: 'key_edit', key: 'filter_input', editKey: 'End' },
+  { name: 'step_13_select_cjk_range_shift_left', action: 'key_edit', key: 'filter_input', editKey: 'ArrowLeft', shift: true, repeat: 2 },
+  { name: 'step_14_replace_cjk_selection', action: 'input', key: 'filter_input', text: '引擎' },
+  { name: 'step_15_home_caret_to_start', action: 'key_edit', key: 'filter_input', editKey: 'Home' },
+  { name: 'step_16_insert_ascii_prefix_at_home', action: 'input', key: 'filter_input', text: 'Z2-' },
+  { name: 'step_17_forward_delete_cjk_at_mid_caret', action: 'key_edit', key: 'filter_input', editKey: 'Delete' },
+  { name: 'step_18_end_caret_mixed_ascii_cjk', action: 'key_edit', key: 'filter_input', editKey: 'End' },
+  { name: 'step_19_backspace_one_cjk_at_end', action: 'key_edit', key: 'filter_input', editKey: 'Backspace' },
+  { name: 'step_20_ime_preedit_uncommitted', action: 'ime_preedit', key: 'filter_input', text: 'ceshi' },
+  { name: 'step_21_ime_cancel_restores_original', action: 'ime_cancel', key: 'filter_input' },
+  { name: 'step_22_ime_preedit_before_commit', action: 'ime_preedit', key: 'filter_input', text: 'hexin' },
+  { name: 'step_23_ime_commit_chinese_final', action: 'ime_commit', key: 'filter_input', text: '核心', ppmName: 'frame_23_ime_final.ppm', pngName: 'chrome_23_ime_final.png' },
 ];
 
 async function main() {
@@ -254,7 +268,7 @@ async function main() {
     // Verify Layer 1 in-memory DOM model HTML/CSS output (including real CSS width/height px!)
     assert.equal(modelRes.target, 'dom_model_in_memory');
     assert.ok(modelRes.html.includes('渲染与语言设置'), 'DOM model HTML must contain Chinese title');
-    assert.ok(modelRes.html.includes('value="渲新染"'), 'DOM model HTML must contain mid-string inserted Chinese input value "渲新染"');
+    assert.ok(modelRes.html.includes('value="Z2-引核心"'), 'DOM model HTML must contain final edited Chinese+ASCII value "Z2-引核心"');
     assert.ok(modelRes.html.includes('width: 240px; height: 24px;'), 'DOM model HTML must emit real CSS width/height px on stepper_bar');
     assert.ok(modelRes.css.includes('.Panel'), 'DOM model CSS must include compiled ZSS .Panel rule');
 
@@ -285,9 +299,14 @@ async function main() {
         m.selections.filter_input.char_end,
         `Model vs Native step ${m.step}: caret char_end mismatch`,
       );
+      assert.deepEqual(
+        n.preedits.filter_input,
+        m.preedits.filter_input,
+        `Model vs Native step ${m.step}: IME preedit state mismatch`,
+      );
     }
 
-    // Verify critical Native ZUI behavioral & incremental reconciliation assertions
+    // Verify critical Native ZUI behavioral & incremental reconciliation assertions (steps 0..10 preserved 100%)
     assert.equal(nativeRes.trace[0].snapshot.derived_status, '状态: 60Hz | 关键字=无 | 宽度=200px | 锁定=否');
     assert.equal(nativeRes.trace[1].snapshot.checked.high_refresh_switch, true);
     assert.equal(nativeRes.trace[2].snapshot.text_values.filter_input, '渲染');
@@ -328,7 +347,7 @@ async function main() {
     assert.equal(nativeRes.trace[6].focused_key, '', 'Native focus must be revoked when filter_input becomes disabled');
     assert.equal(nativeRes.trace[6].focused_has_caret, false, 'Native caret must be cleared when disabled');
 
-    // Steps 7-10: Disabled rejection, unlock, final 240px width, ZERO extra tree rebuilds!
+    // Steps 7-10: Disabled rejection, unlock, 240px width
     assert.equal(nativeRes.trace[7].event_result.accepted, false);
     assert.equal(nativeRes.trace[7].event_result.reason, 'disabled');
     assert.equal(nativeRes.trace[7].snapshot.checked.high_refresh_switch, true);
@@ -338,17 +357,60 @@ async function main() {
     assert.equal(nativeRes.trace[9].snapshot.checked.power_lock_switch, false);
     assert.equal(nativeRes.trace[9].snapshot.disabled.stepper_inc, false);
     assert.equal(nativeRes.trace[10].snapshot.derived_status, '状态: 120Hz | 关键字=渲新染 | 宽度=240px | 锁定=否');
-    assert.equal(nativeRes.trace[10].tree_rebuilds, 1, 'Native ControlTree must have exactly 1 mount build and 0 destructive rebuilds across entire session!');
+
+    // Steps 11-14: Mid-string Chinese selection replacement ("渲新染" -> select "新染" via 2x Shift+ArrowLeft -> replace with "引擎" -> "渲引擎")
+    assert.equal(nativeRes.trace[11].focused_key, 'filter_input');
+    assert.equal(nativeRes.trace[12].selections.filter_input.start_byte, 9);
+    assert.equal(nativeRes.trace[12].selections.filter_input.char_start, 3);
+    assert.equal(nativeRes.trace[13].selections.filter_input.start_byte, 3);
+    assert.equal(nativeRes.trace[13].selections.filter_input.end_byte, 9);
+    assert.equal(nativeRes.trace[13].selections.filter_input.char_start, 1);
+    assert.equal(nativeRes.trace[13].selections.filter_input.char_end, 3);
+    assert.equal(nativeRes.trace[14].snapshot.text_values.filter_input, '渲引擎', 'Chinese selection replacement must produce "渲引擎"');
+    assert.equal(nativeRes.trace[14].selections.filter_input.start_byte, 9);
+    assert.equal(nativeRes.trace[14].selections.filter_input.char_start, 3);
+
+    // Steps 15-19: Home -> insert "Z2-" -> Forward Delete '渲' -> End -> Backspace '擎' -> "Z2-引" (byte 6 / char 4)
+    assert.equal(nativeRes.trace[15].selections.filter_input.start_byte, 0);
+    assert.equal(nativeRes.trace[15].selections.filter_input.char_start, 0);
+    assert.equal(nativeRes.trace[16].snapshot.text_values.filter_input, 'Z2-渲引擎');
+    assert.equal(nativeRes.trace[16].selections.filter_input.start_byte, 3);
+    assert.equal(nativeRes.trace[16].selections.filter_input.char_start, 3);
+    assert.equal(nativeRes.trace[17].snapshot.text_values.filter_input, 'Z2-引擎', 'Forward Delete must remove full 3-byte UTF-8 CJK char');
+    assert.equal(nativeRes.trace[17].selections.filter_input.start_byte, 3);
+    assert.equal(nativeRes.trace[17].selections.filter_input.char_start, 3);
+    assert.equal(nativeRes.trace[18].selections.filter_input.start_byte, 9);
+    assert.equal(nativeRes.trace[18].selections.filter_input.char_start, 5);
+    assert.equal(nativeRes.trace[19].snapshot.text_values.filter_input, 'Z2-引', 'Backspace at End must remove full 3-byte UTF-8 CJK char');
+    assert.equal(nativeRes.trace[19].selections.filter_input.start_byte, 6);
+    assert.equal(nativeRes.trace[19].selections.filter_input.char_start, 4);
+
+    // Steps 20-23: IME Preedit ("ceshi") -> Cancel (value untouched!) -> Preedit ("hexin") -> Commit ("核心") -> "Z2-引核心"
+    assert.equal(nativeRes.trace[20].snapshot.text_values.filter_input, 'Z2-引', 'Uncommitted IME preedit must NOT mutate committed value');
+    assert.equal(nativeRes.trace[20].snapshot.published_rev, nativeRes.trace[19].snapshot.published_rev);
+    assert.deepEqual(nativeRes.trace[20].preedits.filter_input, { active: true, text: 'ceshi' });
+    assert.equal(nativeRes.trace[21].snapshot.text_values.filter_input, 'Z2-引', 'IME cancel must leave original value untouched');
+    assert.equal(nativeRes.trace[21].snapshot.published_rev, nativeRes.trace[19].snapshot.published_rev);
+    assert.equal(nativeRes.trace[21].selections.filter_input.start_byte, 6);
+    assert.equal(nativeRes.trace[21].selections.filter_input.char_start, 4);
+    assert.deepEqual(nativeRes.trace[21].preedits.filter_input, { active: false, text: '' });
+    assert.deepEqual(nativeRes.trace[22].preedits.filter_input, { active: true, text: 'hexin' });
+    assert.equal(nativeRes.trace[23].snapshot.text_values.filter_input, 'Z2-引核心');
+    assert.equal(nativeRes.trace[23].snapshot.derived_status, '状态: 120Hz | 关键字=Z2-引核心 | 宽度=240px | 锁定=否');
+    assert.equal(nativeRes.trace[23].selections.filter_input.start_byte, 12);
+    assert.equal(nativeRes.trace[23].selections.filter_input.char_start, 6);
+    assert.deepEqual(nativeRes.trace[23].preedits.filter_input, { active: false, text: '' });
+    assert.equal(nativeRes.trace[23].tree_rebuilds, 1, 'Native ControlTree must have exactly 1 mount build and 0 destructive rebuilds across entire 24-step session!');
 
     const initBarW = nativeRes.trace[0].rects.stepper_bar.w;
     const midBarW = nativeRes.trace[4].rects.stepper_bar.w;
-    const finalBarW = nativeRes.trace[10].rects.stepper_bar.w;
+    const finalBarW = nativeRes.trace[23].rects.stepper_bar.w;
     assert.ok(Math.abs(initBarW - 200) < 0.5, `Expected initial native stepper_bar width ~200, got ${initBarW}`);
     assert.ok(Math.abs(midBarW - 220) < 0.5, `Expected mid native stepper_bar width ~220, got ${midBarW}`);
     assert.ok(Math.abs(finalBarW - 240) < 0.5, `Expected final native stepper_bar width ~240, got ${finalBarW}`);
 
     console.log(
-      `PASS [3/5]: Layer 1 (In-memory DOM model fast-check) === Layer 3 (Native ZUI) across all ${SHARED_INTERACTION_STEPS.length} steps (native tree_rebuilds=${nativeRes.trace[10].tree_rebuilds}, incremental_updates=${nativeRes.trace[10].incremental_updates}).`,
+      `PASS [3/5]: Layer 1 (In-memory DOM model fast-check) === Layer 3 (Native ZUI) across all ${SHARED_INTERACTION_STEPS.length} steps (native tree_rebuilds=${nativeRes.trace[23].tree_rebuilds}, incremental_updates=${nativeRes.trace[23].incremental_updates}).`,
     );
 
     // 5. Assert 100% step-by-step parity: Layer 2 (REAL Headless Google Chrome DOM) === Layer 3 (Native ZUI)!
@@ -372,12 +434,23 @@ async function main() {
           n.selections.filter_input.char_end,
           `Real Chrome vs Native step ${b.step}: selectionEnd/char_end mismatch`,
         );
+        assert.deepEqual(
+          b.preedits.filter_input,
+          n.preedits.filter_input,
+          `Real Chrome vs Native step ${b.step}: IME preedit mismatch`,
+        );
       }
+
+      // Verify real Chrome live <input>.value during IME composition & after cancel/commit!
+      assert.equal(browserRes.trace[20].raw_dom_values.filter_input, 'Z2-引ceshi', 'Chrome must display live preedit inside <input> during step 20');
+      assert.equal(browserRes.trace[21].raw_dom_values.filter_input, 'Z2-引', 'Chrome must restore original <input>.value after IME cancel');
+      assert.equal(browserRes.trace[22].raw_dom_values.filter_input, 'Z2-引hexin', 'Chrome must display live preedit inside <input> during step 22');
+      assert.equal(browserRes.trace[23].raw_dom_values.filter_input, 'Z2-引核心', 'Chrome must commit IME text cleanly inside <input>');
 
       // Real Chrome getBoundingClientRect().width MUST match Native ZUI layout rect (200 -> 220 -> 240)!
       const chromeInitW = browserRes.trace[0].rects.stepper_bar.w;
       const chromeMidW = browserRes.trace[4].rects.stepper_bar.w;
-      const chromeFinalW = browserRes.trace[10].rects.stepper_bar.w;
+      const chromeFinalW = browserRes.trace[23].rects.stepper_bar.w;
       assert.ok(Math.abs(chromeInitW - 200) < 0.5, `Expected Chrome initial getBoundingClientRect().width ~200, got ${chromeInitW}`);
       assert.ok(Math.abs(chromeMidW - 220) < 0.5, `Expected Chrome mid getBoundingClientRect().width ~220, got ${chromeMidW}`);
       assert.ok(Math.abs(chromeFinalW - 240) < 0.5, `Expected Chrome final getBoundingClientRect().width ~240, got ${chromeFinalW}`);
@@ -387,10 +460,10 @@ async function main() {
       // Real Chrome incremental DOM patching MUST NOT recreate DOM nodes on prop-only updates!
       assert.equal(
         browserRes.trace[0].dom_creates,
-        browserRes.trace[10].dom_creates,
-        `Expected Chrome dom_creates to remain constant (${browserRes.trace[0].dom_creates}), got ${browserRes.trace[10].dom_creates}`,
+        browserRes.trace[23].dom_creates,
+        `Expected Chrome dom_creates to remain constant (${browserRes.trace[0].dom_creates}), got ${browserRes.trace[23].dom_creates}`,
       );
-      assert.equal(browserRes.screenshots.length, 3, 'Expected 3 real Chrome PNG screenshots');
+      assert.equal(browserRes.screenshots.length, 4, 'Expected 4 real Chrome PNG screenshots');
 
       console.log(
         `PASS [4/5]: Layer 2 (REAL ${browserRes.browser_version} DOM) === Layer 3 (Native ZUI) across all ${SHARED_INTERACTION_STEPS.length} steps:`,
@@ -399,13 +472,16 @@ async function main() {
         `  - Real Chrome stepper_bar.getBoundingClientRect().width: ${chromeInitW}px -> ${chromeMidW}px -> ${chromeFinalW}px (Native ZUI: ${initBarW}px -> ${midBarW}px -> ${finalBarW}px)`,
       );
       console.log(
-        `  - Unrelated update (step 4): Chrome activeElement=${browserRes.trace[4].focused_key} sel=${browserRes.trace[4].selections.filter_input.char_start}..${browserRes.trace[4].selections.filter_input.char_end} (dom_creates=${browserRes.trace[0].dom_creates}->${browserRes.trace[4].dom_creates}) === Native focused_key=${nativeRes.trace[4].focused_key} bytes=${nativeRes.trace[4].selections.filter_input.start_byte}..${nativeRes.trace[4].selections.filter_input.end_byte} char=${nativeRes.trace[4].selections.filter_input.char_start}..${nativeRes.trace[4].selections.filter_input.char_end} (tree_rebuilds=${nativeRes.trace[4].tree_rebuilds})`,
+        `  - Unrelated update (step 4): Chrome activeElement=${browserRes.trace[4].focused_key} sel=${browserRes.trace[4].selections.filter_input.char_start}..${browserRes.trace[4].selections.filter_input.char_end} (dom_creates=${browserRes.trace[0].dom_creates}->${browserRes.trace[23].dom_creates}) === Native focused_key=${nativeRes.trace[4].focused_key} bytes=${nativeRes.trace[4].selections.filter_input.start_byte}..${nativeRes.trace[4].selections.filter_input.end_byte} char=${nativeRes.trace[4].selections.filter_input.char_start}..${nativeRes.trace[4].selections.filter_input.char_end} (tree_rebuilds=${nativeRes.trace[23].tree_rebuilds})`,
       );
       console.log(
-        `  - Mid-CJK insert at caret (step 5): Chrome value="${browserRes.trace[5].snapshot.text_values.filter_input}" sel=${browserRes.trace[5].selections.filter_input.char_start}..${browserRes.trace[5].selections.filter_input.char_end} === Native value="${nativeRes.trace[5].snapshot.text_values.filter_input}" bytes=${nativeRes.trace[5].selections.filter_input.start_byte}..${nativeRes.trace[5].selections.filter_input.end_byte} char=${nativeRes.trace[5].selections.filter_input.char_start}..${nativeRes.trace[5].selections.filter_input.char_end}`,
+        `  - Mid-CJK selection replace (steps 13-14): Chrome sel=${browserRes.trace[13].selections.filter_input.char_start}..${browserRes.trace[13].selections.filter_input.char_end} -> "${browserRes.trace[14].snapshot.text_values.filter_input}" (caret ${browserRes.trace[14].selections.filter_input.char_start}) === Native bytes=${nativeRes.trace[13].selections.filter_input.start_byte}..${nativeRes.trace[13].selections.filter_input.end_byte} -> "${nativeRes.trace[14].snapshot.text_values.filter_input}" (bytes ${nativeRes.trace[14].selections.filter_input.start_byte})`,
       );
       console.log(
-        `  - Disable while focused (step 6): Chrome activeElement="${browserRes.trace[6].focused_key}" === Native focused_key="${nativeRes.trace[6].focused_key}" (cleanly revoked!)`,
+        `  - Home/Insert/Delete/End/Backspace (steps 15-19): Chrome "${browserRes.trace[16].snapshot.text_values.filter_input}" -> "${browserRes.trace[17].snapshot.text_values.filter_input}" -> "${browserRes.trace[19].snapshot.text_values.filter_input}" (caret ${browserRes.trace[19].selections.filter_input.char_start}) === Native "${nativeRes.trace[19].snapshot.text_values.filter_input}" (bytes ${nativeRes.trace[19].selections.filter_input.start_byte}, char ${nativeRes.trace[19].selections.filter_input.char_start})`,
+      );
+      console.log(
+        `  - IME Preedit -> Cancel -> Commit (steps 20-23): Chrome preedit="${browserRes.trace[20].preedits.filter_input.text}" -> cancel="${browserRes.trace[21].snapshot.text_values.filter_input}" -> commit="${browserRes.trace[23].snapshot.text_values.filter_input}" (caret ${browserRes.trace[23].selections.filter_input.char_start}) === Native "${nativeRes.trace[23].snapshot.text_values.filter_input}" (bytes ${nativeRes.trace[23].selections.filter_input.start_byte}, char ${nativeRes.trace[23].selections.filter_input.char_start})`,
       );
       console.log(
         `  - Real Chrome PNG screenshots: ${browserRes.screenshots.map((s) => `${path.basename(s.png_path)}(${s.bytes} B)`).join(', ')}`,
@@ -418,8 +494,8 @@ async function main() {
       );
     }
 
-    // 6. Inspect real native font (Linux FreeType/HarfBuzz or Win32 GDI32 / procedural fallback) + SoftwareSurface PPM renders & pixel diffs
-    assert.equal(nativeRes.renders.length, 3);
+    // 6. Inspect real native font (Linux FreeType/HarfBuzz or Win32 GDI32) + SoftwareSurface PPM renders & pixel diffs
+    assert.equal(nativeRes.renders.length, 4);
     const parsedPpms = nativeRes.renders.map((r) => {
       assert.equal(r.ppm_written, true, `Expected PPM written at ${r.ppm_path}`);
       assert.equal(
@@ -427,16 +503,26 @@ async function main() {
         'boolean',
         'Expected RENDER response to report boolean system_glyph_backend',
       );
+      assert.equal(
+        typeof r.system_glyphs,
+        'boolean',
+        'Expected RENDER response to report boolean system_glyphs',
+      );
       if (process.platform === 'win32') {
-        // On win32, allow either Win32 GDI32 (`system_glyph_backend === true` once #20 lands)
-        // or platform-neutral procedural fallback glyphs while enforcing non-empty rasterized masks & PPM renders.
-        assert.ok(
-          r.system_glyph_backend === true || r.masks > 15,
-          `Expected active Win32 glyph backend or >15 procedural fallback glyph masks, got system_glyph_backend=${r.system_glyph_backend}, masks=${r.masks}`,
+        assert.equal(
+          r.system_glyph_backend,
+          true,
+          `Expected active Win32 GDI32 system_glyph_backend=true, got ${r.system_glyph_backend}`,
+        );
+        assert.equal(
+          r.system_glyphs,
+          true,
+          `Expected real Win32 GDI32 system_glyphs=true, got ${r.system_glyphs}`,
         );
       } else {
         assert.equal(r.freetype, true, 'Expected real Linux FreeType CJK renderer active');
         assert.equal(r.harfbuzz, true, 'Expected real Linux HarfBuzz CJK shaper active');
+        assert.equal(r.system_glyphs, true, 'Expected real Linux system_glyphs=true');
       }
       assert.ok(r.glyphs > 30, `Expected >30 shaped CJK/Latin glyphs, got ${r.glyphs}`);
       assert.ok(r.masks > 15, `Expected >15 rasterized native glyph masks, got ${r.masks}`);
@@ -446,21 +532,24 @@ async function main() {
     });
 
     const diffInitToLocked = diffPpmPixels(parsedPpms[0].img, parsedPpms[1].img);
-    const diffLockedToFinal = diffPpmPixels(parsedPpms[1].img, parsedPpms[2].img);
-    const diffInitToFinal = diffPpmPixels(parsedPpms[0].img, parsedPpms[2].img);
+    const diffLockedToMid = diffPpmPixels(parsedPpms[1].img, parsedPpms[2].img);
+    const diffMidToImeFinal = diffPpmPixels(parsedPpms[2].img, parsedPpms[3].img);
+    const diffInitToFinal = diffPpmPixels(parsedPpms[0].img, parsedPpms[3].img);
 
     assert.ok(diffInitToLocked.changedPixels > 500, `Expected substantial pixel diff initial->locked, got ${diffInitToLocked.changedPixels}`);
-    assert.ok(diffLockedToFinal.changedPixels > 500, `Expected substantial pixel diff locked->final, got ${diffLockedToFinal.changedPixels}`);
+    assert.ok(diffLockedToMid.changedPixels > 500, `Expected substantial pixel diff locked->step10, got ${diffLockedToMid.changedPixels}`);
+    assert.ok(diffMidToImeFinal.changedPixels > 100, `Expected non-empty pixel diff step10->ime_final, got ${diffMidToImeFinal.changedPixels}`);
     assert.ok(diffInitToFinal.changedPixels > 500, `Expected substantial pixel diff initial->final, got ${diffInitToFinal.changedPixels}`);
     assert.notEqual(parsedPpms[0].meta.checksum, parsedPpms[1].meta.checksum);
     assert.notEqual(parsedPpms[1].meta.checksum, parsedPpms[2].meta.checksum);
-    assert.notEqual(parsedPpms[0].meta.checksum, parsedPpms[2].meta.checksum);
+    assert.notEqual(parsedPpms[2].meta.checksum, parsedPpms[3].meta.checksum);
+    assert.notEqual(parsedPpms[0].meta.checksum, parsedPpms[3].meta.checksum);
 
     const fontLabel = parsedPpms[0].meta.freetype
       ? 'Linux FreeType/HarfBuzz CJK'
       : parsedPpms[0].meta.system_glyph_backend
         ? 'Win32 GDI32 System Fonts (Segoe UI + Microsoft YaHei UI)'
-        : 'Win32 Procedural Fallback Fonts';
+        : 'Procedural Fallback Fonts';
     console.log(`PASS [5/5]: Real native ${fontLabel} + SoftwareSurface PPM renders & pixel diffs verified:`);
     for (const p of parsedPpms) {
       console.log(
@@ -468,21 +557,24 @@ async function main() {
       );
     }
     console.log(
-      `  - Pixel diff initial -> locked: ${diffInitToLocked.changedPixels}/${diffInitToLocked.totalPixels} px (${diffInitToLocked.changedPct}%)`,
+      `  - Pixel diff initial -> locked:    ${diffInitToLocked.changedPixels}/${diffInitToLocked.totalPixels} px (${diffInitToLocked.changedPct}%)`,
     );
     console.log(
-      `  - Pixel diff locked  -> final:  ${diffLockedToFinal.changedPixels}/${diffLockedToFinal.totalPixels} px (${diffLockedToFinal.changedPct}%)`,
+      `  - Pixel diff locked  -> step10:    ${diffLockedToMid.changedPixels}/${diffLockedToMid.totalPixels} px (${diffLockedToMid.changedPct}%)`,
     );
     console.log(
-      `  - Pixel diff initial -> final:  ${diffInitToFinal.changedPixels}/${diffInitToFinal.totalPixels} px (${diffInitToFinal.changedPct}%)`,
+      `  - Pixel diff step10  -> ime_final: ${diffMidToImeFinal.changedPixels}/${diffMidToImeFinal.totalPixels} px (${diffMidToImeFinal.changedPct}%)`,
+    );
+    console.log(
+      `  - Pixel diff initial -> ime_final: ${diffInitToFinal.changedPixels}/${diffInitToFinal.totalPixels} px (${diffInitToFinal.changedPct}%)`,
     );
     console.log(
       `  - Native TsBridgeRoot wire rollback proof: DomInnerHtml -> ${nativeRes.wire_rollback_proof.status} (code=${nativeRes.wire_rollback_proof.prop_code}, rev_preserved=${nativeRes.wire_rollback_proof.rev_preserved})`,
     );
     console.log(
       browserRes
-        ? '=== W5 DUAL-TARGET PARITY PASSED (DOM MODEL === REAL CHROME DOM === NATIVE ZUI ZERO-WEBVIEW) ==='
-        : '=== W5 DUAL-TARGET PARITY PASSED (DOM MODEL === NATIVE ZUI ZERO-WEBVIEW; real Chrome skipped) ===',
+        ? `=== W5 DUAL-TARGET PARITY PASSED (${SHARED_INTERACTION_STEPS.length} STEPS: DOM MODEL === REAL CHROME DOM === NATIVE ZUI ZERO-WEBVIEW) ===`
+        : `=== W5 DUAL-TARGET PARITY PASSED (${SHARED_INTERACTION_STEPS.length} STEPS: DOM MODEL === NATIVE ZUI ZERO-WEBVIEW; real Chrome skipped) ===`,
     );
   } finally {
     if (!keepArtifactsDir) {

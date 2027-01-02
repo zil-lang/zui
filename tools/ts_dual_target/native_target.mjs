@@ -109,6 +109,18 @@ export class NativeZuiHostClient {
     return this.sendJson({ cmd: 'TEXT_INPUT', key, text });
   }
 
+  async keyEdit(key, editKey, { shift = false } = {}) {
+    return this.sendJson({ cmd: 'KEY_EDIT', key, edit_key: editKey, shift: Boolean(shift) });
+  }
+
+  async imePreedit(key, text) {
+    return this.sendJson({ cmd: 'IME_PREEDIT', key, text });
+  }
+
+  async imeCancel(key) {
+    return this.sendJson({ cmd: 'IME_CANCEL', key });
+  }
+
   async close() {
     if (!this.closed) {
       try {
@@ -189,7 +201,12 @@ export async function runNativeZuiTargetScript(binaryPath, tsComponentPath, step
           }
           eventResult = { accepted: true, reason: 'ok', key: nativeEvt.key };
         }
-      } else if (step.action === 'input') {
+      } else if (step.action === 'focus') {
+        const nativeEvt = await client.focusKey(step.key);
+        eventResult = nativeEvt.accepted
+          ? { accepted: true, reason: 'ok', key: step.key }
+          : { accepted: false, reason: nativeEvt.reason, key: step.key };
+      } else if (step.action === 'input' || step.action === 'ime_commit') {
         const nativeEvt = await client.textInput(step.key, step.text);
         if (!nativeEvt.accepted) {
           eventResult = { accepted: false, reason: nativeEvt.reason, key: nativeEvt.key };
@@ -224,6 +241,36 @@ export async function runNativeZuiTargetScript(binaryPath, tsComponentPath, step
             byte_offset: nativeEvt.start_byte,
           };
         }
+      } else if (step.action === 'key_edit') {
+        const repeat = step.repeat || 1;
+        let lastEvt = null;
+        for (let r = 0; r < repeat; r++) {
+          lastEvt = await client.keyEdit(step.key, step.editKey, { shift: Boolean(step.shift) });
+          if (!lastEvt.accepted) break;
+          if (lastEvt.mutated && lastEvt.handler_id) {
+            const nextBatch = session.invokeHandler(lastEvt.handler_id, {
+              value: lastEvt.value,
+              editSeq: lastEvt.edit_seq,
+            });
+            const rcpt = await client.commitBatch(nextBatch);
+            if (!rcpt.ok || rcpt.status !== 'Committed') {
+              throw new Error(`Native commit failed after key_edit "${step.editKey}": ${JSON.stringify(rcpt)}`);
+            }
+          }
+        }
+        eventResult = lastEvt && lastEvt.accepted
+          ? { accepted: true, reason: 'ok', key: step.key }
+          : { accepted: false, reason: (lastEvt && lastEvt.reason) || 'error', key: step.key };
+      } else if (step.action === 'ime_preedit') {
+        const nativeEvt = await client.imePreedit(step.key, step.text);
+        eventResult = nativeEvt.accepted
+          ? { accepted: true, reason: 'ok', key: step.key }
+          : { accepted: false, reason: nativeEvt.reason, key: step.key };
+      } else if (step.action === 'ime_cancel') {
+        const nativeEvt = await client.imeCancel(step.key);
+        eventResult = nativeEvt.accepted
+          ? { accepted: true, reason: 'ok', key: step.key }
+          : { accepted: false, reason: nativeEvt.reason, key: step.key };
       }
 
       currentRawSnap = await client.snapshot();
@@ -246,6 +293,7 @@ export async function runNativeZuiTargetScript(binaryPath, tsComponentPath, step
         focused_key: currentRawSnap.focused_key,
         focused_has_caret: currentRawSnap.focused_has_caret,
         selections: currentRawSnap.selections,
+        preedits: currentRawSnap.preedits || {},
         tree_rebuilds: currentRawSnap.tree_rebuilds,
         incremental_updates: currentRawSnap.incremental_updates,
         render: renderInfo,

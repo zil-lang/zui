@@ -68,7 +68,8 @@ pub fn test_native_host_mount_render_click_lock_and_cjk_input() -> i32 {
     let (_, render_a) = host.handle_line("{\"cmd\":\"RENDER\",\"ppm\":\"/tmp/zui_w5_test_a.ppm\"}");
     if !bytes_contains(render_a.as_slice(), "\"ppm_written\":true") { return 2; }
     if !bytes_contains(render_a.as_slice(), "\"freetype\":true") { return 3; }
-    if !bytes_contains(render_a.as_slice(), "\"system_glyph_backend\":") { return 20; }
+    if !bytes_contains(render_a.as_slice(), "\"system_glyph_backend\":false") { return 20; }
+    if !bytes_contains(render_a.as_slice(), "\"system_glyphs\":true") { return 21; }
     if !fs.exists(ppm_a) { return 4; }
 
     // 3. Real coordinate hit-test click on switch node 3 (center of its native computed rect)

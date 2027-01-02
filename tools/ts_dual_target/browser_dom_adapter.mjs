@@ -113,6 +113,11 @@ export class RealBrowserDomMount {
       clickHandlerId: 0,
       inputHandlerId: 0,
       childrenIds: [],
+      committedValue: '',
+      isComposing: false,
+      preeditText: '',
+      preeditAnchorStart: 0,
+      preeditAnchorEnd: 0,
     };
 
     if (spec.isSwitch) {
@@ -136,9 +141,36 @@ export class RealBrowserDomMount {
         }
       });
     } else if (spec.isInput) {
-      el.addEventListener('input', () => {
+      el.addEventListener('compositionstart', () => {
+        rec.isComposing = true;
+        rec.preeditText = '';
+        rec.preeditAnchorStart = Number(el.selectionStart ?? 0);
+        rec.preeditAnchorEnd = Number(el.selectionEnd ?? 0);
+      });
+      el.addEventListener('compositionupdate', (ev) => {
+        rec.isComposing = true;
+        rec.preeditText = String(ev.data ?? '');
+      });
+      el.addEventListener('compositionend', (ev) => {
+        rec.isComposing = false;
+        rec.preeditText = '';
         if (el.disabled) return;
+        const committedData = String(ev.data ?? '');
+        if (rec.inputHandlerId && (committedData.length > 0 || el.value !== rec.committedValue)) {
+          rec.committedValue = el.value;
+          this.editSeq += 1;
+          const nextBatch = this.session.invokeHandler(rec.inputHandlerId, {
+            value: el.value,
+            editSeq: this.editSeq,
+          });
+          this.commitBatch(nextBatch);
+        }
+      });
+      el.addEventListener('input', (ev) => {
+        if (el.disabled) return;
+        if (rec.isComposing || ev.isComposing) return;
         if (rec.inputHandlerId) {
+          rec.committedValue = el.value;
           this.editSeq += 1;
           const nextBatch = this.session.invokeHandler(rec.inputHandlerId, {
             value: el.value,
@@ -219,8 +251,9 @@ export class RealBrowserDomMount {
             }
             case 'Value': {
               const nextVal = op.s || '';
-              // Only mutate .value when changed so real browser caret/selection is preserved!
-              if (rec.isInput && rec.controlEl.value !== nextVal) {
+              rec.committedValue = nextVal;
+              // Only mutate .value when not actively composing and changed so real browser caret/selection & IME preedit are preserved!
+              if (rec.isInput && !rec.isComposing && rec.controlEl.value !== nextVal) {
                 rec.controlEl.value = nextVal;
               }
               break;
@@ -414,6 +447,8 @@ export class RealBrowserDomMount {
     const text_values = {};
     const rects = {};
     const selections = {};
+    const preedits = {};
+    const raw_dom_values = {};
     let derived_status = '';
 
     const visit = (nodeId) => {
@@ -439,11 +474,24 @@ export class RealBrowserDomMount {
         disabled[key] = Boolean(rec.controlEl.disabled);
       }
       if (role === 'text_input') {
-        text_values[key] = String(rec.controlEl.value);
-        selections[key] = {
-          char_start: Number(rec.controlEl.selectionStart ?? 0),
-          char_end: Number(rec.controlEl.selectionEnd ?? 0),
+        raw_dom_values[key] = String(rec.controlEl.value);
+        preedits[key] = {
+          active: Boolean(rec.isComposing),
+          text: rec.isComposing ? String(rec.preeditText) : '',
         };
+        if (rec.isComposing) {
+          text_values[key] = String(rec.committedValue);
+          selections[key] = {
+            char_start: Number(rec.preeditAnchorStart),
+            char_end: Number(rec.preeditAnchorEnd),
+          };
+        } else {
+          text_values[key] = String(rec.controlEl.value);
+          selections[key] = {
+            char_start: Number(rec.controlEl.selectionStart ?? 0),
+            char_end: Number(rec.controlEl.selectionEnd ?? 0),
+          };
+        }
       }
       if (key === 'status_label') {
         derived_status = label;
@@ -476,6 +524,8 @@ export class RealBrowserDomMount {
       rects,
       focused_key: this.getActiveKey(),
       selections,
+      preedits,
+      raw_dom_values,
       dom_creates: this.domCreates,
       dom_patches: this.domPatches,
     };

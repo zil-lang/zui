@@ -130,6 +130,8 @@ class DomModelNode {
     this.childrenIds = [];
     this.selectionStart = 0;
     this.selectionEnd = 0;
+    this.preeditActive = false;
+    this.preeditText = '';
   }
 }
 
@@ -372,16 +374,25 @@ export class InMemoryDomModelTarget {
     const focusedNd = this.focusedNodeId ? this.nodes.get(this.focusedNodeId) : null;
     const widths = {};
     const selections = {};
+    const preedits = {};
     for (const nd of this.nodes.values()) {
       const key = nd.nodeKey || `node_${nd.nodeId}`;
       if (nd.widthPx > 0) widths[key] = nd.widthPx;
       if (nd.isInput) {
-        selections[key] = { char_start: nd.selectionStart, char_end: nd.selectionEnd };
+        selections[key] = {
+          char_start: Math.min(nd.selectionStart, nd.selectionEnd),
+          char_end: Math.max(nd.selectionStart, nd.selectionEnd),
+        };
+        preedits[key] = {
+          active: Boolean(nd.preeditActive),
+          text: nd.preeditActive ? String(nd.preeditText) : '',
+        };
       }
     }
     return {
       focused_key: focusedNd ? focusedNd.nodeKey : '',
       selections,
+      preedits,
       widths,
     };
   }
@@ -418,7 +429,15 @@ export async function runDomTargetScript(tsComponentPath, steps) {
       } else {
         eventResult = { accepted: false, reason: 'no_handler', key: step.key };
       }
-    } else if (step.action === 'input') {
+    } else if (step.action === 'focus') {
+      const nd = dom.findNodeByKey(step.key);
+      if (!nd || nd.disabled) {
+        eventResult = { accepted: false, reason: nd ? 'disabled' : 'not_found', key: step.key };
+      } else {
+        dom.focusedNodeId = nd.nodeId;
+        eventResult = { accepted: true, reason: 'ok', key: step.key };
+      }
+    } else if (step.action === 'input' || step.action === 'ime_commit') {
       const nd = dom.findNodeByKey(step.key);
       if (!nd) {
         throw new Error(`DOM Model: node key "${step.key}" not found`);
@@ -436,6 +455,8 @@ export async function runDomTargetScript(tsComponentPath, steps) {
         nd.value = nextValue;
         nd.selectionStart = nextCaret;
         nd.selectionEnd = nextCaret;
+        nd.preeditActive = false;
+        nd.preeditText = '';
         dom.editSeq += 1;
         const nextBatch = session.invokeHandler(nd.inputHandlerId, {
           value: nextValue,
@@ -455,6 +476,113 @@ export async function runDomTargetScript(tsComponentPath, steps) {
         nd.selectionEnd = step.charIndex;
         eventResult = { accepted: true, reason: 'ok', key: step.key, char_index: step.charIndex };
       }
+    } else if (step.action === 'key_edit') {
+      const nd = dom.findNodeByKey(step.key);
+      if (!nd || nd.disabled) {
+        eventResult = { accepted: false, reason: nd ? 'disabled' : 'not_found', key: step.key };
+      } else {
+        dom.focusedNodeId = nd.nodeId;
+        const repeat = step.repeat || 1;
+        const shift = Boolean(step.shift);
+        let mutated = false;
+        for (let r = 0; r < repeat; r++) {
+          const anchor = Math.max(0, Math.min(nd.selectionStart, nd.value.length));
+          const active = Math.max(0, Math.min(nd.selectionEnd, nd.value.length));
+          const lo = Math.min(anchor, active);
+          const hi = Math.max(anchor, active);
+          if (step.editKey === 'Home') {
+            nd.selectionStart = shift ? anchor : 0;
+            nd.selectionEnd = 0;
+          } else if (step.editKey === 'End') {
+            nd.selectionStart = shift ? anchor : nd.value.length;
+            nd.selectionEnd = nd.value.length;
+          } else if (step.editKey === 'ArrowLeft') {
+            if (shift) {
+              nd.selectionStart = anchor;
+              nd.selectionEnd = Math.max(0, active - 1);
+            } else if (lo !== hi) {
+              nd.selectionStart = lo;
+              nd.selectionEnd = lo;
+            } else {
+              const p = Math.max(0, lo - 1);
+              nd.selectionStart = p;
+              nd.selectionEnd = p;
+            }
+          } else if (step.editKey === 'ArrowRight') {
+            if (shift) {
+              nd.selectionStart = anchor;
+              nd.selectionEnd = Math.min(nd.value.length, active + 1);
+            } else if (lo !== hi) {
+              nd.selectionStart = hi;
+              nd.selectionEnd = hi;
+            } else {
+              const nx = Math.min(nd.value.length, hi + 1);
+              nd.selectionStart = nx;
+              nd.selectionEnd = nx;
+            }
+          } else if (step.editKey === 'Backspace') {
+            let delLo = 0;
+            let delHi = 0;
+            if (lo < hi) {
+              delLo = lo;
+              delHi = hi;
+            } else if (lo > 0) {
+              delLo = lo - 1;
+              delHi = lo;
+            }
+            if (delLo < delHi) {
+              nd.value = nd.value.slice(0, delLo) + nd.value.slice(delHi);
+              nd.selectionStart = delLo;
+              nd.selectionEnd = delLo;
+              mutated = true;
+            }
+          } else if (step.editKey === 'Delete') {
+            let delLo = 0;
+            let delHi = 0;
+            if (lo < hi) {
+              delLo = lo;
+              delHi = hi;
+            } else if (hi < nd.value.length) {
+              delLo = hi;
+              delHi = hi + 1;
+            }
+            if (delLo < delHi) {
+              nd.value = nd.value.slice(0, delLo) + nd.value.slice(delHi);
+              nd.selectionStart = delLo;
+              nd.selectionEnd = delLo;
+              mutated = true;
+            }
+          }
+        }
+        if (mutated && nd.inputHandlerId) {
+          dom.editSeq += 1;
+          const nextBatch = session.invokeHandler(nd.inputHandlerId, {
+            value: nd.value,
+            editSeq: dom.editSeq,
+          });
+          dom.commitBatch(nextBatch);
+        }
+        eventResult = { accepted: true, reason: 'ok', key: step.key };
+      }
+    } else if (step.action === 'ime_preedit') {
+      const nd = dom.findNodeByKey(step.key);
+      if (!nd || nd.disabled) {
+        eventResult = { accepted: false, reason: nd ? 'disabled' : 'not_found', key: step.key };
+      } else {
+        dom.focusedNodeId = nd.nodeId;
+        nd.preeditActive = true;
+        nd.preeditText = String(step.text || '');
+        eventResult = { accepted: true, reason: 'ok', key: step.key };
+      }
+    } else if (step.action === 'ime_cancel') {
+      const nd = dom.findNodeByKey(step.key);
+      if (!nd || nd.disabled) {
+        eventResult = { accepted: false, reason: nd ? 'disabled' : 'not_found', key: step.key };
+      } else {
+        nd.preeditActive = false;
+        nd.preeditText = '';
+        eventResult = { accepted: true, reason: 'ok', key: step.key };
+      }
     }
 
     const aux = dom.snapshotFocusAndWidths();
@@ -465,6 +593,7 @@ export async function runDomTargetScript(tsComponentPath, steps) {
       snapshot: dom.snapshotCanonical(),
       focused_key: aux.focused_key,
       selections: aux.selections,
+      preedits: aux.preedits,
       widths: aux.widths,
     });
   }
