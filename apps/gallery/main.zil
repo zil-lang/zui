@@ -100,7 +100,18 @@ pub fn main() -> i32 {
 
     if cfg.smoke_hwnd {
         if !stats.clean_shutdown || stats.frames_presented < 2u64 || !page.smoke_checks.all_passed() {
-            let _ = io.println("ZUI_GALLERY_HWND_SMOKE_FAIL");
+            let sc = page.smoke_checks^;
+            let _ = io.print("ZUI_GALLERY_HWND_SMOKE_FAIL stage=");
+            let _ = io.print_i64(i64(sc.stage));
+            let _ = io.print(" sf="); let _ = io.print_i64(if sc.sidebar_filtered { 1 } else { 0 });
+            let _ = io.print(" sc="); let _ = io.print_i64(if sc.sidebar_cleared { 1 } else { 0 });
+            let _ = io.print(" dt="); let _ = io.print_i64(if sc.demo_search_typed { 1 } else { 0 });
+            let _ = io.print(" dp="); let _ = io.print_i64(if sc.demo_placeholder_updated { 1 } else { 0 });
+            let _ = io.print(" dc="); let _ = io.print_i64(if sc.demo_search_cleared { 1 } else { 0 });
+            let _ = io.print(" sw="); let _ = io.print_i64(if sc.switched_to_controlled_switch { 1 } else { 0 });
+            let _ = io.print(" sa="); let _ = io.print_i64(if sc.switch_accepted { 1 } else { 0 });
+            let _ = io.print(" sr="); let _ = io.print_i64(if sc.switch_rejected { 1 } else { 0 });
+            let _ = io.print(" th="); let _ = io.println_i64(if sc.theme_toggled { 1 } else { 0 });
             return 81;
         }
         let _ = io.print("ZUI_GALLERY_HWND_SMOKE_PASS frames=");

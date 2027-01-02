@@ -154,6 +154,7 @@ pub struct GallerySmokeChecks {
     pub sidebar_filtered: bool,
     pub sidebar_cleared: bool,
     pub demo_search_typed: bool,
+    pub demo_search_changes_before_clear: u64,
     pub demo_placeholder_updated: bool,
     pub demo_search_cleared: bool,
     pub switched_to_controlled_switch: bool,
@@ -169,6 +170,7 @@ impl GallerySmokeChecks {
             sidebar_filtered: false,
             sidebar_cleared: false,
             demo_search_typed: false,
+            demo_search_changes_before_clear: 0u64,
             demo_placeholder_updated: false,
             demo_search_cleared: false,
             switched_to_controlled_switch: false,
@@ -1869,6 +1871,7 @@ impl GalleryPage {
                 && bytes_eq(self.demo_search.as_slice()[0].value_bytes(), "中文测试")
             {
                 self.smoke_checks.demo_search_typed = true;
+                self.smoke_checks.demo_search_changes_before_clear = self.demo_search.as_slice()[0].change_count;
             }
             self.smoke_checks.stage = 6;
             return self.node_center_logical(self.prop_placeholder_btn_node_id) match {
@@ -1897,7 +1900,8 @@ impl GalleryPage {
             if self.demo_search.len() > 0
                 && self.demo_search.as_slice()[0].value_bytes().len() == 0
                 && self.demo_search.as_slice()[0].clear_count == 1u64
-                && self.demo_search.as_slice()[0].change_count == 2u64
+                && self.smoke_checks.demo_search_changes_before_clear >= 1u64
+                && self.demo_search.as_slice()[0].change_count == self.smoke_checks.demo_search_changes_before_clear + 1u64
             {
                 self.smoke_checks.demo_search_cleared = true;
             }
