@@ -66,14 +66,22 @@ pub fn test_gdi32_abi_layouts_and_logfontw_encoding() -> i32 {
         return 10;
     }
 
-    // Verify default Windows 10/11 system font chain order
+    // Verify default Windows 10/11 system font chain order & Ui/Mono FontFamily tags
     let chain = win_font.win32_default_font_chain();
-    if chain.len() != 5 { return 11; }
+    if chain.len() != 7 { return 11; }
     if !bytes_eq(chain.as_slice()[0].family.as_slice(), "Segoe UI") { return 12; }
     if !bytes_eq(chain.as_slice()[1].family.as_slice(), "Microsoft YaHei UI") { return 13; }
     if !bytes_eq(chain.as_slice()[2].family.as_slice(), "Microsoft YaHei") { return 14; }
     if !bytes_eq(chain.as_slice()[3].family.as_slice(), "SimSun") { return 15; }
     if !bytes_eq(chain.as_slice()[4].family.as_slice(), "Consolas") { return 16; }
+    if !bytes_eq(chain.as_slice()[5].family.as_slice(), "Cascadia Mono") { return 21; }
+    if !bytes_eq(chain.as_slice()[6].family.as_slice(), "Courier New") { return 22; }
+    if !zui_abi.font_family_eq(chain.as_slice()[0].font_family, zui_abi.FontFamily.Ui) { return 23; }
+    if !zui_abi.font_family_eq(chain.as_slice()[1].font_family, zui_abi.FontFamily.Ui) { return 24; }
+    if !zui_abi.font_family_eq(chain.as_slice()[3].font_family, zui_abi.FontFamily.Ui) { return 25; }
+    if !zui_abi.font_family_eq(chain.as_slice()[4].font_family, zui_abi.FontFamily.Mono) { return 26; }
+    if !zui_abi.font_family_eq(chain.as_slice()[5].font_family, zui_abi.FontFamily.Mono) { return 27; }
+    if !zui_abi.font_family_eq(chain.as_slice()[6].font_family, zui_abi.FontFamily.Mono) { return 28; }
 
     return 0;
 }
@@ -254,6 +262,10 @@ fn mock_gdi_create_font_indirect_w(lplf_h: c_handle) -> c_handle {
         kind = 4u32;
     } else if mock_utf16_starts_with(lf.lf_face_name, "Consolas") {
         kind = 5u32;
+    } else if mock_utf16_starts_with(lf.lf_face_name, "Cascadia Mono") {
+        kind = 6u32;
+    } else if mock_utf16_starts_with(lf.lf_face_name, "Courier New") {
+        kind = 7u32;
     }
 
     var hf_h: c_handle = c_null();
@@ -345,8 +357,8 @@ fn mock_gdi_get_text_metrics_w(hdc: c_handle, lptm_h: c_handle) -> i32 {
 }
 
 fn mock_font_covers_cp(kind: u32, cp: u32) -> bool {
-    // Segoe UI (1) and Consolas (5): Latin/ASCII only (NO CJK!)
-    if kind == 1u32 || kind == 5u32 {
+    // Segoe UI (1), Consolas (5), Cascadia Mono (6), Courier New (7): Latin/ASCII only (NO CJK!)
+    if kind == 1u32 || kind == 5u32 || kind == 6u32 || kind == 7u32 {
         return cp >= 0x0020u32 && cp <= 0x024Fu32;
     }
     // Microsoft YaHei UI (2), Microsoft YaHei (3), SimSun (4): full CJK + Latin
@@ -559,7 +571,7 @@ pub fn test_mock_gdi32_end_to_end_cjk_fallback_and_hidpi_caching() -> i32 {
         );
         if !fonts.has_system_glyphs() { return 1; }
         if !fonts.has_system_glyph_backend() { return 2; }
-        if fonts.face_count() != 5 { return 3; }
+        if fonts.face_count() != 7 { return 3; }
 
         // 1. Layout mixed English + Chinese at 100% DPI (16px)
         var style100 = zui_abi.TextStyle.default_body();
@@ -650,3 +662,111 @@ pub fn test_mock_gdi32_graceful_dc_failure_fallback() -> i32 {
     if lay.glyphs.len() != 11 { return 3; }
     return 0;
 }
+
+pub fn test_jl02_mock_gdi32_ui_vs_mono_family_and_cjk_fallback() -> i32 {
+    var stats = MockGdiStats {
+        dc_created: 0,
+        dc_deleted: 0,
+        hfonts_created: 0,
+        hfonts_deleted: 0,
+        stock_restored: 0,
+        selected_hfont: c_null(),
+        metrics_queries: 0,
+        gray8_size_queries: 0,
+        gray8_pixel_draws: 0,
+        glyph_index_queries: 0,
+        saw_px_16: 0,
+        saw_px_20: 0,
+        saw_px_24: 0,
+        saw_non_aa_err: 0,
+    };
+    var stats_h: c_handle = c_null();
+    trust {
+        var sp = stats.~&;
+        stats_h = (sp.^&.cast.<c_handle>()).*;
+    }
+
+    let provider = zui_text.UnicodeProvider.builtin();
+    let chain = win_font.win32_default_font_chain();
+
+    {
+        var fonts = win_font.create_win32_gdi_font_registry_for_dc(
+            make_mock_gdi32_table(),
+            chain.as_slice(),
+            true,
+            stats_h,
+        );
+
+        // 1. Same FontRegistry resolves:
+        //    - 'A' under Ui   -> "Segoe UI"
+        //    - 'A' under Mono -> "Consolas"
+        //    - '中' under Mono -> "Microsoft YaHei UI" (clean CJK fallback!)
+        let f_ui_a = fonts.resolve_font_for_codepoint_for_family(zui_abi.FontFamily.Ui, 0x0041u32, 400u16, false) match {
+            Option.Some(fid) => fid,
+            Option.None() => { return 1; }
+        };
+        let f_mono_a = fonts.resolve_font_for_codepoint_for_family(zui_abi.FontFamily.Mono, 0x0041u32, 400u16, false) match {
+            Option.Some(fid) => fid,
+            Option.None() => { return 2; }
+        };
+        let f_mono_cjk = fonts.resolve_font_for_codepoint_for_family(zui_abi.FontFamily.Mono, 0x4E2Du32, 400u16, false) match {
+            Option.Some(fid) => fid,
+            Option.None() => { return 3; }
+        };
+
+        if f_ui_a.eq(f_mono_a) { return 4; }
+        if !bytes_eq(fonts.face_family_name(f_ui_a).as_slice(), "Segoe UI") { return 5; }
+        if !bytes_eq(fonts.face_family_name(f_mono_a).as_slice(), "Consolas") { return 6; }
+        if !bytes_eq(fonts.face_family_name(f_mono_cjk).as_slice(), "Microsoft YaHei UI") { return 7; }
+        if !zui_abi.font_family_eq(fonts.face_font_family(f_ui_a), zui_abi.FontFamily.Ui) { return 8; }
+        if !zui_abi.font_family_eq(fonts.face_font_family(f_mono_a), zui_abi.FontFamily.Mono) { return 9; }
+        if !zui_abi.font_family_eq(fonts.face_font_family(f_mono_cjk), zui_abi.FontFamily.Ui) { return 10; }
+
+        // 2. Mixed JSON + CJK in Mono style routes ASCII -> Consolas and CJK ('渲','染') -> Microsoft YaHei UI!
+        let mono_st = zui_abi.TextStyle.mono(16.0f32);
+        let lay_json = zui_text.layout_paragraph("{\"v\":\"渲染\"}", 1u64, mono_st, 500.0, zui_abi.TextDirection.Ltr, fonts~, provider^);
+        if lay_json.missing_glyph_count != 0 || lay_json.glyphs.len() != 10 { return 11; }
+        if !lay_json.glyphs.as_slice()[0].font.eq(f_mono_a) { return 12; }
+        if !lay_json.glyphs.as_slice()[2].font.eq(f_mono_a) { return 13; }
+        if !lay_json.glyphs.as_slice()[6].font.eq(f_mono_cjk) { return 14; }
+        if !lay_json.glyphs.as_slice()[7].font.eq(f_mono_cjk) { return 15; }
+        if !lay_json.glyphs.as_slice()[9].font.eq(f_mono_a) { return 16; }
+
+        // 3. Same string "abc" at identical 16px under Ui vs Mono -> distinct FontFaceIds & ZERO cache collision!
+        var ui_st = zui_abi.TextStyle.default_body();
+        ui_st.font_size = 16.0;
+        let lay_ui = zui_text.layout_paragraph("abc", 2u64, ui_st, 400.0, zui_abi.TextDirection.Ltr, fonts~, provider^);
+        let lay_mono = zui_text.layout_paragraph("abc", 3u64, mono_st, 400.0, zui_abi.TextDirection.Ltr, fonts~, provider^);
+        if lay_ui.glyphs.len() != 3 || lay_mono.glyphs.len() != 3 { return 17; }
+
+        var demands: Vec<zui_abi.GlyphRasterDemand> = Vec.new();
+        let q4 = zui_abi.quantize_glyph_pixel_size_q4(16.0);
+        var i: i64 = 0;
+        while i < 3 {
+            let gu = lay_ui.glyphs.as_slice()[i];
+            let gm = lay_mono.glyphs.as_slice()[i];
+            if !gu.font.eq(f_ui_a) || !gm.font.eq(f_mono_a) { return 18; }
+            demands.push(zui_abi.GlyphRasterDemand {
+                font: gu.font, glyph_id: gu.glyph_id, codepoint: gu.codepoint, pixel_size_px: 16.0, pixel_size_q4: q4,
+            });
+            demands.push(zui_abi.GlyphRasterDemand {
+                font: gm.font, glyph_id: gm.glyph_id, codepoint: gm.codepoint, pixel_size_px: 16.0, pixel_size_q4: q4,
+            });
+            i += 1;
+        }
+
+        var cache = zui_text.GlyphRasterCache.new(1048576);
+        let masks = zui_text.rasterize_glyph_demands(demands.as_slice(), fonts~, cache~);
+        if masks.len() != 6 { return 19; }
+        if cache.len() != 6 || cache.miss_count() != 6u64 || cache.hit_count() != 0u64 { return 20; }
+        let draws_after_first = stats.gray8_pixel_draws;
+        let _ = zui_text.rasterize_glyph_demands(demands.as_slice(), fonts~, cache~);
+        if cache.hit_count() != 6u64 || stats.gray8_pixel_draws != draws_after_first { return 21; }
+    }
+
+    // Zero GDI leaks on FontRegistry.drop!
+    if stats.dc_created != 1 || stats.dc_deleted != 1 { return 22; }
+    if stats.hfonts_created <= 0 || stats.hfonts_deleted != stats.hfonts_created { return 23; }
+    return 0;
+}
+

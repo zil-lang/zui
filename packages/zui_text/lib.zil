@@ -1471,6 +1471,7 @@ pub struct FontCandidateSpec {
     pub path: Vec<u8>,
     pub weight: u16,
     pub italic: bool,
+    pub font_family: zui_abi.FontFamily,
 }
 
 impl FontCandidateSpec {
@@ -1480,6 +1481,23 @@ impl FontCandidateSpec {
             path: clone_bytes(path),
             weight: weight,
             italic: italic,
+            font_family: zui_abi.FontFamily.Ui,
+        };
+    }
+
+    pub fn new_for_family(
+        font_family: zui_abi.FontFamily,
+        family: [u8]^,
+        path: [u8]^,
+        weight: u16,
+        italic: bool,
+    ) -> FontCandidateSpec {
+        return FontCandidateSpec {
+            family: clone_bytes(family),
+            path: clone_bytes(path),
+            weight: weight,
+            italic: italic,
+            font_family: font_family,
         };
     }
 }
@@ -1948,6 +1966,7 @@ struct FontFaceEntry {
     path: Vec<u8>,
     weight: u16,
     italic: bool,
+    font_family: zui_abi.FontFamily,
     source_kind: FontSourceKind,
     backend_face_slot: u32,
     ft_face: c_handle,
@@ -1985,6 +2004,7 @@ pub struct FontRegistry {
     system_backend: SystemGlyphBackend,
     faces: Vec<FontFaceEntry>,
     fallback_chain: Vec<zui_abi.FontFaceId>,
+    mono_fallback_chain: Vec<zui_abi.FontFaceId>,
     missing_codepoints: Vec<u32>,
 }
 
@@ -2073,6 +2093,7 @@ impl FontRegistry {
             system_backend: SystemGlyphBackend.empty(),
             faces: Vec.new(),
             fallback_chain: Vec.new(),
+            mono_fallback_chain: Vec.new(),
             missing_codepoints: Vec.new(),
         };
     }
@@ -2105,9 +2126,9 @@ impl FontRegistry {
         var i: i64 = 0;
         while i < specs.len() {
             let sp = specs[i]^;
-            self.register_font_file(sp.family.as_slice(), sp.path.as_slice(), sp.weight, sp.italic) match {
+            self.register_font_file_for_family(sp.font_family, sp.family.as_slice(), sp.path.as_slice(), sp.weight, sp.italic) match {
                 .ok(id) => {
-                    self.add_fallback(id);
+                    self.add_fallback_for_family(sp.font_family, id);
                     loaded += 1;
                 }
                 .err(_) => {}
@@ -2118,10 +2139,13 @@ impl FontRegistry {
     }
 
     // Platform-neutral fallback FontRegistry (procedural glyphs only; host adapters supply OS fonts).
+    // Registers distinct `Ui` and `Mono` procedural faces so mixed Ui/Mono runs never collide in cache.
     pub fn with_procedural_fallback() -> FontRegistry {
         var reg = FontRegistry.new(true);
-        let pf = reg.register_procedural_font("ZUI Procedural", 400u16, false);
-        reg.add_fallback(pf);
+        let pf_ui = reg.register_procedural_font_for_family(zui_abi.FontFamily.Ui, "ZUI Procedural", 400u16, false);
+        reg.add_fallback_for_family(zui_abi.FontFamily.Ui, pf_ui);
+        let pf_mono = reg.register_procedural_font_for_family(zui_abi.FontFamily.Mono, "ZUI Procedural Mono", 400u16, false);
+        reg.add_fallback_for_family(zui_abi.FontFamily.Mono, pf_mono);
         return reg;
     }
 
@@ -2166,7 +2190,22 @@ impl FontRegistry {
         return clone_bytes(self.faces.as_slice()[idx].family.as_slice());
     }
 
-    pub fn register_font_file(self~, family: [u8]^, path: [u8]^, weight: u16, italic: bool) -> zui_abi.FontFaceId!FontLoadError {
+    pub fn face_font_family(self^, id: zui_abi.FontFaceId) -> zui_abi.FontFamily {
+        let idx = self.find_face_index(id);
+        if idx < 0 {
+            return zui_abi.FontFamily.Ui;
+        }
+        return self.faces.as_slice()[idx].font_family;
+    }
+
+    pub fn register_font_file_for_family(
+        self~,
+        font_family: zui_abi.FontFamily,
+        family: [u8]^,
+        path: [u8]^,
+        weight: u16,
+        italic: bool,
+    ) -> zui_abi.FontFaceId!FontLoadError {
         if !self.ft_available {
             return .err(FontLoadError.LibraryUnavailable);
         }
@@ -2185,6 +2224,7 @@ impl FontRegistry {
             path: clone_bytes(path),
             weight: weight,
             italic: italic,
+            font_family: font_family,
             source_kind: FontSourceKind.SystemFile,
             backend_face_slot: 0u32,
             ft_face: face,
@@ -2194,9 +2234,26 @@ impl FontRegistry {
         return fid;
     }
 
-    // Register a system font face backed by the installed `SystemGlyphBackend` at `backend_face_slot`.
-    pub fn register_external_system_font(
+    pub fn register_font_for_family(
         self~,
+        font_family: zui_abi.FontFamily,
+        family: [u8]^,
+        path: [u8]^,
+        weight: u16,
+        italic: bool,
+    ) -> zui_abi.FontFaceId!FontLoadError {
+        return self.register_font_file_for_family(font_family, family, path, weight, italic);
+    }
+
+    pub fn register_font_file(self~, family: [u8]^, path: [u8]^, weight: u16, italic: bool) -> zui_abi.FontFaceId!FontLoadError {
+        return self.register_font_file_for_family(zui_abi.FontFamily.Ui, family, path, weight, italic);
+    }
+
+    // Register a system font face backed by the installed `SystemGlyphBackend` at `backend_face_slot`,
+    // tagged with an explicit `FontFamily` (`Ui` or `Mono`).
+    pub fn register_external_system_font_for_family(
+        self~,
+        font_family: zui_abi.FontFamily,
         family: [u8]^,
         weight: u16,
         italic: bool,
@@ -2212,6 +2269,7 @@ impl FontRegistry {
             path: Vec.new(),
             weight: weight,
             italic: italic,
+            font_family: font_family,
             source_kind: FontSourceKind.ExternalSystem,
             backend_face_slot: backend_face_slot,
             ft_face: c_null(),
@@ -2221,7 +2279,30 @@ impl FontRegistry {
         return fid;
     }
 
-    pub fn register_procedural_font(self~, family: [u8]^, weight: u16, italic: bool) -> zui_abi.FontFaceId {
+    // Register a system font face backed by the installed `SystemGlyphBackend` at `backend_face_slot` (defaults to `Ui`).
+    pub fn register_external_system_font(
+        self~,
+        family: [u8]^,
+        weight: u16,
+        italic: bool,
+        backend_face_slot: u32,
+    ) -> zui_abi.FontFaceId {
+        return self.register_external_system_font_for_family(
+            zui_abi.FontFamily.Ui,
+            family,
+            weight,
+            italic,
+            backend_face_slot,
+        );
+    }
+
+    pub fn register_procedural_font_for_family(
+        self~,
+        font_family: zui_abi.FontFamily,
+        family: [u8]^,
+        weight: u16,
+        italic: bool,
+    ) -> zui_abi.FontFaceId {
         let id_num = self.next_id;
         self.next_id += 1u64;
         self.rev += 1u64;
@@ -2232,6 +2313,7 @@ impl FontRegistry {
             path: Vec.new(),
             weight: weight,
             italic: italic,
+            font_family: font_family,
             source_kind: FontSourceKind.ProceduralFallback,
             backend_face_slot: 0u32,
             ft_face: c_null(),
@@ -2241,9 +2323,22 @@ impl FontRegistry {
         return fid;
     }
 
-    pub fn add_fallback(self~, id: zui_abi.FontFaceId) {
-        self.fallback_chain.push(id);
+    pub fn register_procedural_font(self~, family: [u8]^, weight: u16, italic: bool) -> zui_abi.FontFaceId {
+        return self.register_procedural_font_for_family(zui_abi.FontFamily.Ui, family, weight, italic);
+    }
+
+    pub fn add_fallback_for_family(self~, font_family: zui_abi.FontFamily, id: zui_abi.FontFaceId) {
+        if zui_abi.font_family_eq(font_family, zui_abi.FontFamily.Mono) {
+            self.mono_fallback_chain.push(id);
+        } else {
+            self.fallback_chain.push(id);
+        }
         self.rev += 1u64;
+    }
+
+    pub fn add_fallback(self~, id: zui_abi.FontFaceId) {
+        let fam = self.face_font_family(id);
+        self.add_fallback_for_family(fam, id);
     }
 
     fn find_face_index(self^, id: zui_abi.FontFaceId) -> i64 {
@@ -2301,49 +2396,120 @@ impl FontRegistry {
         return if cp == 0u32 { 0u32 } else { cp };
     }
 
-    // Strict v0.6.2 §4.6 resolution:
-    // Checks fallback chain / registered faces for real glyph coverage.
+    fn find_covering_in_chain(self^, chain: [zui_abi.FontFaceId]^, cp: u32) -> Option<zui_abi.FontFaceId> {
+        var i: i64 = 0;
+        let n = chain.len();
+        while i < n {
+            let fid = chain[i];
+            if self.glyph_index_for_codepoint(fid, cp) != 0u32 {
+                return Option.Some(fid);
+            }
+            i += 1;
+        }
+        return Option.None();
+    }
+
+    fn find_covering_in_faces_for_family(self^, family: zui_abi.FontFamily, cp: u32) -> Option<zui_abi.FontFaceId> {
+        var i: i64 = 0;
+        let n = self.faces.len();
+        while i < n {
+            if zui_abi.font_family_eq(self.faces.as_slice()[i].font_family, family) {
+                let fid = self.faces.as_slice()[i].id;
+                if self.glyph_index_for_codepoint(fid, cp) != 0u32 {
+                    return Option.Some(fid);
+                }
+            }
+            i += 1;
+        }
+        return Option.None();
+    }
+
+    // Strict v0.6.2 §4.6 family-aware resolution:
+    //   - `FontFamily.Mono`: searches registered `Mono` fallback chain & `Mono` faces first;
+    //     if `cp` (e.g. CJK ideograph `'中'`, `'渲染'`) is not covered by Mono, cleanly falls back
+    //     to the `Ui` fallback chain & `Ui` faces within the SAME `FontRegistry`.
+    //   - `FontFamily.Ui`: searches registered `Ui` fallback chain & `Ui` faces first so ASCII
+    //     never accidentally resolves to a `Mono` font; falls back to `Mono` only if no `Ui` face covers `cp`.
     // When `allow_system_fallback == false` (fixed-replay mode), NEVER silently substitutes;
     // returns `None` and records the missing codepoint explicitly!
-    pub fn resolve_font_for_codepoint(self~, cp: u32, preferred_weight: u16, italic: bool) -> Option<zui_abi.FontFaceId> {
+    pub fn resolve_font_for_codepoint_for_family(
+        self~,
+        family: zui_abi.FontFamily,
+        cp: u32,
+        preferred_weight: u16,
+        italic: bool,
+    ) -> Option<zui_abi.FontFaceId> {
         let _ = preferred_weight;
         let _ = italic;
-        // 1. Check explicit fallback chain in order
-        var i: i64 = 0;
-        let fn_len = self.fallback_chain.len();
-        while i < fn_len {
-            let fid = self.fallback_chain.as_slice()[i];
-            let gid = self.glyph_index_for_codepoint(fid, cp);
-            if gid != 0u32 {
-                return Option.Some(fid);
-            }
-            i += 1;
+        let want_mono = zui_abi.font_family_eq(family, zui_abi.FontFamily.Mono);
+
+        if want_mono {
+            // 1. Mono explicit fallback chain
+            self.find_covering_in_chain(self.mono_fallback_chain.as_slice(), cp) match {
+                Option.Some(fid) => { return Option.Some(fid); }
+                Option.None() => {}
+            };
+            // 2. Any other registered Mono faces
+            self.find_covering_in_faces_for_family(zui_abi.FontFamily.Mono, cp) match {
+                Option.Some(fid) => { return Option.Some(fid); }
+                Option.None() => {}
+            };
+            // 3. Clean fallback to Ui chain & Ui faces (e.g. CJK in mixed JSON/code)
+            self.find_covering_in_chain(self.fallback_chain.as_slice(), cp) match {
+                Option.Some(fid) => { return Option.Some(fid); }
+                Option.None() => {}
+            };
+            self.find_covering_in_faces_for_family(zui_abi.FontFamily.Ui, cp) match {
+                Option.Some(fid) => { return Option.Some(fid); }
+                Option.None() => {}
+            };
+        } else {
+            // 1. Ui explicit fallback chain
+            self.find_covering_in_chain(self.fallback_chain.as_slice(), cp) match {
+                Option.Some(fid) => { return Option.Some(fid); }
+                Option.None() => {}
+            };
+            // 2. Any other registered Ui faces
+            self.find_covering_in_faces_for_family(zui_abi.FontFamily.Ui, cp) match {
+                Option.Some(fid) => { return Option.Some(fid); }
+                Option.None() => {}
+            };
+            // 3. Last-resort coverage check across Mono faces if no Ui face covers `cp`
+            self.find_covering_in_chain(self.mono_fallback_chain.as_slice(), cp) match {
+                Option.Some(fid) => { return Option.Some(fid); }
+                Option.None() => {}
+            };
+            self.find_covering_in_faces_for_family(zui_abi.FontFamily.Mono, cp) match {
+                Option.Some(fid) => { return Option.Some(fid); }
+                Option.None() => {}
+            };
         }
-        // 2. Check any other registered faces
-        i = 0;
-        let all_len = self.faces.len();
-        while i < all_len {
-            let fid = self.faces.as_slice()[i].id;
-            let gid = self.glyph_index_for_codepoint(fid, cp);
-            if gid != 0u32 {
-                return Option.Some(fid);
-            }
-            i += 1;
-        }
-        // 3. No registered face covers `cp`.
+
+        // No registered face covers `cp`.
         if !self.allow_system_fallback {
             self.missing_codepoints.push(cp);
             return Option.None();
         }
-        // If system fallback is allowed and we have at least one face, use primary face (.notdef / fallback)
+        // If system fallback is allowed and we have at least one face, use preferred primary face (.notdef / fallback)
+        if want_mono && self.mono_fallback_chain.len() > 0 {
+            return Option.Some(self.mono_fallback_chain.as_slice()[0]);
+        }
         if self.fallback_chain.len() > 0 {
             return Option.Some(self.fallback_chain.as_slice()[0]);
+        }
+        if self.mono_fallback_chain.len() > 0 {
+            return Option.Some(self.mono_fallback_chain.as_slice()[0]);
         }
         if self.faces.len() > 0 {
             return Option.Some(self.faces.as_slice()[0].id);
         }
         self.missing_codepoints.push(cp);
         return Option.None();
+    }
+
+    // Backwards-compatible default resolution (`FontFamily.Ui`).
+    pub fn resolve_font_for_codepoint(self~, cp: u32, preferred_weight: u16, italic: bool) -> Option<zui_abi.FontFaceId> {
+        return self.resolve_font_for_codepoint_for_family(zui_abi.FontFamily.Ui, cp, preferred_weight, italic);
     }
 
     // Measure a single glyph's metrics at physical pixel size `font_size` without copying bitmap bytes.
@@ -2454,8 +2620,26 @@ impl FontRegistry {
         return font_size * 0.56;
     }
 
-    // Shape a full UTF-8 string across the registered font fallback chain (e.g., Latin -> CJK fallback).
-    pub fn shape_text(self~, bytes: [u8]^, font_size: f64, is_rtl: bool) -> Vec<ShapedGlyph> {
+    pub fn procedural_advance_for_family(family: zui_abi.FontFamily, cp: u32, font_size: f64) -> f64 {
+        if zui_abi.font_family_eq(family, zui_abi.FontFamily.Mono) {
+            if is_zero_width_scalar(cp) || cp == 0x000Au32 || cp == 0x000Du32 {
+                return 0.0;
+            }
+            if cp == 0x0009u32 { return font_size * 2.4; }
+            if is_cjk_wide(cp) { return font_size * 1.0; }
+            return font_size * 0.60;
+        }
+        return FontRegistry.procedural_advance(cp, font_size);
+    }
+
+    // Shape a full UTF-8 string across the registered font fallback chain for an explicit `FontFamily`.
+    pub fn shape_text_for_family(
+        self~,
+        family: zui_abi.FontFamily,
+        bytes: [u8]^,
+        font_size: f64,
+        is_rtl: bool,
+    ) -> Vec<ShapedGlyph> {
         var out: Vec<ShapedGlyph> = Vec.new();
         let n = bytes.len();
         if n == 0 {
@@ -2468,7 +2652,7 @@ impl FontRegistry {
         while pos < n {
             let dec = decode_utf8(bytes, pos);
             let step = if dec.byte_len > 0 { dec.byte_len } else { 1 };
-            let fid = self.resolve_font_for_codepoint(dec.cp, 400u16, false) match {
+            let fid = self.resolve_font_for_codepoint_for_family(family, dec.cp, 400u16, false) match {
                 Option.Some(f) => f,
                 Option.None() => zui_abi.FontFaceId.invalid(),
             };
@@ -2497,6 +2681,11 @@ impl FontRegistry {
             }
         }
         return out;
+    }
+
+    // Shape a full UTF-8 string across the registered `FontFamily.Ui` fallback chain.
+    pub fn shape_text(self~, bytes: [u8]^, font_size: f64, is_rtl: bool) -> Vec<ShapedGlyph> {
+        return self.shape_text_for_family(zui_abi.FontFamily.Ui, bytes, font_size, is_rtl);
     }
 
     // Shape a run `[byte_start, byte_end)` using HarfBuzz -> FreeType -> ExternalSystem -> Procedural fallback.
@@ -2663,6 +2852,7 @@ impl FontRegistry {
         }
 
         // 3. Deterministic pure-ZIL procedural fallback
+        let face_fam = self.face_font_family(face_id);
         var pos = byte_start;
         while pos < byte_end {
             let dec = decode_utf8(bytes, pos);
@@ -2672,7 +2862,7 @@ impl FontRegistry {
                 glyph_id: dec.cp,
                 codepoint: dec.cp,
                 cluster: pos,
-                x_advance: FontRegistry.procedural_advance(dec.cp, sz),
+                x_advance: FontRegistry.procedural_advance_for_family(face_fam, dec.cp, sz),
                 y_advance: 0.0,
                 x_offset: 0.0,
                 y_offset: 0.0,
@@ -3078,7 +3268,7 @@ pub fn layout_paragraph(
     provider: UnicodeProvider^,
 ) -> ParagraphLayout {
     let font_size = if style.font_size > 1.0 { style.font_size } else { 14.0 };
-    let default_face = fonts.resolve_font_for_codepoint(0x0041u32, style.weight, style.italic) match {
+    let default_face = fonts.resolve_font_for_codepoint_for_family(style.font_family, 0x0041u32, style.weight, style.italic) match {
         Option.Some(fid) => fid,
         Option.None() => zui_abi.FontFaceId.invalid(),
     };
@@ -3168,7 +3358,7 @@ pub fn layout_paragraph(
 
         var fid = zui_abi.FontFaceId.invalid();
         if !is_nl && !is_zero_width_scalar(cp) {
-            fonts.resolve_font_for_codepoint(cp, style.weight, style.italic) match {
+            fonts.resolve_font_for_codepoint_for_family(style.font_family, cp, style.weight, style.italic) match {
                 Option.Some(f) => { fid = f; }
                 Option.None() => { missing_count += 1; }
             };

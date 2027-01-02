@@ -1604,6 +1604,48 @@ pub fn test_r8_linux_host_font_adapter_loads_real_freetype_harfbuzz_cjk() -> i32
     return 0;
 }
 
+pub fn test_jl02_linux_font_registry_registers_ui_and_mono_with_cjk_fallback() -> i32 {
+    var fonts = zlinux.create_linux_font_registry();
+    if !fonts.has_freetype() { return 1; }
+
+    let f_ui_a = fonts.resolve_font_for_codepoint_for_family(zui_abi.FontFamily.Ui, 0x0041u32, 400u16, false) match {
+        Option.Some(fid) => fid,
+        Option.None() => { return 2; }
+    };
+    let f_mono_a = fonts.resolve_font_for_codepoint_for_family(zui_abi.FontFamily.Mono, 0x0041u32, 400u16, false) match {
+        Option.Some(fid) => fid,
+        Option.None() => { return 3; }
+    };
+    let f_mono_cjk = fonts.resolve_font_for_codepoint_for_family(zui_abi.FontFamily.Mono, 0x4E2Du32, 400u16, false) match {
+        Option.Some(fid) => fid,
+        Option.None() => { return 4; }
+    };
+
+    // UI 'A' and Mono 'A' MUST resolve to distinct faces with matching FontFamily tags!
+    if f_ui_a.eq(f_mono_a) { return 5; }
+    if !zui_abi.font_family_eq(fonts.face_font_family(f_ui_a), zui_abi.FontFamily.Ui) { return 6; }
+    if !zui_abi.font_family_eq(fonts.face_font_family(f_mono_a), zui_abi.FontFamily.Mono) { return 7; }
+
+    // CJK '中' under Mono MUST fall back cleanly to the CJK Ui face (NOT Mono!)
+    if f_mono_cjk.eq(f_mono_a) { return 8; }
+    if !zui_abi.font_family_eq(fonts.face_font_family(f_mono_cjk), zui_abi.FontFamily.Ui) { return 9; }
+    if fonts.glyph_index_for_codepoint(f_mono_cjk, 0x4E2Du32) == 0u32 { return 10; }
+
+    // Verify Mono ASCII is truly monospaced ('i' advance == 'm' advance)
+    let provider = zui_text.UnicodeProvider.builtin();
+    let mono_st = zui_abi.TextStyle.mono(16.0f32);
+    let lay = zui_text.layout_paragraph("im中", 1u64, mono_st, 400.0, zui_abi.TextDirection.Ltr, fonts~, provider^);
+    if lay.missing_glyph_count != 0 || lay.glyphs.len() != 3 { return 11; }
+    if !lay.glyphs.as_slice()[0].font.eq(f_mono_a) { return 12; }
+    if !lay.glyphs.as_slice()[1].font.eq(f_mono_a) { return 13; }
+    if !lay.glyphs.as_slice()[2].font.eq(f_mono_cjk) { return 14; }
+    let adv_i = lay.glyphs.as_slice()[0].advance;
+    let adv_m = lay.glyphs.as_slice()[1].advance;
+    if zui_abi.f64_abs(adv_i - adv_m) > 0.25 { return 15; }
+
+    return 0;
+}
+
 pub fn test_r8_wayland_live_client_symbols_and_absent_display_guard() -> i32 {
     // 1. All 7 live Wayland client C ABI symbols must resolve in `libwayland-client.so.0`.
     let sym_probe = zlinux.WaylandLiveClient.probe_symbols();
