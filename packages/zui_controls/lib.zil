@@ -218,6 +218,35 @@ pub fn build_error_tag(e: BuildError) -> i32 {
     };
 }
 
+// Module-private per-node style cache & invalidation metadata.
+// Held in a non-`pub` field on `ControlNode` so external packages cannot construct raw
+// `ControlNode` struct literals or corrupt cache/dirty invariants.
+struct NodeStyleCache {
+    style_dirty: bool,
+    style_dirty_queued: bool,
+    resolved_style_theme_id: u64,
+    resolved_style_theme_rev: u64,
+    resolved_style_high_contrast: bool,
+    resolved_style_rules_rev: u64,
+    resolved_style_registry_stamp: zui_style.StyleRegistryStamp,
+    resolved_style_env_sig: u64,
+}
+
+impl NodeStyleCache {
+    fn initial() -> NodeStyleCache {
+        return NodeStyleCache {
+            style_dirty: true,
+            style_dirty_queued: false,
+            resolved_style_theme_id: 0u64,
+            resolved_style_theme_rev: 0u64,
+            resolved_style_high_contrast: false,
+            resolved_style_rules_rev: 0u64,
+            resolved_style_registry_stamp: zui_style.StyleRegistryStamp.zero(),
+            resolved_style_env_sig: 0u64,
+        };
+    }
+}
+
 pub struct ControlNode {
     pub node_id: u64,
     pub slot: u32,
@@ -259,14 +288,8 @@ pub struct ControlNode {
     pub mounted: bool,
     pub rect: zui_abi.RectF,
     pub resolved_style: zui_style.ResolvedStyle,
-    pub style_dirty: bool,
-    pub style_dirty_queued: bool,
-    pub resolved_style_theme_id: u64,
-    pub resolved_style_theme_rev: u64,
-    pub resolved_style_high_contrast: bool,
-    pub resolved_style_rules_rev: u64,
-    pub resolved_style_registry_stamp: zui_style.StyleRegistryStamp,
-    pub resolved_style_env_sig: u64,
+    // Module-private style-cache & invalidation metadata (intentionally non-`pub`).
+    style_cache: NodeStyleCache,
     pub has_caret: bool,
     pub caret_rect: zui_abi.RectF,
     pub sel_start_byte: i64,
@@ -332,19 +355,16 @@ impl ControlNode {
             mounted: true,
             rect: zui_abi.RectF.zero(),
             resolved_style: default_resolved_placeholder(),
-            style_dirty: true,
-            style_dirty_queued: false,
-            resolved_style_theme_id: 0u64,
-            resolved_style_theme_rev: 0u64,
-            resolved_style_high_contrast: false,
-            resolved_style_rules_rev: 0u64,
-            resolved_style_registry_stamp: zui_style.StyleRegistryStamp.zero(),
-            resolved_style_env_sig: 0u64,
+            style_cache: NodeStyleCache.initial(),
             has_caret: false,
             caret_rect: zui_abi.RectF.zero(),
             sel_start_byte: 0,
             sel_end_byte: 0,
         };
+    }
+
+    pub fn is_style_dirty(self^) -> bool {
+        return self.style_cache.style_dirty;
     }
 }
 
@@ -379,6 +399,7 @@ pub struct ControlTree {
     pub style_evals_total: u64,
     pub last_style_evals: i64,
     pub last_style_token_copies: i64,
+    pub last_style_triggered_relayout: bool,
     pub layout_dirty: bool,
     pub pending_text_relayout_ids: Vec<u64>,
 }
@@ -408,6 +429,7 @@ impl ControlTree {
             style_evals_total: 0u64,
             last_style_evals: 0,
             last_style_token_copies: 0,
+            last_style_triggered_relayout: false,
             layout_dirty: true,
             pending_text_relayout_ids: Vec.new(),
         };
@@ -421,11 +443,21 @@ impl ControlTree {
         return self.dirty_style_nodes.len();
     }
 
+    pub fn node_is_style_dirty(self^, idx: i64) -> bool {
+        if idx < 0 || idx >= self.nodes.len() { return false; }
+        return self.nodes.as_slice()[idx].style_cache.style_dirty;
+    }
+
+    pub fn style_registry_stamp_matches(self^, styles: zui_style.StyleRegistry^) -> bool {
+        if !self.has_valid_style_pass { return false; }
+        return self.last_style_registry_stamp.eq(styles.identity_stamp());
+    }
+
     pub fn mark_node_style_dirty(self~, idx: i64) {
         if idx < 0 || idx >= self.nodes.len() { return; }
-        self.nodes.as_mut_slice()[idx].style_dirty = true;
-        if !self.nodes.as_slice()[idx].style_dirty_queued {
-            self.nodes.as_mut_slice()[idx].style_dirty_queued = true;
+        self.nodes.as_mut_slice()[idx].style_cache.style_dirty = true;
+        if !self.nodes.as_slice()[idx].style_cache.style_dirty_queued {
+            self.nodes.as_mut_slice()[idx].style_cache.style_dirty_queued = true;
             self.dirty_style_nodes.push(idx);
         }
     }
@@ -463,8 +495,8 @@ impl ControlTree {
         var i: i64 = 0;
         let n = self.nodes.len();
         while i < n {
-            self.nodes.as_mut_slice()[i].style_dirty = true;
-            self.nodes.as_mut_slice()[i].style_dirty_queued = false;
+            self.nodes.as_mut_slice()[i].style_cache.style_dirty = true;
+            self.nodes.as_mut_slice()[i].style_cache.style_dirty_queued = false;
             i += 1;
         }
     }
@@ -2121,6 +2153,7 @@ impl UiBuilder {
             style_evals_total: 0u64,
             last_style_evals: 0,
             last_style_token_copies: 0,
+            last_style_triggered_relayout: false,
             layout_dirty: true,
             pending_text_relayout_ids: Vec.new(),
         };
@@ -3963,24 +3996,24 @@ fn record_tree_style_global_context(tree: ControlTree~, ctx: StyleGlobalContext)
 }
 
 fn record_node_style_stamp(tree: ControlTree~, idx: i64, ctx: StyleGlobalContext) {
-    tree.nodes.as_mut_slice()[idx].style_dirty = false;
-    tree.nodes.as_mut_slice()[idx].resolved_style_theme_id = ctx.theme_id;
-    tree.nodes.as_mut_slice()[idx].resolved_style_theme_rev = ctx.theme_rev;
-    tree.nodes.as_mut_slice()[idx].resolved_style_high_contrast = ctx.eff_hc;
-    tree.nodes.as_mut_slice()[idx].resolved_style_rules_rev = ctx.registry_stamp.rules_rev;
-    tree.nodes.as_mut_slice()[idx].resolved_style_registry_stamp = ctx.registry_stamp;
-    tree.nodes.as_mut_slice()[idx].resolved_style_env_sig = ctx.env_sig;
+    tree.nodes.as_mut_slice()[idx].style_cache.style_dirty = false;
+    tree.nodes.as_mut_slice()[idx].style_cache.resolved_style_theme_id = ctx.theme_id;
+    tree.nodes.as_mut_slice()[idx].style_cache.resolved_style_theme_rev = ctx.theme_rev;
+    tree.nodes.as_mut_slice()[idx].style_cache.resolved_style_high_contrast = ctx.eff_hc;
+    tree.nodes.as_mut_slice()[idx].style_cache.resolved_style_rules_rev = ctx.registry_stamp.rules_rev;
+    tree.nodes.as_mut_slice()[idx].style_cache.resolved_style_registry_stamp = ctx.registry_stamp;
+    tree.nodes.as_mut_slice()[idx].style_cache.resolved_style_env_sig = ctx.env_sig;
 }
 
 fn node_style_stamp_matches(
     n: ControlNode^,
     ctx: StyleGlobalContext,
 ) -> bool {
-    return n.resolved_style_theme_id == ctx.theme_id
-        && n.resolved_style_theme_rev == ctx.theme_rev
-        && n.resolved_style_high_contrast == ctx.eff_hc
-        && n.resolved_style_registry_stamp.eq(ctx.registry_stamp)
-        && n.resolved_style_env_sig == ctx.env_sig;
+    return n.style_cache.resolved_style_theme_id == ctx.theme_id
+        && n.style_cache.resolved_style_theme_rev == ctx.theme_rev
+        && n.style_cache.resolved_style_high_contrast == ctx.eff_hc
+        && n.style_cache.resolved_style_registry_stamp.eq(ctx.registry_stamp)
+        && n.style_cache.resolved_style_env_sig == ctx.env_sig;
 }
 
 fn update_node_caret_from_paragraph(tree: ControlTree~, i: i64) {
@@ -4043,7 +4076,7 @@ fn build_layout_subtree(
 
     let kind = tree.nodes.as_slice()[ctrl_idx].kind;
     let need_resolve = global_changed
-        || tree.nodes.as_slice()[ctrl_idx].style_dirty
+        || tree.nodes.as_slice()[ctrl_idx].style_cache.style_dirty
         || !node_style_stamp_matches(tree.nodes.as_slice()[ctrl_idx]^, ctx);
     var rs = tree.nodes.as_slice()[ctrl_idx].resolved_style;
     if need_resolve {
@@ -4172,9 +4205,9 @@ pub fn layout_controls(
         ctrl_to_lt.push(-1);
         tree.nodes.as_mut_slice()[i].rect = zui_abi.RectF.zero();
         tree.nodes.as_mut_slice()[i].has_caret = false;
-        tree.nodes.as_mut_slice()[i].style_dirty_queued = false;
+        tree.nodes.as_mut_slice()[i].style_cache.style_dirty_queued = false;
         if global_changed {
-            tree.nodes.as_mut_slice()[i].style_dirty = true;
+            tree.nodes.as_mut_slice()[i].style_cache.style_dirty = true;
         }
         i += 1;
     }
@@ -4371,8 +4404,11 @@ pub fn relayout_node_paragraph(
 // Fine-grained in-place style refresh WITHOUT rebuilding `ControlTree` or re-running `LayoutTree`:
 //   1. O(1) static fast-path (`!global_changed && dirty_style_nodes.len() == 0`): 0 nodes visited, 0 cache hits!
 //   2. O(dirty_nodes) incremental dirty path: re-evaluates ONLY nodes in `tree.dirty_style_nodes`!
-//   3. Global invalidation path (first pass or theme/HC/rules_rev/env_sig change): refreshes all visible nodes
-//      and keeps hidden nodes marked `style_dirty = true` until unhidden.
+//   3. Global invalidation path (first pass or theme/HC/rules_rev/env_sig/registry_stamp change): refreshes all
+//      visible nodes and keeps hidden nodes marked `style_dirty = true` until unhidden.
+//   4. Diffs `old_rs` vs `new_rs` via `zui_style.diff_resolved_style`: if any visible node experiences a
+//      `Layout` or `Full` invalidation, marks `tree.layout_dirty = true` (and `last_style_triggered_relayout = true`
+//      when transitioning from a previously valid pass). Pure `PaintOnly` diffs leave `tree.layout_dirty` untouched!
 // Also updates `caret_rect` / `has_caret` on focused `TextInput` nodes using existing `tree.paragraphs` if present.
 pub fn update_styles_for_paint(
     tree: ControlTree~,
@@ -4380,6 +4416,8 @@ pub fn update_styles_for_paint(
     styles: zui_style.StyleRegistry~,
     theme: zui_style.Theme^,
 ) {
+    tree.last_style_triggered_relayout = false;
+    let was_valid_pass = tree.has_valid_style_pass;
     let ctx = compute_style_global_context(theme, env, styles.*^);
     let global_changed = !style_global_context_matches(tree.*^, theme, env, styles.*^);
 
@@ -4390,6 +4428,7 @@ pub fn update_styles_for_paint(
     }
 
     var evals: i64 = 0;
+    var layout_affected = false;
     let ncount = tree.nodes.len();
 
     if !global_changed {
@@ -4398,12 +4437,17 @@ pub fn update_styles_for_paint(
         while di < dcount {
             let i = tree.dirty_style_nodes.as_slice()[di];
             if i >= 0 && i < ncount {
-                tree.nodes.as_mut_slice()[i].style_dirty_queued = false;
+                tree.nodes.as_mut_slice()[i].style_cache.style_dirty_queued = false;
                 if tree.is_effectively_hidden(i) {
                     tree.nodes.as_mut_slice()[i].has_caret = false;
-                    tree.nodes.as_mut_slice()[i].style_dirty = true;
+                    tree.nodes.as_mut_slice()[i].style_cache.style_dirty = true;
                 } else {
+                    let old_rs = tree.nodes.as_slice()[i].resolved_style;
                     let rs = resolve_node_style(tree.*^, i, env, styles, theme);
+                    let diff = zui_style.diff_resolved_style(old_rs^, rs^);
+                    if zui_style.invalidation_requires_layout(diff) {
+                        layout_affected = true;
+                    }
                     tree.nodes.as_mut_slice()[i].resolved_style = rs;
                     record_node_style_stamp(tree, i, ctx);
                     update_node_caret_from_paragraph(tree, i);
@@ -4417,12 +4461,17 @@ pub fn update_styles_for_paint(
         tree.dirty_style_nodes.clear();
         var i: i64 = 0;
         while i < ncount {
-            tree.nodes.as_mut_slice()[i].style_dirty_queued = false;
+            tree.nodes.as_mut_slice()[i].style_cache.style_dirty_queued = false;
             if tree.is_effectively_hidden(i) {
                 tree.nodes.as_mut_slice()[i].has_caret = false;
-                tree.nodes.as_mut_slice()[i].style_dirty = true;
+                tree.nodes.as_mut_slice()[i].style_cache.style_dirty = true;
             } else {
+                let old_rs = tree.nodes.as_slice()[i].resolved_style;
                 let rs = resolve_node_style(tree.*^, i, env, styles, theme);
+                let diff = zui_style.diff_resolved_style(old_rs^, rs^);
+                if zui_style.invalidation_requires_layout(diff) {
+                    layout_affected = true;
+                }
                 tree.nodes.as_mut_slice()[i].resolved_style = rs;
                 record_node_style_stamp(tree, i, ctx);
                 update_node_caret_from_paragraph(tree, i);
@@ -4433,9 +4482,58 @@ pub fn update_styles_for_paint(
         record_tree_style_global_context(tree, ctx);
     }
 
+    if layout_affected {
+        tree.layout_dirty = true;
+        if was_valid_pass {
+            tree.last_style_triggered_relayout = true;
+        }
+    }
+
     tree.style_evals_total += u64(evals);
     tree.last_style_evals = evals;
     tree.last_style_token_copies = 0;
+}
+
+pub struct PaintPrepareReport {
+    pub style_evals: i64,
+    pub style_triggered_relayout: bool,
+    pub did_layout: bool,
+}
+
+// Canonical unified paint-preparation entry point for ControlTree consumers:
+//   1. Runs `update_styles_for_paint` FIRST (O(1) 0-eval/0-cache-hit when unchanged).
+//      Any layout-affecting `ResolvedStyle` diff (`Layout` / `Full` via `zui_style.diff_resolved_style`)
+//      automatically sets `tree.layout_dirty = true` and `tree.last_style_triggered_relayout = true`,
+//      while `PaintOnly` diffs leave `tree.layout_dirty == false` (0 extra layout runs!).
+//   2. If `tree.layout_dirty` is true (structural/prop mutations OR style-triggered relayout),
+//      runs ONE single `layout_controls` pass reusing the freshly-stamped `resolved_style`s
+//      with ZERO double style evaluations!
+pub fn prepare_styles_and_layout_for_paint(
+    tree: ControlTree~,
+    env: zui_abi.LayoutEnv^,
+    styles: zui_style.StyleRegistry~,
+    theme: zui_style.Theme^,
+    fonts: zui_text.FontRegistry~,
+    provider: zui_text.UnicodeProvider^,
+) -> PaintPrepareReport {
+    update_styles_for_paint(tree, env, styles, theme);
+    let style_evals = tree.last_style_evals;
+    let style_triggered = tree.last_style_triggered_relayout;
+    var did_layout = false;
+    var layout_evals: i64 = 0;
+    if tree.layout_dirty {
+        layout_controls(tree, env, styles, theme, fonts, provider);
+        layout_evals = tree.last_style_evals;
+        did_layout = true;
+    }
+    let total_evals = style_evals + layout_evals;
+    tree.last_style_evals = total_evals;
+    tree.last_style_triggered_relayout = style_triggered;
+    return PaintPrepareReport {
+        style_evals: total_evals,
+        style_triggered_relayout: style_triggered,
+        did_layout: did_layout,
+    };
 }
 
 fn should_clip_node(ktag: i32, style_tokens: [u8]^, rs: zui_style.ResolvedStyle) -> bool {
@@ -6363,6 +6461,9 @@ pub fn sync_declarative_bindings_styled(
     var report = sync_declarative_bindings(tree, graph, theme_sig, active_theme);
     if report.needs_paint && !report.needs_layout {
         update_styles_for_paint(tree, env, styles, active_theme);
+        if tree.last_style_triggered_relayout {
+            report.needs_layout = true;
+        }
     }
     report.zss_reparses = i64(styles.zss_parse_count() - parses_before);
     return report;

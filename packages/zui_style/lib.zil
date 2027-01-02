@@ -94,6 +94,36 @@ fn fnv1a_fold_bytes(h: u64, s: [u8]^) -> u64 {
     return cur;
 }
 
+// Second independent 64-bit digest lane (distinct seed + xxHash64 primes + shift-xor avalanche)
+// paired with FNV-1a to form a deterministic 128-bit StyleRegistry content digest on cold paths.
+fn digest2_fold_u8(h: u64, b: u8) -> u64 {
+    let mixed = (h +% (u64(b) *% 1609587929392839161u64)) |^ (h >> 27u64);
+    return mixed *% 14029467366897019727u64;
+}
+
+fn digest2_fold_u64(h: u64, v: u64) -> u64 {
+    var cur = h;
+    cur = digest2_fold_u8(cur, u8(v & 255u64));
+    cur = digest2_fold_u8(cur, u8((v >> 8u64) & 255u64));
+    cur = digest2_fold_u8(cur, u8((v >> 16u64) & 255u64));
+    cur = digest2_fold_u8(cur, u8((v >> 24u64) & 255u64));
+    cur = digest2_fold_u8(cur, u8((v >> 32u64) & 255u64));
+    cur = digest2_fold_u8(cur, u8((v >> 40u64) & 255u64));
+    cur = digest2_fold_u8(cur, u8((v >> 48u64) & 255u64));
+    cur = digest2_fold_u8(cur, u8((v >> 56u64) & 255u64));
+    return cur;
+}
+
+fn digest2_fold_bytes(h: u64, s: [u8]^) -> u64 {
+    var cur = digest2_fold_u64(h, u64(s.len()));
+    var i: i64 = 0;
+    while i < s.len() {
+        cur = digest2_fold_u8(cur, s[i]);
+        i += 1;
+    }
+    return cur;
+}
+
 fn is_ws(b: u8) -> bool {
     return b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8;
 }
@@ -746,6 +776,10 @@ pub fn combine_invalidation(a: InvalidationScope, b: InvalidationScope) -> Inval
     if (ra == 1u8 && rb == 2u8) || (ra == 2u8 && rb == 1u8) { return InvalidationScope.Full; }
     if ra >= rb { return a; }
     return b;
+}
+
+pub fn invalidation_requires_layout(s: InvalidationScope) -> bool {
+    return invalidation_rank(s) >= 2u8;
 }
 
 pub enum SizeMode {
@@ -1434,10 +1468,10 @@ pub fn diff_resolved_style(prev: ResolvedStyle^, next: ResolvedStyle^) -> Invali
         || prev.width != next.width
         || size_mode_id(prev.height_mode) != size_mode_id(next.height_mode)
         || prev.height != next.height
-        || prev.has_min_w != next.has_min_w || prev.min_w != next.min_w
-        || prev.has_max_w != next.has_max_w || prev.max_w != next.max_w
-        || prev.has_min_h != next.has_min_h || prev.min_h != next.min_h
-        || prev.has_max_h != next.has_max_h || prev.max_h != next.max_h
+        || prev.has_min_w != next.has_min_w || (prev.has_min_w && prev.min_w != next.min_w)
+        || prev.has_max_w != next.has_max_w || (prev.has_max_w && prev.max_w != next.max_w)
+        || prev.has_min_h != next.has_min_h || (prev.has_min_h && prev.min_h != next.min_h)
+        || prev.has_max_h != next.has_max_h || (prev.has_max_h && prev.max_h != next.max_h)
         || prev.flex_grow != next.flex_grow
         || prev.flex_shrink != next.flex_shrink
         || flex_direction_id(prev.direction) != flex_direction_id(next.direction)
@@ -1455,7 +1489,9 @@ pub fn diff_resolved_style(prev: ResolvedStyle^, next: ResolvedStyle^) -> Invali
     }
 
     var paint_changed = false;
-    if !linear_rgba_approx_eq(prev.bg_color, next.bg_color, 0.00001)
+    if prev.has_bg_color != next.has_bg_color
+        || prev.has_text_color != next.has_text_color
+        || !linear_rgba_approx_eq(prev.bg_color, next.bg_color, 0.00001)
         || !linear_rgba_approx_eq(prev.text_color, next.text_color, 0.00001)
         || !linear_rgba_approx_eq(prev.border_color, next.border_color, 0.00001)
         || prev.radius.tl != next.radius.tl
@@ -2021,7 +2057,8 @@ pub struct StyleCacheEntry {
 pub struct StyleRegistryStamp {
     pub registry_id: u64,
     pub rules_rev: u64,
-    pub rules_fingerprint: u64,
+    pub digest_lo: u64,
+    pub digest_hi: u64,
 }
 
 impl StyleRegistryStamp {
@@ -2029,21 +2066,24 @@ impl StyleRegistryStamp {
         return StyleRegistryStamp {
             registry_id: 0u64,
             rules_rev: 0u64,
-            rules_fingerprint: 0u64,
+            digest_lo: 0u64,
+            digest_hi: 0u64,
         };
     }
 
     pub fn eq(self^, other: StyleRegistryStamp) -> bool {
         return self.registry_id == other.registry_id
             && self.rules_rev == other.rules_rev
-            && self.rules_fingerprint == other.rules_fingerprint;
+            && self.digest_lo == other.digest_lo
+            && self.digest_hi == other.digest_hi;
     }
 }
 
 pub struct StyleRegistry {
     registry_id: u64,
     rules_version: u64,
-    rules_fingerprint: u64,
+    digest_lo: u64,
+    digest_hi: u64,
     custom_rules: Vec<CustomRule>,
     recipes: Vec<RecipeDef>,
     cache: Vec<StyleCacheEntry>,
@@ -2061,7 +2101,8 @@ impl StyleRegistry {
         var reg = StyleRegistry {
             registry_id: registry_id,
             rules_version: 1u64,
-            rules_fingerprint: 14695981039346656037u64,
+            digest_lo: 14695981039346656037u64,
+            digest_hi: 11400714819323198485u64,
             custom_rules: Vec.new(),
             recipes: Vec.new(),
             cache: Vec.new(),
@@ -2089,12 +2130,14 @@ impl StyleRegistry {
     pub fn version(self^) -> u64 { return self.rules_version; }
     pub fn rules_rev(self^) -> u64 { return self.rules_version; }
     pub fn registry_id(self^) -> u64 { return self.registry_id; }
-    pub fn rules_fingerprint(self^) -> u64 { return self.rules_fingerprint; }
+    pub fn rules_fingerprint(self^) -> u64 { return self.digest_lo; }
+    pub fn rules_digest_hi(self^) -> u64 { return self.digest_hi; }
     pub fn identity_stamp(self^) -> StyleRegistryStamp {
         return StyleRegistryStamp {
             registry_id: self.registry_id,
             rules_rev: self.rules_version,
-            rules_fingerprint: self.rules_fingerprint,
+            digest_lo: self.digest_lo,
+            digest_hi: self.digest_hi,
         };
     }
     pub fn cache_len(self^) -> i64 { return self.cache.len(); }
@@ -2212,10 +2255,14 @@ impl StyleRegistry {
             self.custom_rules.push(CustomRule { name: copy_bytes(name), decls: parsed });
         }
         self.rules_version += 1u64;
-        var fp = fnv1a_fold_u8(self.rules_fingerprint, 1u8);
-        fp = fnv1a_fold_bytes(fp, name);
-        fp = fnv1a_fold_bytes(fp, expansion_tokens);
-        self.rules_fingerprint = fp;
+        var lo = fnv1a_fold_u8(self.digest_lo, 1u8);
+        lo = fnv1a_fold_bytes(lo, name);
+        lo = fnv1a_fold_bytes(lo, expansion_tokens);
+        self.digest_lo = lo;
+        var hi = digest2_fold_u8(self.digest_hi, 1u8);
+        hi = digest2_fold_bytes(hi, name);
+        hi = digest2_fold_bytes(hi, expansion_tokens);
+        self.digest_hi = hi;
         self.cache.truncate(0);
         return true;
     }
@@ -2255,10 +2302,14 @@ impl StyleRegistry {
             self.recipes.push(RecipeDef { name: copy_bytes(name), decls: parsed });
         }
         self.rules_version += 1u64;
-        var fp = fnv1a_fold_u8(self.rules_fingerprint, 2u8);
-        fp = fnv1a_fold_bytes(fp, name);
-        fp = fnv1a_fold_bytes(fp, tokens);
-        self.rules_fingerprint = fp;
+        var lo = fnv1a_fold_u8(self.digest_lo, 2u8);
+        lo = fnv1a_fold_bytes(lo, name);
+        lo = fnv1a_fold_bytes(lo, tokens);
+        self.digest_lo = lo;
+        var hi = digest2_fold_u8(self.digest_hi, 2u8);
+        hi = digest2_fold_bytes(hi, name);
+        hi = digest2_fold_bytes(hi, tokens);
+        self.digest_hi = hi;
         self.cache.truncate(0);
         return true;
     }

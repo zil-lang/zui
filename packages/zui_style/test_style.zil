@@ -933,3 +933,55 @@ pub fn test_w1_dynamic_style_params_zero_reparse_and_dis_precedence() -> i32 {
 
     return 0;
 }
+
+pub fn test_w1_style_registry_128bit_digest_and_invalidation_requires_layout() -> i32 {
+    var reg_a = zui_style.StyleRegistry.new();
+    var reg_a2 = zui_style.StyleRegistry.new();
+    var reg_b = zui_style.StyleRegistry.new();
+    var reg_c = zui_style.StyleRegistry.new();
+
+    if !reg_a.define_recipe("Act", "min-w-96 bg-ok") { return 1; }
+    if !reg_a2.define_recipe("Act", "min-w-96 bg-ok") { return 2; }
+    if !reg_b.define_recipe("Act", "min-w-160 bg-ok") { return 3; }
+    if !reg_c.define_recipe("Act", "min-w-160 bg-err") { return 4; }
+
+    if reg_a.rules_rev() != reg_b.rules_rev() || reg_b.rules_rev() != reg_c.rules_rev() { return 5; }
+
+    let st_a = reg_a.identity_stamp();
+    let st_a2 = reg_a2.identity_stamp();
+    let st_b = reg_b.identity_stamp();
+    let st_c = reg_c.identity_stamp();
+
+    // Deterministic equality across independent registries with identical mutations
+    if !st_a.eq(st_a2) { return 6; }
+    if st_a.digest_lo != reg_a.rules_fingerprint() || st_a.digest_hi != reg_a.rules_digest_hi() { return 7; }
+
+    // Both independent 64-bit digest lanes differ across distinct rule bodies with identical rules_rev
+    if st_a.eq(st_b) || st_b.eq(st_c) || st_a.eq(st_c) { return 8; }
+    if st_a.digest_lo == st_b.digest_lo || st_a.digest_hi == st_b.digest_hi { return 9; }
+    if st_b.digest_lo == st_c.digest_lo || st_b.digest_hi == st_c.digest_hi { return 10; }
+
+    // Verify `add_rule` also folds both lanes independently
+    if !reg_a.add_rule("custom-chip", "px-8 bg-ok") { return 11; }
+    if !reg_b.add_rule("custom-chip", "px-12 bg-ok") { return 12; }
+    let st_a_post = reg_a.identity_stamp();
+    let st_b_post = reg_b.identity_stamp();
+    if st_a_post.digest_lo == st_a.digest_lo || st_a_post.digest_hi == st_a.digest_hi { return 13; }
+    if st_a_post.digest_lo == st_b_post.digest_lo || st_a_post.digest_hi == st_b_post.digest_hi { return 14; }
+
+    // Verify `diff_resolved_style` + `invalidation_requires_layout` on min-w / color transitions
+    let theme = zui_style.Theme.light();
+    let st = zui_style.StyleState.normal(false, false);
+    let empty_ov = zui_style.DynamicOverrides.new();
+    let rs_a = reg_a.resolve_tokens("Act px-10 py-6", theme^, 16.0, st, empty_ov^);
+    let rs_b = reg_b.resolve_tokens("Act px-10 py-6", theme^, 16.0, st, empty_ov^);
+    let rs_c = reg_c.resolve_tokens("Act px-10 py-6", theme^, 16.0, st, empty_ov^);
+
+    if zui_style.invalidation_requires_layout(zui_style.diff_resolved_style(rs_a^, rs_a^)) { return 15; }
+    if !zui_style.invalidation_requires_layout(zui_style.diff_resolved_style(rs_a^, rs_b^)) { return 16; }
+    if zui_style.invalidation_requires_layout(zui_style.diff_resolved_style(rs_b^, rs_c^)) { return 17; }
+    if !zui_style.invalidation_requires_layout(zui_style.diff_resolved_style(rs_a^, rs_c^)) { return 18; }
+
+    return 0;
+}
+

@@ -1279,5 +1279,111 @@ pub fn test_w1_static_repaint_zero_style_cache_hits_and_dirty_node_incremental_e
     return 0;
 }
 
+// Test 13 (W1 Round-22 GPT-6 Reproduction — Rule-Driven Relayout & PaintOnly No-Relayout):
+//   - 560x420 `SettingsWorkbench` keeping original `"保存设置"` button declaration (`Act` rule):
+//   - Registry A (`Act = min-w-96 bg-ok`) -> Frame 1 `build_draw_list` ->
+//       Save button `rect.w == 96.0`, `layout_runs == 1`, zero double style evals!
+//   - Switch to same-`rules_rev()` Registry B (`Act = min-w-160 bg-ok`) WITHOUT setting `pending_layout = true`:
+//     * Frame 2 `build_draw_list` -> Save button `rect.w == 160.0` IMMEDIATELY on Frame 1 after switch!
+//     * `hit_test_tree` at `(save_btn.rect.x + 120.0, save_btn.rect.y + save_btn.rect.h * 0.5)`
+//       MUST hit `"保存设置"` (`save_btn_node_id`), NOT `"撤销"` (`undo_btn_node_id`)!
+//     * `layout_runs` increments by EXACTLY 1 (`1 -> 2`) with ZERO double style evaluations!
+//   - Switch to same-`rules_rev()` Registry C (`Act = min-w-160 bg-err`, pure color `PaintOnly` change!):
+//     * Frame 3 `build_draw_list` -> Save button color updates to `bg-err`, `rect.w` stays `160.0`,
+//       AND `layout_runs` stays `2` (ZERO extra layout!)!
+//   - Frame 4 (static repeat with Registry C):
+//     * 0 style evals, 0 style cache hits, 0 token clones, 0 layout runs!
+pub fn test_w1_rule_driven_relayout_settings_workbench_act_min_w_and_hit_test() -> i32 {
+    let root_id = zui_abi.RootId.new(62u64, 1u64);
+    let env = zui_abi.LayoutEnv.desktop(560.0, 420.0, 1.0, 1u64);
+    var wb = sp.SettingsWorkbench.new_with_fonts(root_id, zui_text.FontRegistry.with_default_linux_fonts());
+    let total_nodes = wb.tree.node_count();
+    let save_idx = wb.tree.find_index_by_node_id(wb.save_btn_node_id);
+    let undo_idx = wb.tree.find_index_by_node_id(wb.undo_btn_node_id);
+    if total_nodes < 17 || save_idx < 0 || undo_idx < 0 { return 1; }
+
+    var reg_a = zui_style.StyleRegistry.new();
+    var reg_b = zui_style.StyleRegistry.new();
+    var reg_c = zui_style.StyleRegistry.new();
+    if !reg_a.define_recipe("Act", "min-w-96 bg-ok") { return 2; }
+    if !reg_b.define_recipe("Act", "min-w-160 bg-ok") { return 3; }
+    if !reg_c.define_recipe("Act", "min-w-160 bg-err") { return 4; }
+    if reg_a.rules_rev() != reg_b.rules_rev() || reg_b.rules_rev() != reg_c.rules_rev() { return 5; }
+    if reg_a.identity_stamp().eq(reg_b.identity_stamp()) || reg_b.identity_stamp().eq(reg_c.identity_stamp()) {
+        return 6;
+    }
+
+    // Frame 1: Registry A (`Act = min-w-96 bg-ok`)
+    wb.styles = reg_a;
+    let dl1 = wb.build_draw_list(env^);
+    if dl1.op_count() < 5 { return 7; }
+    let save_rect_1 = wb.tree.nodes.as_slice()[save_idx].rect;
+    if zui_abi.f64_abs(save_rect_1.w - 96.0) > 0.5 { return 8; }
+    if wb.layout_runs != 1u64 { return 9; }
+    if wb.tree.last_style_evals != total_nodes { return 10; }
+    if (wb.styles.cache_hits() + wb.styles.cache_misses()) != u64(total_nodes) { return 11; }
+    if wb.pending_layout || wb.tree.layout_dirty { return 12; }
+
+    // Frame 2: Switch to same-`rules_rev()` Registry B (`Act = min-w-160 bg-ok`) WITHOUT setting `pending_layout = true`!
+    wb.styles = reg_b;
+    let dl2 = wb.build_draw_list(env^);
+    if dl2.op_count() < 5 { return 13; }
+    let save_rect_2 = wb.tree.nodes.as_slice()[save_idx].rect;
+    let undo_rect_2 = wb.tree.nodes.as_slice()[undo_idx].rect;
+    if zui_abi.f64_abs(wb.tree.nodes.as_slice()[save_idx].resolved_style.min_w - 160.0) > 0.01 { return 14; }
+    if zui_abi.f64_abs(save_rect_2.w - 160.0) > 0.5 { return 15; }
+    if wb.layout_runs != 2u64 { return 16; }
+    if !wb.tree.last_style_triggered_relayout { return 17; }
+    if wb.tree.last_style_evals != total_nodes { return 18; }
+    // Prove ZERO double-evaluation of styles between `update_styles_for_paint` and `layout_controls`!
+    if (wb.styles.cache_hits() + wb.styles.cache_misses()) != u64(total_nodes) { return 19; }
+    if wb.tree.last_style_token_copies != 0 { return 20; }
+    if wb.pending_layout || wb.tree.layout_dirty { return 21; }
+
+    // Exact GPT-6 hit-test probe at `(save_btn.x + 120.0, save_btn.y + save_btn.h * 0.5)`:
+    // MUST hit `"保存设置"` (`save_btn_node_id`), NOT `"撤销"` (`undo_btn_node_id`)!
+    let probe_pt = zui_abi.PointF.new(save_rect_2.x + 120.0, save_rect_2.y + save_rect_2.h * 0.5);
+    let hit_save_idx = zui_controls.hit_test_tree(wb.tree^, wb.focus^, probe_pt);
+    if hit_save_idx != save_idx || hit_save_idx == undo_idx {
+        return 22;
+    }
+    if wb.tree.nodes.as_slice()[hit_save_idx].node_id != wb.save_btn_node_id { return 22; }
+    // Undo button shifted cleanly right of the 160px Save button and remains accurately hit-testable!
+    if undo_rect_2.x < save_rect_2.x + 160.0 { return 23; }
+    let undo_center = zui_abi.PointF.new(undo_rect_2.x + undo_rect_2.w * 0.5, undo_rect_2.y + undo_rect_2.h * 0.5);
+    let hit_undo_idx = zui_controls.hit_test_tree(wb.tree^, wb.focus^, undo_center);
+    if hit_undo_idx != undo_idx || wb.tree.nodes.as_slice()[hit_undo_idx].node_id != wb.undo_btn_node_id {
+        return 24;
+    }
+
+    // Frame 3: Switch to same-`rules_rev()` Registry C (`Act = min-w-160 bg-err`, pure color `PaintOnly`!)
+    wb.styles = reg_c;
+    let dl3 = wb.build_draw_list(env^);
+    if dl3.op_count() < 5 { return 25; }
+    let active_theme = wb.themes.effective_theme(env.high_contrast);
+    let save_rs_3 = wb.tree.nodes.as_slice()[save_idx].resolved_style;
+    let save_rect_3 = wb.tree.nodes.as_slice()[save_idx].rect;
+    if !zui_style.linear_rgba_approx_eq(save_rs_3.bg_color, active_theme.err.default_shade(), 0.01) { return 26; }
+    if zui_abi.f64_abs(save_rect_3.w - 160.0) > 0.5 { return 27; }
+    // Pure PaintOnly change MUST trigger ZERO extra layout (`layout_runs` stays 2)!
+    if wb.layout_runs != 2u64 { return 28; }
+    if wb.tree.last_style_triggered_relayout || wb.tree.layout_dirty || wb.pending_layout { return 29; }
+    if (wb.styles.cache_hits() + wb.styles.cache_misses()) != u64(total_nodes) { return 30; }
+
+    // Frame 4: Static repeat with Registry C -> 0 evals, 0 cache hits, 0 misses, 0 token clones, 0 layout runs!
+    let hits_before_f4 = wb.styles.cache_hits();
+    let misses_before_f4 = wb.styles.cache_misses();
+    let layouts_before_f4 = wb.layout_runs;
+    let dl4 = wb.build_draw_list(env^);
+    if dl4.op_count() != dl3.op_count() { return 31; }
+    if wb.tree.last_style_evals != 0 { return 32; }
+    if wb.styles.cache_hits() != hits_before_f4 || wb.styles.cache_misses() != misses_before_f4 { return 33; }
+    if wb.tree.last_style_token_copies != 0 { return 34; }
+    if wb.layout_runs != layouts_before_f4 { return 35; }
+
+    return 0;
+}
+
+
 
 
