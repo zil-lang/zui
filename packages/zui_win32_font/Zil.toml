@@ -1,0 +1,7 @@
+[package]
+root = "lib.zil"
+tests = ["test_win32_font.zil"]
+
+[dependencies]
+zui_abi = { path = "../zui_abi" }
+zui_text = { path = "../zui_text" }
