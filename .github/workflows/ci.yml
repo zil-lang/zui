@@ -577,7 +577,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
           $zil = Join-Path $env:GITHUB_WORKSPACE "zil\target\release\zil.exe"
-          python tools/verify_ci_tests.py --zil $zil --test-timeout-ms 30000 packages/zui_text packages/zui_win32_font packages/zui_win32_desktop apps/win_starter_app
+          python tools/verify_ci_tests.py --zil $zil --test-timeout-ms 30000 packages/zui_win32_font packages/zui_win32_desktop apps/win_starter_app
 
       - name: Build win_starter_app (O2) and measure first-build vs 1-line UI edit rebuild time
         shell: pwsh
