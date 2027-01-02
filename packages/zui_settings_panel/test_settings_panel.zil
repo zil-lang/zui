@@ -1160,4 +1160,124 @@ pub fn test_settings_workbench_hidpi_100_125_200() -> i32 {
     return 0;
 }
 
+// Test 12 (W1 Fine-Grained ZSS Style Dirty-Tracking & Zero-Scan Static Repaint):
+//   - Second `build_draw_list(env)` with 0 input:
+//       * `bindings_scanned == 0`, `layout_runs` delta == 0, `zss_reparses == 0`
+//       * `styles.cache_hits()` delta == 0 (down from 17 -> 0!)
+//       * `tree.last_style_evals == 0`, `tree.last_style_token_copies == 0`
+//   - Single control interactions (`drag_scale_to` and single switch toggle):
+//       * `styles.cache_hits()` delta strictly > 0 and << 17 (ONLY dirty control(s) re-evaluated!)
+//       * `tree.last_style_token_copies == 0`, rendered style & state update accurately
+//   - Focus on `display_name_input_node_id`:
+//       * Only focused node re-evaluated (`<< 17`), `foc:bd-main` border updates & focus ring renders
+//   - Disabled lock toggle:
+//       * Only disabled-bound nodes re-evaluated (`< 17`), `dis:bg-dis` / `dis:tx-dis` apply cleanly
+//   - Theme switch (dark -> light):
+//       * Global stamp invalidates and refreshes all visible nodes (`== 17`), `zss_reparses == 0`,
+//         and subsequent static repaint drops right back to 0 cache hits!
+pub fn test_w1_static_repaint_zero_style_cache_hits_and_dirty_node_incremental_eval() -> i32 {
+    let root_id = zui_abi.RootId.new(61u64, 1u64);
+    let env = zui_abi.LayoutEnv.desktop(560.0, 420.0, 1.0, 1u64);
+    var wb = sp.SettingsWorkbench.new_with_fonts(root_id, zui_text.FontRegistry.with_default_linux_fonts());
+
+    // Frame 1 (cold mount + initial layout)
+    let dl1 = wb.build_draw_list(env^);
+    if dl1.op_count() < 5 { return 1; }
+    let total_nodes = wb.tree.node_count();
+    if total_nodes < 17 { return 2; }
+
+    let hits_after_f1 = wb.styles.cache_hits();
+    let parses_after_f1 = wb.styles.zss_parse_count();
+    let layouts_after_f1 = wb.layout_runs;
+
+    // 1. Static repaint (same env, 0 input): MUST be O(1) with ZERO style cache hits and ZERO evals!
+    let dl2 = wb.build_draw_list(env^);
+    if dl2.op_count() != dl1.op_count() { return 3; }
+    if wb.last_sync_bindings_scanned != 0 { return 4; }
+    if wb.layout_runs != layouts_after_f1 { return 5; }
+    if wb.styles.zss_parse_count() != parses_after_f1 || wb.zss_reparses != 0u64 { return 6; }
+    let static_hits_delta = wb.styles.cache_hits() - hits_after_f1;
+    if static_hits_delta != 0u64 { return 7; }
+    if wb.tree.last_style_evals != 0 || wb.tree.last_style_token_copies != 0 { return 8; }
+
+    // 2. Single control interaction A: slider drag `drag_scale_to(260.0)`
+    //    MUST evaluate ONLY the 1 dirty slider bar node (`cache_hits` delta == 1 << 17)!
+    let hits_before_drag = wb.styles.cache_hits();
+    let rep_drag = wb.drag_scale_to(260.0, env^);
+    if rep_drag.bindings_evaluated != 1 || rep_drag.zss_reparses != 0 { return 9; }
+    let drag_hits_delta = wb.styles.cache_hits() - hits_before_drag;
+    if drag_hits_delta == 0u64 || drag_hits_delta > 2u64 { return 10; }
+    if wb.tree.last_style_evals != 1 || wb.tree.last_style_token_copies != 0 { return 11; }
+    let sidx = wb.tree.find_index_by_node_id(wb.slider_bar_node_id);
+    if zui_abi.f64_abs(wb.tree.nodes.as_slice()[sidx].resolved_style.width - 260.0) > 0.01 { return 12; }
+
+    // Flushing layout via `build_draw_list` after `drag_scale_to` reuses all 17 already-clean styles (0 redundant cache hits!)
+    let hits_before_drag_flush = wb.styles.cache_hits();
+    let _ = wb.build_draw_list(env^);
+    if wb.styles.cache_hits() - hits_before_drag_flush != 0u64 { return 13; }
+    if wb.tree.last_style_evals != 0 || wb.tree.last_style_token_copies != 0 { return 14; }
+    if zui_abi.f64_abs(wb.tree.nodes.as_slice()[sidx].rect.w - 260.0) > 0.5 { return 15; }
+
+    // 3. Single control interaction B: focus `display_name_input_node_id` -> ONLY 1 dirty node evaluated!
+    let dn_idx = wb.tree.find_index_by_node_id(wb.display_name_input_node_id);
+    let active_dark = wb.themes.effective_theme(env.high_contrast);
+    let bd_unfocused = wb.tree.nodes.as_slice()[dn_idx].resolved_style.border_color;
+    let hits_before_focus = wb.styles.cache_hits();
+    let _ = wb.focus_node_with_ime(wb.display_name_input_node_id, env^);
+    let dl_focused = wb.build_draw_list(env^);
+    let focus_hits_delta = wb.styles.cache_hits() - hits_before_focus;
+    if focus_hits_delta != 1u64 || wb.tree.last_style_evals != 1 || wb.tree.last_style_token_copies != 0 { return 16; }
+    let bd_focused = wb.tree.nodes.as_slice()[dn_idx].resolved_style.border_color;
+    if zui_style.linear_rgba_approx_eq(bd_unfocused, bd_focused, 0.01) { return 17; }
+    if !zui_style.linear_rgba_approx_eq(bd_focused, active_dark.main.default_shade(), 0.01) { return 18; }
+    if !wb.tree.nodes.as_slice()[dn_idx].has_caret || dl_focused.op_count() < dl1.op_count() { return 19; }
+
+    // 4. Single control interaction C: switch toggle via keyboard Space after focusing `high_refresh_switch_node_id`
+    let sw_idx = wb.tree.find_index_by_node_id(wb.high_refresh_switch_node_id);
+    let _ = wb.focus.focus_node(wb.tree~, wb.high_refresh_switch_node_id);
+    let _ = wb.build_draw_list(env^);
+    let hits_before_sw = wb.styles.cache_hits();
+    let r_sw = wb.handle_key_event(space_key_event(250u64));
+    if !r_sw.handled || !wb.is_high_refresh_enabled() { return 20; }
+    let _ = wb.build_draw_list(env^);
+    let sw_hits_delta = wb.styles.cache_hits() - hits_before_sw;
+    if sw_hits_delta == 0u64 || sw_hits_delta > 2u64 { return 21; }
+    if !wb.tree.nodes.as_slice()[sw_idx].checked || wb.tree.last_style_token_copies != 0 { return 22; }
+
+    // 5. Disabled lock: updates ONLY disabled-bound nodes (strictly < total_nodes), applies `dis:bg-dis`!
+    let theme_idx = wb.tree.find_index_by_node_id(wb.theme_btn_node_id);
+    let hits_before_dis = wb.styles.cache_hits();
+    let _ = wb.graph.set_bool(wb.sig_disabled_lock, true);
+    let _ = wb.build_draw_list(env^);
+    let dis_hits_delta = wb.styles.cache_hits() - hits_before_dis;
+    if dis_hits_delta == 0u64 || dis_hits_delta >= u64(total_nodes) { return 23; }
+    let rs_dis = wb.tree.nodes.as_slice()[theme_idx].resolved_style;
+    if !zui_style.linear_rgba_approx_eq(rs_dis.bg_color, active_dark.disabled_bg_color(), 0.001) { return 24; }
+    if !zui_style.linear_rgba_approx_eq(rs_dis.text_color, active_dark.disabled_fg_color(), 0.001) { return 25; }
+
+    // Unlock disabled lock before theme switch
+    let _ = wb.graph.set_bool(wb.sig_disabled_lock, false);
+    let _ = wb.build_draw_list(env^);
+
+    // 6. Global invalidation: dark -> light theme switch refreshes ALL visible nodes cleanly with 0 ZSS reparses!
+    let undo_idx = wb.tree.find_index_by_node_id(wb.undo_btn_node_id);
+    let bg_undo_dark = wb.tree.nodes.as_slice()[undo_idx].resolved_style.bg_color;
+    let hits_before_theme = wb.styles.cache_hits();
+    let _ = wb.graph.set_bool(wb.sig_dark_theme, false);
+    let _ = wb.build_draw_list(env^);
+    let theme_hits_delta = wb.styles.cache_hits() - hits_before_theme;
+    if theme_hits_delta != u64(total_nodes) || wb.tree.last_style_evals != total_nodes { return 26; }
+    if wb.styles.zss_parse_count() != parses_after_f1 || wb.zss_reparses != 0u64 { return 27; }
+    if wb.tree.last_style_token_copies != 0 { return 28; }
+    let bg_undo_light = wb.tree.nodes.as_slice()[undo_idx].resolved_style.bg_color;
+    if zui_style.linear_rgba_approx_eq(bg_undo_dark, bg_undo_light, 0.05) { return 29; }
+
+    // 7. Static repaint right after theme switch drops immediately back to 0 cache hits!
+    let hits_after_theme = wb.styles.cache_hits();
+    let _ = wb.build_draw_list(env^);
+    if wb.styles.cache_hits() != hits_after_theme || wb.tree.last_style_evals != 0 { return 30; }
+    return 0;
+}
+
+
 
