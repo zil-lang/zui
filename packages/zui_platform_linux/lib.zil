@@ -18,6 +18,7 @@ import std.env as env;
 import std.fs as fs;
 import std.int as std_int;
 import std.string as string;
+import std.utf8 as utf8;
 
 extern "C" fn dlopen(filename: u8^&, flags: i32) -> c_handle;
 extern "C" fn dlsym(handle: c_handle, symbol: u8^&) -> c_handle;
@@ -30,6 +31,9 @@ extern "C" fn clock_gettime(clk_id: i32, tp: i64~&) -> i32;
 extern "C" fn socket(domain: i32, sock_type: i32, protocol: i32) -> i32;
 extern "C" fn socketpair(domain: i32, sock_type: i32, protocol: i32, sv: i32~&) -> i32;
 extern "C" fn connect(sockfd: i32, addr: u8^&, addrlen: u32) -> i32;
+extern "C" fn bind(sockfd: i32, addr: u8^&, addrlen: u32) -> i32;
+extern "C" fn listen(sockfd: i32, backlog: i32) -> i32;
+extern "C" fn unlink(pathname: u8^&) -> i32;
 extern "C" fn close(fd: i32) -> i32;
 extern "C" fn sendmsg(sockfd: i32, msg: u64^&, flags: i32) -> i64;
 extern "C" fn recvmsg(sockfd: i32, msg: u64~&, flags: i32) -> i64;
@@ -1247,71 +1251,23 @@ impl WaylandTextInputBridge {
             self.clear_pending();
             return zui_host.EditStatus.SessionRevoked;
         }
-        let batch_st = session.begin_batch(self.active_session_id);
-        let batch_ok = batch_st match {
-            zui_host.EditStatus.Accepted => { true }
-            _ => { false }
-        };
-        if !batch_ok {
-            self.clear_pending();
-            return batch_st;
-        }
-
-        var status = zui_host.EditStatus.Accepted;
-
-        // 1. Optional delete_surrounding_text around current caret (UTF-8 byte lengths per Wayland spec).
-        if self.pending_has_delete && (self.pending_delete_before > 0 || self.pending_delete_after > 0) {
-            let caret = session.sel_active_byte;
-            let doc_len = session.committed_bytes().len();
-            let del_start = zui_abi.i64_max(0, caret - self.pending_delete_before);
-            let del_end = zui_abi.i64_min(doc_len, caret + self.pending_delete_after);
-            let seq = self.next_req_seq;
-            self.next_req_seq += 1u64;
-            status = session.replace_range(
-                self.active_session_id,
-                session.doc_rev,
-                seq,
-                zui_host.TextIndexUnit.Utf8Byte,
-                del_start,
-                del_end,
-                ""
-            );
-        }
-
-        // 2. Commit string (single commit mutation).
-        let ok_so_far = status match { zui_host.EditStatus.Accepted => { true } _ => { false } };
-        if ok_so_far && self.pending_has_commit {
-            let seq = self.next_req_seq;
-            self.next_req_seq += 1u64;
-            status = session.commit_preedit(
-                self.active_session_id,
-                session.doc_rev,
-                seq,
-                string.as_bytes(self.pending_commit^)
-            );
-        }
-
-        // 3. Preedit update (or clear preedit if empty string delivered without commit).
-        let ok_after_commit = status match { zui_host.EditStatus.Accepted => { true } _ => { false } };
-        if ok_after_commit && self.pending_has_preedit {
-            let pbytes = string.as_bytes(self.pending_preedit^);
-            let seq = self.next_req_seq;
-            self.next_req_seq += 1u64;
-            if pbytes.len() == 0 && session.preedit_active {
-                status = session.cancel_preedit(self.active_session_id, seq);
-            } else if pbytes.len() > 0 {
-                let cursor = zui_abi.i64_clamp(self.pending_preedit_cursor, 0, pbytes.len());
-                status = session.set_preedit(
-                    self.active_session_id,
-                    session.doc_rev,
-                    seq,
-                    pbytes,
-                    cursor
-                );
-            }
-        }
-
-        let _ = session.end_batch(self.active_session_id);
+        var seq = self.next_req_seq;
+        let status = wl_apply_ti_ops_atomic(
+            session,
+            self.active_session_id,
+            seq~,
+            self.pending_has_delete,
+            self.pending_delete_before,
+            self.pending_delete_after,
+            self.pending_has_commit,
+            string.as_bytes(self.pending_commit^),
+            self.pending_has_preedit,
+            false,
+            string.as_bytes(self.pending_preedit^),
+            self.pending_preedit_cursor,
+            self.pending_preedit_cursor
+        );
+        self.next_req_seq = seq;
         self.clear_pending();
         return status;
     }
@@ -1932,23 +1888,43 @@ impl WaylandHost {
 }
 
 // ============================================================================
-// Part 3: AT-SPI Accessibility Bridge (§5.7)
+// Part 3: AT-SPI2 Accessibility Bridge & D-Bus v1 Wire Protocol (§5.7)
 // ============================================================================
 
-// Standard AT-SPI2 AtspiRole numeric constants.
+// Standard AT-SPI2 AtspiRole numeric constants (from at-spi2-core atspi-constants.h).
 pub fn atspi_role_canvas() -> u32 { return 6u32; }
 pub fn atspi_role_check_box() -> u32 { return 7u32; }
 pub fn atspi_role_frame() -> u32 { return 23u32; }
+pub fn atspi_role_label() -> u32 { return 29u32; }
 pub fn atspi_role_list() -> u32 { return 31u32; }
 pub fn atspi_role_list_item() -> u32 { return 32u32; }
 pub fn atspi_role_page_tab() -> u32 { return 37u32; }
 pub fn atspi_role_page_tab_list() -> u32 { return 38u32; }
 pub fn atspi_role_panel() -> u32 { return 39u32; }
+pub fn atspi_role_password_text() -> u32 { return 40u32; }
 pub fn atspi_role_popup_menu() -> u32 { return 41u32; }
 pub fn atspi_role_push_button() -> u32 { return 43u32; }
+pub fn atspi_role_slider() -> u32 { return 51u32; }
 pub fn atspi_role_split_pane() -> u32 { return 53u32; }
 pub fn atspi_role_status_bar() -> u32 { return 54u32; }
 pub fn atspi_role_text() -> u32 { return 61u32; }
+pub fn atspi_role_toggle_button() -> u32 { return 62u32; }
+
+// Standard AT-SPI2 AtspiStateType bit positions (64-bit bitset serialized as D-Bus `au` [lo, hi]).
+pub fn atspi_state_checked() -> u64 { return 1u64 << 4u64; }
+pub fn atspi_state_defunct() -> u64 { return 1u64 << 6u64; }
+pub fn atspi_state_editable() -> u64 { return 1u64 << 7u64; }
+pub fn atspi_state_enabled() -> u64 { return 1u64 << 8u64; }
+pub fn atspi_state_expandable() -> u64 { return 1u64 << 9u64; }
+pub fn atspi_state_expanded() -> u64 { return 1u64 << 10u64; }
+pub fn atspi_state_focusable() -> u64 { return 1u64 << 11u64; }
+pub fn atspi_state_focused() -> u64 { return 1u64 << 12u64; }
+pub fn atspi_state_modal() -> u64 { return 1u64 << 16u64; }
+pub fn atspi_state_selected() -> u64 { return 1u64 << 24u64; }
+pub fn atspi_state_sensitive() -> u64 { return 1u64 << 25u64; }
+pub fn atspi_state_showing() -> u64 { return 1u64 << 26u64; }
+pub fn atspi_state_visible() -> u64 { return 1u64 << 30u64; }
+pub fn atspi_state_read_only() -> u64 { return 1u64 << 41u64; }
 
 pub fn map_role_to_atspi(role: zui_host.SemanticsRole) -> u32 {
     role match {
@@ -1968,6 +1944,89 @@ pub fn map_role_to_atspi(role: zui_host.SemanticsRole) -> u32 {
     };
 }
 
+// Node-aware AT-SPI2 role mapping refining ToggleButton, PasswordText, Slider, and Label
+// while preserving exact base mappings for Button/Checkbox/TextInput/List/ListItem/Frame/Panel.
+pub fn map_node_to_atspi_role(node: zui_host.SemanticsNode^) -> u32 {
+    return node.role match {
+        zui_host.SemanticsRole.Button => {
+            if (node.action_mask & zui_host.act_toggle()) != 0u32 {
+                atspi_role_toggle_button()
+            } else {
+                atspi_role_push_button()
+            }
+        }
+        zui_host.SemanticsRole.TextInput => {
+            if node.flags.password {
+                atspi_role_password_text()
+            } else {
+                atspi_role_text()
+            }
+        }
+        zui_host.SemanticsRole.Panel => {
+            if (node.action_mask & zui_host.act_set_value()) != 0u32 {
+                atspi_role_slider()
+            } else {
+                atspi_role_panel()
+            }
+        }
+        zui_host.SemanticsRole.Status => {
+            if node.flags.read_only && node.action_mask == 0u32 {
+                atspi_role_label()
+            } else {
+                atspi_role_status_bar()
+            }
+        }
+        _ => map_role_to_atspi(node.role),
+    };
+}
+
+pub fn compute_atspi_state_bits(n: zui_host.SemanticsNode^, defunct: bool) -> u64 {
+    if defunct {
+        return atspi_state_defunct();
+    }
+    var bits: u64 = 0u64;
+    if n.flags.enabled {
+        bits = bits | atspi_state_enabled() | atspi_state_sensitive();
+    }
+    if !n.flags.hidden {
+        bits = bits | atspi_state_visible();
+        if n.has_bounds && !n.bounds.is_empty() {
+            bits = bits | atspi_state_showing();
+        }
+    }
+    if n.flags.focusable {
+        bits = bits | atspi_state_focusable();
+    }
+    if n.flags.focused {
+        bits = bits | atspi_state_focused();
+    }
+    if n.flags.checked {
+        bits = bits | atspi_state_checked();
+    }
+    if n.flags.selected {
+        bits = bits | atspi_state_selected();
+    }
+    if n.flags.expanded {
+        bits = bits | atspi_state_expanded() | atspi_state_expandable();
+    } else if (n.action_mask & (zui_host.act_expand() | zui_host.act_collapse())) != 0u32 {
+        bits = bits | atspi_state_expandable();
+    }
+    if n.flags.modal {
+        bits = bits | atspi_state_modal();
+    }
+    if n.flags.read_only {
+        bits = bits | atspi_state_read_only();
+    }
+    let is_text = n.role match {
+        zui_host.SemanticsRole.TextInput => true,
+        _ => false,
+    };
+    if is_text && !n.flags.read_only && n.flags.enabled {
+        bits = bits | atspi_state_editable();
+    }
+    return bits;
+}
+
 pub fn build_atspi_object_path(node_id: u64) -> string.String {
     var out = string.empty();
     string.append(out~, "/org/a11y/atspi/accessible/", 256) match { .ok(_) => {} .err(_) => {} };
@@ -1980,6 +2039,915 @@ pub fn build_atspi_object_path(node_id: u64) -> string.String {
     }
     string.append(out~, num_bytes.as_slice(), 256) match { .ok(_) => {} .err(_) => {} };
     return out;
+}
+
+pub fn parse_atspi_object_path(path: [u8]^) -> i64 {
+    let prefix = "/org/a11y/atspi/accessible/";
+    if path.len() <= prefix.len() {
+        return -1;
+    }
+    var i: i64 = 0;
+    while i < prefix.len() {
+        if path[i] != prefix[i] {
+            return -1;
+        }
+        i += 1;
+    }
+    var acc: i64 = 0;
+    while i < path.len() {
+        let b = path[i];
+        if b < 48u8 || b > 57u8 {
+            return -1;
+        }
+        acc = acc * 10 + i64(b - 48u8);
+        i += 1;
+    }
+    return acc;
+}
+
+// --- Real Linux AT-SPI2 / D-Bus Environment & Kernel AF_UNIX Socket Probe ---
+
+fn atspi_bytes_eq(a: [u8]^, b: [u8]^) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    var i: i64 = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn dbus_hex_nibble(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 { return i32(b - 48u8); }
+    if b >= 65u8 && b <= 70u8 { return i32(b - 65u8) + 10; }
+    if b >= 97u8 && b <= 102u8 { return i32(b - 97u8) + 10; }
+    return -1;
+}
+
+fn dbus_unescape_value(src: [u8]^, start: i64, end: i64, out: Vec<u8>~) {
+    out.clear();
+    var i = start;
+    while i < end {
+        if src[i] == 37u8 && i + 2 < end {
+            let hi = dbus_hex_nibble(src[i + 1]);
+            let lo = dbus_hex_nibble(src[i + 2]);
+            if hi >= 0 && lo >= 0 {
+                out.push(u8((hi << 4) | lo));
+                i += 3;
+            } else {
+                out.push(src[i]);
+                i += 1;
+            }
+        } else {
+            out.push(src[i]);
+            i += 1;
+        }
+    }
+}
+
+fn dbus_slice_starts_with(buf: [u8]^, off: i64, end: i64, pat: [u8]^) -> bool {
+    if off < 0 || off + pat.len() > end {
+        return false;
+    }
+    var i: i64 = 0;
+    while i < pat.len() {
+        if buf[off + i] != pat[i] {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// Parse D-Bus Unix transport address (`unix:path=/run/...[,guid=...]` or `unix:abstract=/tmp/...[,guid=...]`).
+// Scans semicolon-separated address entries cleanly.
+pub fn dbus_parse_unix_address(
+    addr_utf8: [u8]^,
+    out_is_abstract: bool~,
+    out_path: string.String~
+) -> bool {
+    out_is_abstract.* = false;
+    string.clear(out_path);
+    var entry_start: i64 = 0;
+    let total = addr_utf8.len();
+    while entry_start < total {
+        var entry_end = entry_start;
+        while entry_end < total && addr_utf8[entry_end] != 59u8 { // ';'
+            entry_end += 1;
+        }
+        if dbus_slice_starts_with(addr_utf8, entry_start, entry_end, "unix:") {
+            var kv_start = entry_start + 5;
+            while kv_start < entry_end {
+                var kv_end = kv_start;
+                while kv_end < entry_end && addr_utf8[kv_end] != 44u8 { // ','
+                    kv_end += 1;
+                }
+                if dbus_slice_starts_with(addr_utf8, kv_start, kv_end, "path=") {
+                    var dec: Vec<u8> = Vec.new();
+                    dbus_unescape_value(addr_utf8, kv_start + 5, kv_end, dec~);
+                    if dec.len() > 0 && dec.len() < 107 {
+                        string.append(out_path, dec.as_slice(), 256) match { .ok(_) => {} .err(_) => {} };
+                        out_is_abstract.* = false;
+                        return true;
+                    }
+                } else if dbus_slice_starts_with(addr_utf8, kv_start, kv_end, "abstract=") {
+                    var dec: Vec<u8> = Vec.new();
+                    dbus_unescape_value(addr_utf8, kv_start + 9, kv_end, dec~);
+                    if dec.len() > 0 && dec.len() < 106 {
+                        string.append(out_path, dec.as_slice(), 256) match { .ok(_) => {} .err(_) => {} };
+                        out_is_abstract.* = true;
+                        return true;
+                    }
+                }
+                kv_start = kv_end + 1;
+            }
+        }
+        entry_start = entry_end + 1;
+    }
+    return false;
+}
+
+fn dbus_build_sockaddr_un(is_abstract: bool, path: [u8]^, out_addr: Vec<u8>~) -> u32 {
+    out_addr.clear();
+    let _ = out_addr.reserve(110);
+    // AF_UNIX = 1 (u16 little-endian)
+    out_addr.push(1u8);
+    out_addr.push(0u8);
+    if is_abstract {
+        // Linux abstract Unix namespace: leading NUL byte, NO trailing NUL included in addrlen.
+        out_addr.push(0u8);
+        var i: i64 = 0;
+        while i < path.len() && out_addr.len() < 110 {
+            out_addr.push(path[i]);
+            i += 1;
+        }
+        let addrlen = u32(out_addr.len());
+        while out_addr.len() < 110 {
+            out_addr.push(0u8);
+        }
+        return addrlen;
+    }
+    var i: i64 = 0;
+    while i < path.len() && out_addr.len() < 109 {
+        out_addr.push(path[i]);
+        i += 1;
+    }
+    out_addr.push(0u8);
+    let addrlen = u32(out_addr.len());
+    while out_addr.len() < 110 {
+        out_addr.push(0u8);
+    }
+    return addrlen;
+}
+
+pub struct AtSpiBusProbe {
+    pub atspi_env_set: bool,
+    pub session_bus_env_set: bool,
+    pub selected_is_abstract: bool,
+    pub selected_address: string.String,
+    pub socket_path: string.String,
+    pub socket_reachable: bool,
+    pub last_errno: i32,
+}
+
+// Probe an explicit D-Bus Unix address (`unix:path=...` or `unix:abstract=...`) using a real
+// Linux kernel AF_UNIX socket connect(2) syscall. Zero crashes when absent/unreachable.
+pub fn probe_dbus_unix_address(addr_utf8: [u8]^) -> AtSpiBusProbe {
+    var sel_addr = string.empty();
+    string.append(sel_addr~, addr_utf8, 1024) match { .ok(_) => {} .err(_) => {} };
+    var is_abs = false;
+    var sock_path = string.empty();
+    let parsed = dbus_parse_unix_address(addr_utf8, is_abs~, sock_path~);
+    if !parsed {
+        return AtSpiBusProbe {
+            atspi_env_set: false,
+            session_bus_env_set: false,
+            selected_is_abstract: false,
+            selected_address: sel_addr,
+            socket_path: sock_path,
+            socket_reachable: false,
+            last_errno: 22, // EINVAL
+        };
+    }
+
+    var fd: i32 = -1;
+    // AF_UNIX = 1, SOCK_STREAM | SOCK_CLOEXEC = 524289
+    trust { fd = socket(1, 524289, 0); }
+    if fd < 0 {
+        let err = wl_last_errno_from_sym(wl_resolve_errno_sym());
+        return AtSpiBusProbe {
+            atspi_env_set: false,
+            session_bus_env_set: false,
+            selected_is_abstract: is_abs,
+            selected_address: sel_addr,
+            socket_path: sock_path,
+            socket_reachable: false,
+            last_errno: err,
+        };
+    }
+
+    var addr_buf: Vec<u8> = Vec.new();
+    let addrlen = dbus_build_sockaddr_un(is_abs, string.as_bytes(sock_path^), addr_buf~);
+    var rc: i32 = -1;
+    let asl = addr_buf.as_slice();
+    trust { rc = connect(fd, asl[0].^&, addrlen); }
+    let err = if rc == 0 { 0 } else { wl_last_errno_from_sym(wl_resolve_errno_sym()) };
+    trust { let _ = close(fd); }
+
+    return AtSpiBusProbe {
+        atspi_env_set: false,
+        session_bus_env_set: false,
+        selected_is_abstract: is_abs,
+        selected_address: sel_addr,
+        socket_path: sock_path,
+        socket_reachable: rc == 0,
+        last_errno: err,
+    };
+}
+
+// Probe real Linux environment (`AT_SPI_BUS_ADDRESS`, fallback `DBUS_SESSION_BUS_ADDRESS`)
+// and verify live kernel AF_UNIX reachability without ever crashing in headless CI.
+pub fn probe_atspi_bus() -> AtSpiBusProbe {
+    var atspi_addr = string.empty();
+    let has_atspi = env.get("AT_SPI_BUS_ADDRESS") match {
+        Option.Some(v) => {
+            if v.len() > 0 {
+                string.append(atspi_addr~, v.as_slice(), 1024) match { .ok(_) => {} .err(_) => {} };
+                true
+            } else {
+                false
+            }
+        }
+        Option.None() => false,
+    };
+
+    var session_addr = string.empty();
+    let has_session = env.get("DBUS_SESSION_BUS_ADDRESS") match {
+        Option.Some(v) => {
+            if v.len() > 0 {
+                string.append(session_addr~, v.as_slice(), 1024) match { .ok(_) => {} .err(_) => {} };
+                true
+            } else {
+                false
+            }
+        }
+        Option.None() => false,
+    };
+
+    if has_atspi {
+        var res = probe_dbus_unix_address(string.as_bytes(atspi_addr^));
+        res.atspi_env_set = true;
+        res.session_bus_env_set = has_session;
+        return res;
+    }
+    if has_session {
+        var res = probe_dbus_unix_address(string.as_bytes(session_addr^));
+        res.atspi_env_set = false;
+        res.session_bus_env_set = true;
+        return res;
+    }
+    return AtSpiBusProbe {
+        atspi_env_set: false,
+        session_bus_env_set: false,
+        selected_is_abstract: false,
+        selected_address: string.empty(),
+        socket_path: string.empty(),
+        socket_reachable: false,
+        last_errno: 2, // ENOENT
+    };
+}
+
+// Create a real Linux AF_UNIX listening socket (filesystem or Linux abstract namespace)
+// for deterministic kernel probe verification in tests. Caller closes fd via `wl_close_fd`.
+pub fn dbus_create_test_unix_listener(is_abstract: bool, path_utf8: [u8]^) -> i32 {
+    if path_utf8.len() == 0 || path_utf8.len() >= 106 {
+        return -1;
+    }
+    if !is_abstract {
+        let cs = linux_make_cstr(path_utf8);
+        let sl = cs.as_slice();
+        trust { let _ = unlink(sl[0].^&); }
+    }
+    var fd: i32 = -1;
+    trust { fd = socket(1, 524289, 0); }
+    if fd < 0 {
+        return -1;
+    }
+    var addr_buf: Vec<u8> = Vec.new();
+    let addrlen = dbus_build_sockaddr_un(is_abstract, path_utf8, addr_buf~);
+    let asl = addr_buf.as_slice();
+    var brc: i32 = -1;
+    var lrc: i32 = -1;
+    trust {
+        brc = bind(fd, asl[0].^&, addrlen);
+        if brc == 0 {
+            lrc = listen(fd, 4);
+        }
+    }
+    if brc != 0 || lrc != 0 {
+        trust { let _ = close(fd); }
+        return -1;
+    }
+    return fd;
+}
+
+pub fn dbus_unlink_path(path_utf8: [u8]^) {
+    if path_utf8.len() > 0 {
+        let cs = linux_make_cstr(path_utf8);
+        let sl = cs.as_slice();
+        trust { let _ = unlink(sl[0].^&); }
+    }
+}
+
+// --- Real D-Bus Wire Protocol v1 (Little-Endian `'l'`) Binary Framing ---
+
+pub fn dbus_msg_type_method_call() -> u8 { return 1u8; }
+pub fn dbus_msg_type_method_return() -> u8 { return 2u8; }
+pub fn dbus_msg_type_error() -> u8 { return 3u8; }
+pub fn dbus_msg_type_signal() -> u8 { return 4u8; }
+
+fn dbus_align_off(off: i64, align: i64) -> i64 {
+    if align <= 1 {
+        return off;
+    }
+    let rem = off % align;
+    if rem == 0 {
+        return off;
+    }
+    return off + (align - rem);
+}
+
+fn dbus_pad_to(buf: Vec<u8>~, align: i64) {
+    let target = dbus_align_off(buf.len(), align);
+    while buf.len() < target {
+        buf.push(0u8);
+    }
+}
+
+fn dbus_f64_to_u64_bits(v: f64) -> u64 {
+    var x = v;
+    trust { return (x.^&.cast.<u64>()).*; }
+}
+
+fn dbus_u64_bits_to_f64(bits: u64) -> f64 {
+    var b = bits;
+    trust { return (b.^&.cast.<f64>()).*; }
+}
+
+pub fn dbus_append_u32(buf: Vec<u8>~, v: u32) {
+    dbus_pad_to(buf, 4);
+    wl_push_u32_le(buf, v);
+}
+
+pub fn dbus_append_i32(buf: Vec<u8>~, v: i32) {
+    dbus_append_u32(buf, u32(v));
+}
+
+pub fn dbus_append_bool(buf: Vec<u8>~, v: bool) {
+    dbus_append_u32(buf, if v { 1u32 } else { 0u32 });
+}
+
+pub fn dbus_append_f64(buf: Vec<u8>~, v: f64) {
+    dbus_pad_to(buf, 8);
+    let bits = dbus_f64_to_u64_bits(v);
+    wl_push_u32_le(buf, u32(bits & 4294967295u64));
+    wl_push_u32_le(buf, u32((bits >> 32u64) & 4294967295u64));
+}
+
+// D-Bus string / object path: 4-byte aligned u32 byte_len (EXCLUDING trailing NUL) + UTF-8 bytes + NUL.
+pub fn dbus_append_str(buf: Vec<u8>~, s: [u8]^) {
+    dbus_pad_to(buf, 4);
+    wl_push_u32_le(buf, u32(s.len()));
+    var i: i64 = 0;
+    while i < s.len() {
+        buf.push(s[i]);
+        i += 1;
+    }
+    buf.push(0u8);
+}
+
+pub fn dbus_append_u32_array(buf: Vec<u8>~, vals: [u32]^) {
+    dbus_pad_to(buf, 4);
+    wl_push_u32_le(buf, u32(vals.len() * 4));
+    var i: i64 = 0;
+    while i < vals.len() {
+        wl_push_u32_le(buf, vals[i]);
+        i += 1;
+    }
+}
+
+pub fn dbus_read_u32(buf: [u8]^, off: i64, limit: i64, out_val: u32~) -> i64 {
+    let a = dbus_align_off(off, 4);
+    if a < 0 || a + 4 > limit || a + 4 > buf.len() {
+        return -1;
+    }
+    out_val.* = wl_read_u32_le(buf, a);
+    return a + 4;
+}
+
+pub fn dbus_read_i32(buf: [u8]^, off: i64, limit: i64, out_val: i32~) -> i64 {
+    var u: u32 = 0u32;
+    let next = dbus_read_u32(buf, off, limit, u~);
+    if next < 0 {
+        return -1;
+    }
+    out_val.* = i32(u);
+    return next;
+}
+
+pub fn dbus_read_bool(buf: [u8]^, off: i64, limit: i64, out_val: bool~) -> i64 {
+    var u: u32 = 0u32;
+    let next = dbus_read_u32(buf, off, limit, u~);
+    if next < 0 || (u != 0u32 && u != 1u32) {
+        return -1;
+    }
+    out_val.* = u == 1u32;
+    return next;
+}
+
+pub fn dbus_read_f64(buf: [u8]^, off: i64, limit: i64, out_val: f64~) -> i64 {
+    let a = dbus_align_off(off, 8);
+    if a < 0 || a + 8 > limit || a + 8 > buf.len() {
+        return -1;
+    }
+    let lo = u64(wl_read_u32_le(buf, a));
+    let hi = u64(wl_read_u32_le(buf, a + 4));
+    out_val.* = dbus_u64_bits_to_f64(lo | (hi << 32u64));
+    return a + 8;
+}
+
+pub fn dbus_read_str(buf: [u8]^, off: i64, limit: i64, out_s: string.String~) -> i64 {
+    let a = dbus_align_off(off, 4);
+    if a < 0 || a + 4 > limit || a + 4 > buf.len() {
+        return -1;
+    }
+    let slen = i64(wl_read_u32_le(buf, a));
+    let data_start = a + 4;
+    if slen < 0 || data_start + slen + 1 > limit || data_start + slen + 1 > buf.len() {
+        return -1;
+    }
+    if buf[data_start + slen] != 0u8 {
+        return -1;
+    }
+    var tmp: Vec<u8> = Vec.new();
+    let _ = tmp.reserve(slen);
+    var i: i64 = 0;
+    while i < slen {
+        tmp.push(buf[data_start + i]);
+        i += 1;
+    }
+    string.clear(out_s);
+    string.append(out_s, tmp.as_slice(), 65536) match { .ok(_) => {} .err(_) => {} };
+    return data_start + slen + 1;
+}
+
+pub fn dbus_read_u32_array(buf: [u8]^, off: i64, limit: i64, out_vals: Vec<u32>~) -> i64 {
+    let a = dbus_align_off(off, 4);
+    if a < 0 || a + 4 > limit || a + 4 > buf.len() {
+        return -1;
+    }
+    let byte_len = i64(wl_read_u32_le(buf, a));
+    if byte_len < 0 || (byte_len % 4) != 0 || a + 4 + byte_len > limit || a + 4 + byte_len > buf.len() {
+        return -1;
+    }
+    out_vals.clear();
+    var pos = a + 4;
+    let end = pos + byte_len;
+    while pos < end {
+        out_vals.push(wl_read_u32_le(buf, pos));
+        pos += 4;
+    }
+    return end;
+}
+
+pub struct DbusMessage {
+    pub msg_type: u8,
+    pub flags: u8,
+    pub protocol_version: u8,
+    pub serial: u32,
+    pub reply_serial: u32,
+    pub path: string.String,
+    pub interface_name: string.String,
+    pub member: string.String,
+    pub error_name: string.String,
+    pub destination: string.String,
+    pub sender: string.String,
+    pub signature: string.String,
+    pub body: Vec<u8>,
+}
+
+impl DbusMessage {
+    pub fn method_call(
+        serial: u32,
+        path: [u8]^,
+        iface: [u8]^,
+        member: [u8]^,
+        signature: [u8]^,
+        body: Vec<u8>
+    ) -> DbusMessage {
+        var s_path = string.empty();
+        string.append(s_path~, path, 1024) match { .ok(_) => {} .err(_) => {} };
+        var s_iface = string.empty();
+        string.append(s_iface~, iface, 1024) match { .ok(_) => {} .err(_) => {} };
+        var s_member = string.empty();
+        string.append(s_member~, member, 1024) match { .ok(_) => {} .err(_) => {} };
+        var s_sig = string.empty();
+        string.append(s_sig~, signature, 256) match { .ok(_) => {} .err(_) => {} };
+        return DbusMessage {
+            msg_type: dbus_msg_type_method_call(),
+            flags: 0u8,
+            protocol_version: 1u8,
+            serial: serial,
+            reply_serial: 0u32,
+            path: s_path,
+            interface_name: s_iface,
+            member: s_member,
+            error_name: string.empty(),
+            destination: string.empty(),
+            sender: string.empty(),
+            signature: s_sig,
+            body: body,
+        };
+    }
+
+    pub fn method_return(
+        serial: u32,
+        reply_serial: u32,
+        signature: [u8]^,
+        body: Vec<u8>
+    ) -> DbusMessage {
+        var s_sig = string.empty();
+        string.append(s_sig~, signature, 256) match { .ok(_) => {} .err(_) => {} };
+        return DbusMessage {
+            msg_type: dbus_msg_type_method_return(),
+            flags: 0u8,
+            protocol_version: 1u8,
+            serial: serial,
+            reply_serial: reply_serial,
+            path: string.empty(),
+            interface_name: string.empty(),
+            member: string.empty(),
+            error_name: string.empty(),
+            destination: string.empty(),
+            sender: string.empty(),
+            signature: s_sig,
+            body: body,
+        };
+    }
+
+    pub fn error_reply(
+        serial: u32,
+        reply_serial: u32,
+        error_name: [u8]^,
+        error_text: [u8]^
+    ) -> DbusMessage {
+        var s_err = string.empty();
+        string.append(s_err~, error_name, 1024) match { .ok(_) => {} .err(_) => {} };
+        var s_sig = string.empty();
+        string.append(s_sig~, "s", 16) match { .ok(_) => {} .err(_) => {} };
+        var body: Vec<u8> = Vec.new();
+        dbus_append_str(body~, error_text);
+        return DbusMessage {
+            msg_type: dbus_msg_type_error(),
+            flags: 0u8,
+            protocol_version: 1u8,
+            serial: serial,
+            reply_serial: reply_serial,
+            path: string.empty(),
+            interface_name: string.empty(),
+            member: string.empty(),
+            error_name: s_err,
+            destination: string.empty(),
+            sender: string.empty(),
+            signature: s_sig,
+            body: body,
+        };
+    }
+}
+
+fn dbus_push_header_field_str(buf: Vec<u8>~, code: u8, sig_char: u8, val: [u8]^) {
+    dbus_pad_to(buf, 8);
+    buf.push(code);
+    // Variant signature: length 1, sig_char, NUL -> total 4 bytes from 8-byte boundary -> 4-byte aligned!
+    buf.push(1u8);
+    buf.push(sig_char);
+    buf.push(0u8);
+    dbus_append_str(buf, val);
+}
+
+fn dbus_push_header_field_u32(buf: Vec<u8>~, code: u8, val: u32) {
+    dbus_pad_to(buf, 8);
+    buf.push(code);
+    buf.push(1u8);
+    buf.push(117u8); // 'u'
+    buf.push(0u8);
+    wl_push_u32_le(buf, val);
+}
+
+fn dbus_push_header_field_sig(buf: Vec<u8>~, code: u8, sig: [u8]^) {
+    dbus_pad_to(buf, 8);
+    buf.push(code);
+    buf.push(1u8);
+    buf.push(103u8); // 'g'
+    buf.push(0u8);
+    let n = if sig.len() > 255 { 255 } else { sig.len() };
+    buf.push(u8(n));
+    var i: i64 = 0;
+    while i < n {
+        buf.push(sig[i]);
+        i += 1;
+    }
+    buf.push(0u8);
+}
+
+// Encode a D-Bus Wire Protocol v1 little-endian ('l') binary frame.
+pub fn dbus_encode_message(msg: DbusMessage^) -> Vec<u8> {
+    var out: Vec<u8> = Vec.new();
+    let _ = out.reserve(64 + msg.body.len());
+    // Fixed 12-byte header
+    out.push(108u8); // 'l' (little-endian)
+    out.push(msg.msg_type);
+    out.push(msg.flags);
+    out.push(1u8);   // D-Bus protocol major version 1
+    wl_push_u32_le(out~, u32(msg.body.len()));
+    let eff_serial = if msg.serial == 0u32 { 1u32 } else { msg.serial };
+    wl_push_u32_le(out~, eff_serial);
+    // Placeholder for header fields array byte length at bytes 12..16
+    wl_push_u32_le(out~, 0u32);
+
+    let path_b = string.as_bytes(msg.path^);
+    if path_b.len() > 0 {
+        dbus_push_header_field_str(out~, 1u8, 111u8, path_b); // PATH ('o')
+    }
+    let iface_b = string.as_bytes(msg.interface_name^);
+    if iface_b.len() > 0 {
+        dbus_push_header_field_str(out~, 2u8, 115u8, iface_b); // INTERFACE ('s')
+    }
+    let member_b = string.as_bytes(msg.member^);
+    if member_b.len() > 0 {
+        dbus_push_header_field_str(out~, 3u8, 115u8, member_b); // MEMBER ('s')
+    }
+    let err_b = string.as_bytes(msg.error_name^);
+    if err_b.len() > 0 {
+        dbus_push_header_field_str(out~, 4u8, 115u8, err_b); // ERROR_NAME ('s')
+    }
+    if msg.reply_serial != 0u32 {
+        dbus_push_header_field_u32(out~, 5u8, msg.reply_serial); // REPLY_SERIAL ('u')
+    }
+    let dest_b = string.as_bytes(msg.destination^);
+    if dest_b.len() > 0 {
+        dbus_push_header_field_str(out~, 6u8, 115u8, dest_b); // DESTINATION ('s')
+    }
+    let sender_b = string.as_bytes(msg.sender^);
+    if sender_b.len() > 0 {
+        dbus_push_header_field_str(out~, 7u8, 115u8, sender_b); // SENDER ('s')
+    }
+    let sig_b = string.as_bytes(msg.signature^);
+    if sig_b.len() > 0 {
+        dbus_push_header_field_sig(out~, 8u8, sig_b); // SIGNATURE ('g')
+    }
+
+    // Patch exact header fields array length (excluding trailing 8-byte header alignment padding).
+    let fields_len = u32(out.len() - 16);
+    {
+        let ms = out.as_mut_slice();
+        ms[12] = u8(fields_len & 255u32);
+        ms[13] = u8((fields_len >> 8u32) & 255u32);
+        ms[14] = u8((fields_len >> 16u32) & 255u32);
+        ms[15] = u8((fields_len >> 24u32) & 255u32);
+    }
+
+    // Body starts on exact 8-byte boundary.
+    dbus_pad_to(out~, 8);
+    let bsl = msg.body.as_slice();
+    var i: i64 = 0;
+    while i < bsl.len() {
+        out.push(bsl[i]);
+        i += 1;
+    }
+    return out;
+}
+
+// Compute expected total D-Bus v1 frame length from the first 16 bytes (or -1 if invalid).
+pub fn dbus_frame_total_len(prefix16: [u8]^) -> i64 {
+    if prefix16.len() < 16 {
+        return -1;
+    }
+    if prefix16[0] != 108u8 || prefix16[3] != 1u8 {
+        return -1;
+    }
+    let body_len = i64(wl_read_u32_le(prefix16, 4));
+    let serial = wl_read_u32_le(prefix16, 8);
+    let fields_len = i64(wl_read_u32_le(prefix16, 12));
+    if serial == 0u32 || body_len < 0 || fields_len < 0 || body_len > 16777216 || fields_len > 1048576 {
+        return -1;
+    }
+    let body_start = dbus_align_off(16 + fields_len, 8);
+    return body_start + body_len;
+}
+
+// Decode a D-Bus Wire Protocol v1 little-endian ('l') binary frame.
+pub fn dbus_decode_message(wire: [u8]^) -> Option<DbusMessage> {
+    if wire.len() < 16 {
+        return Option.<DbusMessage>.None();
+    }
+    if wire[0] != 108u8 || wire[3] != 1u8 {
+        return Option.<DbusMessage>.None();
+    }
+    let msg_type = wire[1];
+    let flags = wire[2];
+    let body_len = i64(wl_read_u32_le(wire, 4));
+    let serial = wl_read_u32_le(wire, 8);
+    let fields_len = i64(wl_read_u32_le(wire, 12));
+    if serial == 0u32 {
+        return Option.<DbusMessage>.None();
+    }
+    let fields_end = 16 + fields_len;
+    let body_start = dbus_align_off(fields_end, 8);
+    if fields_end > wire.len() || body_start + body_len > wire.len() {
+        return Option.<DbusMessage>.None();
+    }
+
+    var reply_serial: u32 = 0u32;
+    var path = string.empty();
+    var iface = string.empty();
+    var member = string.empty();
+    var err_name = string.empty();
+    var dest = string.empty();
+    var sender = string.empty();
+    var sig = string.empty();
+
+    var pos: i64 = 16;
+    while pos < fields_end {
+        pos = dbus_align_off(pos, 8);
+        if pos >= fields_end {
+            break;
+        }
+        if pos + 3 > fields_end {
+            return Option.<DbusMessage>.None();
+        }
+        let code = wire[pos];
+        pos += 1;
+        let vsig_len = i64(wire[pos]);
+        if vsig_len <= 0 || pos + 1 + vsig_len >= fields_end || wire[pos + 1 + vsig_len] != 0u8 {
+            return Option.<DbusMessage>.None();
+        }
+        let vsig_byte = wire[pos + 1];
+        pos += 1 + vsig_len + 1;
+
+        if vsig_len == 1 && (vsig_byte == 115u8 || vsig_byte == 111u8) {
+            var tmp_s = string.empty();
+            let next = dbus_read_str(wire, pos, fields_end, tmp_s~);
+            if next < 0 {
+                return Option.<DbusMessage>.None();
+            }
+            pos = next;
+            let tb = string.as_bytes(tmp_s^);
+            if code == 1u8 { string.clear(path~); string.append(path~, tb, 1024) match { .ok(_) => {} .err(_) => {} }; }
+            else if code == 2u8 { string.clear(iface~); string.append(iface~, tb, 1024) match { .ok(_) => {} .err(_) => {} }; }
+            else if code == 3u8 { string.clear(member~); string.append(member~, tb, 1024) match { .ok(_) => {} .err(_) => {} }; }
+            else if code == 4u8 { string.clear(err_name~); string.append(err_name~, tb, 1024) match { .ok(_) => {} .err(_) => {} }; }
+            else if code == 6u8 { string.clear(dest~); string.append(dest~, tb, 1024) match { .ok(_) => {} .err(_) => {} }; }
+            else if code == 7u8 { string.clear(sender~); string.append(sender~, tb, 1024) match { .ok(_) => {} .err(_) => {} }; }
+        } else if vsig_len == 1 && vsig_byte == 117u8 {
+            var uval: u32 = 0u32;
+            let next = dbus_read_u32(wire, pos, fields_end, uval~);
+            if next < 0 {
+                return Option.<DbusMessage>.None();
+            }
+            pos = next;
+            if code == 5u8 { reply_serial = uval; }
+        } else if vsig_len == 1 && vsig_byte == 103u8 {
+            if pos >= fields_end {
+                return Option.<DbusMessage>.None();
+            }
+            let glen = i64(wire[pos]);
+            if pos + 1 + glen >= fields_end || wire[pos + 1 + glen] != 0u8 {
+                return Option.<DbusMessage>.None();
+            }
+            var gbytes: Vec<u8> = Vec.new();
+            var k: i64 = 0;
+            while k < glen {
+                gbytes.push(wire[pos + 1 + k]);
+                k += 1;
+            }
+            if code == 8u8 {
+                string.clear(sig~);
+                string.append(sig~, gbytes.as_slice(), 256) match { .ok(_) => {} .err(_) => {} };
+            }
+            pos += 1 + glen + 1;
+        } else {
+            return Option.<DbusMessage>.None();
+        }
+    }
+
+    var body: Vec<u8> = Vec.new();
+    let _ = body.reserve(body_len);
+    var bi: i64 = 0;
+    while bi < body_len {
+        body.push(wire[body_start + bi]);
+        bi += 1;
+    }
+
+    return Option.<DbusMessage>.Some(DbusMessage {
+        msg_type: msg_type,
+        flags: flags,
+        protocol_version: 1u8,
+        serial: serial,
+        reply_serial: reply_serial,
+        path: path,
+        interface_name: iface,
+        member: member,
+        error_name: err_name,
+        destination: dest,
+        sender: sender,
+        signature: sig,
+        body: body,
+    });
+}
+
+fn dbus_recv_exact_bytes(fd: i32, count: i64, out: Vec<u8>~, timeout_ms: i32) -> bool {
+    if fd < 0 || count < 0 {
+        return false;
+    }
+    if count == 0 {
+        return true;
+    }
+    let sym_errno = wl_resolve_errno_sym();
+    var poll_buf: Vec<u8> = Vec.new();
+    var k: i64 = 0;
+    while k < 8 { poll_buf.push(0u8); k += 1; }
+    var chunk: Vec<u8> = Vec.new();
+    let _ = chunk.reserve(count);
+    k = 0;
+    while k < count { chunk.push(0u8); k += 1; }
+
+    let start_ns = monotonic_now_ns();
+    let budget_ns = if timeout_ms <= 0 { 0u64 } else { u64(timeout_ms) *% 1000000u64 };
+    let deadline_ns = start_ns +% budget_ns;
+
+    var got: i64 = 0;
+    while got < count {
+        let need = count - got;
+        var tmp: Vec<u8> = Vec.new();
+        var ti: i64 = 0;
+        while ti < need { tmp.push(0u8); ti += 1; }
+        let n = wl_recv_nonblocking(fd, tmp.as_mut_slice(), sym_errno);
+        if n > 0 {
+            let tsl = tmp.as_slice();
+            var j: i64 = 0;
+            while j < n {
+                out.push(tsl[j]);
+                j += 1;
+            }
+            got += n;
+        } else if n < 0 {
+            return false;
+        } else {
+            let now_ns = monotonic_now_ns();
+            if now_ns >= deadline_ns {
+                return false;
+            }
+            let rem_ms = i32(((deadline_ns - now_ns) + 999999u64) / 1000000u64);
+            let wms = if rem_ms > 50 { 50 } else if rem_ms < 1 { 1 } else { rem_ms };
+            let rc = wl_poll_fd(fd, 1u16, wms, poll_buf.as_mut_slice());
+            if rc < 0 {
+                let err = wl_last_errno_from_sym(sym_errno);
+                if err != 4 {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+pub fn dbus_send_message(fd: i32, msg: DbusMessage^) -> bool {
+    let wire = dbus_encode_message(msg);
+    return wl_send_wire_packet(fd, wire.as_slice());
+}
+
+pub fn dbus_recv_message(fd: i32, timeout_ms: i32) -> Option<DbusMessage> {
+    var frame: Vec<u8> = Vec.new();
+    let _ = frame.reserve(64);
+    if !dbus_recv_exact_bytes(fd, 16, frame~, timeout_ms) {
+        return Option.<DbusMessage>.None();
+    }
+    let total_len = dbus_frame_total_len(frame.as_slice());
+    if total_len < 16 {
+        return Option.<DbusMessage>.None();
+    }
+    let rem = total_len - 16;
+    if rem > 0 {
+        if !dbus_recv_exact_bytes(fd, rem, frame~, timeout_ms) {
+            return Option.<DbusMessage>.None();
+        }
+    }
+    return dbus_decode_message(frame.as_slice());
 }
 
 pub enum AtSpiActionKind {
@@ -1999,6 +2967,12 @@ pub struct AtSpiAccessibleNode {
     pub value: string.String,
     pub focused: bool,
     pub enabled: bool,
+    pub focusable: bool,
+    pub checked: bool,
+    pub editable: bool,
+    pub visible: bool,
+    pub defunct: bool,
+    pub state_bits: u64,
     pub has_bounds: bool,
     pub bounds: zui_abi.RectF,
     pub action_mask: u32,
@@ -2010,6 +2984,11 @@ pub struct AtSpiBridge {
     pub rev: u64,
     pub focused_node_id: u64,
     pub nodes: Vec<AtSpiAccessibleNode>,
+    pub next_reply_serial: u32,
+    pub dispatched_actions_count: u64,
+    pub rejected_actions_count: u64,
+    pub last_set_text_payload: string.String,
+    pub last_set_value_f64: f64,
 }
 
 impl AtSpiBridge {
@@ -2020,6 +2999,11 @@ impl AtSpiBridge {
             rev: 0u64,
             focused_node_id: 0u64,
             nodes: Vec.new(),
+            next_reply_serial: 1u32,
+            dispatched_actions_count: 0u64,
+            rejected_actions_count: 0u64,
+            last_set_text_payload: string.empty(),
+            last_set_value_f64: 0.0,
         };
     }
 
@@ -2042,17 +3026,25 @@ impl AtSpiBridge {
             string.append(name_copy~, string.as_bytes(n.name^), 65536) match { .ok(_) => {} .err(_) => {} };
             var val_copy = string.empty();
             string.append(val_copy~, string.as_bytes(n.value^), 65536) match { .ok(_) => {} .err(_) => {} };
+            let st_bits = compute_atspi_state_bits(n, false);
+            let is_editable = (st_bits & atspi_state_editable()) != 0u64;
 
             self.nodes.push(AtSpiAccessibleNode {
                 node_id: n.node_id,
                 parent_id: n.parent_id,
                 binding: n.binding,
                 object_path: build_atspi_object_path(n.node_id),
-                atspi_role: map_role_to_atspi(n.role),
+                atspi_role: map_node_to_atspi_role(n),
                 name: name_copy,
                 value: val_copy,
                 focused: n.flags.focused,
                 enabled: n.flags.enabled,
+                focusable: n.flags.focusable,
+                checked: n.flags.checked,
+                editable: is_editable,
+                visible: !n.flags.hidden,
+                defunct: false,
+                state_bits: st_bits,
                 has_bounds: n.has_bounds,
                 bounds: n.bounds,
                 action_mask: n.action_mask,
@@ -2073,6 +3065,15 @@ impl AtSpiBridge {
             i += 1;
         }
         return -1;
+    }
+
+    fn alloc_reply_serial(self~) -> u32 {
+        let s = self.next_reply_serial;
+        self.next_reply_serial = self.next_reply_serial +% 1u32;
+        if self.next_reply_serial == 0u32 {
+            self.next_reply_serial = 1u32;
+        }
+        return s;
     }
 
     // Translate incoming AT-SPI action (DoAction/GrabFocus/SetText/Cancel) into
@@ -2099,6 +3100,295 @@ impl AtSpiBridge {
             item_key: zui_abi.ItemKey.invalid(),
         };
         return tree.validate_action(req);
+    }
+
+    fn outcome_to_dbus_reply(
+        self~,
+        req_serial: u32,
+        outcome: zui_host.SemanticsActionOutcome
+    ) -> DbusMessage {
+        let rser = self.alloc_reply_serial();
+        return outcome match {
+            zui_host.SemanticsActionOutcome.Accepted => {
+                self.dispatched_actions_count += 1u64;
+                var body: Vec<u8> = Vec.new();
+                dbus_append_bool(body~, true);
+                DbusMessage.method_return(rser, req_serial, "b", body)
+            }
+            zui_host.SemanticsActionOutcome.RejectedStaleTree => {
+                self.rejected_actions_count += 1u64;
+                DbusMessage.error_reply(rser, req_serial, "org.a11y.atspi.Error.StaleTree", "tree_gen rotated")
+            }
+            zui_host.SemanticsActionOutcome.RejectedRevokedNode => {
+                self.rejected_actions_count += 1u64;
+                DbusMessage.error_reply(rser, req_serial, "org.a11y.atspi.Error.DefunctNode", "binding revoked or node missing")
+            }
+            zui_host.SemanticsActionOutcome.RejectedDisabled => {
+                self.rejected_actions_count += 1u64;
+                DbusMessage.error_reply(rser, req_serial, "org.a11y.atspi.Error.Disabled", "node disabled or hidden")
+            }
+            zui_host.SemanticsActionOutcome.RejectedIncompleteContent => {
+                self.rejected_actions_count += 1u64;
+                DbusMessage.error_reply(rser, req_serial, "org.a11y.atspi.Error.IncompleteContent", "incomplete content")
+            }
+            zui_host.SemanticsActionOutcome.RejectedUnsupportedAction => {
+                self.rejected_actions_count += 1u64;
+                DbusMessage.error_reply(rser, req_serial, "org.a11y.atspi.Error.UnsupportedAction", "action not supported")
+            }
+        };
+    }
+
+    fn is_node_live_in_tree(self^, tree: zui_host.SemanticsTree^, node_id: u64, binding: zui_abi.BindingId) -> bool {
+        if !self.root.eq(tree.root) || self.tree_gen == 0u64 || self.tree_gen != tree.tree_gen {
+            return false;
+        }
+        let ts = tree.nodes.as_slice();
+        var i: i64 = 0;
+        while i < ts.len() {
+            if ts[i].node_id == node_id {
+                return ts[i].binding.eq(binding);
+            }
+            i += 1;
+        }
+        return false;
+    }
+
+    // Dispatch an authentic AT-SPI2 D-Bus METHOD_CALL (`org.a11y.atspi.Accessible`, `Action`,
+    // `Component`, `EditableText`, `Value`) against synced snapshot + live `SemanticsTree`.
+    pub fn dispatch_atspi_dbus_call(
+        self~,
+        tree: zui_host.SemanticsTree^,
+        req: DbusMessage^
+    ) -> DbusMessage {
+        let node_id_i64 = parse_atspi_object_path(string.as_bytes(req.path^));
+        if node_id_i64 < 0 {
+            let rser = self.alloc_reply_serial();
+            return DbusMessage.error_reply(rser, req.serial, "org.freedesktop.DBus.Error.UnknownObject", "invalid AT-SPI object path");
+        }
+        let node_id = u64(node_id_i64);
+        let idx = self.find_node_index(node_id);
+        let iface = string.as_bytes(req.interface_name^);
+        let member = string.as_bytes(req.member^);
+
+        // 1. org.a11y.atspi.Accessible
+        if atspi_bytes_eq(iface, "org.a11y.atspi.Accessible") {
+            if atspi_bytes_eq(member, "GetState") {
+                var bits: u64 = atspi_state_defunct();
+                if idx >= 0 {
+                    let n = self.nodes.as_slice()[idx]^;
+                    if !n.defunct && self.is_node_live_in_tree(tree, node_id, n.binding) {
+                        bits = n.state_bits;
+                    }
+                }
+                let lo = u32(bits & 4294967295u64);
+                let hi = u32((bits >> 32u64) & 4294967295u64);
+                var words: [u32; 2] = [lo, hi];
+                var body: Vec<u8> = Vec.new();
+                dbus_append_u32_array(body~, words[0..2]);
+                let rser = self.alloc_reply_serial();
+                return DbusMessage.method_return(rser, req.serial, "au", body);
+            }
+            if idx < 0 {
+                let rser = self.alloc_reply_serial();
+                return DbusMessage.error_reply(rser, req.serial, "org.a11y.atspi.Error.DefunctNode", "node not found");
+            }
+            if atspi_bytes_eq(member, "GetRole") {
+                let role = self.nodes.as_slice()[idx].atspi_role;
+                var body: Vec<u8> = Vec.new();
+                dbus_append_u32(body~, role);
+                let rser = self.alloc_reply_serial();
+                return DbusMessage.method_return(rser, req.serial, "u", body);
+            }
+            if atspi_bytes_eq(member, "GetName") {
+                var body: Vec<u8> = Vec.new();
+                dbus_append_str(body~, string.as_bytes(self.nodes.as_slice()[idx].name^));
+                let rser = self.alloc_reply_serial();
+                return DbusMessage.method_return(rser, req.serial, "s", body);
+            }
+            if atspi_bytes_eq(member, "GetChildCount") {
+                var count: i32 = 0;
+                let ns = self.nodes.as_slice();
+                var ci: i64 = 0;
+                while ci < ns.len() {
+                    if ns[ci].parent_id == node_id {
+                        count += 1;
+                    }
+                    ci += 1;
+                }
+                var body: Vec<u8> = Vec.new();
+                dbus_append_i32(body~, count);
+                let rser = self.alloc_reply_serial();
+                return DbusMessage.method_return(rser, req.serial, "i", body);
+            }
+            if atspi_bytes_eq(member, "GetParent") {
+                let pid = self.nodes.as_slice()[idx].parent_id;
+                var body: Vec<u8> = Vec.new();
+                if pid == 0u64 {
+                    dbus_append_str(body~, "/org/a11y/atspi/null");
+                } else {
+                    let ppath = build_atspi_object_path(pid);
+                    dbus_append_str(body~, string.as_bytes(ppath^));
+                }
+                let rser = self.alloc_reply_serial();
+                return DbusMessage.method_return(rser, req.serial, "o", body);
+            }
+        }
+
+        if idx < 0 {
+            self.rejected_actions_count += 1u64;
+            let rser = self.alloc_reply_serial();
+            return DbusMessage.error_reply(rser, req.serial, "org.a11y.atspi.Error.DefunctNode", "node not found");
+        }
+        let binding = self.nodes.as_slice()[idx].binding;
+        let amask = self.nodes.as_slice()[idx].action_mask;
+
+        // 2. org.a11y.atspi.Action
+        if atspi_bytes_eq(iface, "org.a11y.atspi.Action") {
+            if atspi_bytes_eq(member, "GetNActions") {
+                var nact: i32 = 0;
+                if (amask & (zui_host.act_click() | zui_host.act_toggle())) != 0u32 { nact += 1; }
+                if (amask & zui_host.act_cancel()) != 0u32 { nact += 1; }
+                var body: Vec<u8> = Vec.new();
+                dbus_append_i32(body~, nact);
+                let rser = self.alloc_reply_serial();
+                return DbusMessage.method_return(rser, req.serial, "i", body);
+            }
+            if atspi_bytes_eq(member, "DoAction") {
+                var act_index: i32 = 0;
+                let bsl = req.body.as_slice();
+                if bsl.len() >= 4 {
+                    let _ = dbus_read_i32(bsl, 0, bsl.len(), act_index~);
+                }
+                let bit = if act_index == 1 && (amask & zui_host.act_cancel()) != 0u32 {
+                    zui_host.act_cancel()
+                } else if (amask & zui_host.act_toggle()) != 0u32 {
+                    zui_host.act_toggle()
+                } else {
+                    zui_host.act_click()
+                };
+                let sreq = zui_host.SemanticsActionRequest {
+                    root: self.root,
+                    tree_gen: self.tree_gen,
+                    node_id: node_id,
+                    binding: binding,
+                    action_bit: bit,
+                    item_key: zui_abi.ItemKey.invalid(),
+                };
+                let outcome = tree.validate_action(sreq);
+                return self.outcome_to_dbus_reply(req.serial, outcome);
+            }
+        }
+
+        // 3. org.a11y.atspi.Component
+        if atspi_bytes_eq(iface, "org.a11y.atspi.Component") {
+            if atspi_bytes_eq(member, "GrabFocus") {
+                let sreq = zui_host.SemanticsActionRequest {
+                    root: self.root,
+                    tree_gen: self.tree_gen,
+                    node_id: node_id,
+                    binding: binding,
+                    action_bit: zui_host.act_focus(),
+                    item_key: zui_abi.ItemKey.invalid(),
+                };
+                let outcome = tree.validate_action(sreq);
+                return self.outcome_to_dbus_reply(req.serial, outcome);
+            }
+            if atspi_bytes_eq(member, "GetExtents") {
+                if !self.is_node_live_in_tree(tree, node_id, binding) {
+                    let rser = self.alloc_reply_serial();
+                    return DbusMessage.error_reply(rser, req.serial, "org.a11y.atspi.Error.StaleTree", "tree or binding stale");
+                }
+                let n = self.nodes.as_slice()[idx]^;
+                if !n.has_bounds {
+                    let rser = self.alloc_reply_serial();
+                    return DbusMessage.error_reply(rser, req.serial, "org.a11y.atspi.Error.BoundsUnavailable", "surface bounds invalidated");
+                }
+                var body: Vec<u8> = Vec.new();
+                dbus_append_i32(body~, i32(zui_abi.f64_round(n.bounds.x)));
+                dbus_append_i32(body~, i32(zui_abi.f64_round(n.bounds.y)));
+                dbus_append_i32(body~, i32(zui_abi.f64_round(n.bounds.w)));
+                dbus_append_i32(body~, i32(zui_abi.f64_round(n.bounds.h)));
+                let rser = self.alloc_reply_serial();
+                return DbusMessage.method_return(rser, req.serial, "(iiii)", body);
+            }
+        }
+
+        // 4. org.a11y.atspi.EditableText
+        if atspi_bytes_eq(iface, "org.a11y.atspi.EditableText") {
+            if atspi_bytes_eq(member, "SetTextContents") {
+                var new_text = string.empty();
+                let bsl = req.body.as_slice();
+                if dbus_read_str(bsl, 0, bsl.len(), new_text~) < 0 {
+                    let rser = self.alloc_reply_serial();
+                    return DbusMessage.error_reply(rser, req.serial, "org.freedesktop.DBus.Error.InvalidArgs", "expected string body");
+                }
+                let sreq = zui_host.SemanticsActionRequest {
+                    root: self.root,
+                    tree_gen: self.tree_gen,
+                    node_id: node_id,
+                    binding: binding,
+                    action_bit: zui_host.act_set_value(),
+                    item_key: zui_abi.ItemKey.invalid(),
+                };
+                let outcome = tree.validate_action(sreq);
+                let ok = outcome match { zui_host.SemanticsActionOutcome.Accepted => true, _ => false };
+                if ok {
+                    string.clear(self.last_set_text_payload~);
+                    string.append(self.last_set_text_payload~, string.as_bytes(new_text^), 65536) match { .ok(_) => {} .err(_) => {} };
+                }
+                return self.outcome_to_dbus_reply(req.serial, outcome);
+            }
+        }
+
+        // 5. org.a11y.atspi.Value
+        if atspi_bytes_eq(iface, "org.a11y.atspi.Value") {
+            if atspi_bytes_eq(member, "SetCurrentValue") {
+                var v: f64 = 0.0;
+                let bsl = req.body.as_slice();
+                if dbus_read_f64(bsl, 0, bsl.len(), v~) < 0 {
+                    let rser = self.alloc_reply_serial();
+                    return DbusMessage.error_reply(rser, req.serial, "org.freedesktop.DBus.Error.InvalidArgs", "expected double body");
+                }
+                let sreq = zui_host.SemanticsActionRequest {
+                    root: self.root,
+                    tree_gen: self.tree_gen,
+                    node_id: node_id,
+                    binding: binding,
+                    action_bit: zui_host.act_set_value(),
+                    item_key: zui_abi.ItemKey.invalid(),
+                };
+                let outcome = tree.validate_action(sreq);
+                let ok = outcome match { zui_host.SemanticsActionOutcome.Accepted => true, _ => false };
+                if ok {
+                    self.last_set_value_f64 = v;
+                }
+                return self.outcome_to_dbus_reply(req.serial, outcome);
+            }
+            if atspi_bytes_eq(member, "GetCurrentValue") {
+                var body: Vec<u8> = Vec.new();
+                dbus_append_f64(body~, self.last_set_value_f64);
+                let rser = self.alloc_reply_serial();
+                return DbusMessage.method_return(rser, req.serial, "d", body);
+            }
+        }
+
+        let rser = self.alloc_reply_serial();
+        return DbusMessage.error_reply(rser, req.serial, "org.freedesktop.DBus.Error.UnknownMethod", "unsupported AT-SPI method");
+    }
+
+    // Receive one binary D-Bus v1 call over AF_UNIX `fd`, dispatch it, and write back the binary reply.
+    pub fn serve_one_dbus_call_on_fd(
+        self~,
+        fd: i32,
+        tree: zui_host.SemanticsTree^,
+        timeout_ms: i32
+    ) -> bool {
+        let req = dbus_recv_message(fd, timeout_ms) match {
+            Option.Some(m) => m,
+            Option.None() => { return false; }
+        };
+        let reply = self.dispatch_atspi_dbus_call(tree, req^);
+        return dbus_send_message(fd, reply^);
     }
 }
 
@@ -3893,6 +5183,10 @@ pub fn wl_encode_u32_le(buf: Vec<u8>~, v: u32) {
     wl_push_u32_le(buf, v);
 }
 
+pub fn wl_encode_i32_le(buf: Vec<u8>~, v: i32) {
+    wl_push_i32_le(buf, v);
+}
+
 pub fn wl_create_unix_socketpair() -> (i32, i32) {
     var fds: [i32; 2] = [-1, -1];
     var rc: i32 = -1;
@@ -3917,6 +5211,60 @@ pub fn wl_send_wire_packet(fd: i32, packet: [u8]^) -> bool {
         sent_total += n;
     }
     return true;
+}
+
+// Read available Wayland wire bytes from an AF_UNIX fd up to `max_bytes` within `timeout_ms`.
+// Returns bytes appended to `out` (0 on timeout, -1 on EOF/error).
+pub fn wl_recv_wire_bytes_poll(fd: i32, out: Vec<u8>~, timeout_ms: i32) -> i64 {
+    if fd < 0 {
+        return -1;
+    }
+    let sym_errno = wl_resolve_errno_sym();
+    var poll_buf: Vec<u8> = Vec.new();
+    var k: i64 = 0;
+    while k < 8 { poll_buf.push(0u8); k += 1; }
+    var tmp: Vec<u8> = Vec.new();
+    k = 0;
+    while k < 4096 { tmp.push(0u8); k += 1; }
+
+    var total: i64 = 0;
+    let first_n = wl_recv_nonblocking(fd, tmp.as_mut_slice(), sym_errno);
+    if first_n > 0 {
+        let tsl = tmp.as_slice();
+        var i: i64 = 0;
+        while i < first_n { out.push(tsl[i]); i += 1; }
+        total += first_n;
+    } else if first_n < 0 {
+        return -1;
+    } else if timeout_ms > 0 {
+        let rc = wl_poll_fd(fd, 1u16, timeout_ms, poll_buf.as_mut_slice());
+        if rc > 0 {
+            let n2 = wl_recv_nonblocking(fd, tmp.as_mut_slice(), sym_errno);
+            if n2 > 0 {
+                let tsl = tmp.as_slice();
+                var i: i64 = 0;
+                while i < n2 { out.push(tsl[i]); i += 1; }
+                total += n2;
+            } else if n2 < 0 {
+                return -1;
+            }
+        }
+    }
+    // Drain any immediately buffered follow-up bytes without blocking.
+    var drains: i32 = 0;
+    while drains < 16 {
+        let n = wl_recv_nonblocking(fd, tmp.as_mut_slice(), sym_errno);
+        if n > 0 {
+            let tsl = tmp.as_slice();
+            var i: i64 = 0;
+            while i < n { out.push(tsl[i]); i += 1; }
+            total += n;
+            drains += 1;
+        } else {
+            break;
+        }
+    }
+    return total;
 }
 
 pub fn wl_close_fd(fd: i32) {
@@ -3949,6 +5297,661 @@ fn wl_push_str(buf: Vec<u8>~, s: [u8]^) {
             pad -= 1;
         }
     }
+}
+
+pub fn wl_encode_str(buf: Vec<u8>~, s: [u8]^) {
+    wl_push_str(buf, s);
+}
+
+// Wayland allow-null string wire encoding:
+// NULL string encodes as u32(0) (4 bytes); non-null string encodes as u32(len+1) + bytes + NUL + 4-byte pad.
+pub fn wl_encode_nullable_str(buf: Vec<u8>~, is_null: bool, s: [u8]^) {
+    if is_null {
+        wl_push_u32_le(buf, 0u32);
+    } else {
+        wl_push_str(buf, s);
+    }
+}
+
+pub fn wl_nullable_str_wire_len(is_null: bool, s: [u8]^) -> i64 {
+    if is_null {
+        return 4;
+    }
+    return wl_str_wire_len(s);
+}
+
+// Decode a Wayland wire string (supporting allow-null: u32 len == 0 -> is_null=true).
+// Returns next byte offset aligned to 4-byte boundary, or -1 if malformed/out-of-bounds.
+pub fn wl_decode_wire_str(
+    buf: [u8]^,
+    off: i64,
+    limit: i64,
+    out_is_null: bool~,
+    out_text: string.String~
+) -> i64 {
+    out_is_null.* = false;
+    string.clear(out_text);
+    if off < 0 || off + 4 > limit || off + 4 > buf.len() {
+        return -1;
+    }
+    let slen = i64(wl_read_u32_le(buf, off));
+    if slen == 0 {
+        out_is_null.* = true;
+        return off + 4;
+    }
+    let rem = slen % 4;
+    let padded = slen + (if rem == 0 { 0 } else { 4 - rem });
+    let data_start = off + 4;
+    if data_start + padded > limit || data_start + padded > buf.len() {
+        return -1;
+    }
+    // Wayland non-null string MUST be NUL-terminated at index slen - 1.
+    if buf[data_start + slen - 1] != 0u8 {
+        return -1;
+    }
+    let text_len = slen - 1;
+    if text_len > 0 {
+        var tmp: Vec<u8> = Vec.new();
+        let _ = tmp.reserve(text_len);
+        var i: i64 = 0;
+        while i < text_len {
+            tmp.push(buf[data_start + i]);
+            i += 1;
+        }
+        let sl = tmp.as_slice();
+        if utf8.locate(sl, 0, 0).error >= 0 {
+            return -1;
+        }
+        let ok_app = string.append(out_text, sl, 65536) match {
+            .ok(_) => true,
+            .err(_) => false,
+        };
+        if !ok_app {
+            string.clear(out_text);
+            return -1;
+        }
+    }
+    return data_start + padded;
+}
+
+pub fn wl_read_wire_u32_le(buf: [u8]^, off: i64) -> u32 {
+    return wl_read_u32_le(buf, off);
+}
+
+pub fn wl_read_wire_i32_le(buf: [u8]^, off: i64) -> i32 {
+    return wl_read_i32_le(buf, off);
+}
+
+// --- Wayland `zwp_text_input_manager_v3` & `zwp_text_input_v3` Wire Protocol Constants & Encoders ---
+// Official text-input-unstable-v3.xml opcodes, content hints, and content purposes.
+
+pub fn wl_ti_hint_none() -> u32 { return 0u32; }
+pub fn wl_ti_hint_completion() -> u32 { return 1u32; }
+pub fn wl_ti_hint_spellcheck() -> u32 { return 2u32; }
+pub fn wl_ti_hint_auto_capitalization() -> u32 { return 4u32; }
+pub fn wl_ti_hint_lowercase() -> u32 { return 8u32; }
+pub fn wl_ti_hint_uppercase() -> u32 { return 16u32; }
+pub fn wl_ti_hint_titlecase() -> u32 { return 32u32; }
+pub fn wl_ti_hint_hidden_text() -> u32 { return 64u32; }
+pub fn wl_ti_hint_sensitive_data() -> u32 { return 128u32; }
+pub fn wl_ti_hint_latin() -> u32 { return 256u32; }
+pub fn wl_ti_hint_multiline() -> u32 { return 512u32; }
+
+pub fn wl_ti_purpose_normal() -> u32 { return 0u32; }
+pub fn wl_ti_purpose_alpha() -> u32 { return 1u32; }
+pub fn wl_ti_purpose_digits() -> u32 { return 2u32; }
+pub fn wl_ti_purpose_number() -> u32 { return 3u32; }
+pub fn wl_ti_purpose_phone() -> u32 { return 4u32; }
+pub fn wl_ti_purpose_url() -> u32 { return 5u32; }
+pub fn wl_ti_purpose_email() -> u32 { return 6u32; }
+pub fn wl_ti_purpose_name() -> u32 { return 7u32; }
+pub fn wl_ti_purpose_password() -> u32 { return 8u32; }
+pub fn wl_ti_purpose_pin() -> u32 { return 9u32; }
+pub fn wl_ti_purpose_date() -> u32 { return 10u32; }
+pub fn wl_ti_purpose_time() -> u32 { return 11u32; }
+pub fn wl_ti_purpose_datetime() -> u32 { return 12u32; }
+pub fn wl_ti_purpose_terminal() -> u32 { return 13u32; }
+
+pub fn wl_ti_change_cause_input_method() -> u32 { return 0u32; }
+pub fn wl_ti_change_cause_other() -> u32 { return 1u32; }
+
+// Client request encoders (exact Wayland wire format)
+pub fn wl_ti_encode_registry_bind_v3(buf: Vec<u8>~, global_name: u32, version: u32, new_id: u32) {
+    let iface = "zwp_text_input_manager_v3";
+    let str_w = wl_str_wire_len(iface);
+    let msg_size = u32(8 + 4 + str_w + 4 + 4);
+    wl_push_header(buf, 2u32, msg_size, 0u32);
+    wl_push_u32_le(buf, global_name);
+    wl_push_str(buf, iface);
+    wl_push_u32_le(buf, version);
+    wl_push_u32_le(buf, new_id);
+}
+
+// zwp_text_input_manager_v3.destroy() -> opcode 0, size 8
+pub fn wl_ti_encode_manager_destroy(buf: Vec<u8>~, manager_id: u32) {
+    wl_push_header(buf, manager_id, 8u32, 0u32);
+}
+
+// zwp_text_input_manager_v3.get_text_input(id: new_id, seat: object) -> opcode 1, size 16
+pub fn wl_ti_encode_get_text_input(buf: Vec<u8>~, manager_id: u32, new_text_input_id: u32, seat_id: u32) {
+    wl_push_header(buf, manager_id, 16u32, 1u32);
+    wl_push_u32_le(buf, new_text_input_id);
+    wl_push_u32_le(buf, seat_id);
+}
+
+// zwp_text_input_v3.destroy() -> opcode 0, size 8
+pub fn wl_ti_encode_destroy(buf: Vec<u8>~, ti_id: u32) {
+    wl_push_header(buf, ti_id, 8u32, 0u32);
+}
+
+// zwp_text_input_v3.enable() -> opcode 1, size 8
+pub fn wl_ti_encode_enable(buf: Vec<u8>~, ti_id: u32) {
+    wl_push_header(buf, ti_id, 8u32, 1u32);
+}
+
+// zwp_text_input_v3.disable() -> opcode 2, size 8
+pub fn wl_ti_encode_disable(buf: Vec<u8>~, ti_id: u32) {
+    wl_push_header(buf, ti_id, 8u32, 2u32);
+}
+
+// zwp_text_input_v3.set_surrounding_text(text: string, cursor: int, anchor: int) -> opcode 3
+pub fn wl_ti_encode_set_surrounding_text(buf: Vec<u8>~, ti_id: u32, text_utf8: [u8]^, cursor: i32, anchor: i32) {
+    let str_w = wl_str_wire_len(text_utf8);
+    let msg_size = u32(8 + str_w + 8);
+    wl_push_header(buf, ti_id, msg_size, 3u32);
+    wl_push_str(buf, text_utf8);
+    wl_push_i32_le(buf, cursor);
+    wl_push_i32_le(buf, anchor);
+}
+
+// zwp_text_input_v3.set_text_change_cause(cause: uint) -> opcode 4, size 12
+pub fn wl_ti_encode_set_text_change_cause(buf: Vec<u8>~, ti_id: u32, cause: u32) {
+    wl_push_header(buf, ti_id, 12u32, 4u32);
+    wl_push_u32_le(buf, cause);
+}
+
+// zwp_text_input_v3.set_content_type(hint: uint, purpose: uint) -> opcode 5, size 16
+pub fn wl_ti_encode_set_content_type(buf: Vec<u8>~, ti_id: u32, hint: u32, purpose: u32) {
+    wl_push_header(buf, ti_id, 16u32, 5u32);
+    wl_push_u32_le(buf, hint);
+    wl_push_u32_le(buf, purpose);
+}
+
+// zwp_text_input_v3.set_cursor_rectangle(x: int, y: int, width: int, height: int) -> opcode 6, size 24
+pub fn wl_ti_encode_set_cursor_rectangle(buf: Vec<u8>~, ti_id: u32, x: i32, y: i32, width: i32, height: i32) {
+    wl_push_header(buf, ti_id, 24u32, 6u32);
+    wl_push_i32_le(buf, x);
+    wl_push_i32_le(buf, y);
+    wl_push_i32_le(buf, width);
+    wl_push_i32_le(buf, height);
+}
+
+// zwp_text_input_v3.commit() -> opcode 7, size 8
+pub fn wl_ti_encode_commit(buf: Vec<u8>~, ti_id: u32) {
+    wl_push_header(buf, ti_id, 8u32, 7u32);
+}
+
+// Server-side event encoders (for real AF_UNIX socketpair mock Wayland compositor tests)
+// wl_registry(2).global(name: uint, interface: string, version: uint) -> opcode 0
+pub fn wl_encode_event_registry_global(buf: Vec<u8>~, name: u32, iface: [u8]^, version: u32) {
+    let str_w = wl_str_wire_len(iface);
+    let msg_size = u32(8 + 4 + str_w + 4);
+    wl_push_header(buf, 2u32, msg_size, 0u32);
+    wl_push_u32_le(buf, name);
+    wl_push_str(buf, iface);
+    wl_push_u32_le(buf, version);
+}
+
+// zwp_text_input_v3.enter(surface: object) -> opcode 0, size 12
+pub fn wl_ti_encode_event_enter(buf: Vec<u8>~, ti_id: u32, surface_id: u32) {
+    wl_push_header(buf, ti_id, 12u32, 0u32);
+    wl_push_u32_le(buf, surface_id);
+}
+
+// zwp_text_input_v3.leave(surface: object) -> opcode 1, size 12
+pub fn wl_ti_encode_event_leave(buf: Vec<u8>~, ti_id: u32, surface_id: u32) {
+    wl_push_header(buf, ti_id, 12u32, 1u32);
+    wl_push_u32_le(buf, surface_id);
+}
+
+// zwp_text_input_v3.preedit_string(text: string?, cursor_begin: int, cursor_end: int) -> opcode 2
+pub fn wl_ti_encode_event_preedit_string(
+    buf: Vec<u8>~,
+    ti_id: u32,
+    is_null: bool,
+    text_utf8: [u8]^,
+    cursor_begin: i32,
+    cursor_end: i32
+) {
+    let str_w = wl_nullable_str_wire_len(is_null, text_utf8);
+    let msg_size = u32(8 + str_w + 8);
+    wl_push_header(buf, ti_id, msg_size, 2u32);
+    wl_encode_nullable_str(buf, is_null, text_utf8);
+    wl_push_i32_le(buf, cursor_begin);
+    wl_push_i32_le(buf, cursor_end);
+}
+
+// zwp_text_input_v3.commit_string(text: string?) -> opcode 3
+pub fn wl_ti_encode_event_commit_string(buf: Vec<u8>~, ti_id: u32, is_null: bool, text_utf8: [u8]^) {
+    let str_w = wl_nullable_str_wire_len(is_null, text_utf8);
+    let msg_size = u32(8 + str_w);
+    wl_push_header(buf, ti_id, msg_size, 3u32);
+    wl_encode_nullable_str(buf, is_null, text_utf8);
+}
+
+// zwp_text_input_v3.delete_surrounding_text(before_length: uint, after_length: uint) -> opcode 4, size 16
+pub fn wl_ti_encode_event_delete_surrounding_text(buf: Vec<u8>~, ti_id: u32, before_length: u32, after_length: u32) {
+    wl_push_header(buf, ti_id, 16u32, 4u32);
+    wl_push_u32_le(buf, before_length);
+    wl_push_u32_le(buf, after_length);
+}
+
+// zwp_text_input_v3.done(serial: uint) -> opcode 5, size 12
+pub fn wl_ti_encode_event_done(buf: Vec<u8>~, ti_id: u32, serial: u32) {
+    wl_push_header(buf, ti_id, 12u32, 5u32);
+    wl_push_u32_le(buf, serial);
+}
+
+pub fn wl_ti_max_surrounding_bytes() -> i64 { return 4000; }
+
+pub struct SurroundingTextWindow {
+    pub text: string.String,
+    pub cursor: i32,
+    pub anchor: i32,
+    pub window_start_byte: i64,
+    pub window_end_byte: i64,
+    pub truncated: bool,
+}
+
+fn wl_utf8_is_cont(b: u8) -> bool {
+    return (b & 192u8) == 128u8;
+}
+
+fn wl_utf8_floor_boundary(text: [u8]^, idx: i64) -> i64 {
+    let n = text.len();
+    var p = zui_abi.i64_clamp(idx, 0, n);
+    while p > 0 && p < n && wl_utf8_is_cont(text[p]) {
+        p -= 1;
+    }
+    return p;
+}
+
+fn wl_utf8_ceil_boundary(text: [u8]^, idx: i64) -> i64 {
+    let n = text.len();
+    var p = zui_abi.i64_clamp(idx, 0, n);
+    while p < n && wl_utf8_is_cont(text[p]) {
+        p += 1;
+    }
+    return p;
+}
+
+fn wl_is_valid_utf8_bytes(bytes: [u8]^) -> bool {
+    return utf8.locate(bytes, 0, 0).error < 0;
+}
+
+fn wl_is_valid_utf8_boundary(bytes: [u8]^, off: i64) -> bool {
+    if off < 0 || off > bytes.len() {
+        return false;
+    }
+    if off == 0 || off == bytes.len() {
+        return true;
+    }
+    return !wl_utf8_is_cont(bytes[off]);
+}
+
+// Atomically validate and apply a zwp_text_input_v3 transaction to `session` in strict
+// wayland-protocols 1.36 text-input-unstable-v3.xml (L342-L430) order:
+//   0. Upfront atomic validation (session liveness, UTF-8 validity, selection & surrounding
+//      delete byte boundaries, preedit cursor boundaries, byte limits) BEFORE mutating `session`.
+//   1. Replace existing preedit string with cursor (`cancel_preedit`).
+//   2. Delete requested surrounding text around selection `[sel_lo..sel_hi)`:
+//      `[sel_lo - before_length .. sel_lo)` and `[sel_hi .. sel_hi + after_length)`.
+//   3. Insert `commit_string` replacing selection `[sel_lo..sel_hi)` with caret at its end.
+//      (When `has_commit` is true, steps 2+3 execute as a single atomic `replace_range`
+//       over `[sel_lo - before_length .. sel_hi + after_length)`.)
+//   4. Insert new `preedit_string` (if non-null & non-empty) at cursor position.
+fn wl_apply_ti_ops_atomic(
+    session: zui_host.TextSession~,
+    sid: zui_abi.SessionId,
+    next_req_seq: u64~,
+    has_delete: bool,
+    delete_before: i64,
+    delete_after: i64,
+    has_commit: bool,
+    commit_bytes: [u8]^,
+    has_preedit: bool,
+    preedit_is_null: bool,
+    preedit_bytes: [u8]^,
+    preedit_cursor_begin: i64,
+    preedit_cursor_end: i64
+) -> zui_host.EditStatus {
+    if !session.active || !session.session.eq(sid) {
+        return zui_host.EditStatus.SessionRevoked;
+    }
+
+    let del_before: i64 = if has_delete { delete_before } else { 0 };
+    let del_after: i64 = if has_delete { delete_after } else { 0 };
+    if del_before < 0 || del_after < 0 {
+        return zui_host.EditStatus.InvalidRange;
+    }
+    let has_del = del_before > 0 || del_after > 0;
+
+    let orig_anchor = session.sel_anchor_byte;
+    let orig_active = session.sel_active_byte;
+    let sel_reversed = orig_anchor > orig_active;
+    let sel_lo = zui_abi.i64_min(orig_anchor, orig_active);
+    let sel_hi = zui_abi.i64_max(orig_anchor, orig_active);
+
+    // 0. Upfront atomic validation BEFORE mutating `session` (never half-delete or cancel preedit on error).
+    var doc_len: i64 = 0;
+    var del_before_start: i64 = sel_lo;
+    var del_after_end: i64 = sel_hi;
+    {
+        let doc = session.committed_bytes();
+        doc_len = doc.len();
+        if !wl_is_valid_utf8_boundary(doc, sel_lo) || !wl_is_valid_utf8_boundary(doc, sel_hi) {
+            return zui_host.EditStatus.InvalidRange;
+        }
+        if has_del {
+            if del_before > sel_lo || del_after > (doc_len - sel_hi) {
+                return zui_host.EditStatus.InvalidRange;
+            }
+            del_before_start = sel_lo - del_before;
+            del_after_end = sel_hi + del_after;
+            if !wl_is_valid_utf8_boundary(doc, del_before_start)
+                || !wl_is_valid_utf8_boundary(doc, del_after_end)
+            {
+                return zui_host.EditStatus.InvalidRange;
+            }
+        }
+    }
+
+    if has_commit && !wl_is_valid_utf8_bytes(commit_bytes) {
+        return zui_host.EditStatus.InvalidUtf8;
+    }
+
+    var apply_preedit = false;
+    var preedit_cursor: i64 = 0;
+    if has_preedit && !preedit_is_null {
+        if !wl_is_valid_utf8_bytes(preedit_bytes) {
+            return zui_host.EditStatus.InvalidUtf8;
+        }
+        let cursor_hidden = preedit_cursor_begin == -1 && preedit_cursor_end == -1;
+        if !cursor_hidden {
+            if preedit_cursor_begin < 0 || preedit_cursor_end < 0 {
+                return zui_host.EditStatus.InvalidRange;
+            }
+            if !wl_is_valid_utf8_boundary(preedit_bytes, preedit_cursor_begin)
+                || !wl_is_valid_utf8_boundary(preedit_bytes, preedit_cursor_end)
+            {
+                return zui_host.EditStatus.InvalidRange;
+            }
+            preedit_cursor = preedit_cursor_begin;
+        }
+        if preedit_bytes.len() > 0 {
+            apply_preedit = true;
+        }
+    }
+
+    let max_doc_bytes: i64 = 1048576;
+    let removed_len = del_before + del_after + (if has_commit { sel_hi - sel_lo } else { 0 });
+    let inserted_len = if has_commit { commit_bytes.len() } else { 0 };
+    if (doc_len - removed_len + inserted_len) > max_doc_bytes {
+        return zui_host.EditStatus.LimitExceeded;
+    }
+    if apply_preedit && preedit_bytes.len() > max_doc_bytes {
+        return zui_host.EditStatus.LimitExceeded;
+    }
+
+    // Keep adapter req_seq strictly above session.last_applied_seq so prior editor operations
+    // (such as set_selection / set_preedit) never cause spurious DuplicateIgnored rejections.
+    if next_req_seq.* <= session.last_applied_seq {
+        next_req_seq.* = session.last_applied_seq +% 1u64;
+        if next_req_seq.* == 0u64 {
+            next_req_seq.* = 1u64;
+        }
+    }
+
+    let bst = session.begin_batch(sid);
+    let bok = bst match { zui_host.EditStatus.Accepted => true, _ => false };
+    if !bok {
+        return bst;
+    }
+    var status = zui_host.EditStatus.Accepted;
+
+    // 1. Replace existing preedit string with cursor (per text-input-unstable-v3.xml L414).
+    if session.preedit_active {
+        let seq = next_req_seq.*;
+        next_req_seq.* += 1u64;
+        status = session.cancel_preedit(sid, seq);
+    }
+
+    // 2 & 3. Delete surrounding text around selection [sel_lo..sel_hi) and/or insert commit_string.
+    let ok0 = status match { zui_host.EditStatus.Accepted => true, _ => false };
+    if ok0 {
+        if has_commit {
+            let seq = next_req_seq.*;
+            next_req_seq.* += 1u64;
+            if has_del {
+                status = session.replace_range(
+                    sid,
+                    session.doc_rev,
+                    seq,
+                    zui_host.TextIndexUnit.Utf8Byte,
+                    del_before_start,
+                    del_after_end,
+                    commit_bytes
+                );
+            } else {
+                status = session.commit_preedit(
+                    sid,
+                    session.doc_rev,
+                    seq,
+                    commit_bytes
+                );
+            }
+        } else if has_del {
+            if sel_lo == sel_hi {
+                let seq = next_req_seq.*;
+                next_req_seq.* += 1u64;
+                status = session.replace_range(
+                    sid,
+                    session.doc_rev,
+                    seq,
+                    zui_host.TextIndexUnit.Utf8Byte,
+                    del_before_start,
+                    del_after_end,
+                    ""
+                );
+            } else {
+                let seq = next_req_seq.*;
+                next_req_seq.* += 1u64;
+                if del_after == 0 {
+                    status = session.replace_range(
+                        sid,
+                        session.doc_rev,
+                        seq,
+                        zui_host.TextIndexUnit.Utf8Byte,
+                        del_before_start,
+                        sel_lo,
+                        ""
+                    );
+                } else if del_before == 0 {
+                    status = session.replace_range(
+                        sid,
+                        session.doc_rev,
+                        seq,
+                        zui_host.TextIndexUnit.Utf8Byte,
+                        sel_hi,
+                        del_after_end,
+                        ""
+                    );
+                } else {
+                    var sel_copy: Vec<u8> = Vec.new();
+                    {
+                        let dbytes = session.committed_bytes();
+                        let _ = sel_copy.reserve(sel_hi - sel_lo);
+                        var k = sel_lo;
+                        while k < sel_hi {
+                            sel_copy.push(dbytes[k]);
+                            k += 1;
+                        }
+                    }
+                    status = session.replace_range(
+                        sid,
+                        session.doc_rev,
+                        seq,
+                        zui_host.TextIndexUnit.Utf8Byte,
+                        del_before_start,
+                        del_after_end,
+                        sel_copy.as_slice()
+                    );
+                }
+                let ok_del = status match { zui_host.EditStatus.Accepted => true, _ => false };
+                if ok_del {
+                    let new_sel_lo = sel_lo - del_before;
+                    let new_sel_hi = sel_hi - del_before;
+                    let new_anchor = if sel_reversed { new_sel_hi } else { new_sel_lo };
+                    let new_active = if sel_reversed { new_sel_lo } else { new_sel_hi };
+                    let sel_seq = next_req_seq.*;
+                    next_req_seq.* += 1u64;
+                    status = session.set_selection(
+                        sid,
+                        session.doc_rev,
+                        sel_seq,
+                        zui_host.TextIndexUnit.Utf8Byte,
+                        new_anchor,
+                        new_active
+                    );
+                }
+            }
+        }
+    }
+
+    // 4. Insert new preedit_string (if non-null and non-empty; empty/NULL already cleared in step 1).
+    let ok1 = status match { zui_host.EditStatus.Accepted => true, _ => false };
+    if ok1 && apply_preedit {
+        let seq = next_req_seq.*;
+        next_req_seq.* += 1u64;
+        status = session.set_preedit(
+            sid,
+            session.doc_rev,
+            seq,
+            preedit_bytes,
+            preedit_cursor
+        );
+    }
+
+    let _ = session.end_batch(sid);
+    return status;
+}
+
+// Per wayland-protocols 1.36 zwp_text_input_v3.set_surrounding_text (L141-L154):
+// Slice UTF-8 surrounding text to at most 4000 bytes on clean UTF-8 character boundaries,
+// centered around the cursor/selection, translating cursor and anchor relative to the window start.
+pub fn slice_surrounding_text_4000(text: [u8]^, cursor: i64, anchor: i64) -> SurroundingTextWindow {
+    let max_b = wl_ti_max_surrounding_bytes();
+    let n = text.len();
+    let c = wl_utf8_floor_boundary(text, cursor);
+    let a = wl_utf8_floor_boundary(text, anchor);
+
+    if n <= max_b {
+        var out_s = string.empty();
+        string.append(out_s~, text, 4096) match { .ok(_) => {} .err(_) => {} };
+        return SurroundingTextWindow {
+            text: out_s,
+            cursor: i32(c),
+            anchor: i32(a),
+            window_start_byte: 0,
+            window_end_byte: n,
+            truncated: false,
+        };
+    }
+
+    let sel_lo = zui_abi.i64_min(c, a);
+    let sel_hi = zui_abi.i64_max(c, a);
+    let half = max_b / 2;
+    let center = if (sel_hi - sel_lo) <= max_b {
+        sel_lo + (sel_hi - sel_lo) / 2
+    } else {
+        c
+    };
+
+    var raw_start = center - half;
+    var raw_end = raw_start + max_b;
+    if raw_start < 0 {
+        raw_start = 0;
+        raw_end = max_b;
+    }
+    if raw_end > n {
+        raw_end = n;
+        raw_start = n - max_b;
+        if raw_start < 0 {
+            raw_start = 0;
+        }
+    }
+
+    let win_start = wl_utf8_ceil_boundary(text, raw_start);
+    var win_end = wl_utf8_floor_boundary(text, raw_end);
+    if win_end < win_start {
+        win_end = win_start;
+    }
+
+    var tmp: Vec<u8> = Vec.new();
+    var i = win_start;
+    while i < win_end {
+        tmp.push(text[i]);
+        i += 1;
+    }
+    var out_s = string.empty();
+    let sl = tmp.as_slice();
+    string.append(out_s~, sl, 4096) match { .ok(_) => {} .err(_) => {} };
+
+    let win_len = sl.len();
+    let rel_c = wl_utf8_floor_boundary(sl, zui_abi.i64_clamp(c - win_start, 0, win_len));
+    let rel_a = wl_utf8_floor_boundary(sl, zui_abi.i64_clamp(a - win_start, 0, win_len));
+
+    return SurroundingTextWindow {
+        text: out_s,
+        cursor: i32(rel_c),
+        anchor: i32(rel_a),
+        window_start_byte: win_start,
+        window_end_byte: win_end,
+        truncated: true,
+    };
+}
+
+pub struct WaylandTextInputTransaction {
+    pub serial: u32,
+    pub serial_matched: bool,
+    pub surface_id: u32,
+    pub enable_gen: u64,
+    pub session_id: zui_abi.SessionId,
+    pub binding_id: zui_abi.BindingId,
+    pub has_delete: bool,
+    pub delete_before: u32,
+    pub delete_after: u32,
+    pub has_commit: bool,
+    pub commit_text: string.String,
+    pub has_preedit: bool,
+    pub preedit_is_null: bool,
+    pub preedit_text: string.String,
+    pub preedit_cursor_begin: i32,
+    pub preedit_cursor_end: i32,
+}
+
+pub struct WaylandTextInputProbeResult {
+    pub connected: bool,
+    pub has_seat: bool,
+    pub v3_advertised: bool,
+    pub v3_global_name: u32,
+    pub v3_global_version: u32,
+    pub v3_bound: bool,
+    pub v3_object_created: bool,
+    pub v1_advertised: bool,
+    pub v1_global_name: u32,
+    pub v1_global_version: u32,
+    pub protocol_errors: u64,
 }
 
 fn wl_read_u32_le(buf: [u8]^, off: i64) -> u32 {
@@ -4306,6 +6309,56 @@ pub struct WaylandLiveWindow {
     pub last_error_code: u32,
     pub slot_busy: [bool; 2],
     pub pointer_tracker: X11PointerTracker,
+    pub text_input_manager_v3_global_name: u32,
+    pub text_input_manager_v3_global_version: u32,
+    pub text_input_manager_v3_id: u32,
+    pub text_input_v3_id: u32,
+    pub text_input_v1_advertised: bool,
+    pub text_input_v1_global_name: u32,
+    pub text_input_v1_global_version: u32,
+    pub text_input_entered_surface_id: u32,
+    pub text_input_focused: bool,
+    pub text_input_enabled: bool,
+    pub text_input_commit_serial: u32,
+    pub text_input_last_done_serial: u32,
+    pub text_input_applied_done_count: u64,
+    pub text_input_stale_done_rejected_count: u64,
+    pub text_input_serial_mismatch_count: u64,
+    pub text_input_awaiting_serial_sync: bool,
+    pub active_ime_enable_gen: u64,
+    pub active_ime_session_id: zui_abi.SessionId,
+    pub active_ime_binding_id: zui_abi.BindingId,
+    pub active_ime_surface_id: u32,
+    pub active_ime_min_commit_serial: u32,
+    pub dropped_stale_session_events: u64,
+    pub text_input_enter_count: u64,
+    pub text_input_leave_count: u64,
+    pub text_input_last_cursor_rect: zui_abi.RectI,
+    pub text_input_last_preedit_cursor_begin: i32,
+    pub text_input_last_preedit_cursor_end: i32,
+    active_ime_has_min_serial: bool,
+    ti_needs_activation_commit: bool,
+    ti_pending_surface_id: u32,
+    ti_pending_enable_gen: u64,
+    ti_pending_session_id: zui_abi.SessionId,
+    ti_pending_binding_id: zui_abi.BindingId,
+    ti_pending_has_preedit: bool,
+    ti_pending_preedit_is_null: bool,
+    ti_pending_preedit: string.String,
+    ti_pending_preedit_cursor_begin: i32,
+    ti_pending_preedit_cursor_end: i32,
+    ti_pending_has_commit: bool,
+    ti_pending_commit: string.String,
+    ti_pending_has_delete: bool,
+    ti_pending_delete_before: u32,
+    ti_pending_delete_after: u32,
+    ti_pending_invalid: bool,
+    ti_pending_leave_count: u64,
+    ti_pending_leave_session_id: zui_abi.SessionId,
+    ti_pending_leave_binding_id: zui_abi.BindingId,
+    ti_next_req_seq: u64,
+    ti_in_txs: Vec<WaylandTextInputTransaction>,
+    ti_out_txs: Vec<WaylandTextInputTransaction>,
     pending_configure_w: i64,
     pending_configure_h: i64,
     pointer_x: f64,
@@ -4330,6 +6383,110 @@ impl WaylandLiveWindow {
         let id = self.next_obj_id;
         self.next_obj_id += 1u32;
         return id;
+    }
+
+    fn ti_clear_pending(self~) {
+        self.ti_pending_surface_id = 0u32;
+        self.ti_pending_enable_gen = 0u64;
+        self.ti_pending_session_id = zui_abi.SessionId.invalid();
+        self.ti_pending_binding_id = zui_abi.BindingId.invalid();
+        self.ti_pending_has_preedit = false;
+        self.ti_pending_preedit_is_null = false;
+        string.clear(self.ti_pending_preedit~);
+        self.ti_pending_preedit_cursor_begin = 0;
+        self.ti_pending_preedit_cursor_end = 0;
+        self.ti_pending_has_commit = false;
+        string.clear(self.ti_pending_commit~);
+        self.ti_pending_has_delete = false;
+        self.ti_pending_delete_before = 0u32;
+        self.ti_pending_delete_after = 0u32;
+        self.ti_pending_invalid = false;
+    }
+
+    fn ti_stamp_pending_owner(self~) {
+        if self.ti_pending_enable_gen == 0u64 {
+            self.ti_pending_surface_id = self.active_ime_surface_id;
+            self.ti_pending_enable_gen = self.active_ime_enable_gen;
+            self.ti_pending_session_id = self.active_ime_session_id;
+            self.ti_pending_binding_id = self.active_ime_binding_id;
+        }
+    }
+
+    fn ti_discard_queued_txs(self~) {
+        let dropped = u64(self.ti_in_txs.len() + self.ti_out_txs.len());
+        if dropped > 0u64 {
+            self.ti_in_txs.clear();
+            self.ti_out_txs.clear();
+            self.dropped_stale_session_events += dropped;
+            self.text_input_stale_done_rejected_count += dropped;
+        }
+    }
+
+    fn ti_invalidate_active_session(self~) {
+        self.active_ime_enable_gen += 1u64;
+        self.active_ime_session_id = zui_abi.SessionId.invalid();
+        self.active_ime_binding_id = zui_abi.BindingId.invalid();
+        self.active_ime_surface_id = 0u32;
+        self.active_ime_min_commit_serial = 0u32;
+        self.active_ime_has_min_serial = false;
+        self.ti_needs_activation_commit = false;
+        self.text_input_awaiting_serial_sync = false;
+        self.ti_clear_pending();
+        self.ti_discard_queued_txs();
+    }
+
+    fn ti_tx_matches_active_session(
+        self^,
+        tx: WaylandTextInputTransaction^,
+        session_active: bool,
+        session_id: zui_abi.SessionId,
+        binding_id: zui_abi.BindingId
+    ) -> bool {
+        if !session_active || !self.text_input_focused || !self.text_input_enabled {
+            return false;
+        }
+        if self.active_ime_enable_gen == 0u64 || tx.enable_gen != self.active_ime_enable_gen {
+            return false;
+        }
+        if !self.active_ime_session_id.is_valid() || !self.active_ime_binding_id.is_valid() {
+            return false;
+        }
+        if !self.active_ime_session_id.eq(session_id) || !self.active_ime_binding_id.eq(binding_id) {
+            return false;
+        }
+        if !tx.session_id.eq(session_id) || !tx.binding_id.eq(binding_id) {
+            return false;
+        }
+        if self.active_ime_surface_id != 0u32 && tx.surface_id != self.active_ime_surface_id {
+            return false;
+        }
+        return true;
+    }
+
+    fn ti_try_create_object(self~) -> bool {
+        if self.text_input_manager_v3_id != 0u32 && self.seat_id != 0u32 && self.text_input_v3_id == 0u32 {
+            let ti_id = self.alloc_id();
+            self.text_input_v3_id = ti_id;
+            wl_ti_encode_get_text_input(self.send_buf~, self.text_input_manager_v3_id, ti_id, self.seat_id);
+            return true;
+        }
+        return false;
+    }
+
+    fn ti_enqueue_tx(self~, tx: WaylandTextInputTransaction) {
+        self.ti_in_txs.push(tx);
+    }
+
+    pub fn poll_text_input_transaction(self~) -> Option<WaylandTextInputTransaction> {
+        if self.ti_out_txs.len() == 0 {
+            while self.ti_in_txs.len() > 0 {
+                self.ti_in_txs.pop() match {
+                    Option.Some(t) => { self.ti_out_txs.push(t); }
+                    Option.None() => {}
+                };
+            }
+        }
+        return self.ti_out_txs.pop();
     }
 
     fn enqueue_event(self~, ev: WaylandOsEvent) {
@@ -4504,7 +6661,8 @@ impl WaylandLiveWindow {
                             // global(name: uint, interface: string, version: uint)
                             var g_name: u32 = 0u32;
                             var g_ver: u32 = 0u32;
-                            var bind_kind: i32 = 0; // 1=compositor, 2=shm, 3=xdg_wm_base, 4=seat
+                            // 1=compositor, 2=shm, 3=xdg_wm_base, 4=seat, 5=text_input_manager_v3, 6=text_input_manager_v1
+                            var bind_kind: i32 = 0;
                             {
                                 let rb = self.recv_buf.as_slice();
                                 g_name = wl_read_u32_le(rb, payload_off);
@@ -4523,6 +6681,10 @@ impl WaylandLiveWindow {
                                         bind_kind = 3;
                                     } else if wl_wire_str_eq(rb, s_off, slen, "wl_seat") {
                                         bind_kind = 4;
+                                    } else if wl_wire_str_eq(rb, s_off, slen, "zwp_text_input_manager_v3") {
+                                        bind_kind = 5;
+                                    } else if wl_wire_str_eq(rb, s_off, slen, "zwp_text_input_manager_v1") {
+                                        bind_kind = 6;
                                     }
                                 }
                             }
@@ -4549,7 +6711,23 @@ impl WaylandLiveWindow {
                                 self.seat_id = nid;
                                 self.seat_version = v;
                                 self.send_registry_bind(g_name, "wl_seat", v, nid);
+                                let _ = self.ti_try_create_object();
                                 did_reply = true;
+                            } else if bind_kind == 5 {
+                                self.text_input_manager_v3_global_name = g_name;
+                                self.text_input_manager_v3_global_version = g_ver;
+                                if self.text_input_manager_v3_id == 0u32 {
+                                    let v = if g_ver < 1u32 { 1u32 } else { 1u32 };
+                                    let nid = self.alloc_id();
+                                    self.text_input_manager_v3_id = nid;
+                                    self.send_registry_bind(g_name, "zwp_text_input_manager_v3", v, nid);
+                                    let _ = self.ti_try_create_object();
+                                    did_reply = true;
+                                }
+                            } else if bind_kind == 6 {
+                                self.text_input_v1_advertised = true;
+                                self.text_input_v1_global_name = g_name;
+                                self.text_input_v1_global_version = g_ver;
                             }
                         }
                     }
@@ -4788,6 +6966,169 @@ impl WaylandLiveWindow {
                                 alt: (depressed & 8u32) != 0u32,
                                 meta: (depressed & 64u32) != 0u32,
                             };
+                        }
+                    }
+                    // 11. zwp_text_input_v3 events (opcodes 0..5)
+                    else if self.text_input_v3_id != 0u32 && obj_id == self.text_input_v3_id {
+                        let msg_end = payload_off + payload_len;
+                        if opcode == 0u32 && payload_len >= 4 {
+                            // enter(surface: object)
+                            let sid = wl_read_u32_le(self.recv_buf.as_slice(), payload_off);
+                            if self.active_ime_surface_id != 0u32 && self.active_ime_surface_id != sid {
+                                self.text_input_enabled = false;
+                                self.ti_invalidate_active_session();
+                            }
+                            self.text_input_entered_surface_id = sid;
+                            self.active_ime_surface_id = sid;
+                            self.text_input_focused = sid != 0u32;
+                            self.text_input_enter_count += 1u64;
+                            self.ti_clear_pending();
+                        } else if opcode == 1u32 && payload_len >= 4 {
+                            // leave(surface: object)
+                            let _ = wl_read_u32_le(self.recv_buf.as_slice(), payload_off);
+                            self.ti_pending_leave_session_id = self.active_ime_session_id;
+                            self.ti_pending_leave_binding_id = self.active_ime_binding_id;
+                            self.text_input_focused = false;
+                            self.text_input_entered_surface_id = 0u32;
+                            self.text_input_enabled = false;
+                            self.text_input_leave_count += 1u64;
+                            self.ti_pending_leave_count += 1u64;
+                            self.ti_invalidate_active_session();
+                        } else if opcode == 2u32 && payload_len >= 12 {
+                            // preedit_string(text: string?, cursor_begin: int, cursor_end: int)
+                            var is_null = false;
+                            var text_s = string.empty();
+                            var c_begin: i32 = 0;
+                            var c_end: i32 = 0;
+                            var ok = false;
+                            {
+                                let rb = self.recv_buf.as_slice();
+                                let next_off = wl_decode_wire_str(rb, payload_off, msg_end, is_null~, text_s~);
+                                if next_off >= 0 && next_off + 8 <= msg_end {
+                                    c_begin = wl_read_i32_le(rb, next_off);
+                                    c_end = wl_read_i32_le(rb, next_off + 4);
+                                    ok = true;
+                                }
+                            }
+                            if ok {
+                                self.ti_stamp_pending_owner();
+                                self.ti_pending_has_preedit = true;
+                                self.ti_pending_preedit_is_null = is_null;
+                                string.clear(self.ti_pending_preedit~);
+                                string.append(self.ti_pending_preedit~, string.as_bytes(text_s^), 65536) match { .ok(_) => {} .err(_) => {} };
+                                self.ti_pending_preedit_cursor_begin = c_begin;
+                                self.ti_pending_preedit_cursor_end = c_end;
+                            } else {
+                                self.protocol_errors_count += 1u64;
+                                self.ti_pending_invalid = true;
+                            }
+                        } else if opcode == 3u32 && payload_len >= 4 {
+                            // commit_string(text: string?)
+                            var is_null = false;
+                            var text_s = string.empty();
+                            var ok = false;
+                            {
+                                let rb = self.recv_buf.as_slice();
+                                let next_off = wl_decode_wire_str(rb, payload_off, msg_end, is_null~, text_s~);
+                                ok = next_off >= 0;
+                            }
+                            if ok {
+                                self.ti_stamp_pending_owner();
+                                if is_null {
+                                    self.ti_pending_has_commit = false;
+                                    string.clear(self.ti_pending_commit~);
+                                } else {
+                                    self.ti_pending_has_commit = true;
+                                    string.clear(self.ti_pending_commit~);
+                                    string.append(self.ti_pending_commit~, string.as_bytes(text_s^), 65536) match { .ok(_) => {} .err(_) => {} };
+                                }
+                            } else {
+                                self.protocol_errors_count += 1u64;
+                                self.ti_pending_invalid = true;
+                            }
+                        } else if opcode == 4u32 && payload_len >= 8 {
+                            // delete_surrounding_text(before_length: uint, after_length: uint)
+                            var before_len: u32 = 0u32;
+                            var after_len: u32 = 0u32;
+                            {
+                                let rb = self.recv_buf.as_slice();
+                                before_len = wl_read_u32_le(rb, payload_off);
+                                after_len = wl_read_u32_le(rb, payload_off + 4);
+                            }
+                            self.ti_stamp_pending_owner();
+                            self.ti_pending_has_delete = true;
+                            self.ti_pending_delete_before = before_len;
+                            self.ti_pending_delete_after = after_len;
+                        } else if opcode == 5u32 && payload_len >= 4 {
+                            // done(serial: uint): per wayland-protocols 1.36 zwp_text_input_v3.done (L422-L433):
+                            //   1. Session/field liveness gate (focused + enabled + active session/binding + matching
+                            //      pending ownership stamp) rejects disabled/left/revoked/cross-field events.
+                            //   2. Protocol serial != commit_serial on the SAME active session MUST STILL apply
+                            //      user text edits, while setting awaiting_serial_sync = true so compositor state
+                            //      re-sync is deferred until a subsequent done(serial == commit_serial) arrives.
+                            let serial = wl_read_u32_le(self.recv_buf.as_slice(), payload_off);
+                            self.text_input_last_done_serial = serial;
+                            let has_pending_any = self.ti_pending_has_delete
+                                || self.ti_pending_has_commit
+                                || self.ti_pending_has_preedit;
+                            let pending_stamp_ok = !has_pending_any
+                                || (self.ti_pending_enable_gen == self.active_ime_enable_gen
+                                    && self.ti_pending_surface_id == self.active_ime_surface_id
+                                    && self.ti_pending_session_id.eq(self.active_ime_session_id)
+                                    && self.ti_pending_binding_id.eq(self.active_ime_binding_id));
+                            let pre_activation_serial = self.active_ime_has_min_serial
+                                && ((serial -% self.active_ime_min_commit_serial) >= 2147483648u32);
+                            let session_live = self.text_input_focused
+                                && self.text_input_enabled
+                                && self.active_ime_enable_gen != 0u64
+                                && self.active_ime_session_id.is_valid()
+                                && self.active_ime_binding_id.is_valid()
+                                && pending_stamp_ok
+                                && !pre_activation_serial
+                                && !self.ti_pending_invalid;
+                            if session_live {
+                                let serial_ok = serial == self.text_input_commit_serial;
+                                if !serial_ok {
+                                    self.text_input_serial_mismatch_count += 1u64;
+                                    self.text_input_awaiting_serial_sync = true;
+                                } else {
+                                    self.text_input_awaiting_serial_sync = false;
+                                }
+                                var commit_copy = string.empty();
+                                if self.ti_pending_has_commit {
+                                    string.append(commit_copy~, string.as_bytes(self.ti_pending_commit^), 65536) match { .ok(_) => {} .err(_) => {} };
+                                }
+                                var preedit_copy = string.empty();
+                                if self.ti_pending_has_preedit && !self.ti_pending_preedit_is_null {
+                                    string.append(preedit_copy~, string.as_bytes(self.ti_pending_preedit^), 65536) match { .ok(_) => {} .err(_) => {} };
+                                }
+                                self.text_input_last_preedit_cursor_begin = self.ti_pending_preedit_cursor_begin;
+                                self.text_input_last_preedit_cursor_end = self.ti_pending_preedit_cursor_end;
+                                self.ti_enqueue_tx(WaylandTextInputTransaction {
+                                    serial: serial,
+                                    serial_matched: serial_ok,
+                                    surface_id: self.active_ime_surface_id,
+                                    enable_gen: self.active_ime_enable_gen,
+                                    session_id: self.active_ime_session_id,
+                                    binding_id: self.active_ime_binding_id,
+                                    has_delete: self.ti_pending_has_delete,
+                                    delete_before: self.ti_pending_delete_before,
+                                    delete_after: self.ti_pending_delete_after,
+                                    has_commit: self.ti_pending_has_commit,
+                                    commit_text: commit_copy,
+                                    has_preedit: self.ti_pending_has_preedit,
+                                    preedit_is_null: self.ti_pending_preedit_is_null,
+                                    preedit_text: preedit_copy,
+                                    preedit_cursor_begin: self.ti_pending_preedit_cursor_begin,
+                                    preedit_cursor_end: self.ti_pending_preedit_cursor_end,
+                                });
+                                self.text_input_applied_done_count += 1u64;
+                            } else {
+                                self.text_input_stale_done_rejected_count += 1u64;
+                                self.dropped_stale_session_events += 1u64;
+                            }
+                            // Per Wayland zwp_text_input_v3 spec, always reset double-buffered pending state on done.
+                            self.ti_clear_pending();
                         }
                     }
                 }
@@ -5113,6 +7454,56 @@ impl WaylandLiveWindow {
             last_error_code: 0u32,
             slot_busy: [false, false],
             pointer_tracker: X11PointerTracker.new(),
+            text_input_manager_v3_global_name: 0u32,
+            text_input_manager_v3_global_version: 0u32,
+            text_input_manager_v3_id: 0u32,
+            text_input_v3_id: 0u32,
+            text_input_v1_advertised: false,
+            text_input_v1_global_name: 0u32,
+            text_input_v1_global_version: 0u32,
+            text_input_entered_surface_id: 0u32,
+            text_input_focused: false,
+            text_input_enabled: false,
+            text_input_commit_serial: 0u32,
+            text_input_last_done_serial: 0u32,
+            text_input_applied_done_count: 0u64,
+            text_input_stale_done_rejected_count: 0u64,
+            text_input_serial_mismatch_count: 0u64,
+            text_input_awaiting_serial_sync: false,
+            active_ime_enable_gen: 0u64,
+            active_ime_session_id: zui_abi.SessionId.invalid(),
+            active_ime_binding_id: zui_abi.BindingId.invalid(),
+            active_ime_surface_id: 0u32,
+            active_ime_min_commit_serial: 0u32,
+            dropped_stale_session_events: 0u64,
+            text_input_enter_count: 0u64,
+            text_input_leave_count: 0u64,
+            text_input_last_cursor_rect: zui_abi.RectI.zero(),
+            text_input_last_preedit_cursor_begin: 0,
+            text_input_last_preedit_cursor_end: 0,
+            active_ime_has_min_serial: false,
+            ti_needs_activation_commit: false,
+            ti_pending_surface_id: 0u32,
+            ti_pending_enable_gen: 0u64,
+            ti_pending_session_id: zui_abi.SessionId.invalid(),
+            ti_pending_binding_id: zui_abi.BindingId.invalid(),
+            ti_pending_has_preedit: false,
+            ti_pending_preedit_is_null: false,
+            ti_pending_preedit: string.empty(),
+            ti_pending_preedit_cursor_begin: 0,
+            ti_pending_preedit_cursor_end: 0,
+            ti_pending_has_commit: false,
+            ti_pending_commit: string.empty(),
+            ti_pending_has_delete: false,
+            ti_pending_delete_before: 0u32,
+            ti_pending_delete_after: 0u32,
+            ti_pending_invalid: false,
+            ti_pending_leave_count: 0u64,
+            ti_pending_leave_session_id: zui_abi.SessionId.invalid(),
+            ti_pending_leave_binding_id: zui_abi.BindingId.invalid(),
+            ti_next_req_seq: 1u64,
+            ti_in_txs: Vec.new(),
+            ti_out_txs: Vec.new(),
             pending_configure_w: 0,
             pending_configure_h: 0,
             pointer_x: 0.0,
@@ -5303,6 +7694,56 @@ impl WaylandLiveWindow {
             last_error_code: 0u32,
             slot_busy: [false, false],
             pointer_tracker: X11PointerTracker.new(),
+            text_input_manager_v3_global_name: 0u32,
+            text_input_manager_v3_global_version: 0u32,
+            text_input_manager_v3_id: 0u32,
+            text_input_v3_id: 0u32,
+            text_input_v1_advertised: false,
+            text_input_v1_global_name: 0u32,
+            text_input_v1_global_version: 0u32,
+            text_input_entered_surface_id: 0u32,
+            text_input_focused: false,
+            text_input_enabled: false,
+            text_input_commit_serial: 0u32,
+            text_input_last_done_serial: 0u32,
+            text_input_applied_done_count: 0u64,
+            text_input_stale_done_rejected_count: 0u64,
+            text_input_serial_mismatch_count: 0u64,
+            text_input_awaiting_serial_sync: false,
+            active_ime_enable_gen: 0u64,
+            active_ime_session_id: zui_abi.SessionId.invalid(),
+            active_ime_binding_id: zui_abi.BindingId.invalid(),
+            active_ime_surface_id: 0u32,
+            active_ime_min_commit_serial: 0u32,
+            dropped_stale_session_events: 0u64,
+            text_input_enter_count: 0u64,
+            text_input_leave_count: 0u64,
+            text_input_last_cursor_rect: zui_abi.RectI.zero(),
+            text_input_last_preedit_cursor_begin: 0,
+            text_input_last_preedit_cursor_end: 0,
+            active_ime_has_min_serial: false,
+            ti_needs_activation_commit: false,
+            ti_pending_surface_id: 0u32,
+            ti_pending_enable_gen: 0u64,
+            ti_pending_session_id: zui_abi.SessionId.invalid(),
+            ti_pending_binding_id: zui_abi.BindingId.invalid(),
+            ti_pending_has_preedit: false,
+            ti_pending_preedit_is_null: false,
+            ti_pending_preedit: string.empty(),
+            ti_pending_preedit_cursor_begin: 0,
+            ti_pending_preedit_cursor_end: 0,
+            ti_pending_has_commit: false,
+            ti_pending_commit: string.empty(),
+            ti_pending_has_delete: false,
+            ti_pending_delete_before: 0u32,
+            ti_pending_delete_after: 0u32,
+            ti_pending_invalid: false,
+            ti_pending_leave_count: 0u64,
+            ti_pending_leave_session_id: zui_abi.SessionId.invalid(),
+            ti_pending_leave_binding_id: zui_abi.BindingId.invalid(),
+            ti_next_req_seq: 1u64,
+            ti_in_txs: Vec.new(),
+            ti_out_txs: Vec.new(),
             pending_configure_w: 0,
             pending_configure_h: 0,
             pointer_x: 0.0,
@@ -5321,6 +7762,336 @@ impl WaylandLiveWindow {
             in_events: Vec.new(),
             out_events: Vec.new(),
         };
+    }
+
+    // Bind a WaylandLiveWindow to an already-connected AF_UNIX socketpair starting before
+    // wl_registry discovery (next_obj_id = 3, all globals unbound) for full wire-protocol
+    // registry bind + zwp_text_input_manager_v3 / zwp_text_input_v3 roundtrip tests!
+    pub fn attach_connected_socket_for_registry_test(
+        sock_fd: i32,
+        width: i64,
+        height: i64,
+    ) -> WaylandLiveWindow {
+        var win = WaylandLiveWindow.attach_connected_socket_for_wire_test(
+            sock_fd, 0u32, 0u32, 0u32, 0u32, width, height
+        );
+        win.next_obj_id = 3u32;
+        win.compositor_id = 0u32;
+        return win;
+    }
+
+    // Issue wl_display(1).get_registry(new_id = 2) over the wire and flush immediately.
+    pub fn send_get_registry(self~) -> bool {
+        if !self.is_connected() {
+            return false;
+        }
+        wl_push_header(self.send_buf~, 1u32, 12u32, 1u32);
+        wl_push_u32_le(self.send_buf~, 2u32);
+        return self.flush_send_buf();
+    }
+
+    // --- Real Wayland `zwp_text_input_manager_v3` & `zwp_text_input_v3` Wire Client API ---
+
+    pub fn text_input_v3_advertised(self^) -> bool {
+        return self.text_input_manager_v3_global_name != 0u32;
+    }
+
+    pub fn has_text_input_v3(self^) -> bool {
+        return self.text_input_manager_v3_id != 0u32 && self.text_input_v3_id != 0u32;
+    }
+
+    pub fn probe_text_input_capability(self^) -> WaylandTextInputProbeResult {
+        return WaylandTextInputProbeResult {
+            connected: self.is_connected(),
+            has_seat: self.seat_id != 0u32,
+            v3_advertised: self.text_input_manager_v3_global_name != 0u32,
+            v3_global_name: self.text_input_manager_v3_global_name,
+            v3_global_version: self.text_input_manager_v3_global_version,
+            v3_bound: self.text_input_manager_v3_id != 0u32,
+            v3_object_created: self.text_input_v3_id != 0u32,
+            v1_advertised: self.text_input_v1_advertised,
+            v1_global_name: self.text_input_v1_global_name,
+            v1_global_version: self.text_input_v1_global_version,
+            protocol_errors: self.protocol_errors_count,
+        };
+    }
+
+    // Explicitly create zwp_text_input_v3 via get_text_input(new_id, seat_id) if manager & seat are bound.
+    pub fn text_input_ensure_created(self~) -> bool {
+        if !self.is_connected() {
+            return false;
+        }
+        if self.text_input_v3_id != 0u32 {
+            return true;
+        }
+        if self.ti_try_create_object() {
+            return self.flush_send_buf();
+        }
+        return false;
+    }
+
+    // zwp_text_input_v3.enable() (opcode 1)
+    pub fn text_input_enable(self~) -> bool {
+        if !self.is_connected() || self.text_input_v3_id == 0u32 {
+            return false;
+        }
+        wl_ti_encode_enable(self.send_buf~, self.text_input_v3_id);
+        self.ti_invalidate_active_session();
+        self.ti_pending_leave_count = 0u64;
+        self.ti_pending_leave_session_id = zui_abi.SessionId.invalid();
+        self.ti_pending_leave_binding_id = zui_abi.BindingId.invalid();
+        self.text_input_enabled = true;
+        self.active_ime_surface_id = self.text_input_entered_surface_id;
+        self.active_ime_min_commit_serial = self.text_input_commit_serial +% 1u32;
+        self.active_ime_has_min_serial = true;
+        self.ti_needs_activation_commit = true;
+        return true;
+    }
+
+    // zwp_text_input_v3.disable() (opcode 2)
+    pub fn text_input_disable(self~) -> bool {
+        if !self.is_connected() || self.text_input_v3_id == 0u32 {
+            return false;
+        }
+        wl_ti_encode_disable(self.send_buf~, self.text_input_v3_id);
+        self.text_input_enabled = false;
+        self.ti_invalidate_active_session();
+        return true;
+    }
+
+    // zwp_text_input_v3.set_surrounding_text(text, cursor, anchor) (opcode 3)
+    // Enforces wayland-protocols 1.36 4000-byte UTF-8 boundary window limit.
+    pub fn text_input_set_surrounding_text(self~, text_utf8: [u8]^, cursor: i32, anchor: i32) -> bool {
+        if !self.is_connected() || self.text_input_v3_id == 0u32 {
+            return false;
+        }
+        let sw = slice_surrounding_text_4000(text_utf8, i64(cursor), i64(anchor));
+        wl_ti_encode_set_surrounding_text(
+            self.send_buf~,
+            self.text_input_v3_id,
+            string.as_bytes(sw.text^),
+            sw.cursor,
+            sw.anchor
+        );
+        return true;
+    }
+
+    // zwp_text_input_v3.set_text_change_cause(cause) (opcode 4)
+    pub fn text_input_set_text_change_cause(self~, cause: u32) -> bool {
+        if !self.is_connected() || self.text_input_v3_id == 0u32 {
+            return false;
+        }
+        wl_ti_encode_set_text_change_cause(self.send_buf~, self.text_input_v3_id, cause);
+        return true;
+    }
+
+    // zwp_text_input_v3.set_content_type(hint, purpose) (opcode 5)
+    pub fn text_input_set_content_type(self~, hint: u32, purpose: u32) -> bool {
+        if !self.is_connected() || self.text_input_v3_id == 0u32 {
+            return false;
+        }
+        wl_ti_encode_set_content_type(self.send_buf~, self.text_input_v3_id, hint, purpose);
+        return true;
+    }
+
+    // zwp_text_input_v3.set_cursor_rectangle(x, y, width, height) (opcode 6, surface-local logical coords)
+    pub fn text_input_set_cursor_rectangle(self~, x: i32, y: i32, width: i32, height: i32) -> bool {
+        if !self.is_connected() || self.text_input_v3_id == 0u32 {
+            return false;
+        }
+        wl_ti_encode_set_cursor_rectangle(self.send_buf~, self.text_input_v3_id, x, y, width, height);
+        self.text_input_last_cursor_rect = zui_abi.RectI.new(i64(x), i64(y), i64(width), i64(height));
+        return true;
+    }
+
+    // zwp_text_input_v3.commit() (opcode 7): increments local commit_serial and flushes wire buffer!
+    pub fn text_input_commit(self~) -> bool {
+        if !self.is_connected() || self.text_input_v3_id == 0u32 {
+            return false;
+        }
+        wl_ti_encode_commit(self.send_buf~, self.text_input_v3_id);
+        self.text_input_commit_serial = self.text_input_commit_serial +% 1u32;
+        if self.ti_needs_activation_commit {
+            self.active_ime_min_commit_serial = self.text_input_commit_serial;
+            self.active_ime_has_min_serial = true;
+            self.ti_needs_activation_commit = false;
+        }
+        return self.flush_send_buf();
+    }
+
+    // zwp_text_input_v3.destroy() (opcode 0)
+    pub fn text_input_destroy(self~) -> bool {
+        if !self.is_connected() || self.text_input_v3_id == 0u32 {
+            return false;
+        }
+        wl_ti_encode_destroy(self.send_buf~, self.text_input_v3_id);
+        self.text_input_v3_id = 0u32;
+        self.text_input_focused = false;
+        self.text_input_enabled = false;
+        self.ti_invalidate_active_session();
+        return self.flush_send_buf();
+    }
+
+    // High-level session sync: binds explicit active session ownership, sends 4000-byte UTF-8
+    // bounded surrounding_text (redacted to "", 0, 0 for password fields), content_type,
+    // surface-local cursor_rectangle (if valid), and commit() in one wire burst.
+    pub fn text_input_sync_from_session(
+        self~,
+        session: zui_host.TextSession^,
+        expected_env_rev: u64,
+        hint: u32,
+        purpose: u32
+    ) -> bool {
+        if !self.has_text_input_v3() || !session.active {
+            return false;
+        }
+        let had_valid_owner = self.active_ime_session_id.is_valid() || self.active_ime_binding_id.is_valid();
+        let same_session = had_valid_owner
+            && self.active_ime_session_id.eq(session.session)
+            && self.active_ime_binding_id.eq(session.binding);
+        if same_session && self.text_input_awaiting_serial_sync {
+            // Per wayland-protocols 1.36 zwp_text_input_v3.done (L422-L433):
+            // Defer compositor-side state requests until done(serial == commit_serial) arrives.
+            return false;
+        }
+        if had_valid_owner && !same_session {
+            // Switching directly to a different field invalidates prior field's pending/queued IME state!
+            self.ti_invalidate_active_session();
+            self.ti_pending_leave_count = 0u64;
+            self.ti_pending_leave_session_id = zui_abi.SessionId.invalid();
+            self.ti_pending_leave_binding_id = zui_abi.BindingId.invalid();
+            self.active_ime_min_commit_serial = self.text_input_commit_serial +% 1u32;
+            self.active_ime_has_min_serial = true;
+            self.ti_needs_activation_commit = true;
+        }
+        if self.active_ime_enable_gen == 0u64 {
+            self.active_ime_enable_gen = 1u64;
+        }
+        self.active_ime_session_id = session.session;
+        self.active_ime_binding_id = session.binding;
+        self.active_ime_surface_id = self.text_input_entered_surface_id;
+
+        let snap = session.snapshot();
+        if snap.is_password {
+            let _ = self.text_input_set_surrounding_text("", 0, 0);
+            let _ = self.text_input_set_content_type(
+                hint | wl_ti_hint_sensitive_data() | wl_ti_hint_hidden_text(),
+                wl_ti_purpose_password()
+            );
+        } else {
+            let sw = slice_surrounding_text_4000(
+                string.as_bytes(snap.surrounding_text^),
+                snap.sel_active_byte,
+                snap.sel_anchor_byte
+            );
+            let _ = self.text_input_set_surrounding_text(
+                string.as_bytes(sw.text^),
+                sw.cursor,
+                sw.anchor
+            );
+            let _ = self.text_input_set_content_type(hint, purpose);
+        }
+        let geom = session.query_caret_geometry(session.session, expected_env_rev);
+        geom.status match {
+            zui_host.GeometryStatus.Valid => {
+                let rx = i32(zui_abi.f64_round(geom.rect.x));
+                let ry = i32(zui_abi.f64_round(geom.rect.y));
+                let rw = i32(zui_abi.f64_round(zui_abi.f64_max(1.0, geom.rect.w)));
+                let rh = i32(zui_abi.f64_round(zui_abi.f64_max(1.0, geom.rect.h)));
+                let _ = self.text_input_set_cursor_rectangle(rx, ry, rw, rh);
+            }
+            _ => {}
+        };
+        return self.text_input_commit();
+    }
+
+    // Apply a decoded WaylandTextInputTransaction atomically to zui_host.TextSession
+    // in strict Wayland zwp_text_input_v3 spec order:
+    //   0. Upfront atomic validation (UTF-8 boundaries, selection/delete bounds, preedit cursors)
+    //   1. Replace existing preedit string with cursor
+    //   2. Delete requested surrounding text around selection `[sel_lo..sel_hi)`
+    //   3. Insert commit_string replacing selection with cursor at its end
+    //   4. Insert new preedit_string (if non-null & non-empty) at cursor position.
+    pub fn apply_text_input_transaction(
+        self~,
+        tx: WaylandTextInputTransaction^,
+        session: zui_host.TextSession~
+    ) -> zui_host.EditStatus {
+        if !self.ti_tx_matches_active_session(tx, session.active, session.session, session.binding) {
+            self.dropped_stale_session_events += 1u64;
+            return zui_host.EditStatus.SessionRevoked;
+        }
+        var seq = self.ti_next_req_seq;
+        let status = wl_apply_ti_ops_atomic(
+            session,
+            session.session,
+            seq~,
+            tx.has_delete,
+            i64(tx.delete_before),
+            i64(tx.delete_after),
+            tx.has_commit,
+            string.as_bytes(tx.commit_text^),
+            tx.has_preedit,
+            tx.preedit_is_null,
+            string.as_bytes(tx.preedit_text^),
+            i64(tx.preedit_cursor_begin),
+            i64(tx.preedit_cursor_end)
+        );
+        self.ti_next_req_seq = seq;
+        return status;
+    }
+
+    // Drain non-blocking Wayland socket events and strictly validate/apply queued zwp_text_input_v3
+    // transactions (and leave focus revocation without auto-commit) to `session`.
+    // Rejects & counts any transaction whose (enable_gen, session_id, binding_id, surface_id)
+    // does not match the live active target `session`.
+    pub fn pump_text_input_session(self~, session: zui_host.TextSession~) -> i64 {
+        if self.is_open && self.sock_fd >= 0 {
+            let _ = self.read_and_dispatch_nonblocking();
+        }
+        var applied: i64 = 0;
+        var keep = true;
+        while keep {
+            self.poll_text_input_transaction() match {
+                Option.Some(tx) => {
+                    if !self.ti_tx_matches_active_session(tx^, session.active, session.session, session.binding) {
+                        self.dropped_stale_session_events += 1u64;
+                    } else {
+                        let st = self.apply_text_input_transaction(tx^, session);
+                        let ok = st match { zui_host.EditStatus.Accepted => true, _ => false };
+                        if ok {
+                            applied += 1;
+                        }
+                    }
+                }
+                Option.None() => {
+                    keep = false;
+                }
+            };
+        }
+        if self.ti_pending_leave_count > 0u64 {
+            let leave_matches = !self.ti_pending_leave_session_id.is_valid()
+                || (self.ti_pending_leave_session_id.eq(session.session)
+                    && self.ti_pending_leave_binding_id.eq(session.binding));
+            if leave_matches {
+                self.ti_pending_leave_count = 0u64;
+                self.ti_pending_leave_session_id = zui_abi.SessionId.invalid();
+                self.ti_pending_leave_binding_id = zui_abi.BindingId.invalid();
+                // On leave, cancel any unconfirmed preedit WITHOUT auto-committing it into document!
+                if session.preedit_active {
+                    if self.ti_next_req_seq <= session.last_applied_seq {
+                        self.ti_next_req_seq = session.last_applied_seq +% 1u64;
+                        if self.ti_next_req_seq == 0u64 {
+                            self.ti_next_req_seq = 1u64;
+                        }
+                    }
+                    let seq = self.ti_next_req_seq;
+                    self.ti_next_req_seq += 1u64;
+                    let _ = session.cancel_preedit(session.session, seq);
+                }
+            }
+        }
+        return applied;
     }
 
     // Feed raw Wayland wire bytes directly into the protocol dispatcher (useful for deterministic parser tests).
@@ -5612,6 +8383,18 @@ impl WaylandLiveWindow {
                 self.queue_destroy_obj(self.surface_id, 0u32);
                 self.surface_id = 0u32;
             }
+            // Destroy zwp_text_input_v3 -> zwp_text_input_manager_v3 BEFORE wl_seat!
+            if self.text_input_v3_id != 0u32 {
+                self.queue_destroy_obj(self.text_input_v3_id, 0u32);
+                self.text_input_v3_id = 0u32;
+            }
+            if self.text_input_manager_v3_id != 0u32 {
+                self.queue_destroy_obj(self.text_input_manager_v3_id, 0u32);
+                self.text_input_manager_v3_id = 0u32;
+            }
+            self.text_input_focused = false;
+            self.text_input_enabled = false;
+            self.ti_invalidate_active_session();
             if self.pointer_id != 0u32 {
                 if self.seat_version >= 3u32 {
                     self.queue_destroy_obj(self.pointer_id, 1u32);
