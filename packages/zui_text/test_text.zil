@@ -865,3 +865,294 @@ pub fn test_noto_cjk_otf_and_dejavu_mono_real_rasterization() -> i32 {
     if nz_cjk < 20 { return 8; }
     return 0;
 }
+
+// --- Test 12 & 13: Platform-Neutral External System Glyph Backend Hook ---
+
+struct MockSysBackendState {
+    has_glyph_calls: i32,
+    measure_calls: i32,
+    raster_calls: i32,
+    retry_triggered: i32,
+    destroy_calls: i32,
+    last_px: u32,
+}
+
+fn mock_sys_has_glyph(ctx: c_handle, face_slot: u32, cp: u32) -> i32 {
+    if ctx == c_null() { return 0; }
+    var h = ctx;
+    trust {
+        let st = (h.^&.cast.<MockSysBackendState~&>()).*;
+        st.*.has_glyph_calls += 1;
+    }
+    // Slot 0 = Segoe UI (ASCII/Latin only, 0x0020..=0x024F)
+    if face_slot == 0u32 {
+        return if cp >= 0x0020u32 && cp <= 0x024Fu32 { 1 } else { 0 };
+    }
+    // Slot 1 = Microsoft YaHei UI (CJK Unified Ideographs 0x4E00..=0x9FFF + CJK punct)
+    if face_slot == 1u32 {
+        return if (cp >= 0x4E00u32 && cp <= 0x9FFFu32) || (cp >= 0x3000u32 && cp <= 0x303Fu32) { 1 } else { 0 };
+    }
+    return 0;
+}
+
+fn mock_sys_measure_and_rasterize(
+    ctx: c_handle,
+    face_slot: u32,
+    cp: u32,
+    px_size: u32,
+    out_metrics_h: c_handle,
+    out_alpha_h: c_handle,
+    out_alpha_cap: i64,
+) -> i32 {
+    if ctx == c_null() || out_metrics_h == c_null() {
+        return zui_text.system_glyph_not_found();
+    }
+    let supported = if face_slot == 0u32 {
+        cp >= 0x0020u32 && cp <= 0x024Fu32
+    } else if face_slot == 1u32 {
+        (cp >= 0x4E00u32 && cp <= 0x9FFFu32) || (cp >= 0x3000u32 && cp <= 0x303Fu32)
+    } else {
+        false
+    };
+    if !supported {
+        return zui_text.system_glyph_not_found();
+    }
+
+    // Special codepoint 0x0057 ('W') at px_size == 16 tests buffer-too-small retry cleanly:
+    // claim a 40x20 = 800-byte bitmap (> init_cap 512 at 16px) so FontRegistry must resize & retry.
+    let is_wide_retry = face_slot == 0u32 && cp == 0x0057u32 && px_size == 16u32;
+    let w: u32 = if is_wide_retry {
+        40u32
+    } else if face_slot == 1u32 {
+        px_size
+    } else {
+        let half = (px_size * 3u32) / 5u32;
+        if half > 2u32 { half } else { 2u32 }
+    };
+    let h: u32 = if is_wide_retry {
+        20u32
+    } else {
+        let gh = (px_size * 4u32) / 5u32;
+        if gh > 2u32 { gh } else { 2u32 }
+    };
+    let needed: i64 = if cp == 0x0020u32 { 0 } else { i64(w) * i64(h) };
+    let adv_px_q6: i32 = if face_slot == 1u32 {
+        i32(px_size) * 64
+    } else if cp == 0x0020u32 {
+        i32(px_size) * 20
+    } else {
+        i32(px_size) * 40
+    };
+
+    var ch = ctx;
+    var mh = out_metrics_h;
+    var ah = out_alpha_h;
+    trust {
+        let st = (ch.^&.cast.<MockSysBackendState~&>()).*;
+        st.*.last_px = px_size;
+        let m = (mh.^&.cast.<zui_text.SystemGlyphMetrics~&>()).*;
+        m.*.valid = 1u32;
+        m.*.width = if cp == 0x0020u32 { 0u32 } else { w };
+        m.*.height = if cp == 0x0020u32 { 0u32 } else { h };
+        m.*.bearing_x = 1;
+        m.*.bearing_y = i32(h) - 1;
+        m.*.advance_px_q6 = adv_px_q6;
+        m.*.ascent_px_q6 = i32(px_size) * 56;
+        m.*.descent_px_q6 = i32(px_size) * 16;
+        m.*.line_height_px_q6 = i32(px_size) * 84;
+        m.*.needed_bytes = needed;
+
+        if ah == c_null() || out_alpha_cap <= 0 {
+            st.*.measure_calls += 1;
+            return zui_text.system_glyph_ok();
+        }
+        if needed > out_alpha_cap {
+            st.*.retry_triggered += 1;
+            return zui_text.system_glyph_buffer_too_small();
+        }
+        st.*.raster_calls += 1;
+        let dst = (ah.^&.cast.<u8~&>()).*;
+        var i: i64 = 0;
+        while i < needed {
+            // Smooth antialiased gradient distinguishing slot 0 vs slot 1 and px_size
+            let val = u8(((i64(face_slot + 1u32) * 37 + i64(px_size) * 3 + i) % 240) + 15);
+            dst.add(usize(i)).* = val;
+            i += 1;
+        }
+    }
+    return zui_text.system_glyph_ok();
+}
+
+fn mock_sys_destroy(ctx: c_handle) {
+    if ctx == c_null() { return; }
+    var h = ctx;
+    trust {
+        let st = (h.^&.cast.<MockSysBackendState~&>()).*;
+        st.*.destroy_calls += 1;
+    }
+}
+
+pub fn test_external_system_glyph_backend_fallback_hidpi_and_retry() -> i32 {
+    // Verify SystemGlyphMetrics natural C11 layout (48 bytes, needed_bytes @ offset 40)
+    var arr: [zui_text.SystemGlyphMetrics; 2] = [zui_text.SystemGlyphMetrics.zero(), zui_text.SystemGlyphMetrics.zero()];
+    var stride: u64 = 0u64;
+    var off_needed: u64 = 0u64;
+    trust {
+        var p0 = arr[0].^&;
+        var p1 = arr[1].^&;
+        var pn = arr[0].needed_bytes.^&;
+        let a0 = (p0.^&.cast.<u64>()).*;
+        let a1 = (p1.^&.cast.<u64>()).*;
+        let an = (pn.^&.cast.<u64>()).*;
+        stride = a1 - a0;
+        off_needed = an - a0;
+    }
+    if stride != 48u64 || off_needed != 40u64 { return 1; }
+
+    var state = MockSysBackendState {
+        has_glyph_calls: 0,
+        measure_calls: 0,
+        raster_calls: 0,
+        retry_triggered: 0,
+        destroy_calls: 0,
+        last_px: 0u32,
+    };
+    var ctx_h: c_handle = c_null();
+    trust {
+        var sp = state.~&;
+        ctx_h = (sp.^&.cast.<c_handle>()).*;
+    }
+
+    var fonts = zui_text.FontRegistry.new(true);
+    if fonts.has_system_glyphs() { return 2; }
+    if fonts.has_system_glyph_backend() { return 3; }
+
+    let backend = trust {
+        zui_text.SystemGlyphBackend.new(
+            ctx_h,
+            c_callback(mock_sys_measure_and_rasterize),
+            c_callback(mock_sys_has_glyph),
+            Option.<extern "C" fn(c_handle) -> ()>.None(),
+        )
+    };
+    fonts.set_system_glyph_backend(backend);
+    if !fonts.has_system_glyph_backend() { return 4; }
+    if fonts.has_system_glyphs() { return 5; } // No ExternalSystem face registered yet
+
+    let segoe = fonts.register_external_system_font("Segoe UI", 400u16, false, 0u32);
+    let yahei = fonts.register_external_system_font("Microsoft YaHei UI", 400u16, false, 1u32);
+    fonts.add_fallback(segoe);
+    fonts.add_fallback(yahei);
+    if !fonts.has_system_glyphs() { return 6; }
+
+    // Multi-font fallback in shape_text and layout_paragraph: "Hi中文"
+    let shaped = fonts.shape_text("Hi中文", 16.0, false);
+    if shaped.len() != 4 { return 7; }
+    if !shaped.as_slice()[0].font.eq(segoe) || !shaped.as_slice()[1].font.eq(segoe) { return 8; }
+    if !shaped.as_slice()[2].font.eq(yahei) || !shaped.as_slice()[3].font.eq(yahei) { return 9; }
+    // Verify exact OS advance_px_q6: Latin 16*40/64 = 10.0, CJK 16*64/64 = 16.0
+    if shaped.as_slice()[0].x_advance < 9.9 || shaped.as_slice()[0].x_advance > 10.1 { return 10; }
+    if shaped.as_slice()[2].x_advance < 15.9 || shaped.as_slice()[2].x_advance > 16.1 { return 11; }
+
+    let provider = zui_text.UnicodeProvider.builtin();
+    var style = zui_abi.TextStyle.default_body();
+    style.font_size = 16.0;
+    let lay = zui_text.layout_paragraph("Hi中文", 1u64, style, 400.0, zui_abi.TextDirection.Ltr, fonts~, provider^);
+    if lay.missing_glyph_count != 0 || lay.glyphs.len() != 4 { return 12; }
+    if !lay.glyphs.as_slice()[0].font.eq(segoe) || !lay.glyphs.as_slice()[2].font.eq(yahei) { return 13; }
+
+    // Verify font_metrics comes from OS backend (ascent = 16*56/64 = 14.0, descent = 4.0, lh = 21.0)
+    let fm = fonts.font_metrics(segoe, 16.0);
+    if fm.ascent < 13.9 || fm.ascent > 14.1 || fm.descent < 3.9 || fm.descent > 4.1 { return 14; }
+    if fm.line_height < 20.9 || fm.line_height > 21.1 { return 15; }
+
+    // Verify measure_glyph returns exact metrics without rasterizing
+    let rc_before = state.raster_calls;
+    let mg = fonts.measure_glyph(yahei, 0x4E2Du32, 24.0);
+    if mg.valid != 1u32 || mg.advance_px_q6 != 24 * 64 || state.raster_calls != rc_before { return 16; }
+
+    // Verify buffer-too-small resize retry on 'W' at 16px (needed 800 > init_cap 512)
+    let m_wide = fonts.rasterize_glyph(segoe, 0x0057u32, 0x0057u32, 16.0);
+    if state.retry_triggered != 1 { return 17; }
+    if m_wide.width != 40 || m_wide.height != 20 || m_wide.pixels.len() != 800 { return 18; }
+
+    // Verify HiDPI 100% (16px), 125% (20px), 150% (24px) caching with O(1) cache hits on repeat frames
+    var cache = zui_text.GlyphRasterCache.new(1024 * 1024);
+    let r_start = state.raster_calls;
+    let m100 = cache.get_or_rasterize(fonts~, yahei, 0x4E2Du32, 0x4E2Du32, 16.0);
+    let m125 = cache.get_or_rasterize(fonts~, yahei, 0x4E2Du32, 0x4E2Du32, 20.0);
+    let m150 = cache.get_or_rasterize(fonts~, yahei, 0x4E2Du32, 0x4E2Du32, 24.0);
+    if m100.width != 16 || m125.width != 20 || m150.width != 24 { return 19; }
+    if state.raster_calls != r_start + 3 { return 20; }
+
+    // Repeat frame at all 3 DPIs: 100% cache hit, 0 extra backend raster calls!
+    let _ = cache.get_or_rasterize(fonts~, yahei, 0x4E2Du32, 0x4E2Du32, 16.0);
+    let _ = cache.get_or_rasterize(fonts~, yahei, 0x4E2Du32, 0x4E2Du32, 20.0);
+    let _ = cache.get_or_rasterize(fonts~, yahei, 0x4E2Du32, 0x4E2Du32, 24.0);
+    if state.raster_calls != r_start + 3 { return 21; }
+    if cache.hit_count() != 3u64 || cache.miss_count() != 3u64 { return 22; }
+
+    return 0;
+}
+
+pub fn test_external_system_backend_destroy_and_fixed_replay_strictness() -> i32 {
+    var state = MockSysBackendState {
+        has_glyph_calls: 0,
+        measure_calls: 0,
+        raster_calls: 0,
+        retry_triggered: 0,
+        destroy_calls: 0,
+        last_px: 0u32,
+    };
+    var ctx_h: c_handle = c_null();
+    trust {
+        var sp = state.~&;
+        ctx_h = (sp.^&.cast.<c_handle>()).*;
+    }
+
+    {
+        var fonts = zui_text.FontRegistry.fixed_replay();
+        let b1 = trust {
+            zui_text.SystemGlyphBackend.new(
+                ctx_h,
+                c_callback(mock_sys_measure_and_rasterize),
+                c_callback(mock_sys_has_glyph),
+                Option.<extern "C" fn(c_handle) -> ()>.Some(c_callback(mock_sys_destroy)),
+            )
+        };
+        fonts.set_system_glyph_backend(b1);
+
+        // Replacing backend destroys the first backend cleanly
+        let b2 = trust {
+            zui_text.SystemGlyphBackend.new(
+                ctx_h,
+                c_callback(mock_sys_measure_and_rasterize),
+                c_callback(mock_sys_has_glyph),
+                Option.<extern "C" fn(c_handle) -> ()>.Some(c_callback(mock_sys_destroy)),
+            )
+        };
+        fonts.set_system_glyph_backend(b2);
+        if state.destroy_calls != 1 { return 1; }
+
+        let segoe = fonts.register_external_system_font("Segoe UI", 400u16, false, 0u32);
+        fonts.add_fallback(segoe);
+
+        // Fixed-replay mode: 'A' resolves to segoe, but '中' is NOT covered by slot 0 -> strict None!
+        let r_latin = fonts.resolve_font_for_codepoint(0x0041u32, 400u16, false) match {
+            Option.Some(fid) => fid.eq(segoe),
+            Option.None() => false,
+        };
+        if !r_latin { return 2; }
+        let r_cjk = fonts.resolve_font_for_codepoint(0x4E2Du32, 400u16, false) match {
+            Option.Some(_) => true,
+            Option.None() => false,
+        };
+        if r_cjk { return 3; }
+        if fonts.missing_font_count() != 1 { return 4; }
+    }
+
+    // Leaving scope triggered FontRegistry.drop -> second destroy_fn call!
+    if state.destroy_calls != 2 { return 5; }
+    return 0;
+}
+
