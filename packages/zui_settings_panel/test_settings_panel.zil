@@ -555,22 +555,60 @@ pub fn test_w5_50_control_o_dirty_readers_and_zero_linear_node_scans() -> i32 {
         return 7;
     }
 
-    // 3. Full-poll fallback (external mutation without hint): honestly reports full bucket & switch poll cost
-    //    (`buckets_scanned >= 51`, `controlled_switches_scanned >= 1`) while still evaluating strictly 1 binding!
+    // 3. Automatic ReactiveGraph dirty-log sync (ZERO manual `mark_signal_dirty` hints!):
+    //    First call catches up `last_synced_graph_cursor` across the 2 signals touched in steps 1-2
+    //    (`buckets_scanned <= 2 << 51`, `bindings_scanned == 1`, `bindings_evaluated == 1`).
     let _ = wb.graph.set_bool(sig_target, false);
-    let rep_poll = zui_controls.sync_declarative_bindings(
+    let rep_catchup = zui_controls.sync_declarative_bindings(
         wb.tree~,
         wb.graph^,
         wb.sig_dark_theme,
         wb.themes.active_theme()^,
     );
-    if rep_poll.buckets_scanned < 51
-        || rep_poll.controlled_switches_scanned < 1
-        || rep_poll.bindings_visited != 1
-        || rep_poll.bindings_evaluated != 1
-        || rep_poll.linear_node_scans != 0
+    if !rep_catchup.used_incremental_dirty_path
+        || rep_catchup.buckets_scanned > 2
+        || rep_catchup.bindings_scanned != 1
+        || rep_catchup.bindings_scanned >= rep_catchup.total_registered_bindings
+        || rep_catchup.controlled_switches_scanned != 0
+        || rep_catchup.bindings_visited != 1
+        || rep_catchup.bindings_evaluated != 1
+        || rep_catchup.linear_node_scans != 0
     {
         return 9;
+    }
+    // Steady-state single-signal mutation with ZERO manual hints -> strictly 1 dirty signal, 1 bucket, 1 binding!
+    let _ = wb.graph.set_bool(sig_target, true);
+    let rep_auto = zui_controls.sync_declarative_bindings(
+        wb.tree~,
+        wb.graph^,
+        wb.sig_dark_theme,
+        wb.themes.active_theme()^,
+    );
+    if !rep_auto.used_incremental_dirty_path
+        || rep_auto.dirty_signals_count != 1
+        || rep_auto.buckets_scanned != 1
+        || rep_auto.bindings_scanned != 1
+        || rep_auto.bindings_scanned >= rep_auto.total_registered_bindings
+        || rep_auto.controlled_switches_scanned != 0
+        || rep_auto.bindings_visited != 1
+        || rep_auto.bindings_evaluated != 1
+        || rep_auto.linear_node_scans != 0
+    {
+        return 10;
+    }
+    // Idle sync with no mutations -> 0 buckets scanned, 0 bindings scanned!
+    let rep_idle = zui_controls.sync_declarative_bindings(
+        wb.tree~,
+        wb.graph^,
+        wb.sig_dark_theme,
+        wb.themes.active_theme()^,
+    );
+    if !rep_idle.used_incremental_dirty_path
+        || rep_idle.buckets_scanned != 0
+        || rep_idle.bindings_scanned != 0
+        || rep_idle.bindings_evaluated != 0
+    {
+        return 11;
     }
     return 0;
 }
@@ -921,6 +959,113 @@ pub fn test_r12_fix3_save_undo_restores_display_name_notes_and_editing_baseline(
     return 0;
 }
 
+// Test 10 (W1 Automatic Dirty-Signal Sync Regression):
+//   - Toggling 1 setting (`theme`, `high_refresh`, `slider_width`) uses the automatic incremental dirty path
+//     and scans strictly fewer bindings than total registered bindings (`bindings_scanned < total_registered_bindings`),
+//     updating node text, style, and SemanticsTree accurately with ZERO manual mirroring!
+//   - Save -> change 1 field (`display_name`) -> Save -> Undo -> Redo automatically propagates ONLY
+//     the reverted/reapplied signals through `ReactiveGraph`'s dirty log into `ControlTree` & `SemanticsTree`!
+pub fn test_w1_incremental_setting_toggle_and_undo_redo_auto_sync() -> i32 {
+    let root_id = zui_abi.RootId.new(59u64, 1u64);
+    let env = zui_abi.LayoutEnv.desktop(560.0, 420.0, 1.0, 1u64);
+    var wb = sp.SettingsWorkbench.new_with_fonts(root_id, zui_text.FontRegistry.with_default_linux_fonts());
+    let _ = wb.build_draw_list(env^);
+
+    let total_bindings = wb.tree.active_binding_count();
+    if total_bindings < 8 { return 1; }
+
+    // 1. Toggle theme (1 signal changed, 1 bound button reader):
+    //    MUST use incremental dirty path with `bindings_scanned == 1 < total_registered_bindings`!
+    let r_theme = click_node_center(wb~, env^, wb.theme_btn_node_id, 1u64, 100u64);
+    if !r_theme.handled || wb.is_dark_theme() { return 2; }
+    if !wb.last_sync_used_incremental
+        || wb.last_sync_dirty_signals != 1
+        || wb.last_sync_bindings_scanned != 1
+        || wb.last_sync_bindings_scanned >= wb.last_sync_total_bindings
+        || wb.last_sync_total_bindings != total_bindings
+    {
+        return 3;
+    }
+    let tidx = wb.tree.find_index_by_node_id(wb.theme_btn_node_id);
+    if !bytes_eq(wb.tree.nodes.as_slice()[tidx].text.as_slice(), "切换深色") { return 4; }
+    let sem_t = find_a11y_idx(wb.a11y_tree^, wb.theme_btn_node_id);
+    if sem_t < 0 || !bytes_eq(string.as_bytes(wb.a11y_tree.nodes.as_slice()[sem_t].name^), "切换深色") { return 5; }
+
+    // 2. Toggle controlled switch (`high_refresh` + `status_text` batched -> 2 readers < total_bindings):
+    let r_sw = click_node_center(wb~, env^, wb.high_refresh_switch_node_id, 2u64, 200u64);
+    if !r_sw.handled || !wb.is_high_refresh_enabled() { return 6; }
+    if !wb.last_sync_used_incremental
+        || wb.last_sync_dirty_signals != 2
+        || wb.last_sync_bindings_scanned != 2
+        || wb.last_sync_bindings_scanned >= wb.last_sync_total_bindings
+    {
+        return 7;
+    }
+    let sw_idx = wb.tree.find_index_by_node_id(wb.high_refresh_switch_node_id);
+    if !wb.tree.nodes.as_slice()[sw_idx].checked { return 8; }
+
+    // 3. Drag slider width (1 signal changed, 1 bound slider bar -> `bindings_scanned == 1 < total_bindings`):
+    let rep_drag = wb.drag_scale_to(280.0, env^);
+    if !rep_drag.used_incremental_dirty_path
+        || rep_drag.dirty_signals_count != 1
+        || rep_drag.bindings_scanned != 1
+        || rep_drag.bindings_scanned >= rep_drag.total_registered_bindings
+        || rep_drag.layout_updates != 1
+    {
+        return 9;
+    }
+
+    // 4. Save #1 ("版本甲"), change ONLY `display_name` to "版本乙" -> Save #2 -> Undo -> Redo!
+    let _ = wb.invoke_semantics_set_value(wb.display_name_input_node_id, "版本甲", env^, 300u64);
+    let _ = wb.invoke_semantics_press(wb.save_btn_node_id, env^, 320u64);
+    let _ = wb.invoke_semantics_set_value(wb.display_name_input_node_id, "版本乙", env^, 340u64);
+    let _ = wb.invoke_semantics_press(wb.save_btn_node_id, env^, 360u64);
+
+    let dn_idx = wb.tree.find_index_by_node_id(wb.display_name_input_node_id);
+    if !bytes_eq(wb.tree.nodes.as_slice()[dn_idx].text.as_slice(), "版本乙") { return 10; }
+
+    // Undo: ONLY `display_name` + `status_text` changed in UI -> `bindings_scanned == 2 < total_bindings`!
+    let ok_undo = wb.perform_undo();
+    if !ok_undo || wb.undo_count != 1u64 { return 11; }
+    if !wb.last_sync_used_incremental
+        || wb.last_sync_bindings_scanned != 2
+        || wb.last_sync_bindings_scanned >= wb.last_sync_total_bindings
+    {
+        return 12;
+    }
+    let dn_after_undo = wb.display_name_text();
+    if !bytes_eq(string.as_bytes(dn_after_undo^), "版本甲") { return 13; }
+    if !bytes_eq(wb.tree.nodes.as_slice()[dn_idx].text.as_slice(), "版本甲") { return 14; }
+    let sem_dn_u = find_a11y_idx(wb.a11y_tree^, wb.display_name_input_node_id);
+    if sem_dn_u < 0 || !bytes_eq(string.as_bytes(wb.a11y_tree.nodes.as_slice()[sem_dn_u].value^), "版本甲") {
+        return 15;
+    }
+
+    // Redo: ONLY `display_name` + `status_text` changed in UI -> `bindings_scanned == 2 < total_bindings`!
+    let ok_redo = wb.perform_redo();
+    if !ok_redo || wb.redo_count != 1u64 { return 16; }
+    if !wb.last_sync_used_incremental
+        || wb.last_sync_bindings_scanned != 2
+        || wb.last_sync_bindings_scanned >= wb.last_sync_total_bindings
+    {
+        return 17;
+    }
+    let dn_after_redo = wb.display_name_text();
+    if !bytes_eq(string.as_bytes(dn_after_redo^), "版本乙") { return 18; }
+    if !bytes_eq(wb.tree.nodes.as_slice()[dn_idx].text.as_slice(), "版本乙") { return 19; }
+    let sem_dn_r = find_a11y_idx(wb.a11y_tree^, wb.display_name_input_node_id);
+    if sem_dn_r < 0 || !bytes_eq(string.as_bytes(wb.a11y_tree.nodes.as_slice()[sem_dn_r].value^), "版本乙") {
+        return 20;
+    }
+
+    // Idle `sync_state` right after Redo -> 0 bindings scanned!
+    let rep_idle = wb.sync_state(env^, false);
+    if !rep_idle.used_incremental_dirty_path || rep_idle.bindings_scanned != 0 || rep_idle.buckets_scanned != 0 {
+        return 21;
+    }
+    return 0;
+}
+
 fn count_bright_text_pixels(surf: zui_2d.SoftwareSurface^) -> i64 {
     var count: i64 = 0;
     var y: i64 = 0;
@@ -955,12 +1100,12 @@ fn verify_settings_masks_at_scale(dl: zui_2d.DrawList^, scale: f64) -> bool {
     return true;
 }
 
-// Test 10 (R15 HiDPI Shared Glyph Preparation):
+// Test 11 (R15 HiDPI Shared Glyph Preparation):
 // SettingsWorkbench rendered at 100%, 125%, and 200% DPI MUST prepare exact physical-size
 // GlyphMasks matching `1.0x`, `1.25x`, and `2.0x` (zero 1.0x cache misses!) and produce
 // strictly increasing bright text pixel area: area(2.0) > area(1.25) > area(1.0) > 0.
 pub fn test_settings_workbench_hidpi_100_125_200() -> i32 {
-    let root_id = zui_abi.RootId.new(59u64, 1u64);
+    let root_id = zui_abi.RootId.new(60u64, 1u64);
     var wb = sp.SettingsWorkbench.new_with_fonts(root_id, zui_text.FontRegistry.with_default_linux_fonts());
     let bg = wb.themes.effective_theme(zui_abi.HighContrast.Standard).back.default_shade();
 
