@@ -3081,3 +3081,83 @@ pub fn test_w1_zss_per_node_style_dirty_queue_and_invalidation() -> i32 {
     return 0;
 }
 
+// Test 28 (W1 Round-20 Regression — Distinct StyleRegistry Instances with Identical `rules_rev()`):
+//   - Two separate `StyleRegistry.new()` instances `A` (`"accent-pill" -> "bg-ok tx-back"`) and
+//     `B` (`"accent-pill" -> "bg-err tx-back"`) share the exact same `rules_rev()`, yet MUST NOT
+//     cross-contaminate cached styles across `update_styles_for_paint` OR `layout_controls`!
+pub fn test_w1_switch_same_version_distinct_style_registries_invalidates_paint_and_layout() -> i32 {
+    var styles_a = zui_style.StyleRegistry.new();
+    var styles_b = zui_style.StyleRegistry.new();
+    if !styles_a.add_rule("accent-pill", "bg-ok tx-back") { return 1; }
+    if !styles_b.add_rule("accent-pill", "bg-err tx-back") { return 2; }
+    if styles_a.rules_rev() != styles_b.rules_rev() { return 3; }
+    if styles_a.identity_stamp().eq(styles_b.identity_stamp()) { return 4; }
+
+    // Explicit distinct registry IDs also produce distinct stamps even with identical rules!
+    let id_reg_1 = zui_style.StyleRegistry.new_with_id(1u64);
+    let id_reg_2 = zui_style.StyleRegistry.new_with_id(2u64);
+    if id_reg_1.identity_stamp().eq(id_reg_2.identity_stamp()) { return 5; }
+
+    let root = zui_abi.RootId.new(280u64, 1u64);
+    var u = zui_controls.UiBuilder.begin(root, 1u64);
+    let btn = u.btn("accent-pill px-8 py-4", "徽章", 1u32);
+    var tree = u.finish_build(btn) match {
+        .ok(t) => t,
+        .err(_) => { return 6; }
+    };
+    let bidx = tree.find_index_by_node_id(btn.node_id);
+    if bidx < 0 { return 7; }
+
+    let env = zui_abi.LayoutEnv.desktop(400.0, 200.0, 1.0, 1u64);
+    let light = zui_style.Theme.light();
+    var fonts = zui_text.FontRegistry.with_procedural_fallback();
+    let provider = zui_text.UnicodeProvider.builtin();
+
+    // 1. Initial layout with registry A -> resolves `bg-ok`
+    zui_controls.layout_controls(tree~, env^, styles_a~, light^, fonts~, provider^);
+    if tree.last_style_evals != 1 { return 8; }
+    if !zui_style.linear_rgba_approx_eq(tree.nodes.as_slice()[bidx].resolved_style.bg_color, light.ok.default_shade(), 0.01) {
+        return 9;
+    }
+
+    // 2. Switch to registry B (same `rules_rev()`!) and call `update_styles_for_paint` WITHOUT manual dirtying:
+    //    MUST immediately invalidate & resolve `bg-err`!
+    zui_controls.update_styles_for_paint(tree~, env^, styles_b~, light^);
+    if tree.last_style_evals != 1 { return 10; }
+    if !zui_style.linear_rgba_approx_eq(tree.nodes.as_slice()[bidx].resolved_style.bg_color, light.err.default_shade(), 0.01) {
+        return 11;
+    }
+
+    // 3. Subsequent static `update_styles_for_paint` with B -> 0 evals, 0 cache hits, stays `bg-err`!
+    let b_hits_before = styles_b.cache_hits();
+    zui_controls.update_styles_for_paint(tree~, env^, styles_b~, light^);
+    if tree.last_style_evals != 0 || styles_b.cache_hits() != b_hits_before { return 12; }
+    if !zui_style.linear_rgba_approx_eq(tree.nodes.as_slice()[bidx].resolved_style.bg_color, light.err.default_shade(), 0.01) {
+        return 13;
+    }
+
+    // 4. Switch back from B to A via `update_styles_for_paint` -> immediately returns to `bg-ok`!
+    zui_controls.update_styles_for_paint(tree~, env^, styles_a~, light^);
+    if tree.last_style_evals != 1 { return 14; }
+    if !zui_style.linear_rgba_approx_eq(tree.nodes.as_slice()[bidx].resolved_style.bg_color, light.ok.default_shade(), 0.01) {
+        return 15;
+    }
+
+    // 5. Switch directly from A to B via `layout_controls` alone -> immediately updates to `bg-err`!
+    zui_controls.layout_controls(tree~, env^, styles_b~, light^, fonts~, provider^);
+    if tree.last_style_evals != 1 { return 16; }
+    if !zui_style.linear_rgba_approx_eq(tree.nodes.as_slice()[bidx].resolved_style.bg_color, light.err.default_shade(), 0.01) {
+        return 17;
+    }
+
+    // 6. Switch directly back from B to A via `layout_controls` alone -> immediately returns to `bg-ok`!
+    zui_controls.layout_controls(tree~, env^, styles_a~, light^, fonts~, provider^);
+    if tree.last_style_evals != 1 { return 18; }
+    if !zui_style.linear_rgba_approx_eq(tree.nodes.as_slice()[bidx].resolved_style.bg_color, light.ok.default_shade(), 0.01) {
+        return 19;
+    }
+
+    return 0;
+}
+
+
