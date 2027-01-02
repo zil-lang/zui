@@ -768,6 +768,7 @@ jobs:
             if ($rc3 -eq 0) {
               throw "FAIL: Expected --smoke-hwnd on corrupt file to refuse Save (saved_in_memory=false -> non-zero smoke exit), got exit 0!"
             }
+            $global:LASTEXITCODE = 0
             Write-Host "PASS: win_starter_app.exe atomic --data-file save, restart recovery, and corrupt-file overwrite protection verified on Windows x64."
           } finally {
             Remove-Item -Recurse -Force $dataDir -ErrorAction SilentlyContinue
