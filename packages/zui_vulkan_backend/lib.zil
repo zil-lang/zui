@@ -164,26 +164,50 @@ fn copy_bytes_to_mapped(dst_mapped: c_handle, byte_off: usize, src: [u8]^) {
     }
 }
 
-// Direct little-endian memcpy of #[align(16)] 64B `GpuRectInstanceV1` slice straight into
-// mapped Vulkan vertex memory (zero intermediate byte packing loop or Vec<u8> allocation).
+// Single direct bulk `memcpy` of #[align(16)] 64B `GpuRectInstanceV1` slice from
+// `gpu_batches.rect_instances` into mapped Vulkan vertex memory (0 intermediate byte-packing loop,
+// 0 temp `Vec<u8>`). Rejects out-of-bounds writes before touching mapped memory.
 // Caller MUST have verified `zui_gfx.verify_gpu_instance_abi_layout()` first!
-fn copy_rects_to_mapped(dst_mapped: c_handle, rects: [zui_gfx.GpuRectInstanceV1]^) {
-    if rects.len() == 0 || dst_mapped == c_null() { return; }
+fn copy_rects_to_mapped(dst_mapped: c_handle, dst_size_bytes: u64, rects: [zui_gfx.GpuRectInstanceV1]^) -> bool {
+    if rects.len() == 0 { return true; }
+    if dst_mapped == c_null() { return false; }
+    let max_rects = dst_size_bytes / 64u64;
+    if u64(rects.len()) > max_rects {
+        return false;
+    }
     trust {
         let src_bytes = (rects[0].^&).cast.<u8>();
         let _ = memcpy(dst_mapped, src_bytes, usize(rects.len()) * 64usize);
     }
+    return true;
 }
 
-// Direct little-endian memcpy of #[align(16)] 64B `GpuGlyphInstanceV1` slice straight into
-// mapped Vulkan vertex memory (zero intermediate byte packing loop or Vec<u8> allocation).
+// Direct typed struct write of a single #[align(16)] 64B `GpuGlyphInstanceV1` straight into
+// mapped Vulkan vertex memory at checked byte offset `index * 64` (0 transient `Vec<GpuGlyphInstanceV1>`,
+// 0 temp `Vec<u8>`). Rejects negative or out-of-bounds indices before touching mapped memory.
 // Caller MUST have verified `zui_gfx.verify_gpu_instance_abi_layout()` first!
-fn copy_glyphs_to_mapped(dst_mapped: c_handle, glyphs: [zui_gfx.GpuGlyphInstanceV1]^) {
-    if glyphs.len() == 0 || dst_mapped == c_null() { return; }
-    trust {
-        let src_bytes = (glyphs[0].^&).cast.<u8>();
-        let _ = memcpy(dst_mapped, src_bytes, usize(glyphs.len()) * 64usize);
+fn write_glyph_to_mapped_at(
+    dst_mapped: c_handle,
+    dst_size_bytes: u64,
+    index: i64,
+    glyph: zui_gfx.GpuGlyphInstanceV1
+) -> bool {
+    if dst_mapped == c_null() || index < 0 {
+        return false;
     }
+    let idx_u = u64(index);
+    let max_glyphs = dst_size_bytes / 64u64;
+    if idx_u >= max_glyphs {
+        return false;
+    }
+    var g = glyph;
+    let byte_off = idx_u * 64u64;
+    let dst_h = u64_to_c_handle(c_handle_to_u64(dst_mapped) +% byte_off);
+    trust {
+        let src_bytes = (g.^&).cast.<u8>();
+        let _ = memcpy(dst_h, src_bytes, 64usize);
+    }
+    return true;
 }
 
 fn copy_mapped_to_vec(src_mapped: c_handle, n: i64) -> Vec<u8> {
@@ -215,10 +239,10 @@ fn copy_mapped_to_vec(src_mapped: c_handle, n: i64) -> Vec<u8> {
 
 pub fn vk_format_r8_unorm() -> u32 { return 9u32; }
 pub fn vk_format_r8g8b8a8_unorm() -> u32 { return 37u32; }
-fn vk_format_r32_uint() -> u32 { return 98u32; }
-fn vk_format_r32_sfloat() -> u32 { return 100u32; }
-fn vk_format_r32g32b32_sfloat() -> u32 { return 106u32; }
-fn vk_format_r32g32b32a32_sfloat() -> u32 { return 109u32; }
+pub fn vk_format_r32_uint() -> u32 { return 98u32; }
+pub fn vk_format_r32_sfloat() -> u32 { return 100u32; }
+pub fn vk_format_r32g32b32_sfloat() -> u32 { return 106u32; }
+pub fn vk_format_r32g32b32a32_sfloat() -> u32 { return 109u32; }
 
 pub fn vk_phys_dev_type_other() -> u32 { return 0u32; }
 pub fn vk_phys_dev_type_integrated_gpu() -> u32 { return 1u32; }
@@ -234,370 +258,370 @@ pub fn vk_api_major(ver: u32) -> u32 { return (ver >> 22u32) & 127u32; }
 pub fn vk_api_minor(ver: u32) -> u32 { return (ver >> 12u32) & 1023u32; }
 pub fn vk_api_patch(ver: u32) -> u32 { return ver & 4095u32; }
 
-struct VkViewport {
-    x: f32,
-    y: f32,
-    width: f32,
-    height: f32,
-    min_depth: f32,
-    max_depth: f32,
+pub struct VkViewport {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub min_depth: f32,
+    pub max_depth: f32,
 }
 
-struct VkOffset2D {
-    x: i32,
-    y: i32,
+pub struct VkOffset2D {
+    pub x: i32,
+    pub y: i32,
 }
 
-struct VkExtent2D {
-    width: u32,
-    height: u32,
+pub struct VkExtent2D {
+    pub width: u32,
+    pub height: u32,
 }
 
-struct VkRect2D {
-    offset: VkOffset2D,
-    extent: VkExtent2D,
+pub struct VkRect2D {
+    pub offset: VkOffset2D,
+    pub extent: VkExtent2D,
 }
 
-struct VkOffset3D {
-    x: i32,
-    y: i32,
-    z: i32,
+pub struct VkOffset3D {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
 }
 
-struct VkExtent3D {
-    width: u32,
-    height: u32,
-    depth: u32,
+pub struct VkExtent3D {
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
 }
 
-struct VkPushConstantRange {
-    stage_flags: u32,
-    offset: u32,
-    size: u32,
+pub struct VkPushConstantRange {
+    pub stage_flags: u32,
+    pub offset: u32,
+    pub size: u32,
 }
 
-struct VkMemoryRequirements {
-    size: u64,
-    alignment: u64,
-    memory_type_bits: u32,
+pub struct VkMemoryRequirements {
+    pub size: u64,
+    pub alignment: u64,
+    pub memory_type_bits: u32,
 }
 
-struct VkBufferCreateInfo {
-    s_type: u32,
-    p_next: c_handle,
-    flags: u32,
-    size: u64,
-    usage: u32,
-    sharing_mode: u32,
-    queue_family_index_count: u32,
-    p_queue_family_indices: c_handle,
+pub struct VkBufferCreateInfo {
+    pub s_type: u32,
+    pub p_next: c_handle,
+    pub flags: u32,
+    pub size: u64,
+    pub usage: u32,
+    pub sharing_mode: u32,
+    pub queue_family_index_count: u32,
+    pub p_queue_family_indices: c_handle,
 }
 
-struct VkMemoryAllocateInfo {
-    s_type: u32,
-    p_next: c_handle,
-    allocation_size: u64,
-    memory_type_index: u32,
+pub struct VkMemoryAllocateInfo {
+    pub s_type: u32,
+    pub p_next: c_handle,
+    pub allocation_size: u64,
+    pub memory_type_index: u32,
 }
 
-struct VkShaderModuleCreateInfo {
-    s_type: u32,
-    p_next: c_handle,
-    flags: u32,
-    code_size: usize,
-    p_code: u32^&,
+pub struct VkShaderModuleCreateInfo {
+    pub s_type: u32,
+    pub p_next: c_handle,
+    pub flags: u32,
+    pub code_size: usize,
+    pub p_code: u32^&,
 }
 
-struct VkPipelineLayoutCreateInfo {
-    s_type: u32,
-    p_next: c_handle,
-    flags: u32,
-    set_layout_count: u32,
-    p_set_layouts: c_handle,
-    push_constant_range_count: u32,
-    p_push_constant_ranges: VkPushConstantRange^&,
+pub struct VkPipelineLayoutCreateInfo {
+    pub s_type: u32,
+    pub p_next: c_handle,
+    pub flags: u32,
+    pub set_layout_count: u32,
+    pub p_set_layouts: c_handle,
+    pub push_constant_range_count: u32,
+    pub p_push_constant_ranges: VkPushConstantRange^&,
 }
 
-struct VkDescriptorSetLayoutBinding {
-    binding: u32,
-    descriptor_type: u32,
-    descriptor_count: u32,
-    stage_flags: u32,
-    p_immutable_samplers: c_handle,
+pub struct VkDescriptorSetLayoutBinding {
+    pub binding: u32,
+    pub descriptor_type: u32,
+    pub descriptor_count: u32,
+    pub stage_flags: u32,
+    pub p_immutable_samplers: c_handle,
 }
 
-struct VkDescriptorSetLayoutCreateInfo {
-    s_type: u32,
-    p_next: c_handle,
-    flags: u32,
-    binding_count: u32,
-    p_bindings: VkDescriptorSetLayoutBinding^&,
+pub struct VkDescriptorSetLayoutCreateInfo {
+    pub s_type: u32,
+    pub p_next: c_handle,
+    pub flags: u32,
+    pub binding_count: u32,
+    pub p_bindings: VkDescriptorSetLayoutBinding^&,
 }
 
-struct VkDescriptorPoolSize {
-    desc_type: u32,
-    descriptor_count: u32,
+pub struct VkDescriptorPoolSize {
+    pub desc_type: u32,
+    pub descriptor_count: u32,
 }
 
-struct VkDescriptorPoolCreateInfo {
-    s_type: u32,
-    p_next: c_handle,
-    flags: u32,
-    max_sets: u32,
-    pool_size_count: u32,
-    p_pool_sizes: VkDescriptorPoolSize^&,
+pub struct VkDescriptorPoolCreateInfo {
+    pub s_type: u32,
+    pub p_next: c_handle,
+    pub flags: u32,
+    pub max_sets: u32,
+    pub pool_size_count: u32,
+    pub p_pool_sizes: VkDescriptorPoolSize^&,
 }
 
-struct VkDescriptorSetAllocateInfo {
-    s_type: u32,
-    p_next: c_handle,
-    descriptor_pool: u64,
-    descriptor_set_count: u32,
-    p_set_layouts: u64^&,
+pub struct VkDescriptorSetAllocateInfo {
+    pub s_type: u32,
+    pub p_next: c_handle,
+    pub descriptor_pool: u64,
+    pub descriptor_set_count: u32,
+    pub p_set_layouts: u64^&,
 }
 
-struct VkDescriptorImageInfo {
-    sampler: u64,
-    image_view: u64,
-    image_layout: u32,
+pub struct VkDescriptorImageInfo {
+    pub sampler: u64,
+    pub image_view: u64,
+    pub image_layout: u32,
 }
 
-struct VkWriteDescriptorSet {
-    s_type: u32,
-    p_next: c_handle,
-    dst_set: u64,
-    dst_binding: u32,
-    dst_array_element: u32,
-    descriptor_count: u32,
-    descriptor_type: u32,
-    p_image_info: VkDescriptorImageInfo^&,
-    p_buffer_info: c_handle,
-    p_texel_buffer_view: c_handle,
+pub struct VkWriteDescriptorSet {
+    pub s_type: u32,
+    pub p_next: c_handle,
+    pub dst_set: u64,
+    pub dst_binding: u32,
+    pub dst_array_element: u32,
+    pub descriptor_count: u32,
+    pub descriptor_type: u32,
+    pub p_image_info: VkDescriptorImageInfo^&,
+    pub p_buffer_info: c_handle,
+    pub p_texel_buffer_view: c_handle,
 }
 
-struct VkComponentMapping {
-    r: u32,
-    g: u32,
-    b: u32,
-    a: u32,
+pub struct VkComponentMapping {
+    pub r: u32,
+    pub g: u32,
+    pub b: u32,
+    pub a: u32,
 }
 
-struct VkImageSubresourceRange {
-    aspect_mask: u32,
-    base_mip_level: u32,
-    level_count: u32,
-    base_array_layer: u32,
-    layer_count: u32,
+pub struct VkImageSubresourceRange {
+    pub aspect_mask: u32,
+    pub base_mip_level: u32,
+    pub level_count: u32,
+    pub base_array_layer: u32,
+    pub layer_count: u32,
 }
 
-struct VkImageSubresourceLayers {
-    aspect_mask: u32,
-    mip_level: u32,
-    base_array_layer: u32,
-    layer_count: u32,
+pub struct VkImageSubresourceLayers {
+    pub aspect_mask: u32,
+    pub mip_level: u32,
+    pub base_array_layer: u32,
+    pub layer_count: u32,
 }
 
-struct VkImageCreateInfo {
-    s_type: u32,
-    p_next: c_handle,
-    flags: u32,
-    image_type: u32,
-    format: u32,
-    extent: VkExtent3D,
-    mip_levels: u32,
-    array_layers: u32,
-    samples: u32,
-    tiling: u32,
-    usage: u32,
-    sharing_mode: u32,
-    queue_family_index_count: u32,
-    p_queue_family_indices: c_handle,
-    initial_layout: u32,
+pub struct VkImageCreateInfo {
+    pub s_type: u32,
+    pub p_next: c_handle,
+    pub flags: u32,
+    pub image_type: u32,
+    pub format: u32,
+    pub extent: VkExtent3D,
+    pub mip_levels: u32,
+    pub array_layers: u32,
+    pub samples: u32,
+    pub tiling: u32,
+    pub usage: u32,
+    pub sharing_mode: u32,
+    pub queue_family_index_count: u32,
+    pub p_queue_family_indices: c_handle,
+    pub initial_layout: u32,
 }
 
-struct VkImageViewCreateInfo {
-    s_type: u32,
-    p_next: c_handle,
-    flags: u32,
-    image: u64,
-    view_type: u32,
-    format: u32,
-    components: VkComponentMapping,
-    subresource_range: VkImageSubresourceRange,
+pub struct VkImageViewCreateInfo {
+    pub s_type: u32,
+    pub p_next: c_handle,
+    pub flags: u32,
+    pub image: u64,
+    pub view_type: u32,
+    pub format: u32,
+    pub components: VkComponentMapping,
+    pub subresource_range: VkImageSubresourceRange,
 }
 
-struct VkSamplerCreateInfo {
-    s_type: u32,
-    p_next: c_handle,
-    flags: u32,
-    mag_filter: u32,
-    min_filter: u32,
-    mipmap_mode: u32,
-    address_mode_u: u32,
-    address_mode_v: u32,
-    address_mode_w: u32,
-    mip_lod_bias: f32,
-    anisotropy_enable: u32,
-    max_anisotropy: f32,
-    compare_enable: u32,
-    compare_op: u32,
-    min_lod: f32,
-    max_lod: f32,
-    border_color: u32,
-    unnormalized_coordinates: u32,
+pub struct VkSamplerCreateInfo {
+    pub s_type: u32,
+    pub p_next: c_handle,
+    pub flags: u32,
+    pub mag_filter: u32,
+    pub min_filter: u32,
+    pub mipmap_mode: u32,
+    pub address_mode_u: u32,
+    pub address_mode_v: u32,
+    pub address_mode_w: u32,
+    pub mip_lod_bias: f32,
+    pub anisotropy_enable: u32,
+    pub max_anisotropy: f32,
+    pub compare_enable: u32,
+    pub compare_op: u32,
+    pub min_lod: f32,
+    pub max_lod: f32,
+    pub border_color: u32,
+    pub unnormalized_coordinates: u32,
 }
 
-struct VkImageMemoryBarrier {
-    s_type: u32,
-    p_next: c_handle,
-    src_access_mask: u32,
-    dst_access_mask: u32,
-    old_layout: u32,
-    new_layout: u32,
-    src_queue_family_index: u32,
-    dst_queue_family_index: u32,
-    image: u64,
-    subresource_range: VkImageSubresourceRange,
+pub struct VkImageMemoryBarrier {
+    pub s_type: u32,
+    pub p_next: c_handle,
+    pub src_access_mask: u32,
+    pub dst_access_mask: u32,
+    pub old_layout: u32,
+    pub new_layout: u32,
+    pub src_queue_family_index: u32,
+    pub dst_queue_family_index: u32,
+    pub image: u64,
+    pub subresource_range: VkImageSubresourceRange,
 }
 
-struct VkBufferImageCopy {
-    buffer_offset: u64,
-    buffer_row_length: u32,
-    buffer_image_height: u32,
-    image_subresource: VkImageSubresourceLayers,
-    image_offset: VkOffset3D,
-    image_extent: VkExtent3D,
+pub struct VkBufferImageCopy {
+    pub buffer_offset: u64,
+    pub buffer_row_length: u32,
+    pub buffer_image_height: u32,
+    pub image_subresource: VkImageSubresourceLayers,
+    pub image_offset: VkOffset3D,
+    pub image_extent: VkExtent3D,
 }
 
-struct VkPipelineShaderStageCreateInfo {
-    s_type: u32,
-    p_next: c_handle,
-    flags: u32,
-    stage: u32,
-    module: u64,
-    p_name: u8^&,
-    p_specialization_info: c_handle,
+pub struct VkPipelineShaderStageCreateInfo {
+    pub s_type: u32,
+    pub p_next: c_handle,
+    pub flags: u32,
+    pub stage: u32,
+    pub module: u64,
+    pub p_name: u8^&,
+    pub p_specialization_info: c_handle,
 }
 
-struct VkVertexInputBindingDescription {
-    binding: u32,
-    stride: u32,
-    input_rate: u32,
+pub struct VkVertexInputBindingDescription {
+    pub binding: u32,
+    pub stride: u32,
+    pub input_rate: u32,
 }
 
-struct VkVertexInputAttributeDescription {
-    location: u32,
-    binding: u32,
-    format: u32,
-    offset: u32,
+pub struct VkVertexInputAttributeDescription {
+    pub location: u32,
+    pub binding: u32,
+    pub format: u32,
+    pub offset: u32,
 }
 
-struct VkPipelineVertexInputStateCreateInfo {
-    s_type: u32,
-    p_next: c_handle,
-    flags: u32,
-    vertex_binding_description_count: u32,
-    p_vertex_binding_descriptions: VkVertexInputBindingDescription^&,
-    vertex_attribute_description_count: u32,
-    p_vertex_attribute_descriptions: VkVertexInputAttributeDescription^&,
+pub struct VkPipelineVertexInputStateCreateInfo {
+    pub s_type: u32,
+    pub p_next: c_handle,
+    pub flags: u32,
+    pub vertex_binding_description_count: u32,
+    pub p_vertex_binding_descriptions: VkVertexInputBindingDescription^&,
+    pub vertex_attribute_description_count: u32,
+    pub p_vertex_attribute_descriptions: VkVertexInputAttributeDescription^&,
 }
 
-struct VkPipelineInputAssemblyStateCreateInfo {
-    s_type: u32,
-    p_next: c_handle,
-    flags: u32,
-    topology: u32,
-    primitive_restart_enable: u32,
+pub struct VkPipelineInputAssemblyStateCreateInfo {
+    pub s_type: u32,
+    pub p_next: c_handle,
+    pub flags: u32,
+    pub topology: u32,
+    pub primitive_restart_enable: u32,
 }
 
-struct VkPipelineViewportStateCreateInfo {
-    s_type: u32,
-    p_next: c_handle,
-    flags: u32,
-    viewport_count: u32,
-    p_viewports: c_handle,
-    scissor_count: u32,
-    p_scissors: c_handle,
+pub struct VkPipelineViewportStateCreateInfo {
+    pub s_type: u32,
+    pub p_next: c_handle,
+    pub flags: u32,
+    pub viewport_count: u32,
+    pub p_viewports: c_handle,
+    pub scissor_count: u32,
+    pub p_scissors: c_handle,
 }
 
-struct VkPipelineRasterizationStateCreateInfo {
-    s_type: u32,
-    p_next: c_handle,
-    flags: u32,
-    depth_clamp_enable: u32,
-    rasterizer_discard_enable: u32,
-    polygon_mode: u32,
-    cull_mode: u32,
-    front_face: u32,
-    depth_bias_enable: u32,
-    depth_bias_constant_factor: f32,
-    depth_bias_clamp: f32,
-    depth_bias_slope_factor: f32,
-    line_width: f32,
+pub struct VkPipelineRasterizationStateCreateInfo {
+    pub s_type: u32,
+    pub p_next: c_handle,
+    pub flags: u32,
+    pub depth_clamp_enable: u32,
+    pub rasterizer_discard_enable: u32,
+    pub polygon_mode: u32,
+    pub cull_mode: u32,
+    pub front_face: u32,
+    pub depth_bias_enable: u32,
+    pub depth_bias_constant_factor: f32,
+    pub depth_bias_clamp: f32,
+    pub depth_bias_slope_factor: f32,
+    pub line_width: f32,
 }
 
-struct VkPipelineMultisampleStateCreateInfo {
-    s_type: u32,
-    p_next: c_handle,
-    flags: u32,
-    rasterization_samples: u32,
-    sample_shading_enable: u32,
-    min_sample_shading: f32,
-    p_sample_mask: c_handle,
-    alpha_to_coverage_enable: u32,
-    alpha_to_one_enable: u32,
+pub struct VkPipelineMultisampleStateCreateInfo {
+    pub s_type: u32,
+    pub p_next: c_handle,
+    pub flags: u32,
+    pub rasterization_samples: u32,
+    pub sample_shading_enable: u32,
+    pub min_sample_shading: f32,
+    pub p_sample_mask: c_handle,
+    pub alpha_to_coverage_enable: u32,
+    pub alpha_to_one_enable: u32,
 }
 
-struct VkPipelineColorBlendAttachmentState {
-    blend_enable: u32,
-    src_color_blend_factor: u32,
-    dst_color_blend_factor: u32,
-    color_blend_op: u32,
-    src_alpha_blend_factor: u32,
-    dst_alpha_blend_factor: u32,
-    alpha_blend_op: u32,
-    color_write_mask: u32,
+pub struct VkPipelineColorBlendAttachmentState {
+    pub blend_enable: u32,
+    pub src_color_blend_factor: u32,
+    pub dst_color_blend_factor: u32,
+    pub color_blend_op: u32,
+    pub src_alpha_blend_factor: u32,
+    pub dst_alpha_blend_factor: u32,
+    pub alpha_blend_op: u32,
+    pub color_write_mask: u32,
 }
 
-struct VkPipelineColorBlendStateCreateInfo {
-    s_type: u32,
-    p_next: c_handle,
-    flags: u32,
-    logic_op_enable: u32,
-    logic_op: u32,
-    attachment_count: u32,
-    p_attachments: VkPipelineColorBlendAttachmentState^&,
-    blend_constants: [f32; 4],
+pub struct VkPipelineColorBlendStateCreateInfo {
+    pub s_type: u32,
+    pub p_next: c_handle,
+    pub flags: u32,
+    pub logic_op_enable: u32,
+    pub logic_op: u32,
+    pub attachment_count: u32,
+    pub p_attachments: VkPipelineColorBlendAttachmentState^&,
+    pub blend_constants: [f32; 4],
 }
 
-struct VkPipelineDynamicStateCreateInfo {
-    s_type: u32,
-    p_next: c_handle,
-    flags: u32,
-    dynamic_state_count: u32,
-    p_dynamic_states: u32^&,
+pub struct VkPipelineDynamicStateCreateInfo {
+    pub s_type: u32,
+    pub p_next: c_handle,
+    pub flags: u32,
+    pub dynamic_state_count: u32,
+    pub p_dynamic_states: u32^&,
 }
 
-struct VkGraphicsPipelineCreateInfo {
-    s_type: u32,
-    p_next: c_handle,
-    flags: u32,
-    stage_count: u32,
-    p_stages: VkPipelineShaderStageCreateInfo^&,
-    p_vertex_input_state: VkPipelineVertexInputStateCreateInfo^&,
-    p_input_assembly_state: VkPipelineInputAssemblyStateCreateInfo^&,
-    p_tessellation_state: c_handle,
-    p_viewport_state: VkPipelineViewportStateCreateInfo^&,
-    p_rasterization_state: VkPipelineRasterizationStateCreateInfo^&,
-    p_multisample_state: VkPipelineMultisampleStateCreateInfo^&,
-    p_depth_stencil_state: c_handle,
-    p_color_blend_state: VkPipelineColorBlendStateCreateInfo^&,
-    p_dynamic_state: VkPipelineDynamicStateCreateInfo^&,
-    layout: u64,
-    render_pass: u64,
-    subpass: u32,
-    base_pipeline_handle: u64,
-    base_pipeline_index: i32,
+pub struct VkGraphicsPipelineCreateInfo {
+    pub s_type: u32,
+    pub p_next: c_handle,
+    pub flags: u32,
+    pub stage_count: u32,
+    pub p_stages: VkPipelineShaderStageCreateInfo^&,
+    pub p_vertex_input_state: VkPipelineVertexInputStateCreateInfo^&,
+    pub p_input_assembly_state: VkPipelineInputAssemblyStateCreateInfo^&,
+    pub p_tessellation_state: c_handle,
+    pub p_viewport_state: VkPipelineViewportStateCreateInfo^&,
+    pub p_rasterization_state: VkPipelineRasterizationStateCreateInfo^&,
+    pub p_multisample_state: VkPipelineMultisampleStateCreateInfo^&,
+    pub p_depth_stencil_state: c_handle,
+    pub p_color_blend_state: VkPipelineColorBlendStateCreateInfo^&,
+    pub p_dynamic_state: VkPipelineDynamicStateCreateInfo^&,
+    pub layout: u64,
+    pub render_pass: u64,
+    pub subpass: u32,
+    pub base_pipeline_handle: u64,
+    pub base_pipeline_index: i32,
 }
 
 struct ZuiPushConstants {
@@ -607,180 +631,180 @@ struct ZuiPushConstants {
     _pad1: f32,
 }
 
-struct VkApplicationInfo {
-    s_type: u32,
-    p_next: c_handle,
-    p_application_name: u8^&,
-    application_version: u32,
-    p_engine_name: u8^&,
-    engine_version: u32,
-    api_version: u32,
+pub struct VkApplicationInfo {
+    pub s_type: u32,
+    pub p_next: c_handle,
+    pub p_application_name: u8^&,
+    pub application_version: u32,
+    pub p_engine_name: u8^&,
+    pub engine_version: u32,
+    pub api_version: u32,
 }
 
-struct VkInstanceCreateInfo {
-    s_type: u32,
-    p_next: c_handle,
-    flags: u32,
-    p_application_info: VkApplicationInfo^&,
-    enabled_layer_count: u32,
-    pp_enabled_layer_names: c_handle,
-    enabled_extension_count: u32,
-    pp_enabled_extension_names: c_handle,
+pub struct VkInstanceCreateInfo {
+    pub s_type: u32,
+    pub p_next: c_handle,
+    pub flags: u32,
+    pub p_application_info: VkApplicationInfo^&,
+    pub enabled_layer_count: u32,
+    pub pp_enabled_layer_names: c_handle,
+    pub enabled_extension_count: u32,
+    pub pp_enabled_extension_names: c_handle,
 }
 
-struct VkQueueFamilyProperties {
-    queue_flags: u32,
-    queue_count: u32,
-    timestamp_valid_bits: u32,
-    min_image_transfer_granularity: VkExtent3D,
+pub struct VkQueueFamilyProperties {
+    pub queue_flags: u32,
+    pub queue_count: u32,
+    pub timestamp_valid_bits: u32,
+    pub min_image_transfer_granularity: VkExtent3D,
 }
 
-struct VkDeviceQueueCreateInfo {
-    s_type: u32,
-    p_next: c_handle,
-    flags: u32,
-    queue_family_index: u32,
-    queue_count: u32,
-    p_queue_priorities: f32^&,
+pub struct VkDeviceQueueCreateInfo {
+    pub s_type: u32,
+    pub p_next: c_handle,
+    pub flags: u32,
+    pub queue_family_index: u32,
+    pub queue_count: u32,
+    pub p_queue_priorities: f32^&,
 }
 
-struct VkDeviceCreateInfo {
-    s_type: u32,
-    p_next: c_handle,
-    flags: u32,
-    queue_create_info_count: u32,
-    p_queue_create_infos: VkDeviceQueueCreateInfo^&,
-    enabled_layer_count: u32,
-    pp_enabled_layer_names: c_handle,
-    enabled_extension_count: u32,
-    pp_enabled_extension_names: c_handle,
-    p_enabled_features: c_handle,
+pub struct VkDeviceCreateInfo {
+    pub s_type: u32,
+    pub p_next: c_handle,
+    pub flags: u32,
+    pub queue_create_info_count: u32,
+    pub p_queue_create_infos: VkDeviceQueueCreateInfo^&,
+    pub enabled_layer_count: u32,
+    pub pp_enabled_layer_names: c_handle,
+    pub enabled_extension_count: u32,
+    pub pp_enabled_extension_names: c_handle,
+    pub p_enabled_features: c_handle,
 }
 
-struct VkCommandPoolCreateInfo {
-    s_type: u32,
-    p_next: c_handle,
-    flags: u32,
-    queue_family_index: u32,
+pub struct VkCommandPoolCreateInfo {
+    pub s_type: u32,
+    pub p_next: c_handle,
+    pub flags: u32,
+    pub queue_family_index: u32,
 }
 
-struct VkCommandBufferAllocateInfo {
-    s_type: u32,
-    p_next: c_handle,
-    command_pool: u64,
-    level: u32,
-    command_buffer_count: u32,
+pub struct VkCommandBufferAllocateInfo {
+    pub s_type: u32,
+    pub p_next: c_handle,
+    pub command_pool: u64,
+    pub level: u32,
+    pub command_buffer_count: u32,
 }
 
-struct VkFenceCreateInfo {
-    s_type: u32,
-    p_next: c_handle,
-    flags: u32,
+pub struct VkFenceCreateInfo {
+    pub s_type: u32,
+    pub p_next: c_handle,
+    pub flags: u32,
 }
 
-struct VkAttachmentDescription {
-    flags: u32,
-    format: u32,
-    samples: u32,
-    load_op: u32,
-    store_op: u32,
-    stencil_load_op: u32,
-    stencil_store_op: u32,
-    initial_layout: u32,
-    final_layout: u32,
+pub struct VkAttachmentDescription {
+    pub flags: u32,
+    pub format: u32,
+    pub samples: u32,
+    pub load_op: u32,
+    pub store_op: u32,
+    pub stencil_load_op: u32,
+    pub stencil_store_op: u32,
+    pub initial_layout: u32,
+    pub final_layout: u32,
 }
 
-struct VkAttachmentReference {
-    attachment: u32,
-    layout: u32,
+pub struct VkAttachmentReference {
+    pub attachment: u32,
+    pub layout: u32,
 }
 
-struct VkSubpassDescription {
-    flags: u32,
-    pipeline_bind_point: u32,
-    input_attachment_count: u32,
-    p_input_attachments: c_handle,
-    color_attachment_count: u32,
-    p_color_attachments: VkAttachmentReference^&,
-    p_resolve_attachments: c_handle,
-    p_depth_stencil_attachment: c_handle,
-    preserve_attachment_count: u32,
-    p_preserve_attachments: c_handle,
+pub struct VkSubpassDescription {
+    pub flags: u32,
+    pub pipeline_bind_point: u32,
+    pub input_attachment_count: u32,
+    pub p_input_attachments: c_handle,
+    pub color_attachment_count: u32,
+    pub p_color_attachments: VkAttachmentReference^&,
+    pub p_resolve_attachments: c_handle,
+    pub p_depth_stencil_attachment: c_handle,
+    pub preserve_attachment_count: u32,
+    pub p_preserve_attachments: c_handle,
 }
 
-struct VkSubpassDependency {
-    src_subpass: u32,
-    dst_subpass: u32,
-    src_stage_mask: u32,
-    dst_stage_mask: u32,
-    src_access_mask: u32,
-    dst_access_mask: u32,
-    dependency_flags: u32,
+pub struct VkSubpassDependency {
+    pub src_subpass: u32,
+    pub dst_subpass: u32,
+    pub src_stage_mask: u32,
+    pub dst_stage_mask: u32,
+    pub src_access_mask: u32,
+    pub dst_access_mask: u32,
+    pub dependency_flags: u32,
 }
 
-struct VkRenderPassCreateInfo {
-    s_type: u32,
-    p_next: c_handle,
-    flags: u32,
-    attachment_count: u32,
-    p_attachments: VkAttachmentDescription^&,
-    subpass_count: u32,
-    p_subpasses: VkSubpassDescription^&,
-    dependency_count: u32,
-    p_dependencies: VkSubpassDependency^&,
+pub struct VkRenderPassCreateInfo {
+    pub s_type: u32,
+    pub p_next: c_handle,
+    pub flags: u32,
+    pub attachment_count: u32,
+    pub p_attachments: VkAttachmentDescription^&,
+    pub subpass_count: u32,
+    pub p_subpasses: VkSubpassDescription^&,
+    pub dependency_count: u32,
+    pub p_dependencies: VkSubpassDependency^&,
 }
 
-struct VkFramebufferCreateInfo {
-    s_type: u32,
-    p_next: c_handle,
-    flags: u32,
-    render_pass: u64,
-    attachment_count: u32,
-    p_attachments: u64^&,
-    width: u32,
-    height: u32,
-    layers: u32,
+pub struct VkFramebufferCreateInfo {
+    pub s_type: u32,
+    pub p_next: c_handle,
+    pub flags: u32,
+    pub render_pass: u64,
+    pub attachment_count: u32,
+    pub p_attachments: u64^&,
+    pub width: u32,
+    pub height: u32,
+    pub layers: u32,
 }
 
-struct VkCommandBufferBeginInfo {
-    s_type: u32,
-    p_next: c_handle,
-    flags: u32,
-    p_inheritance_info: c_handle,
+pub struct VkCommandBufferBeginInfo {
+    pub s_type: u32,
+    pub p_next: c_handle,
+    pub flags: u32,
+    pub p_inheritance_info: c_handle,
 }
 
-struct VkRenderPassBeginInfo {
-    s_type: u32,
-    p_next: c_handle,
-    render_pass: u64,
-    framebuffer: u64,
-    render_area: VkRect2D,
-    clear_value_count: u32,
-    p_clear_values: f32^&,
+pub struct VkRenderPassBeginInfo {
+    pub s_type: u32,
+    pub p_next: c_handle,
+    pub render_pass: u64,
+    pub framebuffer: u64,
+    pub render_area: VkRect2D,
+    pub clear_value_count: u32,
+    pub p_clear_values: f32^&,
 }
 
-struct VkSubmitInfo {
-    s_type: u32,
-    p_next: c_handle,
-    wait_semaphore_count: u32,
-    p_wait_semaphores: c_handle,
-    p_wait_dst_stage_mask: c_handle,
-    command_buffer_count: u32,
-    p_command_buffers: c_handle^&,
-    signal_semaphore_count: u32,
-    p_signal_semaphores: c_handle,
+pub struct VkSubmitInfo {
+    pub s_type: u32,
+    pub p_next: c_handle,
+    pub wait_semaphore_count: u32,
+    pub p_wait_semaphores: c_handle,
+    pub p_wait_dst_stage_mask: c_handle,
+    pub command_buffer_count: u32,
+    pub p_command_buffers: c_handle^&,
+    pub signal_semaphore_count: u32,
+    pub p_signal_semaphores: c_handle,
 }
 
 #[align(16)]
-struct Host3DVertex {
-    x: f32,
-    y: f32,
-    z: f32,
-    _pad0: f32,
-    r: f32,
-    g: f32,
-    b: f32,
-    a: f32,
+pub struct Host3DVertex {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub _pad0: f32,
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
 }
 
 // ============================================================================
@@ -845,43 +869,43 @@ impl VkMemoryPropsRaw {
 // By construction, NEVER loads device creation, queue submit, or render-pass begin/end functions!
 // Every field is a verified non-null strongly-typed `extern "C" fn(...)` loaded once in `load()`.
 pub struct VkZuiDeviceTable {
-    create_buffer: extern "C" fn(c_handle, VkBufferCreateInfo^&, c_handle, u64~&) -> i32,
-    destroy_buffer: extern "C" fn(c_handle, u64, c_handle) -> (),
-    get_buf_mem_reqs: extern "C" fn(c_handle, u64, VkMemoryRequirements~&) -> (),
-    alloc_memory: extern "C" fn(c_handle, VkMemoryAllocateInfo^&, c_handle, u64~&) -> i32,
-    free_memory: extern "C" fn(c_handle, u64, c_handle) -> (),
-    bind_buf_mem: extern "C" fn(c_handle, u64, u64, u64) -> i32,
-    map_memory: extern "C" fn(c_handle, u64, u64, u64, u32, c_handle~&) -> i32,
-    unmap_memory: extern "C" fn(c_handle, u64) -> (),
-    create_image: extern "C" fn(c_handle, VkImageCreateInfo^&, c_handle, u64~&) -> i32,
-    destroy_image: extern "C" fn(c_handle, u64, c_handle) -> (),
-    get_img_mem_reqs: extern "C" fn(c_handle, u64, VkMemoryRequirements~&) -> (),
-    bind_img_mem: extern "C" fn(c_handle, u64, u64, u64) -> i32,
-    create_image_view: extern "C" fn(c_handle, VkImageViewCreateInfo^&, c_handle, u64~&) -> i32,
-    destroy_image_view: extern "C" fn(c_handle, u64, c_handle) -> (),
-    create_sampler: extern "C" fn(c_handle, VkSamplerCreateInfo^&, c_handle, u64~&) -> i32,
-    destroy_sampler: extern "C" fn(c_handle, u64, c_handle) -> (),
-    create_shader_module: extern "C" fn(c_handle, VkShaderModuleCreateInfo^&, c_handle, u64~&) -> i32,
-    destroy_shader_module: extern "C" fn(c_handle, u64, c_handle) -> (),
-    create_desc_set_layout: extern "C" fn(c_handle, VkDescriptorSetLayoutCreateInfo^&, c_handle, u64~&) -> i32,
-    destroy_desc_set_layout: extern "C" fn(c_handle, u64, c_handle) -> (),
-    create_desc_pool: extern "C" fn(c_handle, VkDescriptorPoolCreateInfo^&, c_handle, u64~&) -> i32,
-    destroy_desc_pool: extern "C" fn(c_handle, u64, c_handle) -> (),
-    alloc_desc_sets: extern "C" fn(c_handle, VkDescriptorSetAllocateInfo^&, u64~&) -> i32,
-    update_desc_sets: extern "C" fn(c_handle, u32, VkWriteDescriptorSet^&, u32, c_handle) -> (),
-    create_pipeline_layout: extern "C" fn(c_handle, VkPipelineLayoutCreateInfo^&, c_handle, u64~&) -> i32,
-    destroy_pipeline_layout: extern "C" fn(c_handle, u64, c_handle) -> (),
-    create_graphics_pipelines: extern "C" fn(c_handle, u64, u32, VkGraphicsPipelineCreateInfo^&, c_handle, u64~&) -> i32,
-    destroy_pipeline: extern "C" fn(c_handle, u64, c_handle) -> (),
-    cmd_pipeline_barrier: extern "C" fn(c_handle, u32, u32, u32, u32, c_handle, u32, c_handle, u32, VkImageMemoryBarrier^&) -> (),
-    cmd_copy_buf_to_img: extern "C" fn(c_handle, u64, u64, u32, u32, VkBufferImageCopy^&) -> (),
-    cmd_bind_pipeline: extern "C" fn(c_handle, u32, u64) -> (),
-    cmd_set_viewport: extern "C" fn(c_handle, u32, u32, VkViewport^&) -> (),
-    cmd_set_scissor: extern "C" fn(c_handle, u32, u32, VkRect2D^&) -> (),
-    cmd_push_constants: extern "C" fn(c_handle, u64, u32, u32, u32, c_handle) -> (),
-    cmd_bind_desc_sets: extern "C" fn(c_handle, u32, u64, u32, u32, u64^&, u32, c_handle) -> (),
-    cmd_bind_vertex_bufs: extern "C" fn(c_handle, u32, u32, u64^&, u64^&) -> (),
-    cmd_draw: extern "C" fn(c_handle, u32, u32, u32, u32) -> (),
+    pub create_buffer: extern "C" fn(c_handle, VkBufferCreateInfo^&, c_handle, u64~&) -> i32,
+    pub destroy_buffer: extern "C" fn(c_handle, u64, c_handle) -> (),
+    pub get_buf_mem_reqs: extern "C" fn(c_handle, u64, VkMemoryRequirements~&) -> (),
+    pub alloc_memory: extern "C" fn(c_handle, VkMemoryAllocateInfo^&, c_handle, u64~&) -> i32,
+    pub free_memory: extern "C" fn(c_handle, u64, c_handle) -> (),
+    pub bind_buf_mem: extern "C" fn(c_handle, u64, u64, u64) -> i32,
+    pub map_memory: extern "C" fn(c_handle, u64, u64, u64, u32, c_handle~&) -> i32,
+    pub unmap_memory: extern "C" fn(c_handle, u64) -> (),
+    pub create_image: extern "C" fn(c_handle, VkImageCreateInfo^&, c_handle, u64~&) -> i32,
+    pub destroy_image: extern "C" fn(c_handle, u64, c_handle) -> (),
+    pub get_img_mem_reqs: extern "C" fn(c_handle, u64, VkMemoryRequirements~&) -> (),
+    pub bind_img_mem: extern "C" fn(c_handle, u64, u64, u64) -> i32,
+    pub create_image_view: extern "C" fn(c_handle, VkImageViewCreateInfo^&, c_handle, u64~&) -> i32,
+    pub destroy_image_view: extern "C" fn(c_handle, u64, c_handle) -> (),
+    pub create_sampler: extern "C" fn(c_handle, VkSamplerCreateInfo^&, c_handle, u64~&) -> i32,
+    pub destroy_sampler: extern "C" fn(c_handle, u64, c_handle) -> (),
+    pub create_shader_module: extern "C" fn(c_handle, VkShaderModuleCreateInfo^&, c_handle, u64~&) -> i32,
+    pub destroy_shader_module: extern "C" fn(c_handle, u64, c_handle) -> (),
+    pub create_desc_set_layout: extern "C" fn(c_handle, VkDescriptorSetLayoutCreateInfo^&, c_handle, u64~&) -> i32,
+    pub destroy_desc_set_layout: extern "C" fn(c_handle, u64, c_handle) -> (),
+    pub create_desc_pool: extern "C" fn(c_handle, VkDescriptorPoolCreateInfo^&, c_handle, u64~&) -> i32,
+    pub destroy_desc_pool: extern "C" fn(c_handle, u64, c_handle) -> (),
+    pub alloc_desc_sets: extern "C" fn(c_handle, VkDescriptorSetAllocateInfo^&, u64~&) -> i32,
+    pub update_desc_sets: extern "C" fn(c_handle, u32, VkWriteDescriptorSet^&, u32, c_handle) -> (),
+    pub create_pipeline_layout: extern "C" fn(c_handle, VkPipelineLayoutCreateInfo^&, c_handle, u64~&) -> i32,
+    pub destroy_pipeline_layout: extern "C" fn(c_handle, u64, c_handle) -> (),
+    pub create_graphics_pipelines: extern "C" fn(c_handle, u64, u32, VkGraphicsPipelineCreateInfo^&, c_handle, u64~&) -> i32,
+    pub destroy_pipeline: extern "C" fn(c_handle, u64, c_handle) -> (),
+    pub cmd_pipeline_barrier: extern "C" fn(c_handle, u32, u32, u32, u32, c_handle, u32, c_handle, u32, VkImageMemoryBarrier^&) -> (),
+    pub cmd_copy_buf_to_img: extern "C" fn(c_handle, u64, u64, u32, u32, VkBufferImageCopy^&) -> (),
+    pub cmd_bind_pipeline: extern "C" fn(c_handle, u32, u64) -> (),
+    pub cmd_set_viewport: extern "C" fn(c_handle, u32, u32, VkViewport^&) -> (),
+    pub cmd_set_scissor: extern "C" fn(c_handle, u32, u32, VkRect2D^&) -> (),
+    pub cmd_push_constants: extern "C" fn(c_handle, u64, u32, u32, u32, c_handle) -> (),
+    pub cmd_bind_desc_sets: extern "C" fn(c_handle, u32, u64, u32, u32, u64^&, u32, c_handle) -> (),
+    pub cmd_bind_vertex_bufs: extern "C" fn(c_handle, u32, u32, u64^&, u64^&) -> (),
+    pub cmd_draw: extern "C" fn(c_handle, u32, u32, u32, u32) -> (),
 }
 
 impl VkZuiDeviceTable {
@@ -1688,6 +1712,8 @@ struct UploadRingSlot {
     ticket_id: u64,
     lease_gen: u64,
     holds_atlas_staging: bool,
+    uploaded_rect_count: i64,
+    uploaded_glyph_count: i64,
     rect_buf: VkBufferAlloc,
     glyph_buf: VkBufferAlloc,
 }
@@ -1701,6 +1727,8 @@ impl UploadRingSlot {
             ticket_id: 0u64,
             lease_gen: 0u64,
             holds_atlas_staging: false,
+            uploaded_rect_count: 0,
+            uploaded_glyph_count: 0,
             rect_buf: VkBufferAlloc.empty(),
             glyph_buf: VkBufferAlloc.empty(),
         };
@@ -2385,6 +2413,8 @@ impl ZuiVulkanRenderer {
                 ticket_id: 0u64,
                 lease_gen: 0u64,
                 holds_atlas_staging: false,
+                uploaded_rect_count: 0,
+                uploaded_glyph_count: 0,
                 rect_buf: rb,
                 glyph_buf: gb,
             });
@@ -2432,18 +2462,40 @@ impl ZuiVulkanRenderer {
         return n;
     }
 
-    pub fn readback_slot_rect_bytes(self^, slot_idx: i64, rect_count: i64) -> Vec<u8> {
-        if slot_idx < 0 || slot_idx >= self.slots.len() || rect_count <= 0 {
+    // Lease-validated, Prepared-only, capacity-bounded readback of uploaded rect instance bytes.
+    // Strictly rejects non-Prepared (Free/Submitted/Completed/Cancelled), foreign, stale, negative,
+    // or out-of-bounds reads BEFORE multiplying `count * 64` or touching mapped Vulkan memory.
+    pub fn read_prepared_rect_bytes(self^, lease: GpuFrameLease, count: i64) -> Vec<u8> {
+        if !self.validate_lease_slot(lease, 1u32) || count <= 0 {
             return Vec.new();
         }
-        return copy_mapped_to_vec(self.slots.as_slice()[slot_idx].rect_buf.mapped, rect_count * 64);
+        let slot = self.slots.as_slice()[lease.slot_index];
+        if slot.rect_buf.mapped == c_null() {
+            return Vec.new();
+        }
+        let max_rects = slot.rect_buf.size / 64u64;
+        if count > slot.uploaded_rect_count || u64(count) > max_rects {
+            return Vec.new();
+        }
+        return copy_mapped_to_vec(slot.rect_buf.mapped, count * 64);
     }
 
-    pub fn readback_slot_glyph_bytes(self^, slot_idx: i64, glyph_count: i64) -> Vec<u8> {
-        if slot_idx < 0 || slot_idx >= self.slots.len() || glyph_count <= 0 {
+    // Lease-validated, Prepared-only, capacity-bounded readback of uploaded glyph instance bytes.
+    // Strictly rejects non-Prepared (Free/Submitted/Completed/Cancelled), foreign, stale, negative,
+    // or out-of-bounds reads BEFORE multiplying `count * 64` or touching mapped Vulkan memory.
+    pub fn read_prepared_glyph_bytes(self^, lease: GpuFrameLease, count: i64) -> Vec<u8> {
+        if !self.validate_lease_slot(lease, 1u32) || count <= 0 {
             return Vec.new();
         }
-        return copy_mapped_to_vec(self.slots.as_slice()[slot_idx].glyph_buf.mapped, glyph_count * 64);
+        let slot = self.slots.as_slice()[lease.slot_index];
+        if slot.glyph_buf.mapped == c_null() {
+            return Vec.new();
+        }
+        let max_glyphs = slot.glyph_buf.size / 64u64;
+        if count > slot.uploaded_glyph_count || u64(count) > max_glyphs {
+            return Vec.new();
+        }
+        return copy_mapped_to_vec(slot.glyph_buf.mapped, count * 64);
     }
 
     pub fn reserved_slot_count(self^) -> i64 {
@@ -2651,6 +2703,17 @@ impl ZuiVulkanRenderer {
             return PreparedGpuFrame.failed(zui_gfx.GpuPrepareStatus.NoFreeSlot);
         }
 
+        let slot_ro = self.slots.as_slice()[slot_idx];
+        let rect_mapped = slot_ro.rect_buf.mapped;
+        let rect_buf_size = slot_ro.rect_buf.size;
+        let glyph_mapped = slot_ro.glyph_buf.mapped;
+        let glyph_buf_size = slot_ro.glyph_buf.size;
+        if (rects.len() > 0 && (rect_mapped == c_null() || u64(rects.len()) > rect_buf_size / 64u64))
+            || (greqs.len() > 0 && (glyph_mapped == c_null() || u64(greqs.len()) > glyph_buf_size / 64u64))
+        {
+            return PreparedGpuFrame.failed(zui_gfx.GpuPrepareStatus.CapacityExceeded);
+        }
+
         let lease_gen = self.next_lease_gen;
         self.next_lease_gen += 1u64;
         let lease = GpuFrameLease {
@@ -2742,11 +2805,9 @@ impl ZuiVulkanRenderer {
             }
         }
 
-        // 2. Resolve `PreparedGpuBatches.glyph_requests` directly into typed #[align(16)] 64B
-        //    `GpuGlyphInstanceV1` structs (ZERO intermediate byte-packing loop or Vec<u8> buffer!).
-        //    (`rects` is uploaded ZERO-COPY directly from `gpu_batches.rect_instances` below!)
-        var glyph_instances: Vec<zui_gfx.GpuGlyphInstanceV1> = Vec.new();
-        let _ = glyph_instances.reserve(greqs.len());
+        // 2. Resolve each `PreparedGpuBatches.glyph_requests` entry into a typed #[align(16)] 64B
+        //    `GpuGlyphInstanceV1` and write it directly into mapped VRAM at checked offset `gi * 64`
+        //    (0 transient `Vec<GpuGlyphInstanceV1>` allocation, 0 temp `Vec<u8>`).
         var gpu_ready_glyphs: u32 = 0u32;
         var degraded: u64 = 0u64;
         var gi: i64 = 0;
@@ -2755,15 +2816,15 @@ impl ZuiVulkanRenderer {
             let atlas_idx = self.atlas_cpu.find_gpu_ready_for_lease(
                 req.font, req.glyph_id, req.pixel_size_q4, lease
             );
-            if atlas_idx >= 0 {
+            let glyph_inst = if atlas_idx >= 0 {
                 let ae = self.atlas_cpu.entries.as_slice()[atlas_idx];
                 let gx = req.baseline_x_px + f64(ae.bearing_x);
                 let gy = req.baseline_y_px - f64(ae.bearing_y);
                 let dst_r = zui_abi.RectF.new(gx, gy, f64(ae.w), f64(ae.h));
-                glyph_instances.push(zui_gfx.GpuGlyphInstanceV1.new(
-                    dst_r, ae.u0, ae.v0, ae.u1, ae.v1, req.color, 0u32, 0u32
-                ));
                 gpu_ready_glyphs += 1u32;
+                zui_gfx.GpuGlyphInstanceV1.new(
+                    dst_r, ae.u0, ae.v0, ae.u1, ae.v1, req.color, 0u32, 0u32
+                )
             } else {
                 // Not GPU-committed (and not uploaded in this frame's own pre-pass) -> visible fallback box
                 let fsz = zui_abi.f64_max(8.0, req.font_size_px);
@@ -2775,10 +2836,11 @@ impl ZuiVulkanRenderer {
                     gw,
                     gh
                 );
-                glyph_instances.push(zui_gfx.GpuGlyphInstanceV1.degraded_fallback(dst_r, req.color));
                 degraded += 1u64;
                 self.degraded_missing_glyphs_total += 1u64;
-            }
+                zui_gfx.GpuGlyphInstanceV1.degraded_fallback(dst_r, req.color)
+            };
+            let _ = write_glyph_to_mapped_at(glyph_mapped, glyph_buf_size, gi, glyph_inst);
             gi += 1;
         }
 
@@ -2792,16 +2854,18 @@ impl ZuiVulkanRenderer {
             bi += 1;
         }
 
-        // 4. Direct bulk memcpy of #[align(16)] 64B GPU instances into the Reserved lease-owned ring slot
+        // 4. Upload `gpu_batches.rect_instances` via 1 direct bulk `memcpy` into mapped VRAM (0 temp `Vec<u8>`)
+        //    and finalize Reserved lease-owned slot metadata (glyph instances were already written directly above).
+        let _ = copy_rects_to_mapped(rect_mapped, rect_buf_size, rects);
         let slot_sl = self.slots.as_mut_slice();
-        copy_rects_to_mapped(slot_sl[slot_idx].rect_buf.mapped, rects);
-        copy_glyphs_to_mapped(slot_sl[slot_idx].glyph_buf.mapped, glyph_instances.as_slice());
         slot_sl[slot_idx].state = 1u32; // Reserved / Prepared
         slot_sl[slot_idx].renderer_id = self.renderer_id;
         slot_sl[slot_idx].device_id = self.device_id;
         slot_sl[slot_idx].ticket_id = ticket_id;
         slot_sl[slot_idx].lease_gen = lease_gen;
         slot_sl[slot_idx].holds_atlas_staging = holds_staging;
+        slot_sl[slot_idx].uploaded_rect_count = rects.len();
+        slot_sl[slot_idx].uploaded_glyph_count = greqs.len();
 
         return PreparedGpuFrame {
             valid: true,
@@ -2954,6 +3018,8 @@ impl ZuiVulkanRenderer {
         ss[idx].ticket_id = 0u64;
         ss[idx].lease_gen = 0u64;
         ss[idx].holds_atlas_staging = false;
+        ss[idx].uploaded_rect_count = 0;
+        ss[idx].uploaded_glyph_count = 0;
         self.reclaimed_slots += 1u64;
         return true;
     }
@@ -3019,6 +3085,8 @@ impl ZuiVulkanRenderer {
         ss[idx].ticket_id = 0u64;
         ss[idx].lease_gen = 0u64;
         ss[idx].holds_atlas_staging = false;
+        ss[idx].uploaded_rect_count = 0;
+        ss[idx].uploaded_glyph_count = 0;
         self.completed_frames += 1u64;
         self.reclaimed_slots += 1u64;
         if self.destroy_deferred && self.in_flight_slot_count() == 0 {
@@ -3249,33 +3317,33 @@ impl GpuRenderResult {
     }
 }
 
-// Host-only Vulkan device dispatch table (owned strictly by `VulkanHostHarness`, NEVER exposed to `ZuiVulkanRenderer`).
-struct VkHostDeviceTable {
-    destroy_device: extern "C" fn(c_handle, c_handle) -> (),
-    get_device_queue: extern "C" fn(c_handle, u32, u32, c_handle~&) -> (),
-    device_wait_idle: extern "C" fn(c_handle) -> i32,
-    create_cmd_pool: extern "C" fn(c_handle, VkCommandPoolCreateInfo^&, c_handle, u64~&) -> i32,
-    destroy_cmd_pool: extern "C" fn(c_handle, u64, c_handle) -> (),
-    alloc_cmd_bufs: extern "C" fn(c_handle, VkCommandBufferAllocateInfo^&, c_handle~&) -> i32,
-    reset_cmd_buf: extern "C" fn(c_handle, u32) -> i32,
-    begin_cmd_buf: extern "C" fn(c_handle, VkCommandBufferBeginInfo^&) -> i32,
-    end_cmd_buf: extern "C" fn(c_handle) -> i32,
-    queue_submit: extern "C" fn(c_handle, u32, VkSubmitInfo^&, u64) -> i32,
-    create_fence: extern "C" fn(c_handle, VkFenceCreateInfo^&, c_handle, u64~&) -> i32,
-    destroy_fence: extern "C" fn(c_handle, u64, c_handle) -> (),
-    wait_for_fences: extern "C" fn(c_handle, u32, u64^&, u32, u64) -> i32,
-    reset_fences: extern "C" fn(c_handle, u32, u64^&) -> i32,
-    create_render_pass: extern "C" fn(c_handle, VkRenderPassCreateInfo^&, c_handle, u64~&) -> i32,
-    destroy_render_pass: extern "C" fn(c_handle, u64, c_handle) -> (),
-    create_framebuffer: extern "C" fn(c_handle, VkFramebufferCreateInfo^&, c_handle, u64~&) -> i32,
-    destroy_framebuffer: extern "C" fn(c_handle, u64, c_handle) -> (),
-    cmd_begin_render_pass: extern "C" fn(c_handle, VkRenderPassBeginInfo^&, u32) -> (),
-    cmd_end_render_pass: extern "C" fn(c_handle) -> (),
-    cmd_copy_img_to_buf: extern "C" fn(c_handle, u64, u32, u64, u32, VkBufferImageCopy^&) -> (),
+// Host-only Vulkan device dispatch table (owned strictly by host contexts, NEVER held or loaded by `ZuiVulkanRenderer`).
+pub struct VkHostDeviceTable {
+    pub destroy_device: extern "C" fn(c_handle, c_handle) -> (),
+    pub get_device_queue: extern "C" fn(c_handle, u32, u32, c_handle~&) -> (),
+    pub device_wait_idle: extern "C" fn(c_handle) -> i32,
+    pub create_cmd_pool: extern "C" fn(c_handle, VkCommandPoolCreateInfo^&, c_handle, u64~&) -> i32,
+    pub destroy_cmd_pool: extern "C" fn(c_handle, u64, c_handle) -> (),
+    pub alloc_cmd_bufs: extern "C" fn(c_handle, VkCommandBufferAllocateInfo^&, c_handle~&) -> i32,
+    pub reset_cmd_buf: extern "C" fn(c_handle, u32) -> i32,
+    pub begin_cmd_buf: extern "C" fn(c_handle, VkCommandBufferBeginInfo^&) -> i32,
+    pub end_cmd_buf: extern "C" fn(c_handle) -> i32,
+    pub queue_submit: extern "C" fn(c_handle, u32, VkSubmitInfo^&, u64) -> i32,
+    pub create_fence: extern "C" fn(c_handle, VkFenceCreateInfo^&, c_handle, u64~&) -> i32,
+    pub destroy_fence: extern "C" fn(c_handle, u64, c_handle) -> (),
+    pub wait_for_fences: extern "C" fn(c_handle, u32, u64^&, u32, u64) -> i32,
+    pub reset_fences: extern "C" fn(c_handle, u32, u64^&) -> i32,
+    pub create_render_pass: extern "C" fn(c_handle, VkRenderPassCreateInfo^&, c_handle, u64~&) -> i32,
+    pub destroy_render_pass: extern "C" fn(c_handle, u64, c_handle) -> (),
+    pub create_framebuffer: extern "C" fn(c_handle, VkFramebufferCreateInfo^&, c_handle, u64~&) -> i32,
+    pub destroy_framebuffer: extern "C" fn(c_handle, u64, c_handle) -> (),
+    pub cmd_begin_render_pass: extern "C" fn(c_handle, VkRenderPassBeginInfo^&, u32) -> (),
+    pub cmd_end_render_pass: extern "C" fn(c_handle) -> (),
+    pub cmd_copy_img_to_buf: extern "C" fn(c_handle, u64, u32, u64, u32, VkBufferImageCopy^&) -> (),
 }
 
 impl VkHostDeviceTable {
-    fn load(p_get_dev_proc: c_handle, dev: c_handle) -> Option<VkHostDeviceTable> {
+    pub fn load(p_get_dev_proc: c_handle, dev: c_handle) -> Option<VkHostDeviceTable> {
         var r_destroy_device = call_get_device_proc_addr(p_get_dev_proc, dev, "vkDestroyDevice");
         var r_get_device_queue = call_get_device_proc_addr(p_get_dev_proc, dev, "vkGetDeviceQueue");
         var r_device_wait_idle = call_get_device_proc_addr(p_get_dev_proc, dev, "vkDeviceWaitIdle");
