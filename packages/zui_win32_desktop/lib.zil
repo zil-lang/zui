@@ -42,6 +42,7 @@ pub struct DesktopWindowConfig {
     pub min_height: i64,
     pub smoke_hwnd: bool,
     pub out_ppm_path: Vec<u8>,
+    pub dpi_scale_override: f64,
 }
 
 impl DesktopWindowConfig {
@@ -57,6 +58,7 @@ impl DesktopWindowConfig {
             min_height: 420,
             smoke_hwnd: false,
             out_ppm_path: Vec.new(),
+            dpi_scale_override: 0.0,
         };
     }
 
@@ -83,6 +85,12 @@ impl DesktopWindowConfig {
         self.out_ppm_path = clone_bytes(path);
     }
 
+    pub fn set_dpi_scale_override(self~, scale: f64) {
+        if scale >= 0.5 && scale <= 4.0 {
+            self.dpi_scale_override = scale;
+        }
+    }
+
     pub fn clamped_width(self^, raw_w: i64) -> i64 {
         return if raw_w < self.min_width { self.min_width } else { raw_w };
     }
@@ -90,6 +98,35 @@ impl DesktopWindowConfig {
     pub fn clamped_height(self^, raw_h: i64) -> i64 {
         return if raw_h < self.min_height { self.min_height } else { raw_h };
     }
+}
+
+fn slice_eq(a: [u8]^, b: [u8]^) -> bool {
+    if a.len() != b.len() { return false; }
+    var i: i64 = 0;
+    while i < a.len() {
+        if a[i] != b[i] { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+pub fn parse_dpi_test_scale_arg(raw: [u8]^) -> f64 {
+    if slice_eq(raw, "1") || slice_eq(raw, "1.0") || slice_eq(raw, "1.00") || slice_eq(raw, "100") || slice_eq(raw, "100%") {
+        return 1.0;
+    }
+    if slice_eq(raw, "1.25") || slice_eq(raw, "125") || slice_eq(raw, "125%") {
+        return 1.25;
+    }
+    if slice_eq(raw, "1.5") || slice_eq(raw, "1.50") || slice_eq(raw, "150") || slice_eq(raw, "150%") {
+        return 1.5;
+    }
+    if slice_eq(raw, "1.75") || slice_eq(raw, "175") || slice_eq(raw, "175%") {
+        return 1.75;
+    }
+    if slice_eq(raw, "2") || slice_eq(raw, "2.0") || slice_eq(raw, "2.00") || slice_eq(raw, "200") || slice_eq(raw, "200%") {
+        return 2.0;
+    }
+    return 0.0;
 }
 
 // Unified cross-platform-ready desktop input event enum delivered to business apps.

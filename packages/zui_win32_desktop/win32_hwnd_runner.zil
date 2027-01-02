@@ -129,6 +129,15 @@ extern "C" fn KillTimer(window: c_handle, id: usize) -> i32;
 extern "C" fn GetKeyState(vkey: i32) -> i16;
 extern "C" fn GetDpiForWindow(window: c_handle) -> u32;
 extern "C" fn SetProcessDpiAwarenessContext(value: i64) -> i32;
+extern "C" fn SetWindowPos(
+    window: c_handle,
+    insert_after: c_handle,
+    x: i32,
+    y: i32,
+    cx: i32,
+    cy: i32,
+    flags: u32,
+) -> i32;
 
 // gdi32.dll
 extern "C" fn StretchDIBits(
@@ -249,7 +258,27 @@ fn desktop_host_wnd_proc(window: c_handle, message: i32, wparam: i64, lparam: i6
             return 0;
         }
         if message == 736 {
-            // WM_DPICHANGED (0x02E0): forward new DPI wparam to main event loop.
+            // WM_DPICHANGED (0x02E0): apply Windows-suggested rect via SetWindowPos synchronously
+            // (lparam RECT* is only valid during WndProc), then forward new DPI to main loop.
+            if lparam != 0 {
+                let lp_copy = lparam;
+                let suggested_ptr = (lp_copy.^&.cast.<WinRect^&>()).*;
+                let suggested = suggested_ptr.*;
+                let sw = suggested.right - suggested.left;
+                let sh = suggested.bottom - suggested.top;
+                if sw > 0 && sh > 0 {
+                    // SWP_NOZORDER (0x0004) | SWP_NOACTIVATE (0x0010) = 20u32
+                    let _ = SetWindowPos(
+                        window,
+                        c_null(),
+                        suggested.left,
+                        suggested.top,
+                        sw,
+                        sh,
+                        20u32,
+                    );
+                }
+            }
             let _ = PostMessageW(window, 32771, wparam, 0);
             return 0;
         }
@@ -503,11 +532,16 @@ pub fn run_win32_desktop_app<App>(
     var client_w: i64 = init_cw;
     var client_h: i64 = init_ch;
     let init_dpi = query_window_dpi(window.raw);
-    var dpi_scale = desktop.dpi_to_scale(init_dpi);
+    var dpi_scale = if config.dpi_scale_override > 0.0 {
+        config.dpi_scale_override
+    } else {
+        desktop.dpi_to_scale(init_dpi)
+    };
+    let eff_init_dpi = u32(zui_abi.f64_round(dpi_scale * 96.0));
     stats = desktop.DesktopFrameStats.new(client_w, client_h, dpi_scale);
 
     // Deliver initial viewport size & DPI to app before first paint.
-    let _ = on_event(app, desktop.DesktopInputEvent.DpiChanged(init_dpi, dpi_scale, client_w, client_h));
+    let _ = on_event(app, desktop.DesktopInputEvent.DpiChanged(eff_init_dpi, dpi_scale, client_w, client_h));
 
     var timer_active = false;
     trust {
@@ -676,12 +710,17 @@ pub fn run_win32_desktop_app<App>(
                 if out.should_close { should_close = true; }
             }
         } else if m == desktop.wm_dpichanged() || m == desktop.wm_app_dpi() {
-            let new_dpi = desktop.unpack_dpi_wparam(msg.wparam);
-            dpi_scale = desktop.dpi_to_scale(new_dpi);
+            let raw_dpi = desktop.unpack_dpi_wparam(msg.wparam);
+            dpi_scale = if config.dpi_scale_override > 0.0 {
+                config.dpi_scale_override
+            } else {
+                desktop.dpi_to_scale(raw_dpi)
+            };
+            let eff_dpi = u32(zui_abi.f64_round(dpi_scale * 96.0));
             let (cw, ch) = query_client_size(window.raw, client_w, client_h);
             client_w = cw;
             client_h = ch;
-            let out = on_event(app, desktop.DesktopInputEvent.DpiChanged(new_dpi, dpi_scale, client_w, client_h));
+            let out = on_event(app, desktop.DesktopInputEvent.DpiChanged(eff_dpi, dpi_scale, client_w, client_h));
             if out.needs_redraw { needs_redraw = true; }
             if out.should_close { should_close = true; }
         } else if m == desktop.wm_app_focus() {

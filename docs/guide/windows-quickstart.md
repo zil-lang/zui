@@ -19,6 +19,7 @@
 
 ```powershell
 .\win_starter_app.exe --smoke-hwnd --out-ppm starter_frame.ppm
+.\win_starter_app.exe --smoke-hwnd --dpi-test-scale 1.5 --out-ppm starter_150dpi.ppm
 ```
 
 ---
@@ -33,12 +34,12 @@ packages/zui_win32_desktop/
   │                          #   DesktopWindowConfig / DesktopInputEvent / DesktopFrameStats
   │                          #   BGRA32 top-down DIB 打包、DPI 坐标换算、UTF-16 代理对解码、Smoke 脚本驱动
   ├── win32_hwnd_runner.zil  # Win32 HWND 宿主（RegisterClassExW / CreateWindowExW / WndProc /
-  │                          #   StretchDIBits / GetDpiForWindow / WaitMessage 0% CPU 空闲循环）
+  │                          #   WM_DPICHANGED SetWindowPos / StretchDIBits / GetDpiForWindow / WaitMessage）
   └── test_win32_desktop.zil # 跨平台单测
 
 apps/win_starter_app/
   ├── app_page.zil           # 业务开发者唯一需要修改的 UI 与状态文件（0 行 Win32 / 0 行 WndProc！）
-  ├── main.zil               # ~55 行极薄入口：解析 CLI 参数并调用 zui_win32_desktop.win32_hwnd_runner
+  ├── main.zil               # 极薄入口：解析 CLI 参数并调用 zui_win32_desktop.win32_hwnd_runner
   └── test_starter_app.zil   # 跨平台业务单测（在 Linux 与 Windows 上均可运行）
 ```
 
@@ -66,7 +67,7 @@ pwsh -File tools/build_win_starter.ps1 -Run
 # 3. 编译并运行实窗 HWND 自动化冒烟测试（含 PPM 帧导出校验）
 pwsh -File tools/build_win_starter.ps1 -Smoke
 
-# 4. 测量首次编译 vs 单行 UI 修改后的增量重编耗时（自动恢复源码，不污染 git 状态）
+# 4. 测量首次编译 vs 单行 UI 标题修改后的增量重编耗时，并实跑新产物断言新标题生效（自动恢复源码，不污染 git 状态）
 pwsh -File tools/build_win_starter.ps1 -MeasureIncremental
 ```
 
@@ -76,9 +77,9 @@ pwsh -File tools/build_win_starter.ps1 -MeasureIncremental
 
 只需编辑 [`apps/win_starter_app/app_page.zil`](../../apps/win_starter_app/app_page.zil)：
 
-- **工具栏**：应用标题、中英文实时搜索框、深色/浅色 OKLCH 主题切换、`+ 新建任务`、`打开确认弹层`。
-- **可筛选 / 可选列表**：支持点击选中、`↑`/`↓` 方向键导航与鼠标滚轮滚动。
-- **详情表单**：支持真实光标与 Backspace 的标题/备注输入框、状态切换开关、可拖拽优先级滑条、`保存修改（内存）` 与 `撤销`（明确提示「当前为内存事务保存，未写磁盘」）。
+- **工具栏（100% / 125% / 150% DPI 自适应零裁切）**：应用标题（`app_title_text()` 单行常量）、中英文实时搜索框、深色/浅色 OKLCH 主题切换、`+ 新建任务`、`打开确认弹层`。
+- **可筛选 / 可选列表**：支持点击选中、`↑`/`↓` 方向键导航与列表区域内鼠标滚轮切换；重复点击当前已选中项严格不丢草稿。
+- **详情表单（按 `task_id` 持久化未保存草稿）**：支持真实光标与 Backspace 的标题/备注输入框、状态切换开关、可拖拽优先级滑条、`保存修改（内存）` 与 `撤销`（明确提示「当前为内存事务保存，未写磁盘」）；切换任务或筛选时自动暂存并还原各任务未保存草稿与选区。
 - **模态确认弹层**：打开后阻断底层控件点击，按 `Esc` 或点击取消关闭弹层并**自动将焦点恢复到原触发按钮**。
 
 修改后即可直接运行跨平台单元测试（Linux / Windows 均支持）：

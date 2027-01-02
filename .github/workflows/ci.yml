@@ -557,7 +557,7 @@ jobs:
           $starterSize = (Get-Item "win_starter_app.exe").Length
           Write-Host "BUILD_TIMING win_starter_app first_build_ms=$firstMs size_bytes=$starterSize"
 
-          # Genuine 1-line UI label edit rebuild timing check (restored cleanly in finally).
+          # Genuine 1-line UI label edit -> rebuild -> launch -> observe new title proof (restored cleanly in finally).
           $pagePath = (Resolve-Path "apps\win_starter_app\app_page.zil").Path
           $origBytes = [System.IO.File]::ReadAllBytes($pagePath)
           $origText = [System.Text.Encoding]::UTF8.GetString($origBytes)
@@ -565,7 +565,8 @@ jobs:
           if (-not $origText.Contains($marker)) {
             throw "Expected UI marker '$marker' in $pagePath for incremental rebuild measurement"
           }
-          $editedText = $origText.Replace($marker, "ZUI 任务工作台 · Starter [CI-1line-edit]")
+          $editedTitle = "ZUI 任务工作台 · Starter [CI-1line-edit]"
+          $editedText = $origText.Replace($marker, $editedTitle)
           $tmpEditExe = Join-Path $env:RUNNER_TEMP "win_starter_app_edit.exe"
           $incrMs = 0
           try {
@@ -577,6 +578,23 @@ jobs:
               throw "Expected incremental rebuild binary $tmpEditExe to be created"
             }
             $incrMs = [int64]$swIncr.ElapsedMilliseconds
+
+            # Launch the rebuilt binary and prove the 1-line edit took live runtime effect!
+            $PSNativeCommandUseErrorActionPreference = $false
+            $editOut = (& $tmpEditExe --smoke-hwnd 2>&1 | Out-String)
+            $editRc = $LASTEXITCODE
+            $PSNativeCommandUseErrorActionPreference = $true
+            Write-Host $editOut.Trim()
+            if ($editRc -ne 0) {
+              throw "Edited binary $tmpEditExe --smoke-hwnd failed with exit code $editRc"
+            }
+            if ($editOut -notmatch "ZUI_WIN_STARTER_HWND_SMOKE_PASS") {
+              throw "Expected ZUI_WIN_STARTER_HWND_SMOKE_PASS in edited binary smoke output, got: $editOut"
+            }
+            if (-not $editOut.Contains("app_title=$editedTitle")) {
+              throw "Expected edited binary stdout to contain 'app_title=$editedTitle', got: $editOut"
+            }
+            Write-Host "PASS: 1-line edit live rebuild->launch->observe verified (app_title=$editedTitle)."
           } finally {
             [System.IO.File]::WriteAllBytes($pagePath, $origBytes)
             Remove-Item -Force $tmpEditExe -ErrorAction SilentlyContinue
@@ -588,30 +606,44 @@ jobs:
           "ZUI_STARTER_FIRST_BUILD_MS=$firstMs" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "ZUI_STARTER_INCR_BUILD_MS=$incrMs" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-      - name: Run live Windows x64 HWND smoke test on win_starter_app.exe
+      - name: Run live Windows x64 HWND smoke test on win_starter_app.exe (100% / 125% / 150% DPI)
         shell: pwsh
         working-directory: zui
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $false
           [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-          $smokePpm = Join-Path $env:RUNNER_TEMP "win_starter_smoke.ppm"
-          Remove-Item -Force $smokePpm -ErrorAction SilentlyContinue
-          $out = (& .\win_starter_app.exe --smoke-hwnd --out-ppm $smokePpm 2>&1 | Out-String)
-          $exitCode = $LASTEXITCODE
-          Write-Host $out
-          if ($exitCode -ne 0) {
-            throw "win_starter_app.exe --smoke-hwnd failed with exit code $exitCode"
+          $expectedTitle = "ZUI 任务工作台 · Starter"
+          $scales = @(
+            @{ arg = "1.0";  expect = "dpi_scale=1.00" },
+            @{ arg = "1.25"; expect = "dpi_scale=1.25" },
+            @{ arg = "1.5";  expect = "dpi_scale=1.50" }
+          )
+          foreach ($sc in $scales) {
+            $smokePpm = Join-Path $env:RUNNER_TEMP ("win_starter_smoke_" + $sc.arg.Replace(".", "_") + ".ppm")
+            Remove-Item -Force $smokePpm -ErrorAction SilentlyContinue
+            $out = (& .\win_starter_app.exe --smoke-hwnd --dpi-test-scale $sc.arg --out-ppm $smokePpm 2>&1 | Out-String)
+            $exitCode = $LASTEXITCODE
+            Write-Host $out.Trim()
+            if ($exitCode -ne 0) {
+              throw "win_starter_app.exe --smoke-hwnd --dpi-test-scale $($sc.arg) failed with exit code $exitCode"
+            }
+            if ($out -notmatch "ZUI_WIN_STARTER_HWND_SMOKE_PASS") {
+              throw "Expected ZUI_WIN_STARTER_HWND_SMOKE_PASS in smoke output ($($sc.arg)), got: $out"
+            }
+            if (-not $out.Contains($sc.expect)) {
+              throw "Expected '$($sc.expect)' in smoke output, got: $out"
+            }
+            if (-not $out.Contains("app_title=$expectedTitle")) {
+              throw "Expected 'app_title=$expectedTitle' in smoke output, got: $out"
+            }
+            if (-not (Test-Path $smokePpm) -or (Get-Item $smokePpm).Length -le 0) {
+              throw "Expected non-empty PPM screenshot at $smokePpm"
+            }
+            $ppmBytes = (Get-Item $smokePpm).Length
+            Remove-Item -Force $smokePpm -ErrorAction SilentlyContinue
+            Write-Host "PASS: win_starter_app.exe live HWND smoke verified (scale=$($sc.arg), exit=0, ppm_bytes=$ppmBytes)."
           }
-          if ($out -notmatch "ZUI_WIN_STARTER_HWND_SMOKE_PASS") {
-            throw "Expected ZUI_WIN_STARTER_HWND_SMOKE_PASS in smoke output, got: $out"
-          }
-          if (-not (Test-Path $smokePpm) -or (Get-Item $smokePpm).Length -le 0) {
-            throw "Expected non-empty PPM screenshot at $smokePpm"
-          }
-          $ppmBytes = (Get-Item $smokePpm).Length
-          Remove-Item -Force $smokePpm -ErrorAction SilentlyContinue
-          Write-Host "PASS: win_starter_app.exe live HWND smoke verified (exit=0, ppm_bytes=$ppmBytes, ZUI_WIN_STARTER_HWND_SMOKE_PASS)."
 
       - name: Package downloadable Windows x64 desktop kit (.zip) with SHA-256 MANIFEST.json
         shell: pwsh

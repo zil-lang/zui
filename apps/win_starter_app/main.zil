@@ -4,6 +4,7 @@
 
 import std.env;
 import std.io;
+import zui_abi;
 import zui_win32_desktop as desktop;
 import zui_win32_desktop.win32_hwnd_runner as win32_runner;
 import app_page;
@@ -16,6 +17,18 @@ fn bytes_eq(a: [u8]^, b: [u8]^) -> bool {
         i += 1;
     }
     return true;
+}
+
+fn print_scale_2dp(scale: f64) {
+    let pct = i64(zui_abi.f64_round(scale * 100.0));
+    let whole = pct / 100;
+    let frac = pct - whole * 100;
+    let _ = io.print_i64(whole);
+    let _ = io.print(".");
+    if frac < 10 {
+        let _ = io.print("0");
+    }
+    let _ = io.print_i64(frac);
 }
 
 fn on_app_event(page: app_page.StarterAppPage~, ev: desktop.DesktopInputEvent) -> desktop.DesktopEventOutcome {
@@ -31,7 +44,7 @@ fn on_app_smoke(page: app_page.StarterAppPage~, stats: desktop.DesktopFrameStats
 }
 
 pub fn main() -> i32 {
-    var cfg = desktop.DesktopWindowConfig.default_desktop("ZUI 任务工作台 · Windows x64 Starter");
+    var cfg = desktop.DesktopWindowConfig.default_desktop(app_page.app_title_text());
     cfg.set_class_name("ZUI.WinStarterApp.v1");
 
     let argc = env.arg_count();
@@ -41,7 +54,7 @@ pub fn main() -> i32 {
             Option.Some(a) => {
                 let s = a.as_slice();
                 if bytes_eq(s, "--help") || bytes_eq(s, "-h") {
-                    let _ = io.println("Usage: win_starter_app [--smoke-hwnd] [--out-ppm PATH]");
+                    let _ = io.println("Usage: win_starter_app [--smoke-hwnd] [--out-ppm PATH] [--dpi-test-scale 1.0|1.25|1.5]");
                     return 0;
                 } else if bytes_eq(s, "--smoke-hwnd") {
                     cfg.set_smoke_hwnd(true);
@@ -49,6 +62,17 @@ pub fn main() -> i32 {
                     i += 1;
                     env.arg(i) match {
                         Option.Some(p) => { cfg.set_out_ppm_path(p.as_slice()); }
+                        Option.None() => {}
+                    };
+                } else if bytes_eq(s, "--dpi-test-scale") && i + 1 < argc {
+                    i += 1;
+                    env.arg(i) match {
+                        Option.Some(v) => {
+                            let sc = desktop.parse_dpi_test_scale_arg(v.as_slice());
+                            if sc > 0.0 {
+                                cfg.set_dpi_scale_override(sc);
+                            }
+                        }
                         Option.None() => {}
                     };
                 }
@@ -84,7 +108,15 @@ pub fn main() -> i32 {
         let _ = io.print(" idle_waits=");
         let _ = io.print_i64(i64(stats.idle_waits));
         let _ = io.print(" dark_theme=");
-        let _ = io.println_i64(if page.dark_theme { 1 } else { 0 });
+        let _ = io.print_i64(if page.dark_theme { 1 } else { 0 });
+        let _ = io.print(" phys_w=");
+        let _ = io.print_i64(stats.width_px);
+        let _ = io.print(" phys_h=");
+        let _ = io.print_i64(stats.height_px);
+        let _ = io.print(" dpi_scale=");
+        print_scale_2dp(stats.last_dpi_scale);
+        let _ = io.print(" app_title=");
+        let _ = io.println(page.current_app_title_bytes());
     }
     return 0;
 }

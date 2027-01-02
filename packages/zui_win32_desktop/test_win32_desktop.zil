@@ -30,9 +30,16 @@ pub fn test_desktop_window_config_and_clamping() -> i32 {
     cfg.set_min_size(500, 320);
     cfg.set_smoke_hwnd(true);
     cfg.set_out_ppm_path("out/frame.ppm");
+    cfg.set_dpi_scale_override(1.5);
     if cfg.min_width != 500 || cfg.min_height != 320 { return 7; }
     if !cfg.smoke_hwnd { return 8; }
     if !bytes_eq(cfg.out_ppm_path.as_slice(), "out/frame.ppm") { return 9; }
+    if cfg.dpi_scale_override != 1.5 { return 10; }
+    if desktop.parse_dpi_test_scale_arg("1.0") != 1.0 { return 11; }
+    if desktop.parse_dpi_test_scale_arg("125%") != 1.25 { return 12; }
+    if desktop.parse_dpi_test_scale_arg("1.5") != 1.5 { return 13; }
+    if desktop.parse_dpi_test_scale_arg("150") != 1.5 { return 14; }
+    if desktop.parse_dpi_test_scale_arg("bad") != 0.0 { return 15; }
     return 0;
 }
 

@@ -308,3 +308,239 @@ pub fn test_starter_full_smoke_script_replay() -> i32 {
     if smoke_page.save_count < 1u64 || smoke_page.dark_theme { return 8; }
     return 0;
 }
+
+// Test 8: GPT-6 exact draft-preservation repro:
+// - Append "X01234" to row 0 (32B -> 38B, dirty == true) + custom caret/selection
+// - Click ALREADY-SELECTED row 0 -> strict no-op (still 38B, dirty == true, selection intact)
+// - Wheel over detail pane & toolbar -> ignored (selection stays 0, draft intact)
+// - Wheel inside list pane at (180, 260) -> switches 0 -> 1 cleanly (row 1 clean, row 0 draft saved)
+// - Switch back to row 0 -> exact 38B "X01234", selection, and dirty == true restored!
+// - Filter away to T-105, edit T-105, clear filter, switch back to row 0, save -> filter syncs,
+//   row 0 dirty clears, and T-105's pending draft remains preserved!
+pub fn test_starter_draft_preservation_and_region_scoped_wheel() -> i32 {
+    var page = app_page.StarterAppPage.new();
+    page.ensure_layout();
+
+    // Row 0 initial title ("渲染管线 DPI 自适应校验") is 32 UTF-8 bytes
+    if page.selected_task_idx != 0 || page.selected_task_id != 101u64 { return 1; }
+    if page.draft_title_bytes().len() != 32 || page.draft_dirty { return 2; }
+
+    // Append "X01234" -> 38 bytes & dirty == true
+    if !click_node(page~, page.title_input_node_id) { return 3; }
+    let _ = page.handle_desktop_event(desktop.DesktopInputEvent.TextInput(clone_bytes("X01234")));
+    if page.draft_title_bytes().len() != 38 || !page.draft_dirty { return 4; }
+    if !bytes_contains(page.draft_title_bytes(), "X01234") { return 5; }
+
+    // Create a non-trivial selection (Shift+Left twice: anchor=38, caret=36)
+    let shift_mods = zui_abi.Modifiers.new(true, false, false, false);
+    let (ke_l1, ks_l1) = desktop.translate_vk_to_key_event(37, 1, true, shift_mods, 100u64);
+    let (ke_l2, ks_l2) = desktop.translate_vk_to_key_event(37, 1, true, shift_mods, 110u64);
+    let _ = page.handle_desktop_event(desktop.DesktopInputEvent.KeyDown(ke_l1, ks_l1));
+    let _ = page.handle_desktop_event(desktop.DesktopInputEvent.KeyDown(ke_l2, ks_l2));
+    let want_anchor = page.title_editor.sel_anchor();
+    let want_caret = page.title_editor.caret_byte();
+    if want_anchor != 38 || want_caret != 36 { return 6; }
+
+    // 1. Click ALREADY-SELECTED row 0 -> MUST be a strict NO-OP on text, selection, and dirty!
+    let slot0 = page.list_slot_node_ids.as_slice()[0];
+    if !click_node(page~, slot0) { return 7; }
+    if page.selected_task_idx != 0 || !page.draft_dirty { return 8; }
+    if page.draft_title_bytes().len() != 38 || !bytes_contains(page.draft_title_bytes(), "X01234") { return 9; }
+    if page.title_editor.sel_anchor() != want_anchor || page.title_editor.caret_byte() != want_caret { return 10; }
+
+    // 2. Wheel over DETAIL pane -> MUST be ignored (no selection jump, draft intact)
+    let mods = zui_abi.Modifiers.none();
+    let rp_pt = page.node_center_logical(page.right_pane_node_id) match {
+        Option.Some(p) => p,
+        Option.None() => { return 11; }
+    };
+    let w_detail = page.handle_desktop_event(desktop.DesktopInputEvent.Wheel(rp_pt.x, rp_pt.y, 0.0, 48.0, mods));
+    if w_detail.needs_redraw || page.selected_task_idx != 0 || !page.draft_dirty { return 12; }
+    if page.draft_title_bytes().len() != 38 { return 13; }
+
+    // 3. Wheel over TOOLBAR -> MUST also be ignored
+    let tb_pt = page.node_center_logical(page.toolbar_row_node_id) match {
+        Option.Some(p) => p,
+        Option.None() => { return 14; }
+    };
+    let w_tb = page.handle_desktop_event(desktop.DesktopInputEvent.Wheel(tb_pt.x, tb_pt.y, 0.0, 48.0, mods));
+    if w_tb.needs_redraw || page.selected_task_idx != 0 || !page.draft_dirty { return 15; }
+
+    // 4. Wheel inside LIST pane at (180, 260) -> switches 0 -> 1, persists row 0 draft, loads clean row 1
+    let w_list = page.handle_desktop_event(desktop.DesktopInputEvent.Wheel(180.0, 260.0, 0.0, 48.0, mods));
+    if !w_list.needs_redraw || page.selected_task_idx != 1 || page.selected_task_id != 102u64 { return 16; }
+    if page.draft_dirty { return 17; }
+    if !page.has_pending_draft(101u64) { return 18; }
+
+    // 5. Switch BACK to row 0 -> exact 38B "X01234", selection (38..36), and dirty == true restored!
+    if !click_node(page~, slot0) { return 19; }
+    if page.selected_task_idx != 0 || !page.draft_dirty { return 20; }
+    if page.draft_title_bytes().len() != 38 || !bytes_contains(page.draft_title_bytes(), "X01234") { return 21; }
+    if page.title_editor.sel_anchor() != want_anchor || page.title_editor.caret_byte() != want_caret { return 22; }
+
+    // 6. Filter away to T-105 (task_id=105, idx=4) -> auto-switches without losing row 0 draft!
+    if !click_node(page~, page.search_input_node_id) { return 23; }
+    let _ = page.handle_desktop_event(desktop.DesktopInputEvent.TextInput(clone_bytes("T-105")));
+    if page.filtered_count() != 1 || page.selected_task_idx != 4 || page.draft_dirty { return 24; }
+    if !page.has_pending_draft(101u64) { return 25; }
+
+    // Edit T-105 title as a second concurrent unsaved draft
+    if !click_node(page~, page.title_input_node_id) { return 26; }
+    let _ = page.handle_desktop_event(desktop.DesktopInputEvent.TextInput(clone_bytes(" [D5]")));
+    if !page.draft_dirty { return 27; }
+
+    // Clear filter (keeps T-105 selected & dirty), then switch back to row 0 and save row 0
+    if !click_node(page~, page.clear_filter_btn_node_id) { return 28; }
+    if page.filtered_count() != 7 || page.selected_task_idx != 4 || !page.draft_dirty { return 29; }
+    if !click_node(page~, slot0) { return 30; }
+    if page.selected_task_idx != 0 || !page.draft_dirty || page.draft_title_bytes().len() != 38 { return 31; }
+    if !page.has_pending_draft(105u64) { return 32; }
+
+    // Save row 0 in memory -> commits "X01234", clears row 0 draft, preserves T-105 draft, keeps in-memory banner!
+    if !click_node(page~, page.save_btn_node_id) { return 33; }
+    if page.draft_dirty || page.has_pending_draft(101u64) { return 34; }
+    if !bytes_contains(page.tasks.as_slice()[0].title.as_slice(), "X01234") { return 35; }
+    if !bytes_contains(page.status_banner.as_slice(), "内存事务保存，未写磁盘") { return 36; }
+    if !page.has_pending_draft(105u64) { return 37; }
+    return 0;
+}
+
+fn check_child_inside_parent(
+    page: app_page.StarterAppPage^,
+    parent_id: u64,
+    child_id: u64,
+    min_h: f64,
+) -> bool {
+    let pidx = page.tree.find_index_by_node_id(parent_id);
+    let cidx = page.tree.find_index_by_node_id(child_id);
+    if pidx < 0 || cidx < 0 { return false; }
+    let pr = page.tree.nodes.as_slice()[pidx].rect;
+    let cn = page.tree.nodes.as_slice()[cidx]^;
+    if cn.hidden || cn.rect.is_empty() { return false; }
+    let cr = cn.rect;
+    if cr.w < 16.0 || cr.h < min_h { return false; }
+    let eps = 0.05;
+    if cr.x < pr.x - eps || cr.y < pr.y - eps { return false; }
+    if cr.right() > pr.right() + eps || cr.bottom() > pr.bottom() + eps { return false; }
+    // Ensure node height strictly covers its vertical padding + border + line height (zero glyph clipping!)
+    let rs = cn.resolved_style;
+    let min_text_box_h = rs.padding.top + rs.padding.bottom + rs.border_width * 2.0 + rs.line_height;
+    if cr.h + eps < min_text_box_h { return false; }
+    return true;
+}
+
+fn verify_layout_at_dpi(page: app_page.StarterAppPage~, dpi: u32, scale: f64) -> i32 {
+    let _ = page.handle_desktop_event(desktop.DesktopInputEvent.DpiChanged(dpi, scale, 1024, 680));
+    page.ensure_layout();
+
+    let env = page.current_layout_env();
+    let lw = env.viewport.w;
+    let lh = env.viewport.h;
+
+    // 1. Toolbar fits strictly within viewport
+    let tb_idx = page.tree.find_index_by_node_id(page.toolbar_row_node_id);
+    if tb_idx < 0 { return 1; }
+    let tb_r = page.tree.nodes.as_slice()[tb_idx].rect;
+    if tb_r.is_empty() || tb_r.x < 0.0 || tb_r.y < 0.0 || tb_r.right() > lw + 0.05 || tb_r.bottom() > lh + 0.05 {
+        return 2;
+    }
+
+    // 2. All 6 toolbar children fit strictly inside toolbar_row with zero clipping and zero horizontal overlap!
+    let tb_kids: [u64; 6] = [
+        page.toolbar_title_node_id,
+        page.search_input_node_id,
+        page.theme_btn_node_id,
+        page.new_task_btn_node_id,
+        page.modal_trigger_btn_node_id,
+        page.count_badge_node_id,
+    ];
+    var prev_right: f64 = -1.0;
+    var i: i64 = 0;
+    while i < 6 {
+        if !check_child_inside_parent(page, page.toolbar_row_node_id, tb_kids[i], 20.0) {
+            return 10 + i32(i);
+        }
+        let cidx = page.tree.find_index_by_node_id(tb_kids[i]);
+        let cr = page.tree.nodes.as_slice()[cidx].rect;
+        if prev_right >= 0.0 && cr.x < prev_right - 0.05 {
+            return 20 + i32(i);
+        }
+        prev_right = cr.right();
+        i += 1;
+    }
+
+    // 3. Left & right panes sit below toolbar without overlapping toolbar or viewport edges
+    let lp_idx = page.tree.find_index_by_node_id(page.left_pane_node_id);
+    let rp_idx = page.tree.find_index_by_node_id(page.right_pane_node_id);
+    if lp_idx < 0 || rp_idx < 0 { return 30; }
+    let lp_r = page.tree.nodes.as_slice()[lp_idx].rect;
+    let rp_r = page.tree.nodes.as_slice()[rp_idx].rect;
+    if lp_r.y < tb_r.bottom() - 0.05 || rp_r.y < tb_r.bottom() - 0.05 { return 31; }
+    if lp_r.right() > rp_r.x + 0.05 { return 32; }
+    if lp_r.bottom() > lh + 0.05 || rp_r.bottom() > lh + 0.05 || rp_r.right() > lw + 0.05 { return 33; }
+
+    // 4. List header, summary, and all visible task slots fit strictly inside left_pane
+    if !check_child_inside_parent(page, page.left_pane_node_id, page.list_header_node_id, 16.0) { return 34; }
+    if !check_child_inside_parent(page, page.left_pane_node_id, page.list_summary_node_id, 14.0) { return 35; }
+    var si: i64 = 0;
+    while si < page.filtered_count() && si < page.list_slot_node_ids.len() {
+        let snid = page.list_slot_node_ids.as_slice()[si];
+        if !check_child_inside_parent(page, page.left_pane_node_id, snid, 20.0) {
+            return 40 + i32(si);
+        }
+        si += 1;
+    }
+
+    // 5. All detail form controls fit strictly inside right_pane (and action buttons inside form_actions_row)
+    let rp_kids: [u64; 9] = [
+        page.detail_header_node_id,
+        page.title_label_node_id,
+        page.title_input_node_id,
+        page.note_label_node_id,
+        page.note_input_node_id,
+        page.status_switch_node_id,
+        page.priority_label_node_id,
+        page.slider_track_node_id,
+        page.status_banner_node_id,
+    ];
+    var ri: i64 = 0;
+    while ri < 9 {
+        if !check_child_inside_parent(page, page.right_pane_node_id, rp_kids[ri], 14.0) {
+            return 50 + i32(ri);
+        }
+        ri += 1;
+    }
+    if !check_child_inside_parent(page, page.slider_track_node_id, page.slider_bar_node_id, 18.0) { return 60; }
+    let act_kids: [u64; 3] = [
+        page.save_btn_node_id,
+        page.undo_btn_node_id,
+        page.clear_filter_btn_node_id,
+    ];
+    var ai: i64 = 0;
+    while ai < 3 {
+        if !check_child_inside_parent(page, page.form_actions_row_node_id, act_kids[ai], 24.0) {
+            return 61 + i32(ai);
+        }
+        ai += 1;
+    }
+    return 0;
+}
+
+// Test 9: Fixed physical 1024x680 layout at 100%, 125%, and 150% DPI has ZERO clipping & ZERO overlap!
+pub fn test_starter_dpi_100_125_150_zero_clipping_layout() -> i32 {
+    var page = app_page.StarterAppPage.new();
+
+    let rc100 = verify_layout_at_dpi(page~, 96u32, 1.0);
+    if rc100 != 0 { return 100 + rc100; }
+
+    let rc125 = verify_layout_at_dpi(page~, 120u32, 1.25);
+    if rc125 != 0 { return 200 + rc125; }
+
+    let rc150 = verify_layout_at_dpi(page~, 144u32, 1.5);
+    if rc150 != 0 { return 300 + rc150; }
+
+    // Verify toolbar interactive hit-test works cleanly at 150% DPI (682.67x453.33 logical)
+    if !click_node(page~, page.theme_btn_node_id) { return 401; }
+    if page.dark_theme { return 402; }
+    return 0;
+}

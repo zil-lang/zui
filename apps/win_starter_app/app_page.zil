@@ -47,6 +47,12 @@ pub fn act_select_slot_base() -> u32 { return 7200u32; }
 
 fn visible_slot_count() -> i64 { return 8; }
 
+// Single-line UI title constant: editing this one line updates BOTH the toolbar header and
+// the Win32 window title bar (verified by tools/build_win_starter.ps1 & CI live edit-run proof).
+pub fn app_title_text() -> [u8]^ {
+    return "ZUI 任务工作台 · Starter";
+}
+
 // ============================================================================
 // 2. Byte / UTF-8 / Formatting Helpers
 // ============================================================================
@@ -209,6 +215,21 @@ pub struct SavedTaskSnapshot {
     pub priority: i64,
 }
 
+// Per-task unsaved form draft keyed by stable `task_id` so switching tasks, filtering,
+// wheel scrolling, or clicking the already-selected row NEVER loses unsaved edits or cursor selection.
+pub struct TaskDraft {
+    pub task_id: u64,
+    pub dirty: bool,
+    pub title: Vec<u8>,
+    pub note: Vec<u8>,
+    pub completed: bool,
+    pub priority: i64,
+    pub title_sel_start: i64,
+    pub title_sel_end: i64,
+    pub note_sel_start: i64,
+    pub note_sel_end: i64,
+}
+
 // ============================================================================
 // 4. Smoke Verification State Tracker
 // ============================================================================
@@ -273,6 +294,8 @@ pub struct StarterAppPage {
     pub filtered_indices: Vec<i64>,
     pub scroll_offset: i64,
     pub selected_task_idx: i64,
+    pub selected_task_id: u64,
+    pub drafts: Vec<TaskDraft>,
     pub draft_completed: bool,
     pub draft_priority: i64,
     pub draft_dirty: bool,
@@ -299,6 +322,9 @@ pub struct StarterAppPage {
     pub pointer_down: bool,
     pub pending_layout: bool,
     pub dirty_paint: bool,
+    pub layout_compact: bool,
+    pub last_responsive_lw: f64,
+    pub last_responsive_lh: f64,
 
     // Telemetry counters
     pub layout_runs: u64,
@@ -312,26 +338,36 @@ pub struct StarterAppPage {
 
     // Stable ControlTree Node IDs (1 tree build, zero tree rebuilds!)
     pub root_node_id: u64,
+    pub toolbar_row_node_id: u64,
     pub toolbar_title_node_id: u64,
     pub search_input_node_id: u64,
     pub theme_btn_node_id: u64,
     pub new_task_btn_node_id: u64,
     pub modal_trigger_btn_node_id: u64,
     pub count_badge_node_id: u64,
+    pub content_row_node_id: u64,
+    pub left_pane_node_id: u64,
+    pub list_header_node_id: u64,
     pub list_summary_node_id: u64,
     pub list_slot_node_ids: Vec<u64>,
+    pub right_pane_node_id: u64,
     pub detail_header_node_id: u64,
+    pub title_label_node_id: u64,
     pub title_input_node_id: u64,
+    pub note_label_node_id: u64,
     pub note_input_node_id: u64,
     pub status_switch_node_id: u64,
     pub priority_label_node_id: u64,
     pub slider_track_node_id: u64,
     pub slider_bar_node_id: u64,
+    pub form_actions_row_node_id: u64,
     pub save_btn_node_id: u64,
     pub undo_btn_node_id: u64,
     pub clear_filter_btn_node_id: u64,
     pub status_banner_node_id: u64,
     pub modal_popup_node_id: u64,
+    pub modal_card_node_id: u64,
+    pub modal_title_node_id: u64,
     pub modal_body_node_id: u64,
     pub modal_confirm_btn_node_id: u64,
     pub modal_cancel_btn_node_id: u64,
@@ -420,18 +456,18 @@ impl StarterAppPage {
         var u = zui_controls.UiBuilder.begin(root_id, 1u64);
 
         // --- 1. Toolbar ---
-        let title_raw = u.txt("tx-ink fs-15 lh-20", "ZUI 任务工作台 · Starter");
-        let title_el = u.with_dynamic_style(title_raw, zui_style.DynamicStyleParams.with_size(204.0, 28.0));
-        let search_raw = u.inp("Ctl px-8 py-4 fs-13 lh-18", "", "搜索任务（中/英）...", act_search_input());
-        let search_el = u.with_dynamic_style(search_raw, zui_style.DynamicStyleParams.with_size(220.0, 32.0));
-        let theme_btn_raw = u.btn("Sec px-8 py-4 fs-13 lh-18", "切换浅色", act_toggle_theme());
-        let theme_btn_el = u.with_dynamic_style(theme_btn_raw, zui_style.DynamicStyleParams.with_size(94.0, 32.0));
-        let new_task_btn_raw = u.btn("Act px-8 py-4 fs-13 lh-18", "+ 新建任务", act_new_task());
-        let new_task_btn_el = u.with_dynamic_style(new_task_btn_raw, zui_style.DynamicStyleParams.with_size(102.0, 32.0));
-        let modal_btn_raw = u.btn("Sec px-8 py-4 fs-13 lh-18", "打开确认弹层", act_open_modal());
-        let modal_btn_el = u.with_dynamic_style(modal_btn_raw, zui_style.DynamicStyleParams.with_size(120.0, 32.0));
-        let count_badge_raw = u.txt("tx-mut fs-12 lh-18", "7 / 7 项");
-        let count_badge_el = u.with_dynamic_style(count_badge_raw, zui_style.DynamicStyleParams.with_size(84.0, 28.0));
+        let title_raw = u.txt("tx-ink fs-15 lh-20 shrink-0", app_title_text());
+        let title_el = u.with_dynamic_style(title_raw, zui_style.DynamicStyleParams.with_size(216.0, 24.0));
+        let search_raw = u.inp("Ctl px-8 py-4 fs-13 lh-18 shrink-0", "", "搜索任务（中/英）...", act_search_input());
+        let search_el = u.with_dynamic_style(search_raw, zui_style.DynamicStyleParams.with_size(216.0, 32.0));
+        let theme_btn_raw = u.btn("Sec px-8 py-4 fs-13 lh-18 shrink-0", "切换浅色", act_toggle_theme());
+        let theme_btn_el = u.with_dynamic_style(theme_btn_raw, zui_style.DynamicStyleParams.with_size(112.0, 32.0));
+        let new_task_btn_raw = u.btn("Act px-8 py-4 fs-13 lh-18 shrink-0", "+ 新建任务", act_new_task());
+        let new_task_btn_el = u.with_dynamic_style(new_task_btn_raw, zui_style.DynamicStyleParams.with_size(132.0, 32.0));
+        let modal_btn_raw = u.btn("Sec px-8 py-4 fs-13 lh-18 shrink-0", "打开确认弹层", act_open_modal());
+        let modal_btn_el = u.with_dynamic_style(modal_btn_raw, zui_style.DynamicStyleParams.with_size(160.0, 32.0));
+        let count_badge_raw = u.txt("tx-mut fs-12 lh-18 shrink-0", "7 / 7 项");
+        let count_badge_el = u.with_dynamic_style(count_badge_raw, zui_style.DynamicStyleParams.with_size(100.0, 24.0));
         let toolbar_kids: [zui_controls.El; 6] = [
             title_el,
             search_el,
@@ -440,14 +476,14 @@ impl StarterAppPage {
             modal_btn_el,
             count_badge_el,
         ];
-        let toolbar_row_raw = u.row("Panel p-8 gap-8 items-center", toolbar_kids[0..6]^);
-        let toolbar_row = u.with_dynamic_style(toolbar_row_raw, zui_style.DynamicStyleParams.with_size(972.0, 48.0));
+        let toolbar_row_raw = u.row("Panel px-8 py-6 gap-8 items-center shrink-0", toolbar_kids[0..6]^);
+        let toolbar_row = u.with_dynamic_style(toolbar_row_raw, zui_style.DynamicStyleParams.with_size(1002.0, 48.0));
 
         // --- 2. Left Pane: Filterable & Selectable List ---
-        let list_header_raw = u.txt("tx-ink fs-14 lh-20", "任务列表（点击或 ↑/↓ 切换）");
-        let list_header_el = u.with_dynamic_style(list_header_raw, zui_style.DynamicStyleParams.with_size(356.0, 22.0));
-        let list_summary_raw = u.txt("tx-mut fs-12 lh-16", "筛选: 全部 (共 7 项)");
-        let list_summary_el = u.with_dynamic_style(list_summary_raw, zui_style.DynamicStyleParams.with_size(356.0, 18.0));
+        let list_header_raw = u.txt("tx-ink fs-14 lh-20 shrink-0", "任务列表（点击或 ↑/↓ 切换）");
+        let list_header_el = u.with_dynamic_style(list_header_raw, zui_style.DynamicStyleParams.with_size(360.0, 22.0));
+        let list_summary_raw = u.txt("tx-mut fs-12 lh-16 shrink-0", "筛选: 全部 (共 7 项)");
+        let list_summary_el = u.with_dynamic_style(list_summary_raw, zui_style.DynamicStyleParams.with_size(360.0, 18.0));
         var list_children: Vec<zui_controls.El> = Vec.new();
         list_children.push(list_header_el);
         list_children.push(list_summary_el);
@@ -457,51 +493,52 @@ impl StarterAppPage {
         while s_idx < visible_slot_count() {
             let item_key = zui_abi.ItemKey.new(1u64, 1u64, u64(s_idx + 1), 1u64);
             let slot_raw = u.list_item(
-                "px-8 py-6 r-4 fs-13 lh-18",
+                "px-8 py-6 r-4 fs-13 lh-18 shrink-0",
                 item_key,
                 s_idx == 0,
                 "",
                 act_select_slot_base() + u32(s_idx),
             );
-            let slot_el = u.with_dynamic_style(slot_raw, zui_style.DynamicStyleParams.with_size(356.0, 40.0));
+            let slot_el = u.with_dynamic_style(slot_raw, zui_style.DynamicStyleParams.with_size(360.0, 40.0));
             slot_node_ids.push(slot_el.node_id);
             list_children.push(slot_el);
             s_idx += 1;
         }
-        let left_pane_raw = u.col("Panel p-10 gap-6", list_children.as_slice());
-        let left_pane = u.with_dynamic_style(left_pane_raw, zui_style.DynamicStyleParams.with_size(380.0, 520.0));
+        let left_pane_raw = u.col("Panel p-10 gap-6 shrink-0", list_children.as_slice());
+        let left_pane = u.with_dynamic_style(left_pane_raw, zui_style.DynamicStyleParams.with_size(386.0, 598.0));
 
         // --- 3. Right Pane: Detail Form ---
-        let detail_header_raw = u.txt("tx-ink fs-15 lh-22", "任务详情编辑 · T-101");
-        let detail_header_el = u.with_dynamic_style(detail_header_raw, zui_style.DynamicStyleParams.with_size(540.0, 26.0));
-        let title_label_raw = u.txt("tx-mut fs-12 lh-16", "任务标题（点击编辑 / 支持 Backspace 与中英文输入）");
-        let title_label_el = u.with_dynamic_style(title_label_raw, zui_style.DynamicStyleParams.with_size(540.0, 18.0));
-        let title_input_raw = u.inp("Ctl px-8 py-6 fs-13 lh-18", "", "输入任务标题...", act_title_input());
-        let title_input_el = u.with_dynamic_style(title_input_raw, zui_style.DynamicStyleParams.with_size(540.0, 34.0));
-        let note_label_raw = u.txt("tx-mut fs-12 lh-16", "备注说明");
-        let note_label_el = u.with_dynamic_style(note_label_raw, zui_style.DynamicStyleParams.with_size(540.0, 18.0));
-        let note_input_raw = u.inp("Ctl px-8 py-6 fs-13 lh-18", "", "输入备注说明...", act_note_input());
-        let note_input_el = u.with_dynamic_style(note_input_raw, zui_style.DynamicStyleParams.with_size(540.0, 34.0));
-        let status_switch_raw = u.check("px-8 py-6 r-4 fs-13 lh-18", "任务状态：进行中（点击切换已完成）", false, act_toggle_completed());
-        let status_switch_el = u.with_dynamic_style(status_switch_raw, zui_style.DynamicStyleParams.with_size(340.0, 32.0));
-        let priority_label_raw = u.txt("tx-ink fs-13 lh-18", "优先级权重: 90%（点击或拖拽进度条）");
-        let priority_label_el = u.with_dynamic_style(priority_label_raw, zui_style.DynamicStyleParams.with_size(540.0, 22.0));
-        let slider_bar_raw = u.txt("bg-main tx-back px-8 py-4 r-4 fs-12 lh-16", "P0 · 90%");
+        let detail_header_raw = u.txt("tx-ink fs-15 lh-22 shrink-0", "任务详情编辑 · T-101");
+        let detail_header_el = u.with_dynamic_style(detail_header_raw, zui_style.DynamicStyleParams.with_size(560.0, 26.0));
+        let title_label_raw = u.txt("tx-mut fs-12 lh-16 shrink-0", "任务标题（点击编辑 / 支持 Backspace 与中英文输入）");
+        let title_label_el = u.with_dynamic_style(title_label_raw, zui_style.DynamicStyleParams.with_size(560.0, 18.0));
+        let title_input_raw = u.inp("Ctl px-8 py-6 fs-13 lh-18 shrink-0", "", "输入任务标题...", act_title_input());
+        let title_input_el = u.with_dynamic_style(title_input_raw, zui_style.DynamicStyleParams.with_size(560.0, 34.0));
+        let note_label_raw = u.txt("tx-mut fs-12 lh-16 shrink-0", "备注说明");
+        let note_label_el = u.with_dynamic_style(note_label_raw, zui_style.DynamicStyleParams.with_size(560.0, 18.0));
+        let note_input_raw = u.inp("Ctl px-8 py-6 fs-13 lh-18 shrink-0", "", "输入备注说明...", act_note_input());
+        let note_input_el = u.with_dynamic_style(note_input_raw, zui_style.DynamicStyleParams.with_size(560.0, 34.0));
+        let status_switch_raw = u.check("px-8 py-6 r-4 fs-13 lh-18 shrink-0", "任务状态：进行中（点击切换已完成）", false, act_toggle_completed());
+        let status_switch_el = u.with_dynamic_style(status_switch_raw, zui_style.DynamicStyleParams.with_size(360.0, 32.0));
+        let priority_label_raw = u.txt("tx-ink fs-13 lh-18 shrink-0", "优先级权重: 90%（点击或拖拽进度条）");
+        let priority_label_el = u.with_dynamic_style(priority_label_raw, zui_style.DynamicStyleParams.with_size(560.0, 22.0));
+        let slider_bar_raw = u.txt("bg-main tx-back px-8 py-4 r-4 fs-12 lh-16 shrink-0", "P0 · 90%");
         let slider_bar_el = u.with_dynamic_style(slider_bar_raw, zui_style.DynamicStyleParams.with_size(378.0, 24.0));
         let slider_kids: [zui_controls.El; 1] = [slider_bar_el];
-        let slider_track_raw = u.row("bg-back bd-line bw-1 r-4 items-center", slider_kids[0..1]^);
+        let slider_track_raw = u.row("bg-back bd-line bw-1 r-4 items-center shrink-0", slider_kids[0..1]^);
         let slider_track_el = u.with_dynamic_style(slider_track_raw, zui_style.DynamicStyleParams.with_size(420.0, 28.0));
 
-        let save_btn_raw = u.btn("Act px-10 py-6 fs-13 lh-18", "保存修改（内存）", act_save_memory());
+        let save_btn_raw = u.btn("Act px-10 py-6 fs-13 lh-18 shrink-0", "保存修改（内存）", act_save_memory());
         let save_btn_el = u.with_dynamic_style(save_btn_raw, zui_style.DynamicStyleParams.with_size(156.0, 34.0));
-        let undo_btn_raw = u.btn("Sec px-10 py-6 fs-13 lh-18", "撤销", act_undo_memory());
+        let undo_btn_raw = u.btn("Sec px-10 py-6 fs-13 lh-18 shrink-0", "撤销", act_undo_memory());
         let undo_btn_el = u.with_dynamic_style(undo_btn_raw, zui_style.DynamicStyleParams.with_size(84.0, 34.0));
-        let clear_filter_btn_raw = u.btn("Sec px-10 py-6 fs-13 lh-18", "清空筛选", act_clear_filter());
+        let clear_filter_btn_raw = u.btn("Sec px-10 py-6 fs-13 lh-18 shrink-0", "清空筛选", act_clear_filter());
         let clear_filter_btn_el = u.with_dynamic_style(clear_filter_btn_raw, zui_style.DynamicStyleParams.with_size(96.0, 34.0));
-        let form_actions_row = u.row3("gap-10 items-center", save_btn_el, undo_btn_el, clear_filter_btn_el);
+        let form_actions_row_raw = u.row3("gap-10 items-center shrink-0", save_btn_el, undo_btn_el, clear_filter_btn_el);
+        let form_actions_row = u.with_dynamic_style(form_actions_row_raw, zui_style.DynamicStyleParams.with_size(560.0, 34.0));
 
-        let status_banner_raw = u.txt("Panel p-8 tx-ink fs-12 lh-18", "就绪 · 当前为内存事务保存，未写磁盘");
-        let status_banner_el = u.with_dynamic_style(status_banner_raw, zui_style.DynamicStyleParams.with_size(540.0, 40.0));
+        let status_banner_raw = u.txt("Panel p-8 tx-ink fs-12 lh-18 shrink-0", "就绪 · 当前为内存事务保存，未写磁盘");
+        let status_banner_el = u.with_dynamic_style(status_banner_raw, zui_style.DynamicStyleParams.with_size(560.0, 40.0));
 
         var right_kids: Vec<zui_controls.El> = Vec.new();
         right_kids.push(detail_header_el);
@@ -515,10 +552,11 @@ impl StarterAppPage {
         right_kids.push(form_actions_row);
         right_kids.push(status_banner_el);
 
-        let right_pane_raw = u.col("Panel p-12 gap-10", right_kids.as_slice());
-        let right_pane = u.with_dynamic_style(right_pane_raw, zui_style.DynamicStyleParams.with_size(580.0, 520.0));
+        let right_pane_raw = u.col("Panel p-12 gap-8 shrink-0", right_kids.as_slice());
+        let right_pane = u.with_dynamic_style(right_pane_raw, zui_style.DynamicStyleParams.with_size(604.0, 598.0));
 
-        let content_row = u.row2("gap-12", left_pane, right_pane);
+        let content_row_raw = u.row2("gap-12 shrink-0", left_pane, right_pane);
+        let content_row = u.with_dynamic_style(content_row_raw, zui_style.DynamicStyleParams.with_size(1002.0, 598.0));
 
         // --- 4. Modal / Popup Overlay (initially hidden) ---
         let modal_title_raw = u.txt("tx-ink fs-15 lh-22", "确认操作 · 内存复核弹层");
@@ -535,16 +573,16 @@ impl StarterAppPage {
         let modal_btns_row = u.row2("gap-10 items-center", modal_confirm_el, modal_cancel_el);
         let modal_card_raw = u.col3("Panel p-16 gap-12", modal_title_el, modal_body_el, modal_btns_row);
         let modal_card = u.with_dynamic_style(modal_card_raw, zui_style.DynamicStyleParams.with_size(452.0, 196.0));
-        let modal_anchor = zui_abi.PopupAnchor.below(zui_abi.RectF.new(280.0, 200.0, 10.0, 10.0));
+        let modal_anchor = zui_abi.PopupAnchor.below(zui_abi.RectF.new(180.0, 120.0, 10.0, 10.0));
         let modal_popup_el = u.popup(
-            "Panel min-w-460 min-h-208",
+            "Panel min-w-300 min-h-180",
             modal_btn_el.node_id,
             modal_anchor,
             true,
             modal_card,
         );
 
-        let root_el = u.col3("Panel p-12 gap-10", toolbar_row, content_row, modal_popup_el);
+        let root_el = u.col3("Panel p-10 gap-8", toolbar_row, content_row, modal_popup_el);
         var tree = u.finish_build(root_el) match {
             .ok(t) => t,
             .err(_) => zui_controls.ControlTree.empty(root_id),
@@ -573,6 +611,7 @@ impl StarterAppPage {
             tasks.as_slice()[0].note.as_slice(),
             false,
         );
+        let init_task_id = u64(tasks.as_slice()[0].id);
 
         var page = StarterAppPage {
             root_id: root_id,
@@ -592,6 +631,8 @@ impl StarterAppPage {
             filtered_indices: Vec.new(),
             scroll_offset: 0,
             selected_task_idx: 0,
+            selected_task_id: init_task_id,
+            drafts: Vec.new(),
             draft_completed: false,
             draft_priority: 90,
             draft_dirty: false,
@@ -612,6 +653,9 @@ impl StarterAppPage {
             pointer_down: false,
             pending_layout: true,
             dirty_paint: true,
+            layout_compact: false,
+            last_responsive_lw: 0.0,
+            last_responsive_lh: 0.0,
             layout_runs: 0u64,
             style_evals: 0u64,
             paint_runs: 0u64,
@@ -621,35 +665,44 @@ impl StarterAppPage {
             modal_cancel_count: 0u64,
             focus_restored_after_modal: false,
             root_node_id: root_el.node_id,
+            toolbar_row_node_id: toolbar_row.node_id,
             toolbar_title_node_id: title_el.node_id,
             search_input_node_id: search_el.node_id,
             theme_btn_node_id: theme_btn_el.node_id,
             new_task_btn_node_id: new_task_btn_el.node_id,
             modal_trigger_btn_node_id: modal_btn_el.node_id,
             count_badge_node_id: count_badge_el.node_id,
+            content_row_node_id: content_row.node_id,
+            left_pane_node_id: left_pane.node_id,
+            list_header_node_id: list_header_el.node_id,
             list_summary_node_id: list_summary_el.node_id,
             list_slot_node_ids: slot_node_ids,
+            right_pane_node_id: right_pane.node_id,
             detail_header_node_id: detail_header_el.node_id,
+            title_label_node_id: title_label_el.node_id,
             title_input_node_id: title_input_el.node_id,
+            note_label_node_id: note_label_el.node_id,
             note_input_node_id: note_input_el.node_id,
             status_switch_node_id: status_switch_el.node_id,
             priority_label_node_id: priority_label_el.node_id,
             slider_track_node_id: slider_track_el.node_id,
             slider_bar_node_id: slider_bar_el.node_id,
+            form_actions_row_node_id: form_actions_row.node_id,
             save_btn_node_id: save_btn_el.node_id,
             undo_btn_node_id: undo_btn_el.node_id,
             clear_filter_btn_node_id: clear_filter_btn_el.node_id,
             status_banner_node_id: status_banner_el.node_id,
             modal_popup_node_id: modal_popup_el.node_id,
+            modal_card_node_id: modal_card.node_id,
+            modal_title_node_id: modal_title_el.node_id,
             modal_body_node_id: modal_body_el.node_id,
             modal_confirm_btn_node_id: modal_confirm_el.node_id,
             modal_cancel_btn_node_id: modal_cancel_el.node_id,
             smoke_checks: StarterSmokeChecks.new(),
         };
 
+        page.load_task_into_draft(0, 0u64);
         page.recompute_filter_and_sync_ui(0u64);
-        page.load_selected_into_draft(0u64);
-        page.sync_ui_nodes();
         return page;
     }
 
@@ -658,6 +711,14 @@ impl StarterAppPage {
         let lw = if sz.w >= 320.0 { sz.w } else { 1024.0 };
         let lh = if sz.h >= 240.0 { sz.h } else { 680.0 };
         return zui_abi.LayoutEnv.desktop(lw, lh, self.dpi_scale, self.env_rev);
+    }
+
+    pub fn current_app_title_bytes(self^) -> [u8]^ {
+        let idx = self.tree.find_index_by_node_id(self.toolbar_title_node_id);
+        if idx >= 0 {
+            return self.tree.nodes.as_slice()[idx].text.as_slice();
+        }
+        return app_title_text();
     }
 
     pub fn search_query_bytes(self^) -> [u8]^ {
@@ -676,6 +737,14 @@ impl StarterAppPage {
         return self.filtered_indices.len();
     }
 
+    pub fn pending_draft_count(self^) -> i64 {
+        return self.drafts.len();
+    }
+
+    pub fn has_pending_draft(self^, task_id: u64) -> bool {
+        return self.find_draft_index(task_id) >= 0;
+    }
+
     pub fn node_center_logical(self^, node_id: u64) -> Option<zui_abi.PointF> {
         let idx = self.tree.find_index_by_node_id(node_id);
         if idx < 0 {
@@ -691,18 +760,150 @@ impl StarterAppPage {
         ));
     }
 
+    pub fn point_in_node_rect(self^, node_id: u64, lx: f64, ly: f64) -> bool {
+        let idx = self.tree.find_index_by_node_id(node_id);
+        if idx < 0 {
+            return false;
+        }
+        let n = self.tree.nodes.as_slice()[idx]^;
+        if n.hidden || n.rect.is_empty() {
+            return false;
+        }
+        return lx >= n.rect.x
+            && lx <= n.rect.right()
+            && ly >= n.rect.y
+            && ly <= n.rect.bottom();
+    }
+
     fn set_status_banner(self~, msg: [u8]^) {
         self.status_banner = clone_bytes(msg);
     }
 
-    fn load_selected_into_draft(self~, ts_ns: u64) {
-        if self.selected_task_idx < 0 || self.selected_task_idx >= self.tasks.len() {
+    fn find_draft_index(self^, task_id: u64) -> i64 {
+        let ds = self.drafts.as_slice();
+        var i: i64 = 0;
+        while i < ds.len() {
+            if ds[i].task_id == task_id {
+                return i;
+            }
+            i += 1;
+        }
+        return -1;
+    }
+
+    fn remove_draft_for_task(self~, task_id: u64) {
+        let didx = self.find_draft_index(task_id);
+        if didx < 0 {
             return;
         }
-        let title_copy = clone_bytes(self.tasks.as_slice()[self.selected_task_idx].title.as_slice());
-        let note_copy = clone_bytes(self.tasks.as_slice()[self.selected_task_idx].note.as_slice());
-        let comp = self.tasks.as_slice()[self.selected_task_idx].completed;
-        let prio = self.tasks.as_slice()[self.selected_task_idx].priority;
+        var kept: Vec<TaskDraft> = Vec.new();
+        let cur = self.drafts.as_slice();
+        var i: i64 = 0;
+        while i < cur.len() {
+            if i != didx {
+                let d = cur[i]^;
+                kept.push(TaskDraft {
+                    task_id: d.task_id,
+                    dirty: d.dirty,
+                    title: clone_bytes(d.title.as_slice()),
+                    note: clone_bytes(d.note.as_slice()),
+                    completed: d.completed,
+                    priority: d.priority,
+                    title_sel_start: d.title_sel_start,
+                    title_sel_end: d.title_sel_end,
+                    note_sel_start: d.note_sel_start,
+                    note_sel_end: d.note_sel_end,
+                });
+            }
+            i += 1;
+        }
+        self.drafts = kept;
+    }
+
+    fn restore_editor_selection(
+        ed: zui_controls.SharedTextEditor~,
+        anchor_byte: i64,
+        active_byte: i64,
+    ) {
+        let max_b = ed.committed_bytes().len();
+        let clamped_anchor = zui_abi.i64_clamp(anchor_byte, 0, max_b);
+        let clamped_active = zui_abi.i64_clamp(active_byte, 0, max_b);
+        let seq = ed.next_req_seq;
+        ed.next_req_seq += 1u64;
+        let rev = ed.session.doc_rev;
+        let sid = ed.session.session;
+        let _ = ed.session.set_selection(
+            sid,
+            rev,
+            seq,
+            zui_host.TextIndexUnit.Utf8Byte,
+            clamped_anchor,
+            clamped_active,
+        );
+    }
+
+    fn persist_current_draft(self~) {
+        if self.selected_task_id == 0u64 {
+            return;
+        }
+        if !self.draft_dirty {
+            self.remove_draft_for_task(self.selected_task_id);
+            return;
+        }
+        let snap = TaskDraft {
+            task_id: self.selected_task_id,
+            dirty: true,
+            title: clone_bytes(self.title_editor.committed_bytes()),
+            note: clone_bytes(self.note_editor.committed_bytes()),
+            completed: self.draft_completed,
+            priority: self.draft_priority,
+            title_sel_start: self.title_editor.sel_anchor(),
+            title_sel_end: self.title_editor.caret_byte(),
+            note_sel_start: self.note_editor.sel_anchor(),
+            note_sel_end: self.note_editor.caret_byte(),
+        };
+        let didx = self.find_draft_index(self.selected_task_id);
+        if didx >= 0 {
+            self.drafts.as_mut_slice()[didx] = snap;
+        } else {
+            self.drafts.push(snap);
+        }
+    }
+
+    fn load_task_into_draft(self~, task_idx: i64, ts_ns: u64) {
+        if task_idx < 0 || task_idx >= self.tasks.len() {
+            return;
+        }
+        let tid = u64(self.tasks.as_slice()[task_idx].id);
+        self.selected_task_idx = task_idx;
+        self.selected_task_id = tid;
+
+        let didx = self.find_draft_index(tid);
+        if didx >= 0 {
+            let title_copy = clone_bytes(self.drafts.as_slice()[didx].title.as_slice());
+            let note_copy = clone_bytes(self.drafts.as_slice()[didx].note.as_slice());
+            let comp = self.drafts.as_slice()[didx].completed;
+            let prio = self.drafts.as_slice()[didx].priority;
+            let dirty = self.drafts.as_slice()[didx].dirty;
+            let t_sel_s = self.drafts.as_slice()[didx].title_sel_start;
+            let t_sel_e = self.drafts.as_slice()[didx].title_sel_end;
+            let n_sel_s = self.drafts.as_slice()[didx].note_sel_start;
+            let n_sel_e = self.drafts.as_slice()[didx].note_sel_end;
+
+            let _ = self.title_editor.set_text(title_copy.as_slice(), ts_ns);
+            StarterAppPage.restore_editor_selection(self.title_editor~, t_sel_s, t_sel_e);
+            let _ = self.note_editor.set_text(note_copy.as_slice(), ts_ns);
+            StarterAppPage.restore_editor_selection(self.note_editor~, n_sel_s, n_sel_e);
+            self.draft_completed = comp;
+            self.draft_priority = prio;
+            self.draft_dirty = dirty;
+            return;
+        }
+
+        let title_copy = clone_bytes(self.tasks.as_slice()[task_idx].title.as_slice());
+        let note_copy = clone_bytes(self.tasks.as_slice()[task_idx].note.as_slice());
+        let comp = self.tasks.as_slice()[task_idx].completed;
+        let prio = self.tasks.as_slice()[task_idx].priority;
 
         let _ = self.title_editor.set_text(title_copy.as_slice(), ts_ns);
         let _ = self.note_editor.set_text(note_copy.as_slice(), ts_ns);
@@ -721,23 +922,37 @@ impl StarterAppPage {
             }
             i += 1;
         }
-        // Keep selection inside filtered set if possible
+        // Keep selection anchored on stable `selected_task_id` if still visible in filtered results.
         var sel_found = false;
         var fi: i64 = 0;
         while fi < self.filtered_indices.len() {
-            if self.filtered_indices.as_slice()[fi] == self.selected_task_idx {
+            let tidx = self.filtered_indices.as_slice()[fi];
+            if u64(self.tasks.as_slice()[tidx].id) == self.selected_task_id {
+                self.selected_task_idx = tidx;
                 sel_found = true;
                 break;
             }
             fi += 1;
         }
         if !sel_found && self.filtered_indices.len() > 0 {
-            self.selected_task_idx = self.filtered_indices.as_slice()[0];
-            self.load_selected_into_draft(ts_ns);
+            self.persist_current_draft();
+            self.load_task_into_draft(self.filtered_indices.as_slice()[0], ts_ns);
         }
         let max_scroll = zui_abi.i64_max(0, self.filtered_indices.len() - visible_slot_count());
         self.scroll_offset = zui_abi.i64_clamp(self.scroll_offset, 0, max_scroll);
         self.sync_ui_nodes();
+    }
+
+    fn sync_slider_bar_geometry(self~) {
+        let track_w = if self.slider_track_w > 60.0 { self.slider_track_w } else { 360.0 };
+        let max_bar_w = zui_abi.f64_max(44.0, track_w - 4.0);
+        let min_bar_w = 42.0;
+        let bar_w = min_bar_w + (f64(self.draft_priority) / 100.0) * zui_abi.f64_max(0.0, max_bar_w - min_bar_w);
+        let bar_h = if self.layout_compact { 22.0 } else { 24.0 };
+        let _ = self.tree.set_node_dynamic_style(
+            self.slider_bar_node_id,
+            zui_style.DynamicStyleParams.with_size(bar_w, bar_h),
+        );
     }
 
     pub fn sync_ui_nodes(self~) {
@@ -785,16 +1000,10 @@ impl StarterAppPage {
                 let lbl = self.tasks.as_slice()[tidx].format_list_label(is_sel);
                 let _ = self.tree.set_node_hidden(nid, false);
                 let _ = self.tree.set_node_text(nid, lbl.as_slice());
-                let idx = self.tree.find_index_by_node_id(nid);
-                if idx >= 0 {
-                    self.tree.nodes.as_mut_slice()[idx].selected = is_sel;
-                }
+                let _ = self.tree.set_node_selected(nid, is_sel);
             } else {
                 let _ = self.tree.set_node_hidden(nid, true);
-                let idx = self.tree.find_index_by_node_id(nid);
-                if idx >= 0 {
-                    self.tree.nodes.as_mut_slice()[idx].selected = false;
-                }
+                let _ = self.tree.set_node_selected(nid, false);
             }
             s += 1;
         }
@@ -831,10 +1040,7 @@ impl StarterAppPage {
             "任务状态：进行中（点击标记已完成）"
         };
         let _ = self.tree.set_node_text(self.status_switch_node_id, sw_lbl);
-        let sw_idx = self.tree.find_index_by_node_id(self.status_switch_node_id);
-        if sw_idx >= 0 {
-            self.tree.nodes.as_mut_slice()[sw_idx].checked = self.draft_completed;
-        }
+        let _ = self.tree.set_node_checked(self.status_switch_node_id, self.draft_completed);
 
         var prio_lbl: Vec<u8> = Vec.new();
         append_bytes(prio_lbl~, "优先级权重: ");
@@ -842,7 +1048,6 @@ impl StarterAppPage {
         append_bytes(prio_lbl~, "%（点击或拖拽进度条调整）");
         let _ = self.tree.set_node_text(self.priority_label_node_id, prio_lbl.as_slice());
 
-        let bar_w = 42.0 + (f64(self.draft_priority) / 100.0) * 374.0;
         var bar_lbl: Vec<u8> = Vec.new();
         if self.draft_priority >= 80 {
             append_bytes(bar_lbl~, "P0 · ");
@@ -854,11 +1059,7 @@ impl StarterAppPage {
         append_i64(bar_lbl~, self.draft_priority);
         append_bytes(bar_lbl~, "%");
         let _ = self.tree.set_node_text(self.slider_bar_node_id, bar_lbl.as_slice());
-        let bar_idx = self.tree.find_index_by_node_id(self.slider_bar_node_id);
-        if bar_idx >= 0 {
-            self.tree.nodes.as_mut_slice()[bar_idx].dynamic_style =
-                zui_style.DynamicStyleParams.with_size(bar_w, 24.0);
-        }
+        self.sync_slider_bar_geometry();
 
         let _ = self.tree.set_node_text(self.status_banner_node_id, self.status_banner.as_slice());
 
@@ -883,11 +1084,22 @@ impl StarterAppPage {
         if task_idx < 0 || task_idx >= self.tasks.len() {
             return false;
         }
-        self.selected_task_idx = task_idx;
-        self.load_selected_into_draft(ts_ns);
+        let target_tid = u64(self.tasks.as_slice()[task_idx].id);
+        // Same-key re-selection is a STRICT NO-OP on editor text, cursor/selection, and dirty state!
+        if target_tid == self.selected_task_id && task_idx == self.selected_task_idx {
+            return false;
+        }
+
+        // Switching to a different task: persist outgoing draft, then restore target draft (or committed item).
+        self.persist_current_draft();
+        self.load_task_into_draft(task_idx, ts_ns);
+
         var msg: Vec<u8> = Vec.new();
         append_bytes(msg~, "已选中 ");
         append_bytes(msg~, self.tasks.as_slice()[task_idx].code.as_slice());
+        if self.draft_dirty {
+            append_bytes(msg~, "（已恢复未保存草稿）");
+        }
         append_bytes(msg~, " · 当前为内存事务保存，未写磁盘");
         self.set_status_banner(msg.as_slice());
         self.sync_ui_nodes();
@@ -928,6 +1140,9 @@ impl StarterAppPage {
     }
 
     pub fn create_new_task(self~, ts_ns: u64) {
+        // Persist any unsaved draft on the currently selected task before switching to the new task!
+        self.persist_current_draft();
+
         let id = self.next_task_id;
         self.next_task_id += 1;
         var code: Vec<u8> = Vec.new();
@@ -949,9 +1164,9 @@ impl StarterAppPage {
         self.tasks.push(item);
         // Clear search filter so the newly created item is immediately visible
         let _ = self.search_editor.set_text("", ts_ns);
-        self.selected_task_idx = self.tasks.len() - 1;
+        let new_idx = self.tasks.len() - 1;
+        self.load_task_into_draft(new_idx, ts_ns);
         self.recompute_filter_and_sync_ui(ts_ns);
-        self.load_selected_into_draft(ts_ns);
         if self.filtered_indices.len() > visible_slot_count() {
             self.scroll_offset = self.filtered_indices.len() - visible_slot_count();
         }
@@ -984,6 +1199,7 @@ impl StarterAppPage {
             return false;
         }
         let tidx = self.selected_task_idx;
+        let saved_tid = u64(self.tasks.as_slice()[tidx].id);
         let prev = self.tasks.as_slice()[tidx].clone_item();
         self.undo_stack.push(SavedTaskSnapshot {
             task_index: tidx,
@@ -1008,10 +1224,13 @@ impl StarterAppPage {
         self.tasks.as_mut_slice()[tidx].completed = self.draft_completed;
         self.tasks.as_mut_slice()[tidx].priority = self.draft_priority;
         self.tasks.as_mut_slice()[tidx].tag = new_tag;
+        self.remove_draft_for_task(saved_tid);
         self.draft_dirty = false;
         self.save_count += 1u64;
         self.set_status_banner("已保存修改 · 当前为内存事务保存，未写磁盘");
-        self.sync_ui_nodes();
+        // Re-sync filter results while keeping selected_task_id stable if visible
+        // (and preserving any other tasks' pending drafts cleanly).
+        self.recompute_filter_and_sync_ui(0u64);
         return true;
     }
 
@@ -1024,6 +1243,10 @@ impl StarterAppPage {
             }
             Option.Some(snap) => {
                 if snap.task_index >= 0 && snap.task_index < self.tasks.len() {
+                    let snap_tid = u64(self.tasks.as_slice()[snap.task_index].id);
+                    if snap_tid != self.selected_task_id {
+                        self.persist_current_draft();
+                    }
                     let restored_tag = if snap.priority >= 80 {
                         clone_bytes("P0")
                     } else if snap.priority >= 60 {
@@ -1036,11 +1259,11 @@ impl StarterAppPage {
                     self.tasks.as_mut_slice()[snap.task_index].completed = snap.completed;
                     self.tasks.as_mut_slice()[snap.task_index].priority = snap.priority;
                     self.tasks.as_mut_slice()[snap.task_index].tag = restored_tag;
-                    self.selected_task_idx = snap.task_index;
-                    self.load_selected_into_draft(ts_ns);
+                    self.remove_draft_for_task(snap_tid);
+                    self.load_task_into_draft(snap.task_index, ts_ns);
                     self.undo_count += 1u64;
                     self.set_status_banner("已撤销至上一内存快照 · 当前为内存事务保存，未写磁盘");
-                    self.sync_ui_nodes();
+                    self.recompute_filter_and_sync_ui(ts_ns);
                     return true;
                 }
                 return false;
@@ -1135,8 +1358,195 @@ impl StarterAppPage {
     }
 
     // ========================================================================
-    // 7. Unified Cross-Platform Input Event Handler (`DesktopInputEvent`)
+    // 7. Responsive DPI Layout & Unified Input Event Handler
     // ========================================================================
+
+    // Computes responsive logical metrics for ANY viewport/DPI (100%, 125%, 150%, 640x420+)
+    // so every toolbar control, list slot, and detail form child fits inside its parent with
+    // ZERO bottom-edge clipping and ZERO sibling overlap.
+    fn apply_responsive_layout_metrics(self~, env: zui_abi.LayoutEnv^) {
+        let lw = env.viewport.w;
+        let lh = env.viewport.h;
+        if lw == self.last_responsive_lw && lh == self.last_responsive_lh {
+            return;
+        }
+        self.last_responsive_lw = lw;
+        self.last_responsive_lh = lh;
+
+        let compact = (lw < 840.0) || (lh < 560.0);
+        let mode_changed = (compact != self.layout_compact) || (self.layout_runs == 0u64);
+        self.layout_compact = compact;
+
+        if mode_changed {
+            if compact {
+                let _ = self.tree.set_node_style_tokens(self.root_node_id, "Panel p-6 gap-6");
+                let _ = self.tree.set_node_style_tokens(self.toolbar_row_node_id, "Panel px-6 py-4 gap-4 items-center shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.toolbar_title_node_id, "tx-ink fs-13 lh-18 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.search_input_node_id, "Ctl px-6 py-3 fs-12 lh-16 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.theme_btn_node_id, "Sec px-6 py-3 fs-12 lh-16 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.new_task_btn_node_id, "Act px-6 py-3 fs-12 lh-16 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.modal_trigger_btn_node_id, "Sec px-6 py-3 fs-12 lh-16 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.count_badge_node_id, "tx-mut fs-12 lh-16 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.content_row_node_id, "gap-8 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.left_pane_node_id, "Panel p-6 gap-4 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.list_header_node_id, "tx-ink fs-13 lh-18 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.list_summary_node_id, "tx-mut fs-12 lh-16 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.right_pane_node_id, "Panel p-6 gap-4 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.detail_header_node_id, "tx-ink fs-14 lh-20 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.title_input_node_id, "Ctl px-6 py-3 fs-12 lh-16 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.note_input_node_id, "Ctl px-6 py-3 fs-12 lh-16 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.status_switch_node_id, "px-6 py-3 r-4 fs-12 lh-16 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.priority_label_node_id, "tx-ink fs-12 lh-16 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.slider_bar_node_id, "bg-main tx-back px-6 py-2 r-4 fs-12 lh-16 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.form_actions_row_node_id, "gap-6 items-center shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.save_btn_node_id, "Act px-8 py-3 fs-12 lh-16 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.undo_btn_node_id, "Sec px-8 py-3 fs-12 lh-16 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.clear_filter_btn_node_id, "Sec px-8 py-3 fs-12 lh-16 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.status_banner_node_id, "Panel px-6 py-4 tx-ink fs-12 lh-16 shrink-0");
+                let slots_c = self.list_slot_node_ids.as_slice();
+                var sc: i64 = 0;
+                while sc < slots_c.len() {
+                    let _ = self.tree.set_node_style_tokens(slots_c[sc], "px-6 py-2 r-4 fs-12 lh-16 shrink-0");
+                    sc += 1;
+                }
+            } else {
+                let _ = self.tree.set_node_style_tokens(self.root_node_id, "Panel p-10 gap-8");
+                let _ = self.tree.set_node_style_tokens(self.toolbar_row_node_id, "Panel px-8 py-6 gap-8 items-center shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.toolbar_title_node_id, "tx-ink fs-15 lh-20 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.search_input_node_id, "Ctl px-8 py-4 fs-13 lh-18 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.theme_btn_node_id, "Sec px-8 py-4 fs-13 lh-18 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.new_task_btn_node_id, "Act px-8 py-4 fs-13 lh-18 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.modal_trigger_btn_node_id, "Sec px-8 py-4 fs-13 lh-18 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.count_badge_node_id, "tx-mut fs-12 lh-18 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.content_row_node_id, "gap-12 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.left_pane_node_id, "Panel p-10 gap-6 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.list_header_node_id, "tx-ink fs-14 lh-20 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.list_summary_node_id, "tx-mut fs-12 lh-16 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.right_pane_node_id, "Panel p-12 gap-8 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.detail_header_node_id, "tx-ink fs-15 lh-22 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.title_input_node_id, "Ctl px-8 py-6 fs-13 lh-18 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.note_input_node_id, "Ctl px-8 py-6 fs-13 lh-18 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.status_switch_node_id, "px-8 py-6 r-4 fs-13 lh-18 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.priority_label_node_id, "tx-ink fs-13 lh-18 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.slider_bar_node_id, "bg-main tx-back px-8 py-4 r-4 fs-12 lh-16 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.form_actions_row_node_id, "gap-10 items-center shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.save_btn_node_id, "Act px-10 py-6 fs-13 lh-18 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.undo_btn_node_id, "Sec px-10 py-6 fs-13 lh-18 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.clear_filter_btn_node_id, "Sec px-10 py-6 fs-13 lh-18 shrink-0");
+                let _ = self.tree.set_node_style_tokens(self.status_banner_node_id, "Panel p-8 tx-ink fs-12 lh-18 shrink-0");
+                let slots_n = self.list_slot_node_ids.as_slice();
+                var sn: i64 = 0;
+                while sn < slots_n.len() {
+                    let _ = self.tree.set_node_style_tokens(slots_n[sn], "px-8 py-6 r-4 fs-13 lh-18 shrink-0");
+                    sn += 1;
+                }
+            }
+        }
+
+        let root_inset = if compact { 14.0 } else { 22.0 };
+        let root_gap = if compact { 6.0 } else { 8.0 };
+        let inner_w = zui_abi.f64_max(300.0, zui_abi.f64_floor(lw - root_inset));
+        let inner_h = zui_abi.f64_max(220.0, zui_abi.f64_floor(lh - root_inset));
+
+        // 1. Toolbar row + 6 children (inner height strictly >= control height so zero bottom clipping!)
+        let tb_h_inset = if compact { 14.0 } else { 18.0 };
+        let tb_gap = if compact { 4.0 } else { 8.0 };
+        let tb_h = if compact { 44.0 } else { 48.0 };
+        let tb_ctrl_h = if compact { 30.0 } else { 32.0 };
+        let tb_lbl_h = if compact { 22.0 } else { 24.0 };
+        let tb_avail = zui_abi.f64_max(240.0, inner_w - tb_h_inset - 5.0 * tb_gap - 2.0);
+        let w_title = zui_abi.f64_floor(tb_avail * 0.23);
+        let w_search = zui_abi.f64_floor(tb_avail * 0.23);
+        let w_theme = zui_abi.f64_floor(tb_avail * 0.12);
+        let w_new = zui_abi.f64_floor(tb_avail * 0.14);
+        let w_modal = zui_abi.f64_floor(tb_avail * 0.17);
+        let w_badge = zui_abi.f64_max(40.0, zui_abi.f64_floor(tb_avail - (w_title + w_search + w_theme + w_new + w_modal)));
+
+        let _ = self.tree.set_node_dynamic_style(self.toolbar_row_node_id, zui_style.DynamicStyleParams.with_size(inner_w, tb_h));
+        let _ = self.tree.set_node_dynamic_style(self.toolbar_title_node_id, zui_style.DynamicStyleParams.with_size(w_title, tb_lbl_h));
+        let _ = self.tree.set_node_dynamic_style(self.search_input_node_id, zui_style.DynamicStyleParams.with_size(w_search, tb_ctrl_h));
+        let _ = self.tree.set_node_dynamic_style(self.theme_btn_node_id, zui_style.DynamicStyleParams.with_size(w_theme, tb_ctrl_h));
+        let _ = self.tree.set_node_dynamic_style(self.new_task_btn_node_id, zui_style.DynamicStyleParams.with_size(w_new, tb_ctrl_h));
+        let _ = self.tree.set_node_dynamic_style(self.modal_trigger_btn_node_id, zui_style.DynamicStyleParams.with_size(w_modal, tb_ctrl_h));
+        let _ = self.tree.set_node_dynamic_style(self.count_badge_node_id, zui_style.DynamicStyleParams.with_size(w_badge, tb_lbl_h));
+
+        // 2. Content row, Left pane, Right pane
+        let content_gap = if compact { 8.0 } else { 12.0 };
+        let content_h = zui_abi.f64_max(200.0, inner_h - tb_h - root_gap);
+        let left_w = zui_abi.f64_floor((inner_w - content_gap) * 0.39);
+        let right_w = zui_abi.f64_max(180.0, inner_w - content_gap - left_w);
+
+        let _ = self.tree.set_node_dynamic_style(self.content_row_node_id, zui_style.DynamicStyleParams.with_size(inner_w, content_h));
+        let _ = self.tree.set_node_dynamic_style(self.left_pane_node_id, zui_style.DynamicStyleParams.with_size(left_w, content_h));
+        let _ = self.tree.set_node_dynamic_style(self.right_pane_node_id, zui_style.DynamicStyleParams.with_size(right_w, content_h));
+
+        // Left pane children
+        let lp_inset = if compact { 14.0 } else { 22.0 };
+        let lp_gap = if compact { 4.0 } else { 6.0 };
+        let lp_hdr_h = if compact { 18.0 } else { 22.0 };
+        let lp_sum_h = if compact { 16.0 } else { 18.0 };
+        let lp_inner_w = zui_abi.f64_max(120.0, left_w - lp_inset - 2.0);
+        let lp_inner_h = zui_abi.f64_max(140.0, content_h - lp_inset);
+        let slots_avail_h = lp_inner_h - lp_hdr_h - lp_sum_h - f64(visible_slot_count() + 1) * lp_gap;
+        let slot_h = zui_abi.f64_clamp(
+            zui_abi.f64_floor(slots_avail_h / f64(visible_slot_count())),
+            24.0,
+            40.0,
+        );
+
+        let _ = self.tree.set_node_dynamic_style(self.list_header_node_id, zui_style.DynamicStyleParams.with_size(lp_inner_w, lp_hdr_h));
+        let _ = self.tree.set_node_dynamic_style(self.list_summary_node_id, zui_style.DynamicStyleParams.with_size(lp_inner_w, lp_sum_h));
+        let slots = self.list_slot_node_ids.as_slice();
+        var si: i64 = 0;
+        while si < slots.len() {
+            let _ = self.tree.set_node_dynamic_style(slots[si], zui_style.DynamicStyleParams.with_size(lp_inner_w, slot_h));
+            si += 1;
+        }
+
+        // Right pane children
+        let rp_inset = if compact { 14.0 } else { 26.0 };
+        let rp_inner_w = zui_abi.f64_max(180.0, right_w - rp_inset - 2.0);
+        let d_hdr_h = if compact { 22.0 } else { 26.0 };
+        let lbl_h = if compact { 16.0 } else { 18.0 };
+        let inp_h = if compact { 30.0 } else { 34.0 };
+        let sw_h = if compact { 28.0 } else { 32.0 };
+        let prio_h = if compact { 18.0 } else { 22.0 };
+        let track_h = if compact { 26.0 } else { 28.0 };
+        let btn_h = if compact { 30.0 } else { 34.0 };
+        let banner_h = if compact { 34.0 } else { 40.0 };
+
+        let _ = self.tree.set_node_dynamic_style(self.detail_header_node_id, zui_style.DynamicStyleParams.with_size(rp_inner_w, d_hdr_h));
+        let _ = self.tree.set_node_dynamic_style(self.title_label_node_id, zui_style.DynamicStyleParams.with_size(rp_inner_w, lbl_h));
+        let _ = self.tree.set_node_dynamic_style(self.title_input_node_id, zui_style.DynamicStyleParams.with_size(rp_inner_w, inp_h));
+        let _ = self.tree.set_node_dynamic_style(self.note_label_node_id, zui_style.DynamicStyleParams.with_size(rp_inner_w, lbl_h));
+        let _ = self.tree.set_node_dynamic_style(self.note_input_node_id, zui_style.DynamicStyleParams.with_size(rp_inner_w, inp_h));
+        let _ = self.tree.set_node_dynamic_style(self.status_switch_node_id, zui_style.DynamicStyleParams.with_size(zui_abi.f64_min(360.0, rp_inner_w), sw_h));
+        let _ = self.tree.set_node_dynamic_style(self.priority_label_node_id, zui_style.DynamicStyleParams.with_size(rp_inner_w, prio_h));
+
+        let slider_w = zui_abi.f64_min(420.0, rp_inner_w);
+        self.slider_track_w = slider_w;
+        let _ = self.tree.set_node_dynamic_style(self.slider_track_node_id, zui_style.DynamicStyleParams.with_size(slider_w, track_h));
+        self.sync_slider_bar_geometry();
+
+        let act_gap = if compact { 6.0 } else { 10.0 };
+        let act_avail = zui_abi.f64_max(160.0, rp_inner_w - 2.0 * act_gap);
+        let save_w = zui_abi.f64_min(168.0, zui_abi.f64_floor(act_avail * 0.46));
+        let undo_w = zui_abi.f64_min(96.0, zui_abi.f64_floor(act_avail * 0.24));
+        let clear_w = zui_abi.f64_min(108.0, zui_abi.f64_floor(act_avail * 0.28));
+        let _ = self.tree.set_node_dynamic_style(self.form_actions_row_node_id, zui_style.DynamicStyleParams.with_size(rp_inner_w, btn_h));
+        let _ = self.tree.set_node_dynamic_style(self.save_btn_node_id, zui_style.DynamicStyleParams.with_size(save_w, btn_h));
+        let _ = self.tree.set_node_dynamic_style(self.undo_btn_node_id, zui_style.DynamicStyleParams.with_size(undo_w, btn_h));
+        let _ = self.tree.set_node_dynamic_style(self.clear_filter_btn_node_id, zui_style.DynamicStyleParams.with_size(clear_w, btn_h));
+        let _ = self.tree.set_node_dynamic_style(self.status_banner_node_id, zui_style.DynamicStyleParams.with_size(rp_inner_w, banner_h));
+
+        // 3. Modal card sizing for 100% / 125% / 150% DPI
+        let modal_w = zui_abi.f64_min(452.0, zui_abi.f64_max(280.0, inner_w - 32.0));
+        let modal_h = zui_abi.f64_min(196.0, zui_abi.f64_max(164.0, inner_h - 32.0));
+        let modal_inner_w = zui_abi.f64_max(220.0, modal_w - 34.0);
+        let _ = self.tree.set_node_dynamic_style(self.modal_card_node_id, zui_style.DynamicStyleParams.with_size(modal_w, modal_h));
+        let _ = self.tree.set_node_dynamic_style(self.modal_title_node_id, zui_style.DynamicStyleParams.with_size(modal_inner_w, 26.0));
+        let _ = self.tree.set_node_dynamic_style(self.modal_body_node_id, zui_style.DynamicStyleParams.with_size(modal_inner_w, 52.0));
+    }
 
     pub fn ensure_layout(self~) {
         if !self.pending_layout {
@@ -1145,6 +1555,7 @@ impl StarterAppPage {
         let want_tid: u64 = if self.dark_theme { 1u64 } else { 2u64 };
         let _ = self.themes.set_active_by_id(want_tid);
         let env = self.current_layout_env();
+        self.apply_responsive_layout_metrics(env^);
         let active_theme = self.themes.effective_theme(env.high_contrast);
         zui_controls.layout_controls(
             self.tree~,
@@ -1260,8 +1671,13 @@ impl StarterAppPage {
                 self.dirty_paint = true;
                 return desktop.DesktopEventOutcome.redraw();
             }
-            desktop.DesktopInputEvent.Wheel(_, _, _, dy, _) => {
+            desktop.DesktopInputEvent.Wheel(lx, ly, _, dy, _) => {
                 if self.modal_open {
+                    return desktop.DesktopEventOutcome.ignored();
+                }
+                // Region-scoped Wheel: ONLY scroll/step list when pointer is inside the list pane!
+                // Wheel over detail form or toolbar is strictly ignored (never hijacks selection).
+                if !self.point_in_node_rect(self.left_pane_node_id, lx, ly) {
                     return desktop.DesktopEventOutcome.ignored();
                 }
                 let step: i64 = if dy > 0.0 { 1 } else if dy < 0.0 { -1 } else { 0 };

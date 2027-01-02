@@ -94,7 +94,8 @@ try {
         if (-not $origText.Contains($needle)) {
             throw "Expected UI title marker '$needle' in $pageFile for 1-line edit rebuild benchmark"
         }
-        $editedText = $origText.Replace($needle, 'ZUI 任务工作台 · Starter [1-line-edit]')
+        $editedTitle = 'ZUI 任务工作台 · Starter [1-line-edit]'
+        $editedText = $origText.Replace($needle, $editedTitle)
         $tmpExe = Join-Path ([System.IO.Path]::GetTempPath()) ("win_starter_incr_" + [guid]::NewGuid().ToString("N") + ".exe")
         try {
             [System.IO.File]::WriteAllText($pageFile, $editedText, (New-Object System.Text.UTF8Encoding($false)))
@@ -104,10 +105,28 @@ try {
             if (-not (Test-Path $tmpExe)) {
                 throw "Expected incremental rebuild output $tmpExe to be created"
             }
-            Write-Host "[build_win_starter] PASS incremental_1line_rebuild_ms=$($swIncr.ElapsedMilliseconds) opt=$Opt"
+            $PSNativeCommandUseErrorActionPreference = $false
+            $editOut = (& $tmpExe --smoke-hwnd 2>&1 | Out-String)
+            $editRc = $LASTEXITCODE
+            $PSNativeCommandUseErrorActionPreference = $true
+            Write-Host $editOut.Trim()
+            if ($editRc -ne 0) {
+                throw "Edited binary $tmpExe --smoke-hwnd failed with exit code $editRc"
+            }
+            if ($editOut -notmatch "ZUI_WIN_STARTER_HWND_SMOKE_PASS") {
+                throw "Missing ZUI_WIN_STARTER_HWND_SMOKE_PASS marker in edited binary smoke output"
+            }
+            if (-not $editOut.Contains("app_title=$editedTitle")) {
+                throw "Expected edited binary stdout to report 'app_title=$editedTitle', got: $editOut"
+            }
+            Write-Host "[build_win_starter] PASS incremental_1line_rebuild_ms=$($swIncr.ElapsedMilliseconds) opt=$Opt observed_app_title=$editedTitle"
         } finally {
             [System.IO.File]::WriteAllBytes($pageFile, $origBytes)
             Remove-Item -Force $tmpExe -ErrorAction SilentlyContinue
+        }
+        $gitCmd = Get-Command git -ErrorAction SilentlyContinue
+        if ($gitCmd) {
+            & $gitCmd.Source diff --quiet -- apps/win_starter_app/app_page.zil
         }
     }
 
