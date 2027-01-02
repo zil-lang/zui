@@ -3160,4 +3160,99 @@ pub fn test_w1_switch_same_version_distinct_style_registries_invalidates_paint_a
     return 0;
 }
 
+// Test 29 (W1 Round-22 Rule-Driven Relayout Coalescing & Encapsulation):
+//   - `prepare_styles_and_layout_for_paint` runs `update_styles_for_paint` FIRST and coalesces layout:
+//     * Cold mount: 1 layout pass with ZERO double style evaluations!
+//     * Layout-affecting rule switch (`Act`: `min-w-96 bg-ok` -> `min-w-160 bg-ok`, same `rules_rev()`):
+//       triggers EXACTLY 1 relayout (`did_layout == true`, `style_triggered_relayout == true`),
+//       updates `rect.w` to `160.0` and shifts sibling right immediately, with ZERO double style evaluations!
+//     * Pure color rule switch (`Act`: `min-w-160 bg-ok` -> `min-w-160 bg-err`, same `rules_rev()`):
+//       `PaintOnly` diff -> `did_layout == false`, `style_triggered_relayout == false`, ZERO extra layout!
+//     * Static repeat frame -> 0 evals, 0 cache hits, 0 token copies, 0 layout runs!
+pub fn test_w1_prepare_styles_and_layout_coalescing_and_encapsulation() -> i32 {
+    var reg_a = zui_style.StyleRegistry.new();
+    var reg_b = zui_style.StyleRegistry.new();
+    var reg_c = zui_style.StyleRegistry.new();
+    if !reg_a.define_recipe("Act", "min-w-96 bg-ok") { return 1; }
+    if !reg_b.define_recipe("Act", "min-w-160 bg-ok") { return 2; }
+    if !reg_c.define_recipe("Act", "min-w-160 bg-err") { return 3; }
+    if reg_a.rules_rev() != reg_b.rules_rev() || reg_b.rules_rev() != reg_c.rules_rev() { return 4; }
+
+    let root = zui_abi.RootId.new(290u64, 1u64);
+    var u = zui_controls.UiBuilder.begin(root, 1u64);
+    let btn_save = u.btn("Act px-10 py-6", "保存设置", 1u32);
+    let btn_undo = u.btn("Sec px-10 py-6", "撤销", 2u32);
+    let row = u.row2("p-8 gap-8", btn_save, btn_undo);
+    var tree = u.finish_build(row) match {
+        .ok(t) => t,
+        .err(_) => { return 5; }
+    };
+    let sidx = tree.find_index_by_node_id(btn_save.node_id);
+    let uidx = tree.find_index_by_node_id(btn_undo.node_id);
+    if sidx < 0 || uidx < 0 { return 6; }
+    // Verify read-only dirty helper before first pass
+    if !tree.node_is_style_dirty(sidx) || !tree.nodes.as_slice()[sidx].is_style_dirty() { return 7; }
+
+    let env = zui_abi.LayoutEnv.desktop(560.0, 200.0, 1.0, 1u64);
+    let light = zui_style.Theme.light();
+    var fonts = zui_text.FontRegistry.with_procedural_fallback();
+    let provider = zui_text.UnicodeProvider.builtin();
+    let total_nodes = tree.node_count();
+
+    // 1. Cold mount via `prepare_styles_and_layout_for_paint`: 1 layout, 0 double style evals!
+    let lookups_a0 = reg_a.cache_hits() + reg_a.cache_misses();
+    let p1 = zui_controls.prepare_styles_and_layout_for_paint(tree~, env^, reg_a~, light^, fonts~, provider^);
+    let lookups_a1 = reg_a.cache_hits() + reg_a.cache_misses();
+    if !p1.did_layout || p1.style_triggered_relayout { return 8; }
+    if p1.style_evals != total_nodes || lookups_a1 - lookups_a0 != u64(total_nodes) { return 9; }
+    if tree.node_is_style_dirty(sidx) || tree.nodes.as_slice()[sidx].is_style_dirty() { return 10; }
+    let w1 = tree.nodes.as_slice()[sidx].rect.w;
+    let ux1 = tree.nodes.as_slice()[uidx].rect.x;
+    if zui_abi.f64_abs(w1 - 96.0) > 0.5 { return 11; }
+
+    // 2. Static repeat with Registry A -> 0 evals, 0 cache hits, 0 token copies, 0 layout!
+    let hits_a_static = reg_a.cache_hits();
+    let p_static = zui_controls.prepare_styles_and_layout_for_paint(tree~, env^, reg_a~, light^, fonts~, provider^);
+    if p_static.did_layout || p_static.style_triggered_relayout || p_static.style_evals != 0 { return 12; }
+    if reg_a.cache_hits() != hits_a_static || tree.last_style_token_copies != 0 { return 13; }
+
+    // 3. Switch to Registry B (`Act = min-w-160 bg-ok`, same `rules_rev()`!) WITHOUT manual `layout_dirty = true`:
+    //    MUST detect `Layout` diff, run EXACTLY 1 relayout, update `rect.w == 160.0`, shift sibling right,
+    //    and perform ZERO double style evaluations!
+    if tree.layout_dirty { return 14; }
+    let lookups_b0 = reg_b.cache_hits() + reg_b.cache_misses();
+    let p2 = zui_controls.prepare_styles_and_layout_for_paint(tree~, env^, reg_b~, light^, fonts~, provider^);
+    let lookups_b1 = reg_b.cache_hits() + reg_b.cache_misses();
+    if !p2.did_layout || !p2.style_triggered_relayout || !tree.last_style_triggered_relayout { return 15; }
+    if p2.style_evals != total_nodes || lookups_b1 - lookups_b0 != u64(total_nodes) { return 16; }
+    if tree.layout_dirty { return 17; }
+    let w2 = tree.nodes.as_slice()[sidx].rect.w;
+    let ux2 = tree.nodes.as_slice()[uidx].rect.x;
+    if zui_abi.f64_abs(w2 - 160.0) > 0.5 { return 18; }
+    if zui_abi.f64_abs((ux2 - ux1) - 64.0) > 1.0 { return 19; }
+
+    // 4. Switch to Registry C (`Act = min-w-160 bg-err`, same `rules_rev()`, pure color `PaintOnly`!):
+    //    MUST update color, keep `rect.w == 160.0`, and trigger ZERO layout (`did_layout == false`)!
+    let lookups_c0 = reg_c.cache_hits() + reg_c.cache_misses();
+    let p3 = zui_controls.prepare_styles_and_layout_for_paint(tree~, env^, reg_c~, light^, fonts~, provider^);
+    let lookups_c1 = reg_c.cache_hits() + reg_c.cache_misses();
+    if p3.did_layout || p3.style_triggered_relayout || tree.layout_dirty { return 20; }
+    if p3.style_evals != total_nodes || lookups_c1 - lookups_c0 != u64(total_nodes) { return 21; }
+    if zui_abi.f64_abs(tree.nodes.as_slice()[sidx].rect.w - 160.0) > 0.5 { return 22; }
+    if !zui_style.linear_rgba_approx_eq(tree.nodes.as_slice()[sidx].resolved_style.bg_color, light.err.default_shade(), 0.01) {
+        return 23;
+    }
+
+    // 5. Static repeat with Registry C -> 0 evals, 0 cache hits, 0 misses, 0 token copies, 0 layout!
+    let hits_c_static = reg_c.cache_hits();
+    let misses_c_static = reg_c.cache_misses();
+    let p4 = zui_controls.prepare_styles_and_layout_for_paint(tree~, env^, reg_c~, light^, fonts~, provider^);
+    if p4.did_layout || p4.style_triggered_relayout || p4.style_evals != 0 { return 24; }
+    if reg_c.cache_hits() != hits_c_static || reg_c.cache_misses() != misses_c_static { return 25; }
+    if tree.last_style_evals != 0 || tree.last_style_token_copies != 0 { return 26; }
+
+    return 0;
+}
+
+
 
