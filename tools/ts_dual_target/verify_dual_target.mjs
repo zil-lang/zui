@@ -166,44 +166,65 @@ async function main() {
   const args = process.argv.slice(2);
   let keepArtifactsDir = null;
   let requireBrowser = false;
+  let skipBrowser = false;
+  let explicitZil = null;
+  let explicitNativeBin = null;
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--keep-artifacts' && i + 1 < args.length) {
       keepArtifactsDir = path.resolve(args[i + 1]);
       i += 1;
+    } else if (args[i] === '--zil' && i + 1 < args.length) {
+      explicitZil = path.resolve(args[i + 1]);
+      i += 1;
+    } else if (args[i] === '--native-bin' && i + 1 < args.length) {
+      explicitNativeBin = path.resolve(args[i + 1]);
+      i += 1;
     } else if (args[i] === '--require-browser') {
       requireBrowser = true;
+    } else if (args[i] === '--skip-browser') {
+      skipBrowser = true;
     }
   }
 
-  const zilBin = resolveZilCompiler();
-  const chromeBin = findChromeBinary();
+  const zilBin = explicitZil || resolveZilCompiler();
+  const chromeBin = skipBrowser ? null : findChromeBinary();
   const componentPath = path.join(REPO_ROOT, 'examples/ts_same_source/settings_card.ts');
-  const hostPkgDir = path.join(REPO_ROOT, 'apps/ts_native_host');
+  const hostPkgDir = path.join(
+    REPO_ROOT,
+    process.platform === 'win32' ? 'apps/ts_native_host_win' : 'apps/ts_native_host',
+  );
 
   console.log('=== ZUI W5 Same-Source TypeScript Dual-Target Verification ===');
+  console.log(`Platform:  ${process.platform}-${process.arch}`);
   console.log(`Component: ${path.relative(REPO_ROOT, componentPath)}`);
-  console.log(`Compiler:  ${zilBin}`);
+  console.log(`Compiler:  ${explicitNativeBin ? `(prebuilt native binary: ${explicitNativeBin})` : zilBin}`);
   console.log(`Node.js:   ${process.version}`);
-  console.log(`Browser:   ${chromeBin || '(not installed)'}`);
+  console.log(`Browser:   ${chromeBin || (skipBrowser ? '(skipped via --skip-browser)' : '(not installed)')}`);
 
   if (requireBrowser && !chromeBin) {
-    throw new Error('--require-browser was passed, but no Google Chrome / Chromium binary was found');
+    throw new Error('--require-browser was passed, but no Google Chrome / Chromium / Edge binary was found');
   }
 
   // 1. Negative SupportLevel v0.6.2 §6.4 audit tests
   runNegativeSupportLevelAuditTests();
   console.log('PASS [1/5]: v0.6.2 §6.4 SupportLevel audit rejected all Web-only APIs (document.querySelector, window.alert, innerHTML, getBoundingClientRect, isWeb, <iframe>, raw CSS).');
 
-  // 2. Compile Native ZUI Desktop Host binary (`apps/ts_native_host`)
+  // 2. Compile (or locate prebuilt) Native ZUI Desktop Host binary
   const tmpDir = keepArtifactsDir || fs.mkdtempSync(path.join(os.tmpdir(), 'zui-w5-dual-'));
   fs.mkdirSync(tmpDir, { recursive: true });
-  const hostBin = path.join(tmpDir, 'ts_native_host');
+  const builtHostBin = path.join(tmpDir, process.platform === 'win32' ? 'ts_native_host_win.exe' : 'ts_native_host');
+  const hostBin = explicitNativeBin || builtHostBin;
 
   try {
-    execFileSync(zilBin, ['lock', hostPkgDir], { stdio: 'pipe' });
-    execFileSync(zilBin, ['build', hostPkgDir, '-o', hostBin], { stdio: 'pipe' });
-    assert.ok(fs.existsSync(hostBin), 'Expected compiled ts_native_host binary to exist');
-    console.log('PASS [2/5]: Compiled native ZUI desktop host (apps/ts_native_host) cleanly.');
+    if (explicitNativeBin) {
+      assert.ok(fs.existsSync(hostBin), `Expected prebuilt native host binary to exist at ${hostBin}`);
+      console.log(`PASS [2/5]: Using prebuilt native ZUI desktop host (${path.basename(hostBin)}).`);
+    } else {
+      execFileSync(zilBin, ['lock', hostPkgDir], { stdio: 'pipe' });
+      execFileSync(zilBin, ['build', hostPkgDir, '-o', hostBin], { stdio: 'pipe' });
+      assert.ok(fs.existsSync(hostBin), 'Expected compiled native host binary to exist');
+      console.log(`PASS [2/5]: Compiled native ZUI desktop host (${path.relative(REPO_ROOT, hostPkgDir)}) cleanly.`);
+    }
 
     // 3. Run EXACT SAME `.ts` component & 11-step interaction script across:
     //    (a) Layer 1: In-memory DOM model fast-check
@@ -390,17 +411,35 @@ async function main() {
         `  - Real Chrome PNG screenshots: ${browserRes.screenshots.map((s) => `${path.basename(s.png_path)}(${s.bytes} B)`).join(', ')}`,
       );
     } else {
-      console.log('SKIP [4/5]: Real Chrome/Chromium binary not found on host (pass --require-browser to fail when absent).');
+      console.log(
+        skipBrowser
+          ? 'SKIP [4/5]: Real browser DOM step skipped via --skip-browser.'
+          : 'SKIP [4/5]: Real Chrome/Chromium/Edge binary not found on host (pass --require-browser to fail when absent).',
+      );
     }
 
-    // 6. Inspect real native FreeType/HarfBuzz + SoftwareSurface PPM renders & pixel diffs
+    // 6. Inspect real native font (Linux FreeType/HarfBuzz or Win32 GDI32 / procedural fallback) + SoftwareSurface PPM renders & pixel diffs
     assert.equal(nativeRes.renders.length, 3);
     const parsedPpms = nativeRes.renders.map((r) => {
       assert.equal(r.ppm_written, true, `Expected PPM written at ${r.ppm_path}`);
-      assert.equal(r.freetype, true, 'Expected real Linux FreeType CJK renderer active');
-      assert.equal(r.harfbuzz, true, 'Expected real Linux HarfBuzz CJK shaper active');
+      assert.equal(
+        typeof r.system_glyph_backend,
+        'boolean',
+        'Expected RENDER response to report boolean system_glyph_backend',
+      );
+      if (process.platform === 'win32') {
+        // On win32, allow either Win32 GDI32 (`system_glyph_backend === true` once #20 lands)
+        // or platform-neutral procedural fallback glyphs while enforcing non-empty rasterized masks & PPM renders.
+        assert.ok(
+          r.system_glyph_backend === true || r.masks > 15,
+          `Expected active Win32 glyph backend or >15 procedural fallback glyph masks, got system_glyph_backend=${r.system_glyph_backend}, masks=${r.masks}`,
+        );
+      } else {
+        assert.equal(r.freetype, true, 'Expected real Linux FreeType CJK renderer active');
+        assert.equal(r.harfbuzz, true, 'Expected real Linux HarfBuzz CJK shaper active');
+      }
       assert.ok(r.glyphs > 30, `Expected >30 shaped CJK/Latin glyphs, got ${r.glyphs}`);
-      assert.ok(r.masks > 15, `Expected >15 rasterized FreeType glyph masks, got ${r.masks}`);
+      assert.ok(r.masks > 15, `Expected >15 rasterized native glyph masks, got ${r.masks}`);
       const img = parsePpmP6(r.ppm_path);
       assert.ok(img.distinctColors >= 10, `Expected non-empty multi-color render, got ${img.distinctColors}`);
       return { meta: r, img };
@@ -417,7 +456,12 @@ async function main() {
     assert.notEqual(parsedPpms[1].meta.checksum, parsedPpms[2].meta.checksum);
     assert.notEqual(parsedPpms[0].meta.checksum, parsedPpms[2].meta.checksum);
 
-    console.log('PASS [5/5]: Real native FreeType/HarfBuzz CJK + SoftwareSurface PPM renders & pixel diffs verified:');
+    const fontLabel = parsedPpms[0].meta.freetype
+      ? 'Linux FreeType/HarfBuzz CJK'
+      : parsedPpms[0].meta.system_glyph_backend
+        ? 'Win32 GDI32 System Fonts (Segoe UI + Microsoft YaHei UI)'
+        : 'Win32 Procedural Fallback Fonts';
+    console.log(`PASS [5/5]: Real native ${fontLabel} + SoftwareSurface PPM renders & pixel diffs verified:`);
     for (const p of parsedPpms) {
       console.log(
         `  - ${p.meta.step}: ${p.img.width}x${p.img.height} (${p.img.fileBytes} B), glyphs=${p.meta.glyphs}, masks=${p.meta.masks}, colors=${p.img.distinctColors}, checksum=${p.meta.checksum}`,
@@ -442,9 +486,15 @@ async function main() {
     );
   } finally {
     if (!keepArtifactsDir) {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      try {
+        fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+      } catch {
+        // Ignore transient temp cleanup lock
+      }
     } else {
-      fs.rmSync(hostBin, { force: true });
+      if (!explicitNativeBin) {
+        fs.rmSync(hostBin, { force: true });
+      }
       console.log(`Artifacts preserved in: ${tmpDir}`);
     }
   }
