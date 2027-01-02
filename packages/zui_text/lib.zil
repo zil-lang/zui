@@ -1746,11 +1746,174 @@ fn call_hb_get_positions(sym: c_handle, buf: c_handle, out_len: u32~) -> c_handl
     }
 }
 
+// --- Platform-Neutral External System Glyph Rasterizer Hook ---
+// Allows OS platform adapters (e.g., Windows GDI32 in `zui_win32_font`, DirectWrite, CoreText)
+// to provide real native system glyphs, metrics, and multi-font fallback coverage with ZERO
+// `dlopen`, ZERO Win32 symbols, and ZERO third-party DLL dependencies inside shared `zui_text`.
+
+pub fn system_glyph_ok() -> i32 { return 0; }
+pub fn system_glyph_buffer_too_small() -> i32 { return 1; }
+pub fn system_glyph_not_found() -> i32 { return -1; }
+
+// Natural C11-layout glyph metrics filled by `SystemGlyphBackend.measure_and_rasterize_fn`.
+// Layout (48 bytes, align 8):
+//   valid@0(u32), width@4(u32), height@8(u32), bearing_x@12(i32), bearing_y@16(i32),
+//   advance_px_q6@20(i32), ascent_px_q6@24(i32), descent_px_q6@28(i32),
+//   line_height_px_q6@32(i32), [4B pad], needed_bytes@40(i64).
+pub struct SystemGlyphMetrics {
+    pub valid: u32,
+    pub width: u32,
+    pub height: u32,
+    pub bearing_x: i32,
+    pub bearing_y: i32,
+    pub advance_px_q6: i32,
+    pub ascent_px_q6: i32,
+    pub descent_px_q6: i32,
+    pub line_height_px_q6: i32,
+    pub needed_bytes: i64,
+}
+
+impl SystemGlyphMetrics {
+    pub fn zero() -> SystemGlyphMetrics {
+        return SystemGlyphMetrics {
+            valid: 0u32,
+            width: 0u32,
+            height: 0u32,
+            bearing_x: 0,
+            bearing_y: 0,
+            advance_px_q6: 0,
+            ascent_px_q6: 0,
+            descent_px_q6: 0,
+            line_height_px_q6: 0,
+            needed_bytes: 0,
+        };
+    }
+}
+
+pub struct SystemGlyphBackend {
+    pub ctx: c_handle,
+    pub measure_and_rasterize_fn: Option<extern "C" fn(c_handle, u32, u32, u32, c_handle, c_handle, i64) -> i32>,
+    pub has_glyph_fn: Option<extern "C" fn(c_handle, u32, u32) -> i32>,
+    pub destroy_fn: Option<extern "C" fn(c_handle) -> ()>,
+}
+
+impl SystemGlyphBackend {
+    pub fn empty() -> SystemGlyphBackend {
+        return SystemGlyphBackend {
+            ctx: c_null(),
+            measure_and_rasterize_fn: Option.<extern "C" fn(c_handle, u32, u32, u32, c_handle, c_handle, i64) -> i32>.None(),
+            has_glyph_fn: Option.<extern "C" fn(c_handle, u32, u32) -> i32>.None(),
+            destroy_fn: Option.<extern "C" fn(c_handle) -> ()>.None(),
+        };
+    }
+
+    pub fn new(
+        ctx: c_handle,
+        measure_and_rasterize_fn: extern "C" fn(c_handle, u32, u32, u32, c_handle, c_handle, i64) -> i32,
+        has_glyph_fn: extern "C" fn(c_handle, u32, u32) -> i32,
+        destroy_fn: Option<extern "C" fn(c_handle) -> ()>,
+    ) -> SystemGlyphBackend {
+        return SystemGlyphBackend {
+            ctx: ctx,
+            measure_and_rasterize_fn: Option.<extern "C" fn(c_handle, u32, u32, u32, c_handle, c_handle, i64) -> i32>.Some(measure_and_rasterize_fn),
+            has_glyph_fn: Option.<extern "C" fn(c_handle, u32, u32) -> i32>.Some(has_glyph_fn),
+            destroy_fn: destroy_fn,
+        };
+    }
+
+    pub fn is_active(self^) -> bool {
+        let has_mr = self.measure_and_rasterize_fn match {
+            Option.Some(_) => true,
+            Option.None() => false,
+        };
+        let has_hg = self.has_glyph_fn match {
+            Option.Some(_) => true,
+            Option.None() => false,
+        };
+        return has_mr && has_hg;
+    }
+}
+
+fn system_metrics_ptr_to_handle(p: SystemGlyphMetrics~&) -> c_handle {
+    var x = p;
+    trust {
+        return (x.^&.cast.<c_handle>()).*;
+    }
+}
+
+fn u8_mut_ptr_to_handle(p: u8~&) -> c_handle {
+    var x = p;
+    trust {
+        return (x.^&.cast.<c_handle>()).*;
+    }
+}
+
+fn call_system_has_glyph(backend: SystemGlyphBackend^, face_slot: u32, cp: u32) -> i32 {
+    backend.has_glyph_fn match {
+        Option.Some(f) => {
+            trust {
+                return f(backend.ctx, face_slot, cp);
+            }
+        }
+        Option.None() => {
+            return 0;
+        }
+    };
+}
+
+fn call_system_measure_and_rasterize(
+    backend: SystemGlyphBackend^,
+    face_slot: u32,
+    cp: u32,
+    px_size: u32,
+    out_metrics: SystemGlyphMetrics~,
+    out_alpha_handle: c_handle,
+    out_alpha_cap: i64,
+) -> i32 {
+    backend.measure_and_rasterize_fn match {
+        Option.Some(f) => {
+            trust {
+                let mh = system_metrics_ptr_to_handle(out_metrics.*.~&);
+                return f(backend.ctx, face_slot, cp, px_size, mh, out_alpha_handle, out_alpha_cap);
+            }
+        }
+        Option.None() => {
+            return system_glyph_not_found();
+        }
+    };
+}
+
+fn destroy_system_backend(backend: SystemGlyphBackend~) {
+    if backend.ctx != c_null() {
+        backend.destroy_fn match {
+            Option.Some(df) => {
+                trust {
+                    df(backend.ctx);
+                }
+            }
+            Option.None() => {}
+        };
+    }
+    backend.ctx = c_null();
+    backend.measure_and_rasterize_fn = Option.<extern "C" fn(c_handle, u32, u32, u32, c_handle, c_handle, i64) -> i32>.None();
+    backend.has_glyph_fn = Option.<extern "C" fn(c_handle, u32, u32) -> i32>.None();
+    backend.destroy_fn = Option.<extern "C" fn(c_handle) -> ()>.None();
+}
+
 // --- Public Font Types & FontRegistry ---
 
 pub enum FontSourceKind {
     SystemFile,
+    ExternalSystem,
     ProceduralFallback,
+}
+
+fn font_source_is_external_system(k: FontSourceKind) -> bool {
+    k match {
+        FontSourceKind.ExternalSystem => { return true; }
+        FontSourceKind.SystemFile => { return false; }
+        FontSourceKind.ProceduralFallback => { return false; }
+    };
 }
 
 pub enum FontLoadError {
@@ -1786,6 +1949,7 @@ struct FontFaceEntry {
     weight: u16,
     italic: bool,
     source_kind: FontSourceKind,
+    backend_face_slot: u32,
     ft_face: c_handle,
     hb_font: c_handle,
     last_px: u32,
@@ -1818,6 +1982,7 @@ pub struct FontRegistry {
     sym_hb_shape: c_handle,
     sym_hb_get_infos: c_handle,
     sym_hb_get_pos: c_handle,
+    system_backend: SystemGlyphBackend,
     faces: Vec<FontFaceEntry>,
     fallback_chain: Vec<zui_abi.FontFaceId>,
     missing_codepoints: Vec<u32>,
@@ -1825,6 +1990,7 @@ pub struct FontRegistry {
 
 impl Drop for FontRegistry {
     fn drop(self: Self~) {
+        destroy_system_backend(self.system_backend~);
         var i: i64 = 0;
         let n = self.faces.len();
         while i < n {
@@ -1904,6 +2070,7 @@ impl FontRegistry {
             sym_hb_shape: libs.sym_hb_shape,
             sym_hb_get_infos: libs.sym_hb_get_infos,
             sym_hb_get_pos: libs.sym_hb_get_pos,
+            system_backend: SystemGlyphBackend.empty(),
             faces: Vec.new(),
             fallback_chain: Vec.new(),
             missing_codepoints: Vec.new(),
@@ -1922,6 +2089,14 @@ impl FontRegistry {
 
     pub fn fixed_replay_with_libs(libs: NativeFontLibTable) -> FontRegistry {
         return FontRegistry.with_native_libs(false, libs);
+    }
+
+    // Install or replace the external OS system glyph rasterizer backend (e.g., Win32 GDI32).
+    // Any previously installed backend is cleanly destroyed first.
+    pub fn set_system_glyph_backend(self~, backend: SystemGlyphBackend) {
+        destroy_system_backend(self.system_backend~);
+        self.system_backend = backend;
+        self.rev += 1u64;
     }
 
     // Register host-discovered or bundled FontCandidateSpec list in priority order.
@@ -1957,6 +2132,28 @@ impl FontRegistry {
 
     pub fn has_freetype(self^) -> bool { return self.ft_available; }
     pub fn has_harfbuzz(self^) -> bool { return self.hb_available; }
+    pub fn has_system_glyph_backend(self^) -> bool { return self.system_backend.is_active(); }
+
+    // True when real OS system glyphs are available (either via FreeType or an active
+    // external system glyph backend with at least one registered ExternalSystem face).
+    pub fn has_system_glyphs(self^) -> bool {
+        if self.ft_available {
+            return true;
+        }
+        if !self.system_backend.is_active() {
+            return false;
+        }
+        var i: i64 = 0;
+        let n = self.faces.len();
+        while i < n {
+            if font_source_is_external_system(self.faces.as_slice()[i].source_kind) {
+                return true;
+            }
+            i += 1;
+        }
+        return false;
+    }
+
     pub fn revision(self^) -> u64 { return self.rev; }
     pub fn face_count(self^) -> i64 { return self.faces.len(); }
     pub fn missing_font_count(self^) -> i64 { return self.missing_codepoints.len(); }
@@ -1981,7 +2178,35 @@ impl FontRegistry {
             weight: weight,
             italic: italic,
             source_kind: FontSourceKind.SystemFile,
+            backend_face_slot: 0u32,
             ft_face: face,
+            hb_font: c_null(),
+            last_px: 0u32,
+        });
+        return fid;
+    }
+
+    // Register a system font face backed by the installed `SystemGlyphBackend` at `backend_face_slot`.
+    pub fn register_external_system_font(
+        self~,
+        family: [u8]^,
+        weight: u16,
+        italic: bool,
+        backend_face_slot: u32,
+    ) -> zui_abi.FontFaceId {
+        let id_num = self.next_id;
+        self.next_id += 1u64;
+        self.rev += 1u64;
+        let fid = zui_abi.FontFaceId.new(id_num, self.rev);
+        self.faces.push(FontFaceEntry {
+            id: fid,
+            family: clone_bytes(family),
+            path: Vec.new(),
+            weight: weight,
+            italic: italic,
+            source_kind: FontSourceKind.ExternalSystem,
+            backend_face_slot: backend_face_slot,
+            ft_face: c_null(),
             hb_font: c_null(),
             last_px: 0u32,
         });
@@ -2000,6 +2225,7 @@ impl FontRegistry {
             weight: weight,
             italic: italic,
             source_kind: FontSourceKind.ProceduralFallback,
+            backend_face_slot: 0u32,
             ft_face: c_null(),
             hb_font: c_null(),
             last_px: 0u32,
@@ -2048,6 +2274,17 @@ impl FontRegistry {
     pub fn glyph_index_for_codepoint(self^, face_id: zui_abi.FontFaceId, cp: u32) -> u32 {
         let idx = self.find_face_index(face_id);
         if idx < 0 { return 0u32; }
+        let sk = self.faces.as_slice()[idx].source_kind;
+        if font_source_is_external_system(sk) {
+            if !self.system_backend.is_active() || cp == 0u32 {
+                return 0u32;
+            }
+            let slot = self.faces.as_slice()[idx].backend_face_slot;
+            if call_system_has_glyph(self.system_backend^, slot, cp) != 0 {
+                return cp;
+            }
+            return 0u32;
+        }
         let ft_face = self.faces.as_slice()[idx].ft_face;
         if ft_face != c_null() && self.ft_available {
             return call_ft_get_char_index(self.sym_ft_get_char_index, ft_face, cp);
@@ -2101,6 +2338,36 @@ impl FontRegistry {
         return Option.None();
     }
 
+    // Measure a single glyph's metrics at physical pixel size `font_size` without copying bitmap bytes.
+    pub fn measure_glyph(self~, face_id: zui_abi.FontFaceId, codepoint: u32, font_size: f64) -> SystemGlyphMetrics {
+        let sz = if font_size > 1.0 { font_size } else { 14.0 };
+        let px = u32(i64(zui_abi.f64_clamp(zui_abi.f64_round(sz), 6.0, 256.0)));
+        let idx = self.find_face_index(face_id);
+        if idx >= 0 && font_source_is_external_system(self.faces.as_slice()[idx].source_kind) && self.system_backend.is_active() {
+            let slot = self.faces.as_slice()[idx].backend_face_slot;
+            var metrics = SystemGlyphMetrics.zero();
+            let rc = call_system_measure_and_rasterize(self.system_backend^, slot, codepoint, px, metrics~, c_null(), 0);
+            if rc == system_glyph_ok() || (rc == system_glyph_buffer_too_small() && metrics.valid != 0u32) {
+                return metrics;
+            }
+            return SystemGlyphMetrics.zero();
+        }
+        let fm = self.font_metrics(face_id, sz);
+        let adv = FontRegistry.procedural_advance(codepoint, sz);
+        return SystemGlyphMetrics {
+            valid: 1u32,
+            width: 0u32,
+            height: 0u32,
+            bearing_x: 0,
+            bearing_y: 0,
+            advance_px_q6: i32(zui_abi.f64_round(adv * 64.0)),
+            ascent_px_q6: i32(zui_abi.f64_round(fm.ascent * 64.0)),
+            descent_px_q6: i32(zui_abi.f64_round(fm.descent * 64.0)),
+            line_height_px_q6: i32(zui_abi.f64_round(fm.line_height * 64.0)),
+            needed_bytes: 0,
+        };
+    }
+
     pub fn font_metrics(self~, face_id: zui_abi.FontFaceId, font_size: f64) -> FontMetrics {
         let sz = if font_size > 1.0 { font_size } else { 14.0 };
         let idx = self.find_face_index(face_id);
@@ -2130,6 +2397,31 @@ impl FontRegistry {
                 }
             }
         }
+        if idx >= 0 && font_source_is_external_system(self.faces.as_slice()[idx].source_kind) && self.system_backend.is_active() {
+            let px = u32(i64(zui_abi.f64_clamp(zui_abi.f64_round(sz), 6.0, 256.0)));
+            let slot = self.faces.as_slice()[idx].backend_face_slot;
+            var metrics = SystemGlyphMetrics.zero();
+            var rc = call_system_measure_and_rasterize(self.system_backend^, slot, 0x0041u32, px, metrics~, c_null(), 0);
+            if metrics.valid == 0u32 || metrics.ascent_px_q6 <= 0 {
+                rc = call_system_measure_and_rasterize(self.system_backend^, slot, 0x4E00u32, px, metrics~, c_null(), 0);
+            }
+            if metrics.valid == 0u32 || metrics.ascent_px_q6 <= 0 {
+                rc = call_system_measure_and_rasterize(self.system_backend^, slot, 0x0020u32, px, metrics~, c_null(), 0);
+            }
+            let _ = rc;
+            if metrics.valid != 0u32 && metrics.ascent_px_q6 > 0 {
+                let asc = f64(metrics.ascent_px_q6) / 64.0;
+                let desc_raw = f64(metrics.descent_px_q6) / 64.0;
+                let desc = if desc_raw < 0.0 { -desc_raw } else { desc_raw };
+                let lh = f64(metrics.line_height_px_q6) / 64.0;
+                return FontMetrics {
+                    ascent: asc,
+                    descent: desc,
+                    line_height: zui_abi.f64_max(lh, asc + desc),
+                    units_per_em: 2048.0,
+                };
+            }
+        }
         return FontMetrics {
             ascent: sz * 0.80,
             descent: sz * 0.22,
@@ -2154,7 +2446,52 @@ impl FontRegistry {
         return font_size * 0.56;
     }
 
-    // Shape a run `[byte_start, byte_end)` using HarfBuzz (when available) -> FreeType -> Procedural fallback.
+    // Shape a full UTF-8 string across the registered font fallback chain (e.g., Latin -> CJK fallback).
+    pub fn shape_text(self~, bytes: [u8]^, font_size: f64, is_rtl: bool) -> Vec<ShapedGlyph> {
+        var out: Vec<ShapedGlyph> = Vec.new();
+        let n = bytes.len();
+        if n == 0 {
+            return out;
+        }
+        var run_start: i64 = 0;
+        var run_face = zui_abi.FontFaceId.invalid();
+        var have_run = false;
+        var pos: i64 = 0;
+        while pos < n {
+            let dec = decode_utf8(bytes, pos);
+            let step = if dec.byte_len > 0 { dec.byte_len } else { 1 };
+            let fid = self.resolve_font_for_codepoint(dec.cp, 400u16, false) match {
+                Option.Some(f) => f,
+                Option.None() => zui_abi.FontFaceId.invalid(),
+            };
+            if !have_run {
+                run_start = pos;
+                run_face = fid;
+                have_run = true;
+            } else if !fid.eq(run_face) {
+                let shaped = self.shape_run(run_face, bytes, run_start, pos, font_size, is_rtl);
+                var gi: i64 = 0;
+                while gi < shaped.len() {
+                    out.push(shaped.as_slice()[gi]);
+                    gi += 1;
+                }
+                run_start = pos;
+                run_face = fid;
+            }
+            pos += step;
+        }
+        if have_run && run_start < n {
+            let shaped = self.shape_run(run_face, bytes, run_start, n, font_size, is_rtl);
+            var gi: i64 = 0;
+            while gi < shaped.len() {
+                out.push(shaped.as_slice()[gi]);
+                gi += 1;
+            }
+        }
+        return out;
+    }
+
+    // Shape a run `[byte_start, byte_end)` using HarfBuzz -> FreeType -> ExternalSystem -> Procedural fallback.
     // Returned `ShapedGlyph.cluster` is the exact paragraph byte offset in `[byte_start, byte_end)`.
     pub fn shape_run(
         self~,
@@ -2281,6 +2618,42 @@ impl FontRegistry {
             return out;
         }
 
+        // 2b. External OS System Font Backend (e.g., Windows GDI32 / CoreText)
+        if idx >= 0 && font_source_is_external_system(self.faces.as_slice()[idx].source_kind) && self.system_backend.is_active() {
+            let px = u32(i64(zui_abi.f64_clamp(zui_abi.f64_round(sz), 6.0, 256.0)));
+            let slot = self.faces.as_slice()[idx].backend_face_slot;
+            var pos = byte_start;
+            while pos < byte_end {
+                let dec = decode_utf8(bytes, pos);
+                let step = if dec.byte_len > 0 { dec.byte_len } else { 1 };
+                var adv = FontRegistry.procedural_advance(dec.cp, sz);
+                if is_zero_width_scalar(dec.cp) || dec.cp == 0x000Au32 || dec.cp == 0x000Du32 {
+                    adv = 0.0;
+                } else {
+                    var metrics = SystemGlyphMetrics.zero();
+                    let rc = call_system_measure_and_rasterize(self.system_backend^, slot, dec.cp, px, metrics~, c_null(), 0);
+                    if (rc == system_glyph_ok() || rc == system_glyph_buffer_too_small()) && metrics.valid != 0u32 && metrics.advance_px_q6 >= 0 {
+                        adv = f64(metrics.advance_px_q6) / 64.0;
+                    }
+                }
+                out.push(ShapedGlyph {
+                    font: face_id,
+                    glyph_id: dec.cp,
+                    codepoint: dec.cp,
+                    cluster: pos,
+                    x_advance: adv,
+                    y_advance: 0.0,
+                    x_offset: 0.0,
+                    y_offset: 0.0,
+                });
+                pos += step;
+            }
+            if is_rtl && out.len() > 1 {
+                reverse_shaped_glyphs(out~);
+            }
+            return out;
+        }
+
         // 3. Deterministic pure-ZIL procedural fallback
         var pos = byte_start;
         while pos < byte_end {
@@ -2305,7 +2678,8 @@ impl FontRegistry {
     }
 
     // Rasterize a single glyph to an anti-aliased grayscale `GlyphMask` (alpha 0..255).
-    // Uses real FreeType `FT_LOAD_RENDER` when face is backed by FreeType; deterministic procedural mask otherwise.
+    // Uses real FreeType `FT_LOAD_RENDER` or external OS `SystemGlyphBackend` when available;
+    // falls back to deterministic procedural mask otherwise.
     pub fn rasterize_glyph(
         self~,
         face_id: zui_abi.FontFaceId,
@@ -2390,6 +2764,73 @@ impl FontRegistry {
                         height: rows,
                         bearing_x: bleft,
                         bearing_y: btop,
+                        pixels: pixels,
+                    };
+                }
+            }
+        }
+
+        // External OS System Glyph Backend (e.g., Windows GDI32 GGO_GRAY8_BITMAP -> 8-bit alpha)
+        if idx >= 0 && font_source_is_external_system(self.faces.as_slice()[idx].source_kind) && self.system_backend.is_active() {
+            let cp = if codepoint != 0u32 { codepoint } else { glyph_id };
+            let q4 = zui_abi.quantize_glyph_pixel_size_q4(sz);
+            if cp == 0x0020u32 || cp == 0x0009u32 || cp == 0x000Au32 || cp == 0x000Du32 || is_zero_width_scalar(cp) {
+                return zui_abi.GlyphMask.empty_sized(face_id, glyph_id, q4);
+            }
+            let px = u32(i64(zui_abi.f64_clamp(zui_abi.f64_round(sz), 6.0, 256.0)));
+            let slot = self.faces.as_slice()[idx].backend_face_slot;
+
+            let init_cap = zui_abi.i64_max(256, i64(px) * i64(px) * 2);
+            var alpha_buf: Vec<u8> = Vec.new();
+            let _ = alpha_buf.reserve(init_cap);
+            var bi: i64 = 0;
+            while bi < init_cap {
+                alpha_buf.push(0u8);
+                bi += 1;
+            }
+
+            var metrics = SystemGlyphMetrics.zero();
+            let buf_handle = u8_mut_ptr_to_handle(alpha_buf.as_mut_slice()[0].~&);
+            var rc = call_system_measure_and_rasterize(self.system_backend^, slot, cp, px, metrics~, buf_handle, init_cap);
+
+            // Clean single retry if glyph bitmap requires more bytes than initial guess
+            if (rc == system_glyph_buffer_too_small() || (rc == system_glyph_ok() && metrics.needed_bytes > init_cap))
+                && metrics.needed_bytes > init_cap && metrics.needed_bytes <= 1048576
+            {
+                let req = metrics.needed_bytes;
+                let _ = alpha_buf.reserve(req - init_cap);
+                while alpha_buf.len() < req {
+                    alpha_buf.push(0u8);
+                }
+                metrics = SystemGlyphMetrics.zero();
+                let buf_handle2 = u8_mut_ptr_to_handle(alpha_buf.as_mut_slice()[0].~&);
+                rc = call_system_measure_and_rasterize(self.system_backend^, slot, cp, px, metrics~, buf_handle2, req);
+            }
+
+            if rc == system_glyph_ok() && metrics.valid != 0u32 {
+                let w = i64(metrics.width);
+                let h = i64(metrics.height);
+                if w <= 0 || h <= 0 {
+                    return zui_abi.GlyphMask.empty_sized(face_id, glyph_id, q4);
+                }
+                let total = w * h;
+                if total <= alpha_buf.len() {
+                    var pixels: Vec<u8> = Vec.new();
+                    let _ = pixels.reserve(total);
+                    let src = alpha_buf.as_slice();
+                    var pi: i64 = 0;
+                    while pi < total {
+                        pixels.push(src[pi]);
+                        pi += 1;
+                    }
+                    return zui_abi.GlyphMask {
+                        font: face_id,
+                        glyph_id: glyph_id,
+                        pixel_size_q4: q4,
+                        width: w,
+                        height: h,
+                        bearing_x: i64(metrics.bearing_x),
+                        bearing_y: i64(metrics.bearing_y),
                         pixels: pixels,
                     };
                 }
