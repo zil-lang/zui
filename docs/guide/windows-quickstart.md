@@ -1,0 +1,98 @@
+# Windows x64 2D 桌面应用快速上手指南
+
+本指南面向希望在 **Windows x64** 上直接体验或二次开发 ZUI 2D 桌面应用的开发者：无需了解 Win32 `WndProc` / `WNDCLASSEXW` / 消息循环细节，业务代码完全与平台解耦。
+
+---
+
+## 1. 零开发环境直接体验（下载预编译 `.zip`）
+
+每次 GitHub Actions `Windows x64` 工作流运行后都会自动产出离线包 **`zui-windows-x64-desktop-kit`**（`.zip`），可在任意干净的 Windows 10/11 x64 机器上直接运行，**无需安装 Visual Studio、LLVM 或 ZIL**：
+
+1. 在仓库 Actions 页面打开最新一次 `ZUI Cross-Platform CI` 运行，下载 Artifact **`zui-windows-x64-desktop-kit`**。
+2. 解压 `zui-windows-x64-desktop-kit.zip`，内含：
+   - `win_starter_app.exe` — 独立 2D 任务工作台 Starter 应用（工具栏 + 实时筛选列表 + 详情表单 + 确认弹层）。
+   - `inspector_win32_live.exe` — ZUI 回放对比检查器桌面版。
+   - `samples/` — 真实 `.zrec` 回放示例数据。
+   - `README-WINDOWS.txt` — 离线运行说明与当前能力边界。
+   - `MANIFEST.json` — Git SHA、ZIL 编译器提交号、文件大小与 SHA-256 校验值。
+3. **直接双击 `win_starter_app.exe`** 即可启动 `1024x680` HiDPI 桌面窗口；也可在终端运行自动化实窗验证并导出截图：
+
+```powershell
+.\win_starter_app.exe --smoke-hwnd --out-ppm starter_frame.ppm
+.\win_starter_app.exe --smoke-hwnd --dpi-test-scale 1.5 --out-ppm starter_150dpi.ppm
+```
+
+---
+
+## 2. 架构分层：业务代码 0 行 Win32
+
+ZUI 将 Win32 窗口宿主封装为可复用库 [`packages/zui_win32_desktop`](../../packages/zui_win32_desktop)，让业务应用彻底告别复制粘贴 Win32 样板代码：
+
+```text
+packages/zui_win32_desktop/
+  ├── lib.zil                # 跨平台共享层（Linux/Windows 均可单测，0 个 Win32 extern）：
+  │                          #   DesktopWindowConfig / DesktopInputEvent / DesktopFrameStats
+  │                          #   BGRA32 top-down DIB 打包、DPI 坐标换算、UTF-16 代理对解码、Smoke 脚本驱动
+  ├── win32_hwnd_runner.zil  # Win32 HWND 宿主（RegisterClassExW / CreateWindowExW / WndProc /
+  │                          #   WM_DPICHANGED SetWindowPos / StretchDIBits / GetDpiForWindow / WaitMessage）
+  └── test_win32_desktop.zil # 跨平台单测
+
+apps/win_starter_app/
+  ├── app_page.zil           # 业务开发者唯一需要修改的 UI 与状态文件（0 行 Win32 / 0 行 WndProc！）
+  ├── main.zil               # 极薄入口：解析 CLI 参数并调用 zui_win32_desktop.win32_hwnd_runner
+  └── test_starter_app.zil   # 跨平台业务单测（在 Linux 与 Windows 上均可运行）
+```
+
+> **依赖纯净度**：`apps/win_starter_app` 与 `packages/zui_win32_desktop` **不依赖** `zui_inspector_core`，**不使用**任何 `dlopen`/`dlsym`/`dlclose`，仅链接标准 Windows 系统库 `user32.lib`、`gdi32.lib`、`kernel32.lib`。
+
+---
+
+## 3. 单命令从源码构建（PowerShell）
+
+### 前置依赖
+
+- Windows 10/11 x64
+- 已编译好的 `zil.exe`（位于 `PATH`、`..\zil\target\release\zil.exe` 或通过 `-ZilPath` 指定）
+- Visual Studio C++ Build Tools（MSVC SDK）+ Clang / `lld-link`
+
+### 一键构建与运行
+
+```powershell
+# 1. 一键编译 Release (O2) 可执行文件（打印首次编译耗时与 SHA-256）
+pwsh -File tools/build_win_starter.ps1
+
+# 2. 编译并立即启动桌面窗口
+pwsh -File tools/build_win_starter.ps1 -Run
+
+# 3. 编译并运行实窗 HWND 自动化冒烟测试（含 PPM 帧导出校验）
+pwsh -File tools/build_win_starter.ps1 -Smoke
+
+# 4. 测量首次编译 vs 单行 UI 标题修改后的增量重编耗时，并实跑新产物断言新标题生效（自动恢复源码，不污染 git 状态）
+pwsh -File tools/build_win_starter.ps1 -MeasureIncremental
+```
+
+---
+
+## 4. 如何基于 Starter 开发自己的界面
+
+只需编辑 [`apps/win_starter_app/app_page.zil`](../../apps/win_starter_app/app_page.zil)：
+
+- **工具栏（100% / 125% / 150% DPI 自适应零裁切）**：应用标题（`app_title_text()` 单行常量）、中英文实时搜索框、深色/浅色 OKLCH 主题切换、`+ 新建任务`、`打开确认弹层`。
+- **可筛选 / 可选列表**：支持点击选中、`↑`/`↓` 方向键导航与列表区域内鼠标滚轮切换；重复点击当前已选中项严格不丢草稿。
+- **详情表单（按 `task_id` 持久化未保存草稿）**：支持真实光标与 Backspace 的标题/备注输入框、状态切换开关、可拖拽优先级滑条、`保存修改（内存）` 与 `撤销`（明确提示「当前为内存事务保存，未写磁盘」）；切换任务或筛选时自动暂存并还原各任务未保存草稿与选区。
+- **模态确认弹层**：打开后阻断底层控件点击，按 `Esc` 或点击取消关闭弹层并**自动将焦点恢复到原触发按钮**。
+
+修改后即可直接运行跨平台单元测试（Linux / Windows 均支持）：
+
+```bash
+zil lock apps/win_starter_app
+zil test apps/win_starter_app --json
+```
+
+---
+
+## 5. 当前能力边界说明（诚实基线）
+
+- **字体光栅化**：当前 Windows x64 独立可执行包为保持零外部 DLL 与零 `dlopen`，默认使用 ZUI 内置程序化后备字形（procedural fallback glyphs）；待 Win32 GDI32 / DirectWrite 系统字体光栅器 PR 合入后即可自动切换系统 ClearType/微软雅黑字形。
+- **持久化方式**：Starter 示例中的「保存修改（内存）」与「撤销」均为内存事务快照，**不会写入本地磁盘文件**；如需落盘持久化，可在 `app_page.zil` 的 `save_draft_in_memory()` 中接入 `std.fs` 或 Win32 原子写入。
+- **渲染路径**：软件线性光 2D 光栅化 + Top-Down 32-bit BGRA `StretchDIBits`，兼容所有 Windows x64 显卡、虚拟机与远程桌面环境，空闲时通过 `WaitMessage()` 保持 0% CPU 占用。

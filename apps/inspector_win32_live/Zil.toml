@@ -11,3 +11,4 @@ zui_controls = { path = "../../packages/zui_controls" }
 zui_timeline = { path = "../../packages/zui_timeline" }
 zui_inspector_core = { path = "../../packages/zui_inspector_core" }
 zui_platform_win32 = { path = "../../packages/zui_platform_win32" }
+zui_win32_font = { path = "../../packages/zui_win32_font" }

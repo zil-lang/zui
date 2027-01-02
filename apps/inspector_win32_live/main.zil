@@ -4,7 +4,7 @@
 // `GetMessageW`/`PeekMessageW` + `BeginPaint`/`StretchDIBits`/`EndPaint` + `CreateFileW` atomic I/O).
 //
 // Architectural invariants:
-// - ZERO `dlopen` / `dlsym` / `dlclose` (uses `win32.create_win32_font_registry()`).
+// - ZERO `dlopen` / `dlsym` / `dlclose` (uses native Win32 GDI32 `win_fonts.create_native_win32_gdi_font_registry()`).
 // - Real Win32 kernel-atomic `CreateFileW(..., CREATE_NEW=1u32, ...)` exclusive temp-file creation.
 // - Prepare-time checked presentation (`render_frame_bundle_with_writer` -> `package_dib_checked` ->
 //   `BeginPaint` + `StretchDIBits` + `EndPaint` -> `present_dib_packet`).
@@ -23,6 +23,7 @@ import zui_controls;
 import zui_timeline;
 import zui_inspector_core;
 import zui_platform_win32 as win32;
+import zui_win32_font.gdi32_win_bindings as win_fonts;
 
 // ===== 1. Win32 x64 Native Structs & Direct OS FFI Declarations =====
 
@@ -1114,7 +1115,7 @@ pub fn main() -> i32 {
     var host = win32.Win32Host.new(1u64, f64(client_w), f64(client_h), 96u32);
     var core = zui_inspector_core.InspectorCore.new_with_fonts(
         host.driver~,
-        win32.create_win32_font_registry(),
+        win_fonts.create_native_win32_gdi_font_registry(),
     );
     core.set_path_match_policy(zui_inspector_core.PathMatchPolicy.WindowsCaseInsensitive);
     core.set_protected_output_paths(
@@ -1467,7 +1468,9 @@ pub fn main() -> i32 {
         let _ = io.print(" selected=");
         let _ = io.print_i64(final_selected);
         let _ = io.print(" tree_rebuilds=");
-        let _ = io.println_i64(i64(final_rebuilds));
+        let _ = io.print_i64(i64(final_rebuilds));
+        let _ = io.print(" gdi32_fonts=");
+        let _ = io.println_i64(if core.fonts.has_system_glyph_backend() { 1 } else { 0 });
     }
 
     return 0;

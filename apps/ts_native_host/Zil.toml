@@ -3,12 +3,5 @@ root = "main.zil"
 tests = ["test_ts_native_host.zil"]
 
 [dependencies]
-zui_abi = { path = "../../packages/zui_abi" }
-zui_core = { path = "../../packages/zui_core" }
-zui_style = { path = "../../packages/zui_style" }
-zui_text = { path = "../../packages/zui_text" }
-zui_2d = { path = "../../packages/zui_2d" }
-zui_controls = { path = "../../packages/zui_controls" }
-zui_host = { path = "../../packages/zui_host" }
-zui_ts_bridge = { path = "../../packages/zui_ts_bridge" }
+zui_ts_host_core = { path = "../../packages/zui_ts_host_core" }
 zui_platform_linux = { path = "../../packages/zui_platform_linux" }

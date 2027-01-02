@@ -8,6 +8,7 @@
 // `zui_host.SemanticsTree`.
 
 import { spawn } from 'node:child_process';
+import path from 'node:path';
 import readline from 'node:readline';
 import {
   loadPortableComponentFile,
@@ -229,7 +230,7 @@ export async function runNativeZuiTargetScript(binaryPath, tsComponentPath, step
 
       let renderInfo = null;
       if (step.ppmName && ppmDir) {
-        const ppmPath = `${ppmDir}/${step.ppmName}`;
+        const ppmPath = path.join(ppmDir, step.ppmName);
         renderInfo = await client.renderPpm(ppmPath);
         renderInfo.ppm_path = ppmPath;
         renderInfo.step = step.name;
