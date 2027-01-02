@@ -13,6 +13,7 @@
 //     SAME VkRenderPass, and SAME borrowed `ZuiVulkanRenderer` intact across frames!
 
 import std.fs as fs;
+import zui_abi;
 import zui_gfx;
 import zui_vulkan_backend as zui_vk;
 
@@ -396,6 +397,13 @@ fn push_3d_vertex(out: Vec<zui_vk.Host3DVertex>~, x: f32, y: f32, z: f32, r: f32
     out.push(zui_vk.Host3DVertex { x: x, y: y, z: z, _pad0: 0.0f32, r: r, g: g, b: b, a: a });
 }
 
+fn push_3d_vertex_srgb(out: Vec<zui_vk.Host3DVertex>~, x: f32, y: f32, z: f32, sr: f32, sg: f32, sb: f32, a: f32) {
+    let lr = f32(zui_abi.srgb_channel_to_linear(f64(sr)));
+    let lg = f32(zui_abi.srgb_channel_to_linear(f64(sg)));
+    let lb = f32(zui_abi.srgb_channel_to_linear(f64(sb)));
+    out.push(zui_vk.Host3DVertex { x: x, y: y, z: z, _pad0: 0.0f32, r: lr, g: lg, b: lb, a: a });
+}
+
 fn wrap_pi(angle: f64) -> f64 {
     let pi = 3.141592653589793;
     let two_pi = 6.283185307179586;
@@ -467,6 +475,8 @@ pub struct VulkanHostContext {
     pub width: u32,
     pub height: u32,
     pub color_format: u32,
+    pub color_encoding: zui_vk.TargetColorEncoding,
+    pub channel_order: zui_vk.TargetChannelOrder,
     pub adapter: zui_vk.VulkanAdapterInfo,
     pub host_queue_submits: u64,
     pub begin_cmd_calls: u64,
@@ -515,6 +525,10 @@ pub struct VulkanHostContext {
 
 impl VulkanHostContext {
     fn create_target_resources(self~, width: u32, height: u32) -> bool {
+        let fmt_info = zui_vk.inspect_offscreen_color_format(self.color_format);
+        if !fmt_info.supported || fmt_info.bytes_per_pixel != 4u32 || width == 0u32 || height == 0u32 {
+            return false;
+        }
         let dt = self.dt match {
             Option.Some(t) => { t }
             Option.None() => { return false; }
@@ -584,7 +598,7 @@ impl VulkanHostContext {
             return false;
         }
 
-        let rb_bytes = u64(width) * u64(height) * 4u64;
+        let rb_bytes = u64(width) * u64(height) * u64(fmt_info.bytes_per_pixel);
         self.readback_buf = create_host_visible_buffer(dt^, self.device, self.mem_props^, rb_bytes, 2u32);
         if self.readback_buf.buf == 0u64 {
             return false;
@@ -622,6 +636,21 @@ impl VulkanHostContext {
     }
 
     pub fn create(width: u32, height: u32, shader_dir: [u8]^) -> VulkanHostContext {
+        return VulkanHostContext.create_with_format(
+            width,
+            height,
+            shader_dir,
+            zui_vk.vk_format_r8g8b8a8_srgb()
+        );
+    }
+
+    pub fn create_with_format(
+        width: u32,
+        height: u32,
+        shader_dir: [u8]^,
+        color_format: u32
+    ) -> VulkanHostContext {
+        let fmt_info = zui_vk.inspect_offscreen_color_format(color_format);
         let ns_seed = zui_vk.monotonic_now_ns();
         let base_rid = (ns_seed & 281474976710655u64) << 16u64;
         let start_rid = if base_rid != 0u64 { base_rid +% 7u64 } else { 65543u64 };
@@ -629,7 +658,9 @@ impl VulkanHostContext {
             ready: false,
             width: width,
             height: height,
-            color_format: zui_vk.vk_format_r8g8b8a8_unorm(),
+            color_format: color_format,
+            color_encoding: fmt_info.encoding,
+            channel_order: fmt_info.channel_order,
             adapter: zui_vk.VulkanAdapterInfo.empty(),
             host_queue_submits: 0u64,
             begin_cmd_calls: 0u64,
@@ -671,6 +702,9 @@ impl VulkanHostContext {
             host_3d_pipeline: 0u64,
             host_3d_vbuf: HostBufferAlloc.empty(),
         };
+        if !fmt_info.supported || fmt_info.bytes_per_pixel != 4u32 || width == 0u32 || height == 0u32 {
+            return h;
+        }
         if !zui_gfx.verify_gpu_instance_abi_layout() { return h; }
 
         h.vk_lib = vk_dlopen("libvulkan.so.1");
@@ -933,35 +967,36 @@ impl VulkanHostContext {
         h.host_3d_vbuf = create_host_visible_buffer(dt^, h.device, h.mem_props^, 4096u64, 128u32);
         if h.host_3d_vbuf.buf == 0u64 { let _ = h.destroy(); return h; }
 
-        // Host 3D scene geometry using typed #[align(16)] 32B `Host3DVertex` structs:
+        // Host 3D scene geometry using typed #[align(16)] 32B `Host3DVertex` structs
+        // (vertex colors converted sRGB -> linear light so host_3d_scene.frag outputs linear light):
         //   0..6:   3D horizon/ground quad (bottom 3D floor visible below & right of HUD)
         //   6..12:  3D camera-rotated emerald prism + coral/violet beacon in right/bottom 3D space
         //   12..15: 3D foreground gold marker drawn AFTER ZUI HUD returns (overlaps HUD bottom-right corner!)
         var verts: Vec<zui_vk.Host3DVertex> = Vec.new();
         // Ground quad (0..6)
-        push_3d_vertex(verts~, -0.96f32, 0.36f32, 0.6f32,  0.09f32, 0.34f32, 0.44f32, 1.0f32);
-        push_3d_vertex(verts~,  0.96f32, 0.36f32, 0.6f32,  0.11f32, 0.42f32, 0.48f32, 1.0f32);
-        push_3d_vertex(verts~,  0.96f32, 0.94f32, 0.6f32,  0.06f32, 0.22f32, 0.30f32, 1.0f32);
-        push_3d_vertex(verts~, -0.96f32, 0.36f32, 0.6f32,  0.09f32, 0.34f32, 0.44f32, 1.0f32);
-        push_3d_vertex(verts~,  0.96f32, 0.94f32, 0.6f32,  0.06f32, 0.22f32, 0.30f32, 1.0f32);
-        push_3d_vertex(verts~, -0.96f32, 0.94f32, 0.6f32,  0.06f32, 0.22f32, 0.30f32, 1.0f32);
+        push_3d_vertex_srgb(verts~, -0.96f32, 0.36f32, 0.6f32,  0.09f32, 0.34f32, 0.44f32, 1.0f32);
+        push_3d_vertex_srgb(verts~,  0.96f32, 0.36f32, 0.6f32,  0.11f32, 0.42f32, 0.48f32, 1.0f32);
+        push_3d_vertex_srgb(verts~,  0.96f32, 0.94f32, 0.6f32,  0.06f32, 0.22f32, 0.30f32, 1.0f32);
+        push_3d_vertex_srgb(verts~, -0.96f32, 0.36f32, 0.6f32,  0.09f32, 0.34f32, 0.44f32, 1.0f32);
+        push_3d_vertex_srgb(verts~,  0.96f32, 0.94f32, 0.6f32,  0.06f32, 0.22f32, 0.30f32, 1.0f32);
+        push_3d_vertex_srgb(verts~, -0.96f32, 0.94f32, 0.6f32,  0.06f32, 0.22f32, 0.30f32, 1.0f32);
 
         // Camera-driven 3D emerald/cyan hero prism (6..9, model space around origin)
-        push_3d_vertex(verts~,  0.00f32, -0.58f32, 0.3f32,  0.12f32, 0.92f32, 0.48f32, 1.0f32);
-        push_3d_vertex(verts~,  0.34f32,  0.46f32, 0.3f32,  0.08f32, 0.78f32, 0.90f32, 1.0f32);
-        push_3d_vertex(verts~, -0.34f32,  0.46f32, 0.3f32,  0.20f32, 0.86f32, 0.36f32, 1.0f32);
+        push_3d_vertex_srgb(verts~,  0.00f32, -0.58f32, 0.3f32,  0.12f32, 0.92f32, 0.48f32, 1.0f32);
+        push_3d_vertex_srgb(verts~,  0.34f32,  0.46f32, 0.3f32,  0.08f32, 0.78f32, 0.90f32, 1.0f32);
+        push_3d_vertex_srgb(verts~, -0.34f32,  0.46f32, 0.3f32,  0.20f32, 0.86f32, 0.36f32, 1.0f32);
 
         // Camera-driven 3D coral/violet secondary wing (9..12, model space around origin)
-        push_3d_vertex(verts~, -0.10f32, -0.40f32, 0.25f32, 0.96f32, 0.32f32, 0.52f32, 1.0f32);
-        push_3d_vertex(verts~,  0.38f32, -0.05f32, 0.25f32, 0.98f32, 0.66f32, 0.22f32, 1.0f32);
-        push_3d_vertex(verts~,  0.08f32,  0.52f32, 0.25f32, 0.56f32, 0.32f32, 0.94f32, 1.0f32);
+        push_3d_vertex_srgb(verts~, -0.10f32, -0.40f32, 0.25f32, 0.96f32, 0.32f32, 0.52f32, 1.0f32);
+        push_3d_vertex_srgb(verts~,  0.38f32, -0.05f32, 0.25f32, 0.98f32, 0.66f32, 0.22f32, 1.0f32);
+        push_3d_vertex_srgb(verts~,  0.08f32,  0.52f32, 0.25f32, 0.56f32, 0.32f32, 0.94f32, 1.0f32);
 
         // Foreground 3D gold marker (12..15): overlaps bottom-right corner of HUD rect (24..504, 24..364)
         // At 768x480: logical (486, 352) is strictly inside BOTH HUD rect and this gold triangle!
         // At 960x600 (125% HiDPI): physical (607, 440) is strictly inside BOTH HUD rect and this gold triangle!
-        push_3d_vertex(verts~,  0.26f32,  0.38f32, 0.1f32,  1.00f32, 0.84f32, 0.08f32, 1.0f32);
-        push_3d_vertex(verts~,  0.44f32,  0.64f32, 0.1f32,  1.00f32, 0.84f32, 0.08f32, 1.0f32);
-        push_3d_vertex(verts~,  0.14f32,  0.64f32, 0.1f32,  1.00f32, 0.84f32, 0.08f32, 1.0f32);
+        push_3d_vertex_srgb(verts~,  0.26f32,  0.38f32, 0.1f32,  1.00f32, 0.84f32, 0.08f32, 1.0f32);
+        push_3d_vertex_srgb(verts~,  0.44f32,  0.64f32, 0.1f32,  1.00f32, 0.84f32, 0.08f32, 1.0f32);
+        push_3d_vertex_srgb(verts~,  0.14f32,  0.64f32, 0.1f32,  1.00f32, 0.84f32, 0.08f32, 1.0f32);
 
         let vsl = verts.as_slice();
         trust {
@@ -1278,9 +1313,52 @@ impl VulkanHostContext {
         };
     }
 
-    pub fn readback_rgba(self^) -> Vec<u8> {
+    pub fn has_any_vulkan_handles(self^) -> bool {
+        return self.vk_lib != c_null()
+            || self.instance != c_null()
+            || self.device != c_null()
+            || self.color_image != 0u64
+            || self.color_view != 0u64
+            || self.render_pass != 0u64
+            || self.framebuffer != 0u64
+            || self.readback_buf.buf != 0u64;
+    }
+
+    pub fn target_encoding(self^) -> zui_vk.TargetColorEncoding {
+        return self.color_encoding;
+    }
+
+    pub fn target_channel_order(self^) -> zui_vk.TargetChannelOrder {
+        return self.channel_order;
+    }
+
+    pub fn readback_raw_pixels(self^) -> Vec<u8> {
         let total = i64(self.width) * i64(self.height) * 4;
         return copy_mapped_to_vec(self.readback_buf.mapped, total);
+    }
+
+    pub fn readback_raw_rgba(self^) -> Vec<u8> {
+        return self.readback_raw_pixels();
+    }
+
+    pub fn readback_normalized_rgba(self^) -> Vec<u8> {
+        let raw = self.readback_raw_pixels();
+        return zui_vk.normalize_target_pixels_to_rgba(raw.as_slice(), self.width, self.height, self.channel_order);
+    }
+
+    pub fn readback_display_srgb_rgba(self^) -> Vec<u8> {
+        let raw = self.readback_raw_pixels();
+        return zui_vk.convert_rgba_to_display_srgb8_with_order(
+            raw.as_slice(),
+            self.width,
+            self.height,
+            self.color_encoding,
+            self.channel_order
+        );
+    }
+
+    pub fn readback_rgba(self^) -> Vec<u8> {
+        return self.readback_raw_rgba();
     }
 
     fn raw_device_wait_idle_rc(self~) -> i32 {
@@ -1399,50 +1477,43 @@ impl VulkanHostContext {
     }
 }
 
-fn push_decimal_u64(out: Vec<u8>~, v: u64) {
-    if v == 0u64 {
-        out.push(48u8);
-        return;
-    }
-    var digits: Vec<u8> = Vec.new();
-    var n = v;
-    while n > 0u64 {
-        digits.push(u8(48u64 + (n % 10u64)));
-        n = n / 10u64;
-    }
-    var i = digits.len() - 1;
-    while i >= 0 {
-        out.push(digits.as_slice()[i]);
-        i -= 1;
-    }
+pub fn encode_display_srgb_ppm_with_order(
+    raw: [u8]^,
+    width: u32,
+    height: u32,
+    encoding: zui_vk.TargetColorEncoding,
+    channel_order: zui_vk.TargetChannelOrder
+) -> Vec<u8> {
+    return zui_vk.encode_display_srgb_ppm_with_order(raw, width, height, encoding, channel_order);
+}
+
+pub fn encode_display_srgb_ppm(
+    rgba: [u8]^,
+    width: u32,
+    height: u32,
+    encoding: zui_vk.TargetColorEncoding
+) -> Vec<u8> {
+    return zui_vk.encode_display_srgb_ppm(rgba, width, height, encoding);
+}
+
+pub fn write_display_ppm(
+    raw: [u8]^,
+    width: u32,
+    height: u32,
+    encoding: zui_vk.TargetColorEncoding,
+    channel_order: zui_vk.TargetChannelOrder,
+    path: [u8]^
+) -> bool {
+    return zui_vk.write_display_ppm(raw, width, height, encoding, channel_order, path);
 }
 
 pub fn write_rgba_ppm(rgba: [u8]^, width: u32, height: u32, path: [u8]^) -> bool {
-    if width == 0u32 || height == 0u32 { return false; }
-    let count = i64(width) * i64(height);
-    if rgba.len() < count * 4 { return false; }
-
-    var out: Vec<u8> = Vec.new();
-    let _ = out.reserve(32 + count * 3);
-    out.push(80u8);
-    out.push(54u8);
-    out.push(10u8);
-    push_decimal_u64(out~, u64(width));
-    out.push(32u8);
-    push_decimal_u64(out~, u64(height));
-    out.push(10u8);
-    out.push(50u8); out.push(53u8); out.push(53u8); out.push(10u8);
-
-    var i: i64 = 0;
-    while i < count {
-        let at = i * 4;
-        out.push(rgba[at]);
-        out.push(rgba[at + 1]);
-        out.push(rgba[at + 2]);
-        i += 1;
-    }
-    return fs.write_bytes(path, out.as_slice()) match {
-        .ok(_) => { true }
-        .err(_) => { false }
-    };
+    return write_display_ppm(
+        rgba,
+        width,
+        height,
+        zui_vk.TargetColorEncoding.Srgb8,
+        zui_vk.TargetChannelOrder.Rgba,
+        path
+    );
 }
