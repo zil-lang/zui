@@ -98,7 +98,7 @@ if [[ -z "$RESOLVED_CJK_FONT" ]]; then
 fi
 echo "PASS: CJK font available at $RESOLVED_CJK_FONT"
 
-# 2. Strictly verified test execution across all 19 ZUI targets (immune to false-PASS returns)
+# 2. Strictly verified test execution across all 20 ZUI targets (immune to false-PASS returns)
 python3 "$ROOT/tools/verify_ci_tests.py" \
   --zil "$ZIL" \
   --root "$ROOT" \
@@ -120,7 +120,29 @@ python3 "$ROOT/tools/verify_ci_tests.py" \
   packages/zui_devtools \
   packages/zui_inspector_core \
   apps/replay_inspector \
-  apps/inspector_win32
+  apps/inspector_win32 \
+  apps/ts_native_host
+
+# 2b. Workstream W5: Same-source TypeScript dual-target parity (In-memory DOM model + Real Chrome DOM + Zero-WebView Native ZUI)
+if [[ -f "$ROOT/tools/ts_dual_target/verify_dual_target.mjs" ]]; then
+  echo "--- W5 Same-Source TypeScript Dual-Target Parity Check ---"
+  if command -v node >/dev/null 2>&1; then
+    NODE_VER="$(node -v 2>/dev/null || true)"
+    NODE_MAJOR="${NODE_VER#v}"
+    NODE_MAJOR="${NODE_MAJOR%%.*}"
+    if [[ "$NODE_MAJOR" =~ ^[0-9]+$ ]] && (( NODE_MAJOR >= 22 )); then
+      W5_EXTRA_ARGS=()
+      if [[ -x "/usr/bin/google-chrome" ]] || command -v google-chrome >/dev/null 2>&1 || command -v chromium >/dev/null 2>&1 || command -v chromium-browser >/dev/null 2>&1; then
+        W5_EXTRA_ARGS+=("--require-browser")
+      fi
+      ZIL="$ZIL" node --experimental-strip-types "$ROOT/tools/ts_dual_target/verify_dual_target.mjs" "${W5_EXTRA_ARGS[@]}"
+    else
+      echo "SKIP: W5 dual-target TS runner requires Node.js >= 22 (found '${NODE_VER:-unknown}'); apps/ts_native_host ZIL tests already passed above."
+    fi
+  else
+    echo "SKIP: node not found on PATH; apps/ts_native_host ZIL tests already passed above."
+  fi
+fi
 
 # 3. Architectural boundary check
 echo "--- Architectural Boundary Check: no shared/linux/app dependency on zui_platform_win32 ---"
