@@ -2,8 +2,8 @@
 //
 // Thin Windows x64 OS entrypoint sharing the EXACT SAME platform-neutral `zui_ts_host_core.TsNativeHost`
 // as Linux (`apps/ts_native_host`), wired to:
-//   - Platform-neutral `zui_text.FontRegistry.with_procedural_fallback()` via a 1-line `create_win32_host_fonts()`
-//     injection point ready for Win32 GDI32 system fonts (`zui_win32_font`) once PR #20 lands on `main`
+//   - Real native Windows `gdi32.dll` system fonts (`zui_win32_font.gdi32_win_bindings.create_native_win32_gdi_font_registry()`)
+//     for Segoe UI + Microsoft YaHei UI + SimSun + Consolas Latin/CJK glyph rasterization
 //   - Direct `kernel32.dll` `GetStdHandle` / `ReadFile` / `WriteFile` binary stdin/stdout JSON-Lines IPC
 //   - ZERO `dlopen` / `dlsym` / `dlclose`, ZERO POSIX FFI, ZERO third-party DLLs!
 
@@ -12,6 +12,7 @@ import std.fs;
 import std.io;
 import zui_text;
 import zui_ts_host_core as host_core;
+import zui_win32_font.gdi32_win_bindings as win32_gdi_fonts;
 
 // Standard Windows `kernel32.dll` pipe/file I/O exports (binary, zero CRLF translation).
 extern "C" fn GetStdHandle(n_std_handle: u32) -> i64;
@@ -33,10 +34,9 @@ extern "C" fn WriteFile(
 fn win_std_input_handle() -> u32 { return 4294967286u32; }  // (DWORD)-10 = STD_INPUT_HANDLE
 fn win_std_output_handle() -> u32 { return 4294967285u32; } // (DWORD)-11 = STD_OUTPUT_HANDLE
 
-// 1-line font backend injection point:
-// Replace with `win_fonts.create_native_win32_gdi_font_registry()` once `zui_win32_font` (#20) lands on `main`.
+// Native Windows GDI32 system font backend (Segoe UI + Microsoft YaHei UI + SimSun + Consolas).
 fn create_win32_host_fonts() -> zui_text.FontRegistry {
-    return zui_text.FontRegistry.with_procedural_fallback();
+    return win32_gdi_fonts.create_native_win32_gdi_font_registry();
 }
 
 fn write_line_stdout(stdout_handle: i64, data: [u8]^) {
