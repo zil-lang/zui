@@ -249,11 +249,12 @@ pub fn vk_format_r32g32b32_sfloat() -> u32 { return 106u32; }
 pub fn vk_format_r32g32b32a32_sfloat() -> u32 { return 109u32; }
 
 // Explicit render-target color encoding ownership (v0.6.2 §5.4):
-//   - `Srgb8` (e.g. VK_FORMAT_R8G8B8A8_SRGB = 43): GPU decodes dst sRGB->linear for linear-light
-//     blending and encodes linear->sRGB on write with full 8-bit dark-tone precision. Display export
-//     copies RGB verbatim WITHOUT double-encoding.
-//   - `LinearUnorm8` (e.g. VK_FORMAT_R8G8B8A8_UNORM = 37): borrowed linear target; raw readback
-//     preserves linear bytes for numeric checks, and display export applies IEC 61966-2-1 linear->sRGB ONCE.
+//   - `Srgb8` (e.g. VK_FORMAT_R8G8B8A8_SRGB = 43, VK_FORMAT_B8G8R8A8_SRGB = 50): GPU decodes dst
+//     sRGB->linear for linear-light blending and encodes linear->sRGB on write with full 8-bit
+//     dark-tone precision. Display export preserves sRGB values WITHOUT double-encoding.
+//   - `LinearUnorm8` (e.g. VK_FORMAT_R8G8B8A8_UNORM = 37, VK_FORMAT_B8G8R8A8_UNORM = 44): borrowed
+//     linear target; raw readback preserves linear bytes for numeric checks, and display export
+//     applies IEC 61966-2-1 linear->sRGB ONCE.
 pub enum TargetColorEncoding {
     Srgb8,
     LinearUnorm8,
@@ -271,11 +272,91 @@ pub fn target_color_encoding_eq(a: TargetColorEncoding, b: TargetColorEncoding) 
     return ta == tb;
 }
 
-pub fn encoding_from_vk_format(fmt: u32) -> TargetColorEncoding {
-    if fmt == vk_format_r8g8b8a8_srgb() || fmt == vk_format_b8g8r8a8_srgb() {
-        return TargetColorEncoding.Srgb8;
+// Explicit render-target memory channel order for 4-byte offscreen color targets:
+//   - `Rgba`: byte order [R, G, B, A] (VK_FORMAT_R8G8B8A8_UNORM = 37, VK_FORMAT_R8G8B8A8_SRGB = 43)
+//   - `Bgra`: byte order [B, G, R, A] (VK_FORMAT_B8G8R8A8_UNORM = 44, VK_FORMAT_B8G8R8A8_SRGB = 50)
+pub enum TargetChannelOrder {
+    Rgba,
+    Bgra,
+}
+
+pub fn target_channel_order_eq(a: TargetChannelOrder, b: TargetChannelOrder) -> bool {
+    let ta = a match {
+        TargetChannelOrder.Rgba => 1u32,
+        TargetChannelOrder.Bgra => 2u32,
+    };
+    let tb = b match {
+        TargetChannelOrder.Rgba => 1u32,
+        TargetChannelOrder.Bgra => 2u32,
+    };
+    return ta == tb;
+}
+
+pub struct OffscreenColorFormatInfo {
+    pub supported: bool,
+    pub bytes_per_pixel: u32,
+    pub encoding: TargetColorEncoding,
+    pub channel_order: TargetChannelOrder,
+}
+
+// Authoritative offscreen color format metadata & validation table.
+// Strictly accepts the 4 supported 4-byte formats (37/43/44/50) and rejects all other formats
+// (including 8B/px R16G16B16A16_SFLOAT = 97 or unknown IDs) BEFORE any Vulkan resources are allocated.
+pub fn inspect_offscreen_color_format(vk_format: u32) -> OffscreenColorFormatInfo {
+    if vk_format == vk_format_r8g8b8a8_unorm() {
+        return OffscreenColorFormatInfo {
+            supported: true,
+            bytes_per_pixel: 4u32,
+            encoding: TargetColorEncoding.LinearUnorm8,
+            channel_order: TargetChannelOrder.Rgba,
+        };
     }
-    return TargetColorEncoding.LinearUnorm8;
+    if vk_format == vk_format_r8g8b8a8_srgb() {
+        return OffscreenColorFormatInfo {
+            supported: true,
+            bytes_per_pixel: 4u32,
+            encoding: TargetColorEncoding.Srgb8,
+            channel_order: TargetChannelOrder.Rgba,
+        };
+    }
+    if vk_format == vk_format_b8g8r8a8_unorm() {
+        return OffscreenColorFormatInfo {
+            supported: true,
+            bytes_per_pixel: 4u32,
+            encoding: TargetColorEncoding.LinearUnorm8,
+            channel_order: TargetChannelOrder.Bgra,
+        };
+    }
+    if vk_format == vk_format_b8g8r8a8_srgb() {
+        return OffscreenColorFormatInfo {
+            supported: true,
+            bytes_per_pixel: 4u32,
+            encoding: TargetColorEncoding.Srgb8,
+            channel_order: TargetChannelOrder.Bgra,
+        };
+    }
+    return OffscreenColorFormatInfo {
+        supported: false,
+        bytes_per_pixel: 0u32,
+        encoding: TargetColorEncoding.LinearUnorm8,
+        channel_order: TargetChannelOrder.Rgba,
+    };
+}
+
+pub fn try_encoding_from_vk_format(fmt: u32) -> Option<TargetColorEncoding> {
+    let info = inspect_offscreen_color_format(fmt);
+    if !info.supported {
+        return Option.<TargetColorEncoding>.None();
+    }
+    return Option.<TargetColorEncoding>.Some(info.encoding);
+}
+
+pub fn encoding_from_vk_format(fmt: u32) -> TargetColorEncoding {
+    return inspect_offscreen_color_format(fmt).encoding;
+}
+
+pub fn channel_order_from_vk_format(fmt: u32) -> TargetChannelOrder {
+    return inspect_offscreen_color_format(fmt).channel_order;
 }
 
 pub fn vk_format_label(fmt: u32) -> [u8]^ {
@@ -2202,6 +2283,10 @@ impl ZuiVulkanRenderer {
         return encoding_from_vk_format(self.color_format);
     }
 
+    pub fn target_channel_order(self^) -> TargetChannelOrder {
+        return channel_order_from_vk_format(self.color_format);
+    }
+
     // Initializes ZUI GPU pipelines, R8 glyph atlas, and triple-buffered upload slots on
     // BORROWED host handles. NEVER creates a VkDevice, window, queue, or render pass!
     pub fn init_borrowed(
@@ -3318,7 +3403,9 @@ pub struct GpuRenderResult {
     pub height: u32,
     pub target_format: u32,
     pub target_encoding: TargetColorEncoding,
+    pub channel_order: TargetChannelOrder,
     pub adapter: VulkanAdapterInfo,
+    pub raw_pixels: Vec<u8>,
     pub rgba_pixels: Vec<u8>,
     pub cold_pipeline_create_us: u64,
     pub cold_frame_total_us: u64,
@@ -3351,7 +3438,9 @@ impl GpuRenderResult {
             height: 0u32,
             target_format: vk_format_r8g8b8a8_srgb(),
             target_encoding: TargetColorEncoding.Srgb8,
+            channel_order: TargetChannelOrder.Rgba,
             adapter: VulkanAdapterInfo.empty(),
+            raw_pixels: Vec.new(),
             rgba_pixels: Vec.new(),
             cold_pipeline_create_us: 0u64,
             cold_frame_total_us: 0u64,
@@ -3482,6 +3571,8 @@ pub struct VulkanHostHarness {
     pub width: u32,
     pub height: u32,
     pub color_format: u32,
+    pub color_encoding: TargetColorEncoding,
+    pub channel_order: TargetChannelOrder,
     pub adapter: VulkanAdapterInfo,
     pub host_queue_submits: u64,
     pub device_idle_failed: bool,
@@ -3667,6 +3758,7 @@ impl VulkanHostHarness {
     }
 
     pub fn create_with_format(width: u32, height: u32, shader_dir: [u8]^, color_format: u32) -> VulkanHostHarness {
+        let fmt_info = inspect_offscreen_color_format(color_format);
         let ns_seed = monotonic_now_ns();
         let base_rid = (ns_seed & 281474976710655u64) << 16u64;
         let start_rid = if base_rid != 0u64 { base_rid +% 1u64 } else { 65537u64 };
@@ -3675,6 +3767,8 @@ impl VulkanHostHarness {
             width: width,
             height: height,
             color_format: color_format,
+            color_encoding: fmt_info.encoding,
+            channel_order: fmt_info.channel_order,
             adapter: VulkanAdapterInfo.empty(),
             host_queue_submits: 0u64,
             device_idle_failed: false,
@@ -3705,6 +3799,9 @@ impl VulkanHostHarness {
             host_3d_pipeline: 0u64,
             host_3d_vbuf: VkBufferAlloc.empty(),
         };
+        if !fmt_info.supported || fmt_info.bytes_per_pixel != 4u32 || width == 0u32 || height == 0u32 {
+            return h;
+        }
         if !zui_gfx.verify_gpu_instance_abi_layout() { return h; }
 
         h.vk_lib = vk_dlopen("libvulkan.so.1");
@@ -3987,7 +4084,7 @@ impl VulkanHostHarness {
         trust { rc = (hdt.create_framebuffer)(h.device, fbci.^&, c_null(), h.framebuffer.~&); }
         if rc != 0 { h.destroy(); return h; }
 
-        let rb_bytes = u64(width) * u64(height) * 4u64;
+        let rb_bytes = u64(width) * u64(height) * u64(fmt_info.bytes_per_pixel);
         h.readback_buf = create_host_visible_buffer(dt^, h.device, h.mem_props^, rb_bytes, 2u32); // TRANSFER_DST
         if h.readback_buf.buf == 0u64 { h.destroy(); return h; }
 
@@ -4246,15 +4343,55 @@ impl VulkanHostHarness {
         return zui.on_host_fence_completed(lease);
     }
 
-    pub fn target_encoding(self^) -> TargetColorEncoding {
-        return encoding_from_vk_format(self.color_format);
+    pub fn has_any_vulkan_handles(self^) -> bool {
+        return self.vk_lib != c_null()
+            || self.instance != c_null()
+            || self.device != c_null()
+            || self.color_image != 0u64
+            || self.color_view != 0u64
+            || self.render_pass != 0u64
+            || self.framebuffer != 0u64
+            || self.readback_buf.buf != 0u64;
     }
 
-    // Returns untouched raw framebuffer bytes in the target's native encoding
-    // (`Srgb8` for VK_FORMAT_R8G8B8A8_SRGB, linear UNORM8 for VK_FORMAT_R8G8B8A8_UNORM).
-    pub fn readback_raw_rgba(self^) -> Vec<u8> {
+    pub fn target_encoding(self^) -> TargetColorEncoding {
+        return self.color_encoding;
+    }
+
+    pub fn target_channel_order(self^) -> TargetChannelOrder {
+        return self.channel_order;
+    }
+
+    // Returns untouched raw framebuffer bytes in the target's native channel order & encoding
+    // (RGBA for 37/43, BGRA for 44/50; Srgb8 for 43/50, linear UNORM8 for 37/44).
+    pub fn readback_raw_pixels(self^) -> Vec<u8> {
         let total = i64(self.width) * i64(self.height) * 4;
         return copy_mapped_to_vec(self.readback_buf.mapped, total);
+    }
+
+    pub fn readback_raw_rgba(self^) -> Vec<u8> {
+        return self.readback_raw_pixels();
+    }
+
+    // Normalizes raw readback channel order to [R, G, B, A] ONCE (swizzles BGRA -> RGBA for 44/50),
+    // preserving the target's numeric encoding (sRGB8 for 43/50, linear UNORM8 for 37/44).
+    pub fn readback_normalized_rgba(self^) -> Vec<u8> {
+        let raw = self.readback_raw_pixels();
+        return normalize_target_pixels_to_rgba(raw.as_slice(), self.width, self.height, self.channel_order);
+    }
+
+    // Normalizes raw readback to display-ready sRGB8 [R, G, B, A]:
+    //   - Swizzles BGRA -> RGBA ONCE for 44/50
+    //   - Encodes linear UNORM8 -> sRGB8 ONCE for 37/44; copies sRGB8 verbatim for 43/50.
+    pub fn readback_display_srgb_rgba(self^) -> Vec<u8> {
+        let raw = self.readback_raw_pixels();
+        return convert_rgba_to_display_srgb8_with_order(
+            raw.as_slice(),
+            self.width,
+            self.height,
+            self.color_encoding,
+            self.channel_order
+        );
     }
 
     pub fn readback_rgba(self^) -> Vec<u8> {
@@ -4432,7 +4569,16 @@ fn clone_adapter_info(a: VulkanAdapterInfo^) -> VulkanAdapterInfo {
 
 // Mode 1: Standalone Device Batch Draw (Cold Frame 1 + Steady-State Frame 2)
 pub fn run_standalone_batch_draw(shader_dir: [u8]^, width: u32, height: u32) -> GpuRenderResult {
-    var host = VulkanHostHarness.create(width, height, shader_dir);
+    return run_standalone_batch_draw_with_format(shader_dir, width, height, vk_format_r8g8b8a8_srgb());
+}
+
+pub fn run_standalone_batch_draw_with_format(
+    shader_dir: [u8]^,
+    width: u32,
+    height: u32,
+    color_format: u32
+) -> GpuRenderResult {
+    var host = VulkanHostHarness.create_with_format(width, height, shader_dir, color_format);
     if !host.ready {
         host.destroy();
         return GpuRenderResult.failed(1);
@@ -4530,7 +4676,14 @@ pub fn run_standalone_batch_draw(shader_dir: [u8]^, width: u32, height: u32) -> 
         zui.destroy(); host.destroy(); return GpuRenderResult.failed(15);
     }
     let _ = dev_state.complete_ticket(t2);
-    let rgba = host.readback_raw_rgba();
+    let raw = host.readback_raw_pixels();
+    let rgba = convert_rgba_to_display_srgb8_with_order(
+        raw.as_slice(),
+        width,
+        height,
+        host.color_encoding,
+        host.channel_order
+    );
     let f2_t1 = monotonic_now_ns();
 
     let out = GpuRenderResult {
@@ -4539,8 +4692,10 @@ pub fn run_standalone_batch_draw(shader_dir: [u8]^, width: u32, height: u32) -> 
         width: width,
         height: height,
         target_format: host.color_format,
-        target_encoding: host.target_encoding(),
+        target_encoding: host.color_encoding,
+        channel_order: host.channel_order,
         adapter: clone_adapter_info(host.adapter^),
+        raw_pixels: raw,
         rgba_pixels: rgba,
         cold_pipeline_create_us: zui.cold_pipeline_create_us,
         cold_frame_total_us: if f1_t1 >= f1_t0 { (f1_t1 - f1_t0) / 1000u64 } else { 0u64 },
@@ -4576,7 +4731,16 @@ pub fn run_standalone_batch_draw(shader_dir: [u8]^, width: u32, height: u32) -> 
 //     4. Host rebinds host_3d_scene.spv & draws foreground 3D gold marker AFTER ZUI returns!
 //     5. Host ends render pass, submits once, waits fence, reclaims ZUI slot, reads back GPU pixels!
 pub fn run_borrowed_pass_3d_hud(shader_dir: [u8]^, width: u32, height: u32) -> GpuRenderResult {
-    var host = VulkanHostHarness.create(width, height, shader_dir);
+    return run_borrowed_pass_3d_hud_with_format(shader_dir, width, height, vk_format_r8g8b8a8_srgb());
+}
+
+pub fn run_borrowed_pass_3d_hud_with_format(
+    shader_dir: [u8]^,
+    width: u32,
+    height: u32,
+    color_format: u32
+) -> GpuRenderResult {
+    var host = VulkanHostHarness.create_with_format(width, height, shader_dir, color_format);
     if !host.ready {
         host.destroy();
         return GpuRenderResult.failed(1);
@@ -4679,7 +4843,14 @@ pub fn run_borrowed_pass_3d_hud(shader_dir: [u8]^, width: u32, height: u32) -> G
         zui.destroy(); host.destroy(); return GpuRenderResult.failed(15);
     }
     let _ = dev_state.complete_ticket(t2);
-    let rgba = host.readback_raw_rgba();
+    let raw = host.readback_raw_pixels();
+    let rgba = convert_rgba_to_display_srgb8_with_order(
+        raw.as_slice(),
+        width,
+        height,
+        host.color_encoding,
+        host.channel_order
+    );
     let f2_t1 = monotonic_now_ns();
 
     let out = GpuRenderResult {
@@ -4688,8 +4859,10 @@ pub fn run_borrowed_pass_3d_hud(shader_dir: [u8]^, width: u32, height: u32) -> G
         width: width,
         height: height,
         target_format: host.color_format,
-        target_encoding: host.target_encoding(),
+        target_encoding: host.color_encoding,
+        channel_order: host.channel_order,
         adapter: clone_adapter_info(host.adapter^),
+        raw_pixels: raw,
         rgba_pixels: rgba,
         cold_pipeline_create_us: zui.cold_pipeline_create_us,
         cold_frame_total_us: if f1_t1 >= f1_t0 { (f1_t1 - f1_t0) / 1000u64 } else { 0u64 },
@@ -4889,54 +5062,114 @@ fn push_decimal_u64(out: Vec<u8>~, v: u64) {
     }
 }
 
-// Converts raw framebuffer RGBA bytes into display sRGB8 RGBA bytes with explicit encoding ownership:
-//   - `TargetColorEncoding.Srgb8`: copies bytes verbatim (NEVER double-encodes!).
-//   - `TargetColorEncoding.LinearUnorm8`: applies IEC 61966-2-1 linear->sRGB to RGB ONCE (alpha stays linear).
-pub fn convert_rgba_to_display_srgb8(
-    rgba: [u8]^,
+// Normalizes raw 4-byte-per-pixel target bytes into [R, G, B, A] channel order ONCE:
+//   - `TargetChannelOrder.Rgba`: preserves [R, G, B, A].
+//   - `TargetChannelOrder.Bgra`: swizzles [B, G, R, A] -> [R, G, B, A].
+// Numeric channel encoding (Srgb8 vs LinearUnorm8) is preserved untouched.
+pub fn normalize_target_pixels_to_rgba(
+    raw: [u8]^,
     width: u32,
     height: u32,
-    encoding: TargetColorEncoding
+    channel_order: TargetChannelOrder
 ) -> Vec<u8> {
     var out: Vec<u8> = Vec.new();
     if width == 0u32 || height == 0u32 { return out; }
     let count = i64(width) * i64(height);
-    if rgba.len() < count * 4 { return out; }
+    if raw.len() < count * 4 { return out; }
     let _ = out.reserve(count * 4);
-    let already_srgb = target_color_encoding_eq(encoding, TargetColorEncoding.Srgb8);
+    let is_bgra = target_channel_order_eq(channel_order, TargetChannelOrder.Bgra);
 
     var i: i64 = 0;
     while i < count {
         let at = i * 4;
-        if already_srgb {
-            out.push(rgba[at]);
-            out.push(rgba[at + 1]);
-            out.push(rgba[at + 2]);
-            out.push(rgba[at + 3]);
+        if is_bgra {
+            out.push(raw[at + 2]);
+            out.push(raw[at + 1]);
+            out.push(raw[at]);
+            out.push(raw[at + 3]);
         } else {
-            out.push(linear_unorm8_to_srgb8_channel(rgba[at]));
-            out.push(linear_unorm8_to_srgb8_channel(rgba[at + 1]));
-            out.push(linear_unorm8_to_srgb8_channel(rgba[at + 2]));
-            out.push(rgba[at + 3]);
+            out.push(raw[at]);
+            out.push(raw[at + 1]);
+            out.push(raw[at + 2]);
+            out.push(raw[at + 3]);
         }
         i += 1;
     }
     return out;
 }
 
-// Encodes framebuffer RGBA bytes as binary P6 PPM for display inspection:
-//   - `TargetColorEncoding.Srgb8`: writes sRGB8 RGB bytes directly (ZERO double-encoding!).
-//   - `TargetColorEncoding.LinearUnorm8`: converts linear UNORM8 -> sRGB8 ONCE via `zui_abi` IEC 61966-2-1.
-pub fn encode_display_srgb_ppm(
+// Converts raw framebuffer bytes into display sRGB8 RGBA bytes with explicit encoding & channel order:
+//   - `TargetChannelOrder.Bgra`: swaps B <-> R ONCE into [R, G, B, A].
+//   - `TargetColorEncoding.Srgb8`: copies sRGB8 RGB without double-encoding!
+//   - `TargetColorEncoding.LinearUnorm8`: applies IEC 61966-2-1 linear->sRGB to RGB ONCE (alpha stays linear).
+pub fn convert_rgba_to_display_srgb8_with_order(
+    raw: [u8]^,
+    width: u32,
+    height: u32,
+    encoding: TargetColorEncoding,
+    channel_order: TargetChannelOrder
+) -> Vec<u8> {
+    var out: Vec<u8> = Vec.new();
+    if width == 0u32 || height == 0u32 { return out; }
+    let count = i64(width) * i64(height);
+    if raw.len() < count * 4 { return out; }
+    let _ = out.reserve(count * 4);
+    let already_srgb = target_color_encoding_eq(encoding, TargetColorEncoding.Srgb8);
+    let is_bgra = target_channel_order_eq(channel_order, TargetChannelOrder.Bgra);
+
+    var i: i64 = 0;
+    while i < count {
+        let at = i * 4;
+        let r_raw = if is_bgra { raw[at + 2] } else { raw[at] };
+        let g_raw = raw[at + 1];
+        let b_raw = if is_bgra { raw[at] } else { raw[at + 2] };
+        let a_raw = raw[at + 3];
+        if already_srgb {
+            out.push(r_raw);
+            out.push(g_raw);
+            out.push(b_raw);
+            out.push(a_raw);
+        } else {
+            out.push(linear_unorm8_to_srgb8_channel(r_raw));
+            out.push(linear_unorm8_to_srgb8_channel(g_raw));
+            out.push(linear_unorm8_to_srgb8_channel(b_raw));
+            out.push(a_raw);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+pub fn convert_rgba_to_display_srgb8(
     rgba: [u8]^,
     width: u32,
     height: u32,
     encoding: TargetColorEncoding
 ) -> Vec<u8> {
+    return convert_rgba_to_display_srgb8_with_order(
+        rgba,
+        width,
+        height,
+        encoding,
+        TargetChannelOrder.Rgba
+    );
+}
+
+// Encodes raw framebuffer bytes as binary P6 PPM (RGB) for display inspection:
+//   - `TargetChannelOrder.Bgra`: swaps B <-> R ONCE into RGB order.
+//   - `TargetColorEncoding.Srgb8`: writes sRGB8 RGB bytes directly (ZERO double-encoding!).
+//   - `TargetColorEncoding.LinearUnorm8`: converts linear UNORM8 -> sRGB8 ONCE via `zui_abi` IEC 61966-2-1.
+pub fn encode_display_srgb_ppm_with_order(
+    raw: [u8]^,
+    width: u32,
+    height: u32,
+    encoding: TargetColorEncoding,
+    channel_order: TargetChannelOrder
+) -> Vec<u8> {
     var out: Vec<u8> = Vec.new();
     if width == 0u32 || height == 0u32 { return out; }
     let count = i64(width) * i64(height);
-    if rgba.len() < count * 4 { return out; }
+    if raw.len() < count * 4 { return out; }
 
     let _ = out.reserve(32 + count * 3);
     out.push(80u8); // 'P'
@@ -4949,31 +5182,51 @@ pub fn encode_display_srgb_ppm(
     out.push(50u8); out.push(53u8); out.push(53u8); out.push(10u8); // "255\n"
 
     let already_srgb = target_color_encoding_eq(encoding, TargetColorEncoding.Srgb8);
+    let is_bgra = target_channel_order_eq(channel_order, TargetChannelOrder.Bgra);
     var i: i64 = 0;
     while i < count {
         let at = i * 4;
+        let r_raw = if is_bgra { raw[at + 2] } else { raw[at] };
+        let g_raw = raw[at + 1];
+        let b_raw = if is_bgra { raw[at] } else { raw[at + 2] };
         if already_srgb {
-            out.push(rgba[at]);
-            out.push(rgba[at + 1]);
-            out.push(rgba[at + 2]);
+            out.push(r_raw);
+            out.push(g_raw);
+            out.push(b_raw);
         } else {
-            out.push(linear_unorm8_to_srgb8_channel(rgba[at]));
-            out.push(linear_unorm8_to_srgb8_channel(rgba[at + 1]));
-            out.push(linear_unorm8_to_srgb8_channel(rgba[at + 2]));
+            out.push(linear_unorm8_to_srgb8_channel(r_raw));
+            out.push(linear_unorm8_to_srgb8_channel(g_raw));
+            out.push(linear_unorm8_to_srgb8_channel(b_raw));
         }
         i += 1;
     }
     return out;
 }
 
-pub fn write_display_ppm(
+pub fn encode_display_srgb_ppm(
     rgba: [u8]^,
     width: u32,
     height: u32,
+    encoding: TargetColorEncoding
+) -> Vec<u8> {
+    return encode_display_srgb_ppm_with_order(
+        rgba,
+        width,
+        height,
+        encoding,
+        TargetChannelOrder.Rgba
+    );
+}
+
+pub fn write_display_ppm(
+    raw: [u8]^,
+    width: u32,
+    height: u32,
     encoding: TargetColorEncoding,
+    channel_order: TargetChannelOrder,
     path: [u8]^
 ) -> bool {
-    let ppm = encode_display_srgb_ppm(rgba, width, height, encoding);
+    let ppm = encode_display_srgb_ppm_with_order(raw, width, height, encoding, channel_order);
     if ppm.len() == 0 { return false; }
     return fs.write_bytes(path, ppm.as_slice()) match {
         .ok(_) => { true }
@@ -4984,10 +5237,11 @@ pub fn write_display_ppm(
 pub fn write_result_ppm(res: GpuRenderResult^, path: [u8]^) -> bool {
     if !res.ok || res.width == 0u32 || res.height == 0u32 { return false; }
     return write_display_ppm(
-        res.rgba_pixels.as_slice(),
+        res.raw_pixels.as_slice(),
         res.width,
         res.height,
         res.target_encoding,
+        res.channel_order,
         path
     );
 }

@@ -326,6 +326,7 @@ pub struct InteractiveFrameReport {
     pub phys_height: u32,
     pub target_format: u32,
     pub target_encoding: zui_vk.TargetColorEncoding,
+    pub channel_order: zui_vk.TargetChannelOrder,
     pub dpi_scale: f64,
     pub batches_recorded: u64,
     pub instances_drawn: u64,
@@ -334,6 +335,7 @@ pub struct InteractiveFrameReport {
     pub degraded_missing_glyphs: u64,
     pub gpu_ready_glyphs: u32,
     pub frame_time_us: u64,
+    pub raw_pixels: Vec<u8>,
     pub rgba_pixels: Vec<u8>,
 }
 
@@ -348,6 +350,7 @@ impl InteractiveFrameReport {
             phys_height: 0u32,
             target_format: zui_vk.vk_format_r8g8b8a8_srgb(),
             target_encoding: zui_vk.TargetColorEncoding.Srgb8,
+            channel_order: zui_vk.TargetChannelOrder.Rgba,
             dpi_scale: 1.0,
             batches_recorded: 0u64,
             instances_drawn: 0u64,
@@ -356,6 +359,7 @@ impl InteractiveFrameReport {
             degraded_missing_glyphs: 0u64,
             gpu_ready_glyphs: 0u32,
             frame_time_us: 0u64,
+            raw_pixels: Vec.new(),
             rgba_pixels: Vec.new(),
         };
     }
@@ -447,9 +451,25 @@ impl Interactive3DHudSession {
         logical_h: f64,
         hud_rect: zui_abi.RectF
     ) -> Interactive3DHudSession {
+        return Interactive3DHudSession.create_with_format(
+            shader_dir,
+            logical_w,
+            logical_h,
+            hud_rect,
+            zui_vk.vk_format_r8g8b8a8_srgb()
+        );
+    }
+
+    pub fn create_with_format(
+        shader_dir: [u8]^,
+        logical_w: f64,
+        logical_h: f64,
+        hud_rect: zui_abi.RectF,
+        color_format: u32
+    ) -> Interactive3DHudSession {
         let phys_w = u32(zui_abi.f64_round(logical_w));
         let phys_h = u32(zui_abi.f64_round(logical_h));
-        var host = vctx.VulkanHostContext.create(phys_w, phys_h, shader_dir);
+        var host = vctx.VulkanHostContext.create_with_format(phys_w, phys_h, shader_dir, color_format);
         let root_id = zui_abi.RootId.new(30u64, 1u64);
         let surf_id = zui_abi.SurfaceId.new(30u64, 1u64);
         let dev_id = zui_abi.DeviceId.new(1u64, 1u64);
@@ -463,7 +483,7 @@ impl Interactive3DHudSession {
         if !host.ready {
             let empty_zui = zui_vk.ZuiVulkanRenderer.init_borrowed(
                 c_null(), c_null(), zui_vk.VkMemoryPropsRaw.zero(), 0u64,
-                zui_vk.vk_format_r8g8b8a8_srgb(), shader_dir
+                color_format, shader_dir
             );
             return Interactive3DHudSession {
                 initialized: false,
@@ -1033,7 +1053,14 @@ impl Interactive3DHudSession {
             return InteractiveFrameReport.failed_with_outcome(8, wait_res);
         }
 
-        let rgba = self.host.readback_raw_rgba();
+        let raw = self.host.readback_raw_pixels();
+        let rgba = zui_vk.convert_rgba_to_display_srgb8_with_order(
+            raw.as_slice(),
+            self.host.width,
+            self.host.height,
+            self.host.color_encoding,
+            self.host.channel_order
+        );
         let t1_ns = zui_vk.monotonic_now_ns();
 
         return InteractiveFrameReport {
@@ -1044,7 +1071,8 @@ impl Interactive3DHudSession {
             phys_width: self.host.width,
             phys_height: self.host.height,
             target_format: self.host.color_format,
-            target_encoding: self.host.target_encoding(),
+            target_encoding: self.host.color_encoding,
+            channel_order: self.host.channel_order,
             dpi_scale: self.dpi_scale,
             batches_recorded: self.zui.total_batches_recorded - batches_before,
             instances_drawn: self.zui.total_instances_drawn - insts_before,
@@ -1053,6 +1081,7 @@ impl Interactive3DHudSession {
             degraded_missing_glyphs: prep.degraded_missing_glyphs,
             gpu_ready_glyphs: prep.gpu_ready_glyphs,
             frame_time_us: if t1_ns >= t0_ns { (t1_ns - t0_ns) / 1000u64 } else { 0u64 },
+            raw_pixels: raw,
             rgba_pixels: rgba,
         };
     }
@@ -1309,6 +1338,7 @@ pub struct InteractiveHudRunSummary {
     pub adapter_name: Vec<u8>,
     pub execution_tier: Vec<u8>,
     pub target_format: u32,
+    pub channel_order: zui_vk.TargetChannelOrder,
 }
 
 impl InteractiveHudRunSummary {
@@ -1369,13 +1399,22 @@ impl InteractiveHudRunSummary {
             adapter_name: Vec.new(),
             execution_tier: Vec.new(),
             target_format: zui_vk.vk_format_r8g8b8a8_srgb(),
+            channel_order: zui_vk.TargetChannelOrder.Rgba,
         };
     }
 }
 
 pub fn run_interactive_3d_hud(shader_dir: [u8]^, out_dir: [u8]^) -> InteractiveHudRunSummary {
+    return run_interactive_3d_hud_with_format(shader_dir, out_dir, zui_vk.vk_format_r8g8b8a8_srgb());
+}
+
+pub fn run_interactive_3d_hud_with_format(
+    shader_dir: [u8]^,
+    out_dir: [u8]^,
+    color_format: u32
+) -> InteractiveHudRunSummary {
     let hud_rect = zui_abi.RectF.new(24.0, 24.0, 480.0, 340.0);
-    var session = Interactive3DHudSession.create(shader_dir, 768.0, 480.0, hud_rect);
+    var session = Interactive3DHudSession.create_with_format(shader_dir, 768.0, 480.0, hud_rect, color_format);
     if !session.initialized {
         let _ = session.shutdown();
         return InteractiveHudRunSummary.failed(1);
@@ -1384,6 +1423,7 @@ pub fn run_interactive_3d_hud(shader_dir: [u8]^, out_dir: [u8]^) -> InteractiveH
     let adapter_name = clone_bytes(session.host.adapter.device_name.as_slice());
     let exec_tier = clone_bytes(session.host.adapter.execution_tier_label());
     let target_fmt = session.host.color_format;
+    let target_order = session.host.channel_order;
     let ft_active = session.freetype_active;
 
     // --- Frame 1 (100% DPI: 768x480) ---
@@ -1397,7 +1437,14 @@ pub fn run_interactive_3d_hud(shader_dir: [u8]^, out_dir: [u8]^) -> InteractiveH
     let fg1 = pixel_is_gold(sample_rgba(f1.rgba_pixels.as_slice(), f1.phys_width, f1.phys_height, 486u32, 352u32));
     if out_dir.len() > 0 {
         let p1 = join_out_path(out_dir, "frame1_hud_100pct.ppm");
-        if !vctx.write_display_ppm(f1.rgba_pixels.as_slice(), f1.phys_width, f1.phys_height, f1.target_encoding, p1.as_slice()) {
+        if !vctx.write_display_ppm(
+            f1.raw_pixels.as_slice(),
+            f1.phys_width,
+            f1.phys_height,
+            session.host.color_encoding,
+            session.host.channel_order,
+            p1.as_slice()
+        ) {
             let _ = session.shutdown();
             return InteractiveHudRunSummary.failed(81);
         }
@@ -1428,7 +1475,14 @@ pub fn run_interactive_3d_hud(shader_dir: [u8]^, out_dir: [u8]^) -> InteractiveH
     );
     if out_dir.len() > 0 {
         let p2 = join_out_path(out_dir, "frame2_hud_120hz.ppm");
-        if !vctx.write_display_ppm(f2.rgba_pixels.as_slice(), f2.phys_width, f2.phys_height, f2.target_encoding, p2.as_slice()) {
+        if !vctx.write_display_ppm(
+            f2.raw_pixels.as_slice(),
+            f2.phys_width,
+            f2.phys_height,
+            session.host.color_encoding,
+            session.host.channel_order,
+            p2.as_slice()
+        ) {
             let _ = session.shutdown();
             return InteractiveHudRunSummary.failed(82);
         }
@@ -1482,7 +1536,14 @@ pub fn run_interactive_3d_hud(shader_dir: [u8]^, out_dir: [u8]^) -> InteractiveH
     );
     if out_dir.len() > 0 {
         let p3 = join_out_path(out_dir, "frame3_camera_and_cjk.ppm");
-        if !vctx.write_display_ppm(f3.rgba_pixels.as_slice(), f3.phys_width, f3.phys_height, f3.target_encoding, p3.as_slice()) {
+        if !vctx.write_display_ppm(
+            f3.raw_pixels.as_slice(),
+            f3.phys_width,
+            f3.phys_height,
+            session.host.color_encoding,
+            session.host.channel_order,
+            p3.as_slice()
+        ) {
             let _ = session.shutdown();
             return InteractiveHudRunSummary.failed(83);
         }
@@ -1507,7 +1568,14 @@ pub fn run_interactive_3d_hud(shader_dir: [u8]^, out_dir: [u8]^) -> InteractiveH
     );
     if out_dir.len() > 0 {
         let p4 = join_out_path(out_dir, "frame4_hidpi_125pct.ppm");
-        if !vctx.write_display_ppm(f4.rgba_pixels.as_slice(), f4.phys_width, f4.phys_height, f4.target_encoding, p4.as_slice()) {
+        if !vctx.write_display_ppm(
+            f4.raw_pixels.as_slice(),
+            f4.phys_width,
+            f4.phys_height,
+            session.host.color_encoding,
+            session.host.channel_order,
+            p4.as_slice()
+        ) {
             let _ = session.shutdown();
             return InteractiveHudRunSummary.failed(84);
         }
@@ -1597,6 +1665,7 @@ pub fn run_interactive_3d_hud(shader_dir: [u8]^, out_dir: [u8]^) -> InteractiveH
         adapter_name: adapter_name,
         execution_tier: exec_tier,
         target_format: target_fmt,
+        channel_order: target_order,
     };
 }
 

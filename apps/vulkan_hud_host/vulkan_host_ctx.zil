@@ -475,6 +475,8 @@ pub struct VulkanHostContext {
     pub width: u32,
     pub height: u32,
     pub color_format: u32,
+    pub color_encoding: zui_vk.TargetColorEncoding,
+    pub channel_order: zui_vk.TargetChannelOrder,
     pub adapter: zui_vk.VulkanAdapterInfo,
     pub host_queue_submits: u64,
     pub begin_cmd_calls: u64,
@@ -523,6 +525,10 @@ pub struct VulkanHostContext {
 
 impl VulkanHostContext {
     fn create_target_resources(self~, width: u32, height: u32) -> bool {
+        let fmt_info = zui_vk.inspect_offscreen_color_format(self.color_format);
+        if !fmt_info.supported || fmt_info.bytes_per_pixel != 4u32 || width == 0u32 || height == 0u32 {
+            return false;
+        }
         let dt = self.dt match {
             Option.Some(t) => { t }
             Option.None() => { return false; }
@@ -592,7 +598,7 @@ impl VulkanHostContext {
             return false;
         }
 
-        let rb_bytes = u64(width) * u64(height) * 4u64;
+        let rb_bytes = u64(width) * u64(height) * u64(fmt_info.bytes_per_pixel);
         self.readback_buf = create_host_visible_buffer(dt^, self.device, self.mem_props^, rb_bytes, 2u32);
         if self.readback_buf.buf == 0u64 {
             return false;
@@ -644,6 +650,7 @@ impl VulkanHostContext {
         shader_dir: [u8]^,
         color_format: u32
     ) -> VulkanHostContext {
+        let fmt_info = zui_vk.inspect_offscreen_color_format(color_format);
         let ns_seed = zui_vk.monotonic_now_ns();
         let base_rid = (ns_seed & 281474976710655u64) << 16u64;
         let start_rid = if base_rid != 0u64 { base_rid +% 7u64 } else { 65543u64 };
@@ -652,6 +659,8 @@ impl VulkanHostContext {
             width: width,
             height: height,
             color_format: color_format,
+            color_encoding: fmt_info.encoding,
+            channel_order: fmt_info.channel_order,
             adapter: zui_vk.VulkanAdapterInfo.empty(),
             host_queue_submits: 0u64,
             begin_cmd_calls: 0u64,
@@ -693,6 +702,9 @@ impl VulkanHostContext {
             host_3d_pipeline: 0u64,
             host_3d_vbuf: HostBufferAlloc.empty(),
         };
+        if !fmt_info.supported || fmt_info.bytes_per_pixel != 4u32 || width == 0u32 || height == 0u32 {
+            return h;
+        }
         if !zui_gfx.verify_gpu_instance_abi_layout() { return h; }
 
         h.vk_lib = vk_dlopen("libvulkan.so.1");
@@ -1301,13 +1313,48 @@ impl VulkanHostContext {
         };
     }
 
+    pub fn has_any_vulkan_handles(self^) -> bool {
+        return self.vk_lib != c_null()
+            || self.instance != c_null()
+            || self.device != c_null()
+            || self.color_image != 0u64
+            || self.color_view != 0u64
+            || self.render_pass != 0u64
+            || self.framebuffer != 0u64
+            || self.readback_buf.buf != 0u64;
+    }
+
     pub fn target_encoding(self^) -> zui_vk.TargetColorEncoding {
-        return zui_vk.encoding_from_vk_format(self.color_format);
+        return self.color_encoding;
+    }
+
+    pub fn target_channel_order(self^) -> zui_vk.TargetChannelOrder {
+        return self.channel_order;
+    }
+
+    pub fn readback_raw_pixels(self^) -> Vec<u8> {
+        let total = i64(self.width) * i64(self.height) * 4;
+        return copy_mapped_to_vec(self.readback_buf.mapped, total);
     }
 
     pub fn readback_raw_rgba(self^) -> Vec<u8> {
-        let total = i64(self.width) * i64(self.height) * 4;
-        return copy_mapped_to_vec(self.readback_buf.mapped, total);
+        return self.readback_raw_pixels();
+    }
+
+    pub fn readback_normalized_rgba(self^) -> Vec<u8> {
+        let raw = self.readback_raw_pixels();
+        return zui_vk.normalize_target_pixels_to_rgba(raw.as_slice(), self.width, self.height, self.channel_order);
+    }
+
+    pub fn readback_display_srgb_rgba(self^) -> Vec<u8> {
+        let raw = self.readback_raw_pixels();
+        return zui_vk.convert_rgba_to_display_srgb8_with_order(
+            raw.as_slice(),
+            self.width,
+            self.height,
+            self.color_encoding,
+            self.channel_order
+        );
     }
 
     pub fn readback_rgba(self^) -> Vec<u8> {
@@ -1430,6 +1477,16 @@ impl VulkanHostContext {
     }
 }
 
+pub fn encode_display_srgb_ppm_with_order(
+    raw: [u8]^,
+    width: u32,
+    height: u32,
+    encoding: zui_vk.TargetColorEncoding,
+    channel_order: zui_vk.TargetChannelOrder
+) -> Vec<u8> {
+    return zui_vk.encode_display_srgb_ppm_with_order(raw, width, height, encoding, channel_order);
+}
+
 pub fn encode_display_srgb_ppm(
     rgba: [u8]^,
     width: u32,
@@ -1440,15 +1497,23 @@ pub fn encode_display_srgb_ppm(
 }
 
 pub fn write_display_ppm(
-    rgba: [u8]^,
+    raw: [u8]^,
     width: u32,
     height: u32,
     encoding: zui_vk.TargetColorEncoding,
+    channel_order: zui_vk.TargetChannelOrder,
     path: [u8]^
 ) -> bool {
-    return zui_vk.write_display_ppm(rgba, width, height, encoding, path);
+    return zui_vk.write_display_ppm(raw, width, height, encoding, channel_order, path);
 }
 
 pub fn write_rgba_ppm(rgba: [u8]^, width: u32, height: u32, path: [u8]^) -> bool {
-    return write_display_ppm(rgba, width, height, zui_vk.TargetColorEncoding.Srgb8, path);
+    return write_display_ppm(
+        rgba,
+        width,
+        height,
+        zui_vk.TargetColorEncoding.Srgb8,
+        zui_vk.TargetChannelOrder.Rgba,
+        path
+    );
 }
