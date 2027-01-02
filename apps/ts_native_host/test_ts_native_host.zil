@@ -400,3 +400,207 @@ pub fn test_native_host_controlled_rewrite_guarantees_valid_utf8_selection_bound
     if !bytes_contains(inp_after.as_slice(), "\"start_byte\":2,\"end_byte\":2,\"char_start\":2,\"char_end\":2") { return 15; }
     return 0;
 }
+
+fn push_u64_ascii(dst: Vec<u8>~, v: u64) {
+    if v == 0u64 {
+        dst.push(48u8);
+        return;
+    }
+    var digits: Vec<u8> = Vec.new();
+    var cur = v;
+    while cur > 0u64 {
+        digits.push(48u8 + u8(cur % 10u64));
+        cur = cur / 10u64;
+    }
+    var i = digits.len() - 1;
+    while i >= 0 {
+        dst.push(digits.as_slice()[i]);
+        i -= 1;
+    }
+}
+
+fn append_bytes(dst: Vec<u8>~, src: [u8]^) {
+    var i: i64 = 0;
+    while i < src.len() {
+        dst.push(src[i]);
+        i += 1;
+    }
+}
+
+fn make_begin_batch_cmd(base_rev: u64, next_rev: u64, handler_gen: u64) -> Vec<u8> {
+    var out: Vec<u8> = Vec.new();
+    append_bytes(out~, "{\"cmd\":\"BEGIN_BATCH\",\"base_rev\":");
+    push_u64_ascii(out~, base_rev);
+    append_bytes(out~, ",\"next_rev\":");
+    push_u64_ascii(out~, next_rev);
+    append_bytes(out~, ",\"handler_gen\":");
+    push_u64_ascii(out~, handler_gen);
+    append_bytes(out~, ",\"root_node_id\":1}");
+    return out;
+}
+
+fn run_replace_input_case(reuse_same_node_id: bool) -> i32 {
+    var host = host_app.TsNativeHost.new(600.0, 400.0);
+
+    // Batch 1: mount root (1) + field A (node_id=4, key="filter_input", Value="", handler_id=202)
+    let _ = host.handle_line("{\"cmd\":\"BEGIN_BATCH\",\"base_rev\":0,\"next_rev\":1,\"handler_gen\":1,\"root_node_id\":1}");
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"CreateNode\",\"node_id\":1,\"tag\":\"Section\",\"file_id\":1,\"line\":1,\"col\":1}");
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":1,\"prop\":\"NodeKey\",\"kind\":\"Utf8\",\"s\":\"settings_root\",\"file_id\":1,\"line\":2,\"col\":1}");
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":1,\"prop\":\"ClassZss\",\"kind\":\"ZssTokens\",\"s\":\"Panel col p-16 gap-10\",\"file_id\":1,\"line\":3,\"col\":1}");
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":1,\"prop\":\"WidthPx\",\"kind\":\"F64\",\"f\":560.0,\"file_id\":1,\"line\":4,\"col\":1}");
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":1,\"prop\":\"HeightPx\",\"kind\":\"F64\",\"f\":360.0,\"file_id\":1,\"line\":5,\"col\":1}");
+
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"CreateNode\",\"node_id\":4,\"tag\":\"Input\",\"file_id\":1,\"line\":10,\"col\":1}");
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":4,\"prop\":\"NodeKey\",\"kind\":\"Utf8\",\"s\":\"filter_input\",\"file_id\":1,\"line\":11,\"col\":1}");
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":4,\"prop\":\"AriaLabel\",\"kind\":\"Utf8\",\"s\":\"搜索关键字\",\"file_id\":1,\"line\":12,\"col\":1}");
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":4,\"prop\":\"Value\",\"kind\":\"Utf8\",\"s\":\"\",\"file_id\":1,\"line\":13,\"col\":1}");
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":4,\"prop\":\"WidthPx\",\"kind\":\"F64\",\"f\":380.0,\"file_id\":1,\"line\":14,\"col\":1}");
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":4,\"prop\":\"HeightPx\",\"kind\":\"F64\",\"f\":34.0,\"file_id\":1,\"line\":15,\"col\":1}");
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"BindHandler\",\"node_id\":4,\"event\":\"Input\",\"handler_id\":202}");
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetChildren\",\"node_id\":1,\"children\":[4]}");
+    let (_, c1) = host.handle_line("{\"cmd\":\"COMMIT_BATCH\"}");
+    if !bytes_contains(c1.as_slice(), "\"status\":\"Committed\"") { return 1; }
+    if host.live_input_session_count() != 1 || host.input_session_capacity() != 1 { return 2; }
+
+    // Focus "filter_input" and type unacked "渲染" (edit_seq = 2)
+    let (_, f1) = host.handle_line("{\"cmd\":\"FOCUS\",\"key\":\"filter_input\"}");
+    if !bytes_contains(f1.as_slice(), "\"accepted\":true") { return 3; }
+    if host.focus.focused_node_id != 4u64 { return 4; }
+
+    let (_, inp_a) = host.handle_line("{\"cmd\":\"TEXT_INPUT\",\"key\":\"filter_input\",\"text\":\"渲染\"}");
+    if !bytes_contains(inp_a.as_slice(), "\"accepted\":true") { return 5; }
+    if !bytes_contains(inp_a.as_slice(), "\"handler_id\":202") { return 6; }
+    if !bytes_contains(inp_a.as_slice(), "\"edit_seq\":2") { return 7; }
+    if !bytes_contains(inp_a.as_slice(), "\"value\":\"渲染\"") { return 8; }
+
+    // Batch 2: RemoveNode(4) + CreateNode(4 or 6, Input, key="field_B", Value="乙", handler=303)
+    let _ = host.handle_line("{\"cmd\":\"BEGIN_BATCH\",\"base_rev\":1,\"next_rev\":2,\"handler_gen\":2,\"root_node_id\":1}");
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"RemoveNode\",\"node_id\":4}");
+    if reuse_same_node_id {
+        let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"CreateNode\",\"node_id\":4,\"tag\":\"Input\",\"file_id\":1,\"line\":20,\"col\":1}");
+        let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":4,\"prop\":\"NodeKey\",\"kind\":\"Utf8\",\"s\":\"field_B\",\"file_id\":1,\"line\":21,\"col\":1}");
+        let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":4,\"prop\":\"AriaLabel\",\"kind\":\"Utf8\",\"s\":\"字段乙\",\"file_id\":1,\"line\":22,\"col\":1}");
+        let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":4,\"prop\":\"Value\",\"kind\":\"Utf8\",\"s\":\"乙\",\"file_id\":1,\"line\":23,\"col\":1}");
+        let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":4,\"prop\":\"WidthPx\",\"kind\":\"F64\",\"f\":380.0,\"file_id\":1,\"line\":24,\"col\":1}");
+        let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":4,\"prop\":\"HeightPx\",\"kind\":\"F64\",\"f\":34.0,\"file_id\":1,\"line\":25,\"col\":1}");
+        let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"BindHandler\",\"node_id\":4,\"event\":\"Input\",\"handler_id\":303}");
+        let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetChildren\",\"node_id\":1,\"children\":[4]}");
+    } else {
+        let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"CreateNode\",\"node_id\":6,\"tag\":\"Input\",\"file_id\":1,\"line\":20,\"col\":1}");
+        let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":6,\"prop\":\"NodeKey\",\"kind\":\"Utf8\",\"s\":\"field_B\",\"file_id\":1,\"line\":21,\"col\":1}");
+        let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":6,\"prop\":\"AriaLabel\",\"kind\":\"Utf8\",\"s\":\"字段乙\",\"file_id\":1,\"line\":22,\"col\":1}");
+        let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":6,\"prop\":\"Value\",\"kind\":\"Utf8\",\"s\":\"乙\",\"file_id\":1,\"line\":23,\"col\":1}");
+        let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":6,\"prop\":\"WidthPx\",\"kind\":\"F64\",\"f\":380.0,\"file_id\":1,\"line\":24,\"col\":1}");
+        let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":6,\"prop\":\"HeightPx\",\"kind\":\"F64\",\"f\":34.0,\"file_id\":1,\"line\":25,\"col\":1}");
+        let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"BindHandler\",\"node_id\":6,\"event\":\"Input\",\"handler_id\":303}");
+        let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetChildren\",\"node_id\":1,\"children\":[6]}");
+    }
+    let (_, c2) = host.handle_line("{\"cmd\":\"COMMIT_BATCH\"}");
+    if !bytes_contains(c2.as_slice(), "\"status\":\"Committed\"") { return 9; }
+
+    // Old session MUST be revoked & reclaimed, and old focus MUST be revoked!
+    if host.live_input_session_count() != 1 || host.input_session_capacity() != 1 { return 10; }
+    if host.focus.focused_node_id != 0u64 { return 11; }
+    if host.stale_acks_ignored != 0u64 { return 12; }
+
+    // SNAPSHOT MUST display "乙" (NEVER inherited "渲染"!) and revoked focus ("")
+    let (_, snap_b) = host.handle_line("{\"cmd\":\"SNAPSHOT\"}");
+    if !bytes_contains(snap_b.as_slice(), "\"field_B\":\"乙\"") { return 13; }
+    if bytes_contains(snap_b.as_slice(), "渲染") { return 14; }
+    if !bytes_contains(snap_b.as_slice(), "\"focused_key\":\"\"") { return 15; }
+    if !bytes_contains(snap_b.as_slice(), "\"focused_has_caret\":false") { return 16; }
+
+    // Typing "新" on "field_B" MUST emit "乙新", edit_seq=2, handler_id=303 (identical for node_id=4 and node_id=6!)
+    let (_, inp_b) = host.handle_line("{\"cmd\":\"TEXT_INPUT\",\"key\":\"field_B\",\"text\":\"新\"}");
+    if !bytes_contains(inp_b.as_slice(), "\"accepted\":true") { return 17; }
+    if !bytes_contains(inp_b.as_slice(), "\"handler_id\":303") { return 18; }
+    if !bytes_contains(inp_b.as_slice(), "\"edit_seq\":2") { return 19; }
+    if !bytes_contains(inp_b.as_slice(), "\"value\":\"乙新\"") { return 20; }
+    if !bytes_contains(inp_b.as_slice(), "\"start_byte\":6,\"end_byte\":6,\"char_start\":2,\"char_end\":2") { return 21; }
+
+    let (_, snap_b2) = host.handle_line("{\"cmd\":\"SNAPSHOT\"}");
+    if !bytes_contains(snap_b2.as_slice(), "\"field_B\":\"乙新\"") { return 22; }
+    if bytes_contains(snap_b2.as_slice(), "渲染") { return 23; }
+    if !bytes_contains(snap_b2.as_slice(), "\"focused_key\":\"field_B\"") { return 24; }
+    return 0;
+}
+
+// Regression Case 4 (GPT-6 Round-17 Finding):
+// Removing an Input node with unacked local text ("渲染") and creating a new Input node ("field_B", "乙")
+// in the same batch MUST isolate sessions by BindingId — producing identical results whether node_id=4 is
+// reused or a fresh node_id=6 is allocated — while revoking old focus and reclaiming/reusing slots cleanly.
+pub fn test_native_host_binding_id_isolates_reused_node_id_and_reclaims_revoked_slots() -> i32 {
+    // Case A: Reused node_id = 4
+    let rc_reused = run_replace_input_case(true);
+    if rc_reused != 0 {
+        return 100 + rc_reused;
+    }
+
+    // Case B: Control with distinct node_id = 6
+    let rc_fresh = run_replace_input_case(false);
+    if rc_fresh != 0 {
+        return 200 + rc_fresh;
+    }
+
+    // Case C: 20 repeated mount/unmount cycles with unacked text -> bounded slot reuse & zero text leak!
+    var host = mount_single_input_host();
+    var rev: u64 = 1u64;
+    var cycle: u64 = 0u64;
+    while cycle < 20u64 {
+        let (_, inp) = host.handle_line("{\"cmd\":\"TEXT_INPUT\",\"key\":\"filter_input\",\"text\":\"泄露测试\"}");
+        if !bytes_contains(inp.as_slice(), "\"accepted\":true") { return 301; }
+
+        let begin_cmd = make_begin_batch_cmd(rev, rev + 1u64, rev + 1u64);
+        let _ = host.handle_line(begin_cmd.as_slice());
+        let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"RemoveNode\",\"node_id\":4}");
+        let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"CreateNode\",\"node_id\":4,\"tag\":\"Input\",\"file_id\":1,\"line\":40,\"col\":1}");
+        let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":4,\"prop\":\"NodeKey\",\"kind\":\"Utf8\",\"s\":\"filter_input\",\"file_id\":1,\"line\":41,\"col\":1}");
+        let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":4,\"prop\":\"Value\",\"kind\":\"Utf8\",\"s\":\"乙\",\"file_id\":1,\"line\":42,\"col\":1}");
+        let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":4,\"prop\":\"WidthPx\",\"kind\":\"F64\",\"f\":380.0,\"file_id\":1,\"line\":43,\"col\":1}");
+        let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":4,\"prop\":\"HeightPx\",\"kind\":\"F64\",\"f\":34.0,\"file_id\":1,\"line\":44,\"col\":1}");
+        let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"BindHandler\",\"node_id\":4,\"event\":\"Input\",\"handler_id\":301}");
+        let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetChildren\",\"node_id\":1,\"children\":[4]}");
+        let (_, c_rep) = host.handle_line("{\"cmd\":\"COMMIT_BATCH\"}");
+        if !bytes_contains(c_rep.as_slice(), "\"status\":\"Committed\"") { return 302; }
+        rev += 1u64;
+
+        // Strictly 1 live session and 1 total slot (zero unbounded growth across 20 cycles!)
+        if host.live_input_session_count() != 1 { return 303; }
+        if host.input_session_capacity() != 1 { return 304; }
+        if host.focus.focused_node_id != 0u64 { return 305; }
+
+        // Verify zero retained bytes from previous unmounted field in ANY slot
+        var si: i64 = 0;
+        while si < host.input_sessions.len() {
+            if bytes_contains(host.input_sessions.as_slice()[si].session.visible_committed_bytes(), "泄露测试") {
+                return 306;
+            }
+            if bytes_contains(host.input_sessions.as_slice()[si].session.ts_confirmed_value.as_slice(), "泄露测试") {
+                return 307;
+            }
+            si += 1;
+        }
+
+        let (_, snap) = host.handle_line("{\"cmd\":\"SNAPSHOT\"}");
+        if !bytes_contains(snap.as_slice(), "\"filter_input\":\"乙\"") { return 308; }
+        if bytes_contains(snap.as_slice(), "泄露测试") { return 309; }
+
+        cycle += 1u64;
+    }
+
+    // Also verify replacing Input node_id=4 with non-Input Span node_id=4 revokes & reclaims slot to 0!
+    let begin_span = make_begin_batch_cmd(rev, rev + 1u64, rev + 1u64);
+    let _ = host.handle_line(begin_span.as_slice());
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"RemoveNode\",\"node_id\":4}");
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"CreateNode\",\"node_id\":4,\"tag\":\"Span\",\"file_id\":1,\"line\":50,\"col\":1}");
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":4,\"prop\":\"NodeKey\",\"kind\":\"Utf8\",\"s\":\"static_label\",\"file_id\":1,\"line\":51,\"col\":1}");
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetProp\",\"node_id\":4,\"prop\":\"TextContent\",\"kind\":\"Utf8\",\"s\":\"静态文本\",\"file_id\":1,\"line\":52,\"col\":1}");
+    let _ = host.handle_line("{\"cmd\":\"OP\",\"op\":\"SetChildren\",\"node_id\":1,\"children\":[4]}");
+    let (_, c_span) = host.handle_line("{\"cmd\":\"COMMIT_BATCH\"}");
+    if !bytes_contains(c_span.as_slice(), "\"status\":\"Committed\"") { return 310; }
+    if host.live_input_session_count() != 0 { return 311; }
+    if host.input_session_capacity() != 0 { return 312; }
+
+    return 0;
+}
+

@@ -475,6 +475,13 @@ fn diag_reason_name(r: zui_ts_bridge.DiagReason) -> [u8]^ {
 // Native ZUI Desktop Host Engine (ZERO WebView!)
 // ============================================================================
 
+pub struct InputSessionSlot {
+    pub active: bool,
+    pub node_id: u64,
+    pub binding: zui_abi.BindingId,
+    pub session: zui_ts_bridge.ControlledSearchInput,
+}
+
 pub struct TsNativeHost {
     pub root_id: zui_abi.RootId,
     pub env: zui_abi.LayoutEnv,
@@ -490,10 +497,11 @@ pub struct TsNativeHost {
     pub root_bridge_node_id: u64,
     pub pending_batch: zui_ts_bridge.TsCommitBatch,
     pub in_batch: bool,
-    // Canonical per-input editing sessions (`ControlledSearchInput` wrapping `zui_host.TextSession`):
-    // SINGLE SOURCE OF TRUTH for text value, `edit_seq`, and UTF-8 selection `(sel_anchor, sel_active)`.
+    // Canonical per-input editing sessions (`ControlledSearchInput` wrapping `zui_host.TextSession`),
+    // strictly owned by `(node_id, BindingId)` so reusing a `node_id` across RemoveNode+CreateNode
+    // can NEVER inherit an old unmounted field's unacked text, edit_seq, or caret!
     // `ControlTree` and `SemanticsTree` ALWAYS project from these sessions (zero split-brain!).
-    pub input_sessions: Vec<zui_ts_bridge.ControlledSearchInput>,
+    pub input_sessions: Vec<InputSessionSlot>,
     pub search_session_id: zui_abi.SessionId,
     pub next_req_seq: u64,
     pub total_commits: u64,
@@ -538,14 +546,36 @@ impl TsNativeHost {
         };
     }
 
-    pub fn find_input_session(self^, node_id: u64) -> i64 {
-        if node_id == 0u64 {
+    pub fn live_input_session_count(self^) -> i64 {
+        var count: i64 = 0;
+        let slots = self.input_sessions.as_slice();
+        var i: i64 = 0;
+        while i < slots.len() {
+            if slots[i].active {
+                count += 1;
+            }
+            i += 1;
+        }
+        return count;
+    }
+
+    pub fn input_session_capacity(self^) -> i64 {
+        return self.input_sessions.len();
+    }
+
+    pub fn find_input_session_for_binding(self^, node_id: u64, binding: zui_abi.BindingId) -> i64 {
+        if node_id == 0u64 || !binding.is_valid() {
             return -1;
         }
-        let sessions = self.input_sessions.as_slice();
+        let slots = self.input_sessions.as_slice();
         var i: i64 = 0;
-        while i < sessions.len() {
-            if sessions[i].node_id == node_id {
+        while i < slots.len() {
+            if slots[i].active
+                && slots[i].node_id == node_id
+                && slots[i].binding.eq(binding)
+                && slots[i].session.session.active
+                && slots[i].session.binding_id().eq(binding)
+            {
                 return i;
             }
             i += 1;
@@ -553,16 +583,52 @@ impl TsNativeHost {
         return -1;
     }
 
-    fn ensure_input_session(self~, node_id: u64) -> i64 {
-        let existing = self.find_input_session(node_id);
-        if existing >= 0 {
-            return existing;
+    pub fn find_input_session(self^, node_id: u64) -> i64 {
+        if node_id == 0u64 {
+            return -1;
         }
         let bidx = self.bridge.find_node_index(node_id);
         if bidx < 0 {
             return -1;
         }
+        let bn = self.bridge.nodes.as_slice()[bidx]^;
+        let is_input = bn.tag match {
+            zui_ts_bridge.PortableTag.Input => { true }
+            _ => { false }
+        };
+        if !is_input {
+            return -1;
+        }
+        return self.find_input_session_for_binding(node_id, bn.binding);
+    }
+
+    fn trim_trailing_inactive_input_sessions(self~) {
+        while self.input_sessions.len() > 0 {
+            let last = self.input_sessions.len() - 1;
+            if self.input_sessions.as_slice()[last].active {
+                break;
+            }
+            let _ = self.input_sessions.pop();
+        }
+    }
+
+    fn ensure_input_session(self~, node_id: u64) -> i64 {
+        let bidx = self.bridge.find_node_index(node_id);
+        if bidx < 0 {
+            return -1;
+        }
+        let is_input = self.bridge.nodes.as_slice()[bidx].tag match {
+            zui_ts_bridge.PortableTag.Input => { true }
+            _ => { false }
+        };
+        if !is_input {
+            return -1;
+        }
         let bnd = self.bridge.nodes.as_slice()[bidx].binding;
+        let existing = self.find_input_session_for_binding(node_id, bnd);
+        if existing >= 0 {
+            return existing;
+        }
         let init_val = clone_bytes(self.bridge.nodes.as_slice()[bidx].value_text.as_slice());
         let sess = zui_ts_bridge.ControlledSearchInput.open(
             node_id,
@@ -570,7 +636,28 @@ impl TsNativeHost {
             bnd,
             init_val.as_slice(),
         );
-        self.input_sessions.push(sess);
+        let new_slot = InputSessionSlot {
+            active: true,
+            node_id: node_id,
+            binding: bnd,
+            session: sess,
+        };
+        // Reuse the first reclaimed inactive slot so `input_sessions` stays bounded across
+        // repeated mount/unmount cycles without leaking old field buffers.
+        var free_idx: i64 = -1;
+        var fi: i64 = 0;
+        while fi < self.input_sessions.len() {
+            if !self.input_sessions.as_slice()[fi].active {
+                free_idx = fi;
+                break;
+            }
+            fi += 1;
+        }
+        if free_idx >= 0 {
+            self.input_sessions.as_mut_slice()[free_idx] = new_slot;
+            return free_idx;
+        }
+        self.input_sessions.push(new_slot);
         return self.input_sessions.len() - 1;
     }
 
@@ -582,9 +669,9 @@ impl TsNativeHost {
         if sidx < 0 || tidx < 0 {
             return;
         }
-        let txt_copy = clone_bytes(self.input_sessions.as_slice()[sidx].visible_committed_bytes());
-        let sb = self.input_sessions.as_slice()[sidx].selection_start_byte();
-        let eb = self.input_sessions.as_slice()[sidx].selection_end_byte();
+        let txt_copy = clone_bytes(self.input_sessions.as_slice()[sidx].session.visible_committed_bytes());
+        let sb = self.input_sessions.as_slice()[sidx].session.selection_start_byte();
+        let eb = self.input_sessions.as_slice()[sidx].session.selection_end_byte();
         let tnodes_mut = self.tree.nodes.as_mut_slice();
         tnodes_mut[tidx].text = txt_copy;
         tnodes_mut[tidx].sel_start_byte = sb;
@@ -593,23 +680,42 @@ impl TsNativeHost {
 
     // Reconcile canonical editing sessions against `self.pending_batch` right after `bridge.commit_batch`
     // succeeds:
-    // - Revokes sessions for removed nodes.
-    // - For existing input sessions whose `Value` or `EditSeqAck` was touched in this batch, routes
-    //   reconciliation through `ControlledSearchInput.apply_ts_controlled_prop`:
+    // - Revokes AND clears/reclaims sessions whenever:
+    //   1. `node_id` no longer exists in `bridge` OR is no longer `PortableTag.Input`, OR
+    //   2. `!slot.binding.eq(bridge_node.binding)` (node was removed & recreated with a fresh
+    //      `BindingId` generation, even when reusing the exact same `node_id`!).
+    // - For surviving input sessions (same live `node_id` AND same `BindingId`) whose `Value` or
+    //   `EditSeqAck` was touched in this batch, routes reconciliation through
+    //   `ControlledSearchInput.apply_ts_controlled_prop`:
     //   * Stale acks (`ack < edit_seq` or unacked local edits in-flight) are REJECTED without clobbering
     //     canonical text or selection.
     //   * Accepted controlled rewrites update canonical text and remap selection strictly onto valid
     //     UTF-8 character boundaries (never landing inside a multi-byte sequence).
-    // - Opens canonical sessions for newly mounted `PortableTag.Input` nodes.
+    // - Opens canonical sessions for newly mounted `PortableTag.Input` nodes (reusing reclaimed slots)
+    //   and trims trailing inactive slots so `input_sessions` stays bounded.
     fn reconcile_input_sessions_after_commit(self~) {
         var si: i64 = 0;
         while si < self.input_sessions.len() {
-            let nid = self.input_sessions.as_slice()[si].node_id;
-            if nid != 0u64 {
+            if self.input_sessions.as_slice()[si].active {
+                let nid = self.input_sessions.as_slice()[si].node_id;
+                let slot_binding = self.input_sessions.as_slice()[si].binding;
                 let bidx = self.bridge.find_node_index(nid);
-                if bidx < 0 {
-                    self.input_sessions.as_mut_slice()[si].session.revoke();
+                var is_live_same_input = false;
+                if bidx >= 0 {
+                    let bn = self.bridge.nodes.as_slice()[bidx]^;
+                    let is_input = bn.tag match {
+                        zui_ts_bridge.PortableTag.Input => { true }
+                        _ => { false }
+                    };
+                    if is_input && slot_binding.eq(bn.binding) {
+                        is_live_same_input = true;
+                    }
+                }
+                if !is_live_same_input {
+                    self.input_sessions.as_mut_slice()[si].session.revoke_and_clear();
+                    self.input_sessions.as_mut_slice()[si].active = false;
                     self.input_sessions.as_mut_slice()[si].node_id = 0u64;
+                    self.input_sessions.as_mut_slice()[si].binding = zui_abi.BindingId.invalid();
                 } else {
                     var has_value_op = false;
                     var has_ack_op = false;
@@ -645,7 +751,7 @@ impl TsNativeHost {
                     }
                     if has_value_op || has_ack_op {
                         let val_copy = clone_bytes(self.bridge.nodes.as_slice()[bidx].value_text.as_slice());
-                        let outcome = self.input_sessions.as_mut_slice()[si].apply_ts_controlled_prop(
+                        let outcome = self.input_sessions.as_mut_slice()[si].session.apply_ts_controlled_prop(
                             self.search_session_id,
                             has_ack_op,
                             batch_ack_seq,
@@ -664,6 +770,7 @@ impl TsNativeHost {
         }
 
         // Open canonical editing sessions for any newly created `PortableTag.Input` nodes
+        // (reusing reclaimed slots when available).
         let n = self.bridge.nodes.len();
         var bi: i64 = 0;
         while bi < n {
@@ -677,6 +784,9 @@ impl TsNativeHost {
             }
             bi += 1;
         }
+
+        // Trim any trailing inactive slots so unmounting fields reclaims vector length.
+        self.trim_trailing_inactive_input_sessions();
     }
 
     fn bridge_tag_to_control_kind(tag: zui_ts_bridge.PortableTag, zss_tokens: [u8]^) -> zui_controls.ControlKind {
@@ -707,7 +817,7 @@ impl TsNativeHost {
         while i < n {
             let bn = bnodes[i]^;
             let cn = tnodes[i]^;
-            if bn.node_id != cn.node_id || bn.parent_id != cn.parent_id {
+            if bn.node_id != cn.node_id || bn.parent_id != cn.parent_id || !bn.binding.eq(cn.binding) {
                 return false;
             }
             let expected_kind = TsNativeHost.bridge_tag_to_control_kind(bn.tag, bn.zss_tokens.as_slice());
@@ -771,13 +881,13 @@ impl TsNativeHost {
                     dyn_params.height = bn.height_px;
                 }
 
-                let sess_idx = if is_input { self.find_input_session(bn.node_id) } else { -1 };
+                let sess_idx = if is_input { self.find_input_session_for_binding(bn.node_id, bn.binding) } else { -1 };
                 let tnodes_mut = self.tree.nodes.as_mut_slice();
                 tnodes_mut[i].binding = bn.binding;
                 tnodes_mut[i].style_tokens = clone_bytes(bn.zss_tokens.as_slice());
                 tnodes_mut[i].dynamic_style = dyn_params;
                 if sess_idx >= 0 {
-                    let sess = self.input_sessions.as_slice()[sess_idx]^;
+                    let sess = self.input_sessions.as_slice()[sess_idx].session^;
                     let canonical_txt = sess.visible_committed_bytes();
                     if !bytes_eq(tnodes_mut[i].text.as_slice(), canonical_txt) {
                         tnodes_mut[i].text = clone_bytes(canonical_txt);
@@ -857,12 +967,12 @@ impl TsNativeHost {
                     dyn_params.height = bn.height_px;
                 }
 
-                let sess_idx = if is_input { self.find_input_session(bn.node_id) } else { -1 };
+                let sess_idx = if is_input { self.find_input_session_for_binding(bn.node_id, bn.binding) } else { -1 };
                 var txt_vec: Vec<u8> = Vec.new();
                 var preserved_sel_start: i64 = 0;
                 var preserved_sel_end: i64 = 0;
                 if sess_idx >= 0 {
-                    let sess = self.input_sessions.as_slice()[sess_idx]^;
+                    let sess = self.input_sessions.as_slice()[sess_idx].session^;
                     txt_vec = clone_bytes(sess.visible_committed_bytes());
                     preserved_sel_start = zui_ts_bridge.clamp_to_utf8_boundary(
                         txt_vec.as_slice(),
@@ -879,7 +989,7 @@ impl TsNativeHost {
                         clone_bytes(bn.text_content.as_slice())
                     };
                     let prev_idx = self.tree.find_index_by_node_id(bn.node_id);
-                    if prev_idx >= 0 {
+                    if prev_idx >= 0 && self.tree.nodes.as_slice()[prev_idx].binding.eq(bn.binding) {
                         let prev_nd = self.tree.nodes.as_slice()[prev_idx]^;
                         preserved_sel_start = zui_ts_bridge.remap_selection_on_controlled_rewrite(
                             prev_nd.text.as_slice(),
@@ -1455,13 +1565,13 @@ impl TsNativeHost {
             var sb: i64 = 0;
             var eb: i64 = 0;
             if sess_idx >= 0 {
-                let _ = self.input_sessions.as_mut_slice()[sess_idx].set_native_selection(
+                let _ = self.input_sessions.as_mut_slice()[sess_idx].session.set_native_selection(
                     self.search_session_id,
                     raw_start,
                     raw_end,
                 );
-                sb = self.input_sessions.as_slice()[sess_idx].selection_start_byte();
-                eb = self.input_sessions.as_slice()[sess_idx].selection_end_byte();
+                sb = self.input_sessions.as_slice()[sess_idx].session.selection_start_byte();
+                eb = self.input_sessions.as_slice()[sess_idx].session.selection_end_byte();
                 self.project_input_node_from_session(nid);
             } else {
                 let txt_sl = self.tree.nodes.as_slice()[tidx].text.as_slice();
@@ -1562,15 +1672,15 @@ impl TsNativeHost {
             }
             let rseq = self.next_req_seq;
             self.next_req_seq += 1u64;
-            let _ = self.input_sessions.as_mut_slice()[sess_idx].on_native_commit(
+            let _ = self.input_sessions.as_mut_slice()[sess_idx].session.on_native_commit(
                 self.search_session_id,
                 rseq,
                 text_vec.as_slice(),
             );
-            let edit_seq = self.input_sessions.as_slice()[sess_idx].current_edit_seq();
-            let committed = clone_bytes(self.input_sessions.as_slice()[sess_idx].visible_committed_bytes());
-            let sb = self.input_sessions.as_slice()[sess_idx].selection_start_byte();
-            let eb = self.input_sessions.as_slice()[sess_idx].selection_end_byte();
+            let edit_seq = self.input_sessions.as_slice()[sess_idx].session.current_edit_seq();
+            let committed = clone_bytes(self.input_sessions.as_slice()[sess_idx].session.visible_committed_bytes());
+            let sb = self.input_sessions.as_slice()[sess_idx].session.selection_start_byte();
+            let eb = self.input_sessions.as_slice()[sess_idx].session.selection_end_byte();
             let cs = utf8_char_index_at_byte(committed.as_slice(), sb);
             let ce = utf8_char_index_at_byte(committed.as_slice(), eb);
 

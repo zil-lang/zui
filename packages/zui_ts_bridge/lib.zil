@@ -6,6 +6,7 @@
 // components (Expander Filter, Controlled Search Input, Splitter) for the optional QuickJS-NG
 // desktop adapter.
 
+import std.string;
 import zui_abi;
 import zui_style;
 import zui_host;
@@ -1747,8 +1748,30 @@ impl ControlledSearchInput {
         return clamp_to_utf8_boundary(self.session.committed_bytes(), self.session.sel_active_byte);
     }
 
+    pub fn binding_id(self^) -> zui_abi.BindingId {
+        return self.session.binding;
+    }
+
     pub fn has_unacked_local_edits(self^) -> bool {
         return self.last_ts_ack_seq < self.session.edit_seq;
+    }
+
+    // Revoke this editing session and clear all retained text buffers and identity metadata
+    // so an unmounted/replaced input field can never leak old user text or be matched again.
+    pub fn revoke_and_clear(self~) {
+        self.session.revoke();
+        self.session.committed = string.empty();
+        self.session.preedit = string.empty();
+        self.session.sel_anchor_byte = 0;
+        self.session.sel_active_byte = 0;
+        self.session.preedit_replace_start = 0;
+        self.session.preedit_replace_end = 0;
+        self.session.preedit_cursor_byte = 0;
+        self.session.local_candidate_preserved = false;
+        self.session.binding = zui_abi.BindingId.invalid();
+        self.node_id = 0u64;
+        self.last_ts_ack_seq = 0u64;
+        self.ts_confirmed_value = Vec.new();
     }
 
     // Update canonical caret/selection in the editing session, strictly snapped to valid
