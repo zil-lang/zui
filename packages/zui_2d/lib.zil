@@ -158,6 +158,14 @@ impl OwnedDrawFragment {
         self.ops.push(DrawOp.Line(LineOp { p0: p0, p1: p1, width: width, color: c }));
     }
 
+    pub fn image_rect(self~, dst: zui_abi.RectF, src_uv: zui_abi.RectF, image_id: u64, tint: zui_abi.LinearRgba) {
+        self.ops.push(DrawOp.ImageRect(ImageRectOp { dst: dst, src_uv: src_uv, image_id: image_id, tint: tint }));
+    }
+
+    pub fn image_rect_id(self~, dst: zui_abi.RectF, src_uv: zui_abi.RectF, image: ImageId, tint: zui_abi.LinearRgba) {
+        self.image_rect(dst, src_uv, image.id, tint);
+    }
+
     pub fn push_glyph_run(self~, origin: zui_abi.PointF, glyphs_in: [zui_abi.PlacedGlyph]^, c: zui_abi.LinearRgba) {
         let start = self.glyphs.len();
         var i: i64 = 0;
@@ -297,6 +305,10 @@ impl DrawList {
 
     pub fn image_rect(self~, dst: zui_abi.RectF, src_uv: zui_abi.RectF, image_id: u64, tint: zui_abi.LinearRgba) {
         self.ops.push(DrawOp.ImageRect(ImageRectOp { dst: dst, src_uv: src_uv, image_id: image_id, tint: tint }));
+    }
+
+    pub fn image_rect_id(self~, dst: zui_abi.RectF, src_uv: zui_abi.RectF, image: ImageId, tint: zui_abi.LinearRgba) {
+        self.image_rect(dst, src_uv, image.id, tint);
     }
 
     pub fn external_surface(
@@ -536,6 +548,563 @@ pub fn collect_glyph_raster_demands(
         i += 1;
     }
     return demands;
+}
+
+// ============================================================================
+// Part 1.5: Pure-ZIL RGBA ImageStore, BMP/PPM Decoders & SDF Anti-Aliased Icons
+// ============================================================================
+
+pub struct ImageId {
+    pub id: u64,
+    pub rev: u64,
+}
+
+impl ImageId {
+    pub fn invalid() -> ImageId { return ImageId { id: 0u64, rev: 0u64 }; }
+    pub fn new(id: u64, rev: u64) -> ImageId { return ImageId { id: id, rev: rev }; }
+    pub fn is_valid(self^) -> bool { return self.id != 0u64 && self.rev != 0u64; }
+    pub fn eq(self^, other: ImageId) -> bool { return self.id == other.id && self.rev == other.rev; }
+    pub fn raw_id(self^) -> u64 { return self.id; }
+}
+
+pub enum ImageFilter {
+    Nearest,
+    Bilinear,
+}
+
+// Tightly packed 4 bytes/px [R, G, B, A] sRGB8 color + straight alpha (0..255).
+pub struct SoftwareImage {
+    pub id: ImageId,
+    pub width: i64,
+    pub height: i64,
+    pub filter: ImageFilter,
+    pub rgba_srgb: Vec<u8>,
+}
+
+impl SoftwareImage {
+    pub fn is_valid(self^) -> bool {
+        return self.id.is_valid()
+            && self.width > 0
+            && self.height > 0
+            && self.rgba_srgb.len() >= self.width * self.height * 4;
+    }
+
+    pub fn get_srgb8(self^, x: i64, y: i64) -> zui_abi.Srgb8 {
+        if x < 0 || x >= self.width || y < 0 || y >= self.height {
+            return zui_abi.Srgb8.transparent();
+        }
+        let s = self.rgba_srgb.as_slice();
+        let idx = (y * self.width + x) * 4;
+        if idx + 3 >= s.len() {
+            return zui_abi.Srgb8.transparent();
+        }
+        return zui_abi.Srgb8.rgba(s[idx], s[idx + 1], s[idx + 2], s[idx + 3]);
+    }
+}
+
+fn read_u16_le_at(buf: [u8]^, off: i64) -> u16 {
+    let b0 = buf[off]:>u16;
+    let b1 = buf[off + 1]:>u16;
+    return b0 | (b1 << 8u16);
+}
+
+fn read_u32_le_at(buf: [u8]^, off: i64) -> u32 {
+    let b0 = buf[off]:>u32;
+    let b1 = buf[off + 1]:>u32;
+    let b2 = buf[off + 2]:>u32;
+    let b3 = buf[off + 3]:>u32;
+    return b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32);
+}
+
+fn read_i32_le_at(buf: [u8]^, off: i64) -> i32 {
+    let u = read_u32_le_at(buf, off);
+    if u <= 2147483647u32 {
+        return u:>i32;
+    }
+    let neg: i64 = (u:>i64) - 4294967296i64;
+    return neg:>i32;
+}
+
+fn extract_bmp_masked_channel(px: u32, mask: u32, fallback: u8) -> u8 {
+    if mask == 0u32 {
+        return fallback;
+    }
+    var shift: u32 = 0u32;
+    while shift < 32u32 && (((mask >> shift) & 1u32) == 0u32) {
+        shift += 1u32;
+    }
+    let shifted_mask = mask >> shift;
+    let val = (px & mask) >> shift;
+    if shifted_mask == 255u32 {
+        return val:>u8;
+    }
+    if shifted_mask == 0u32 {
+        return fallback;
+    }
+    let scaled = ((val:>u64) * 255u64 + ((shifted_mask:>u64) / 2u64)) / (shifted_mask:>u64);
+    return zui_abi.i64_clamp(scaled:>i64, 0, 255):>u8;
+}
+
+struct PpmCursor {
+    pos: i64,
+}
+
+impl PpmCursor {
+    fn skip_ws_and_comments(self~, data: [u8]^) {
+        while self.pos < data.len() {
+            let b = data[self.pos];
+            if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+                self.pos += 1;
+            } else if b == 35u8 {
+                self.pos += 1;
+                while self.pos < data.len() && data[self.pos] != 10u8 {
+                    self.pos += 1;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn read_decimal_i64(self~, data: [u8]^) -> i64 {
+        self.skip_ws_and_comments(data);
+        if self.pos >= data.len() { return -1; }
+        let first = data[self.pos];
+        if first < 48u8 || first > 57u8 { return -1; }
+        var val: i64 = 0;
+        while self.pos < data.len() {
+            let b = data[self.pos];
+            if b < 48u8 || b > 57u8 { break; }
+            if val > 1000000 { return -1; }
+            val = val * 10 + i64(b - 48u8);
+            self.pos += 1;
+        }
+        return val;
+    }
+}
+
+fn rounded_box_sdf_f(px: f64, py: f64, cx: f64, cy: f64, hx: f64, hy: f64, r: f64) -> f64 {
+    let max_r = zui_abi.f64_min(hx, hy);
+    let cr = zui_abi.f64_clamp(r, 0.0, max_r);
+    let qx = zui_abi.f64_abs(px - cx) - (hx - cr);
+    let qy = zui_abi.f64_abs(py - cy) - (hy - cr);
+    let ox = zui_abi.f64_max(qx, 0.0);
+    let oy = zui_abi.f64_max(qy, 0.0);
+    let outside = zui_abi.f64_sqrt(ox * ox + oy * oy);
+    let inside = zui_abi.f64_min(zui_abi.f64_max(qx, qy), 0.0);
+    return outside + inside - cr;
+}
+
+pub struct ImageStore {
+    pub images: Vec<SoftwareImage>,
+    pub next_id: u64,
+    pub next_rev: u64,
+}
+
+impl ImageStore {
+    pub fn new() -> ImageStore {
+        return ImageStore {
+            images: Vec.new(),
+            next_id: 1u64,
+            next_rev: 1u64,
+        };
+    }
+
+    pub fn count(self^) -> i64 {
+        return self.images.len();
+    }
+
+    pub fn find(self^, id: ImageId) -> i64 {
+        if !id.is_valid() { return -1; }
+        let s = self.images.as_slice();
+        var i: i64 = 0;
+        while i < s.len() {
+            if s[i].id.eq(id) {
+                return i;
+            }
+            i += 1;
+        }
+        return -1;
+    }
+
+    pub fn find_by_raw_id(self^, raw_id: u64) -> i64 {
+        if raw_id == 0u64 { return -1; }
+        let s = self.images.as_slice();
+        var i: i64 = 0;
+        while i < s.len() {
+            if s[i].id.id == raw_id {
+                return i;
+            }
+            i += 1;
+        }
+        return -1;
+    }
+
+    pub fn set_filter(self~, id: ImageId, filter: ImageFilter) -> bool {
+        let idx = self.find(id);
+        if idx < 0 { return false; }
+        self.images.as_mut_slice()[idx].filter = filter;
+        return true;
+    }
+
+    pub fn remove(self~, id: ImageId) -> bool {
+        let idx = self.find(id);
+        if idx < 0 { return false; }
+        var suffix: Vec<SoftwareImage> = Vec.new();
+        while self.images.len() > idx + 1 {
+            self.images.pop() match {
+                Option.Some(item) => { suffix.push(item); }
+                Option.None() => { break; }
+            };
+        }
+        let _ = self.images.pop();
+        while suffix.len() > 0 {
+            suffix.pop() match {
+                Option.Some(item) => { self.images.push(item); }
+                Option.None() => { break; }
+            };
+        }
+        return true;
+    }
+
+    pub fn register_rgba(self~, width: i64, height: i64, rgba_srgb: [u8]^) -> ImageId {
+        if width <= 0 || height <= 0 || width > 16384 || height > 16384 {
+            return ImageId.invalid();
+        }
+        let need = width * height * 4;
+        if rgba_srgb.len() < need {
+            return ImageId.invalid();
+        }
+        var buf: Vec<u8> = Vec.new();
+        let _ = buf.reserve(need);
+        var i: i64 = 0;
+        while i < need {
+            buf.push(rgba_srgb[i]);
+            i += 1;
+        }
+        let img_id = ImageId.new(self.next_id, self.next_rev);
+        self.next_id += 1u64;
+        self.next_rev += 1u64;
+        self.images.push(SoftwareImage {
+            id: img_id,
+            width: width,
+            height: height,
+            filter: ImageFilter.Bilinear,
+            rgba_srgb: buf,
+        });
+        return img_id;
+    }
+
+    // Pure-ZIL uncompressed 32-bit BMP (standard BI_RGB BGRX opaque; real alpha ONLY when the
+    // header specifies a non-zero alpha bitmask via BI_BITFIELDS/BI_ALPHABITFIELDS or
+    // BITMAPV4HEADER/BITMAPV5HEADER) & 24-bit BGR BMP decoder.
+    pub fn register_bmp_rgba32(self~, bmp_bytes: [u8]^) -> ImageId {
+        return self.register_bmp_internal(bmp_bytes, false);
+    }
+
+    // Dedicated explicit 32-bit BGRA-with-alpha BMP decoder for non-standard BI_RGB 32-bit files
+    // intentionally carrying straight alpha in byte 3.
+    pub fn register_bmp_bgra32_alpha(self~, bmp_bytes: [u8]^) -> ImageId {
+        return self.register_bmp_internal(bmp_bytes, true);
+    }
+
+    fn register_bmp_internal(self~, bmp_bytes: [u8]^, trust_bi_rgb_alpha: bool) -> ImageId {
+        if bmp_bytes.len() < 54 {
+            return ImageId.invalid();
+        }
+        // Signature "BM"
+        if bmp_bytes[0] != 66u8 || bmp_bytes[1] != 77u8 {
+            return ImageId.invalid();
+        }
+        let pixel_offset = read_u32_le_at(bmp_bytes, 10):>i64;
+        let dib_size = read_u32_le_at(bmp_bytes, 14):>i64;
+        if dib_size < 40 || pixel_offset < 14 + dib_size || pixel_offset >= bmp_bytes.len() {
+            return ImageId.invalid();
+        }
+        let raw_w = read_i32_le_at(bmp_bytes, 18);
+        let raw_h = read_i32_le_at(bmp_bytes, 22);
+        let width: i64 = i64(raw_w);
+        let top_down = raw_h < 0;
+        let height: i64 = if top_down { -i64(raw_h) } else { i64(raw_h) };
+        if width <= 0 || height <= 0 || width > 16384 || height > 16384 {
+            return ImageId.invalid();
+        }
+        let planes = read_u16_le_at(bmp_bytes, 26);
+        let bpp = read_u16_le_at(bmp_bytes, 28);
+        let compression = read_u32_le_at(bmp_bytes, 30);
+        if planes != 1u16 {
+            return ImageId.invalid();
+        }
+        if bpp != 24u16 && bpp != 32u16 {
+            return ImageId.invalid();
+        }
+        let is_bitfields = compression == 3u32 || compression == 6u32;
+        if compression != 0u32 && !(is_bitfields && bpp == 32u16) {
+            return ImageId.invalid();
+        }
+
+        var mask_r: u32 = 0x00FF0000u32;
+        var mask_g: u32 = 0x0000FF00u32;
+        var mask_b: u32 = 0x000000FFu32;
+        var mask_a: u32 = 0u32;
+        var use_bitmasks: bool = false;
+        var use_bi_rgb_byte3_alpha: bool = false;
+
+        if bpp == 32u16 {
+            if is_bitfields {
+                if pixel_offset < 66 || bmp_bytes.len() < 66 {
+                    return ImageId.invalid();
+                }
+                if compression == 6u32 && (pixel_offset < 70 || bmp_bytes.len() < 70) {
+                    return ImageId.invalid();
+                }
+                mask_r = read_u32_le_at(bmp_bytes, 54);
+                mask_g = read_u32_le_at(bmp_bytes, 58);
+                mask_b = read_u32_le_at(bmp_bytes, 62);
+                if (compression == 6u32 || dib_size >= 56) && pixel_offset >= 70 && bmp_bytes.len() >= 70 {
+                    mask_a = read_u32_le_at(bmp_bytes, 66);
+                } else {
+                    mask_a = 0u32;
+                }
+                use_bitmasks = true;
+            } else {
+                // compression == 0u32 (BI_RGB):
+                // Standard 40-byte BITMAPINFOHEADER stores BGRX (byte 3 is reserved, NOT alpha).
+                // Real alpha is preserved ONLY when:
+                //   1. BITMAPV4HEADER / BITMAPV5HEADER (dib_size >= 108) specifies a non-zero
+                //      alpha bitmask (bV4AlphaMask at offset 66), OR
+                //   2. Caller explicitly invoked register_bmp_bgra32_alpha (trust_bi_rgb_alpha == true).
+                if dib_size >= 108 {
+                    let v4_mask_a = read_u32_le_at(bmp_bytes, 66);
+                    if v4_mask_a != 0u32 {
+                        mask_a = v4_mask_a;
+                        use_bitmasks = true;
+                    } else if trust_bi_rgb_alpha {
+                        use_bi_rgb_byte3_alpha = true;
+                    }
+                } else if trust_bi_rgb_alpha {
+                    use_bi_rgb_byte3_alpha = true;
+                }
+            }
+        }
+
+        let row_bytes = if bpp == 24u16 {
+            ((width * 3 + 3) / 4) * 4
+        } else {
+            width * 4
+        };
+        if pixel_offset + row_bytes * height > bmp_bytes.len() {
+            return ImageId.invalid();
+        }
+
+        var rgba: Vec<u8> = Vec.new();
+        let _ = rgba.reserve(width * height * 4);
+        var dst_y: i64 = 0;
+        while dst_y < height {
+            let src_y = if top_down { dst_y } else { height - 1 - dst_y };
+            let row_off = pixel_offset + src_y * row_bytes;
+            var x: i64 = 0;
+            while x < width {
+                if bpp == 24u16 {
+                    let p = row_off + x * 3;
+                    rgba.push(bmp_bytes[p + 2]); // R
+                    rgba.push(bmp_bytes[p + 1]); // G
+                    rgba.push(bmp_bytes[p]);     // B
+                    rgba.push(255u8);            // A
+                } else if use_bitmasks {
+                    let px = read_u32_le_at(bmp_bytes, row_off + x * 4);
+                    rgba.push(extract_bmp_masked_channel(px, mask_r, 0u8));
+                    rgba.push(extract_bmp_masked_channel(px, mask_g, 0u8));
+                    rgba.push(extract_bmp_masked_channel(px, mask_b, 0u8));
+                    rgba.push(extract_bmp_masked_channel(px, mask_a, 255u8));
+                } else {
+                    let p = row_off + x * 4;
+                    rgba.push(bmp_bytes[p + 2]); // R
+                    rgba.push(bmp_bytes[p + 1]); // G
+                    rgba.push(bmp_bytes[p]);     // B
+                    if use_bi_rgb_byte3_alpha {
+                        rgba.push(bmp_bytes[p + 3]); // Explicit BGRA straight alpha
+                    } else {
+                        rgba.push(255u8);            // Standard BGRX opaque
+                    }
+                }
+                x += 1;
+            }
+            dst_y += 1;
+        }
+        return self.register_rgba(width, height, rgba.as_slice());
+    }
+
+    // Pure-ZIL binary PPM (P6) decoder (full opacity alpha = 255).
+    pub fn register_ppm_p6(self~, ppm_bytes: [u8]^) -> ImageId {
+        if ppm_bytes.len() < 11 {
+            return ImageId.invalid();
+        }
+        if ppm_bytes[0] != 80u8 || ppm_bytes[1] != 54u8 {
+            return ImageId.invalid();
+        }
+        let sep = ppm_bytes[2];
+        if sep != 32u8 && sep != 9u8 && sep != 10u8 && sep != 13u8 && sep != 35u8 {
+            return ImageId.invalid();
+        }
+        var cur = PpmCursor { pos: 2 };
+        let width = cur.read_decimal_i64(ppm_bytes);
+        let height = cur.read_decimal_i64(ppm_bytes);
+        let maxval = cur.read_decimal_i64(ppm_bytes);
+        if width <= 0 || height <= 0 || width > 16384 || height > 16384 || maxval <= 0 || maxval > 255 {
+            return ImageId.invalid();
+        }
+        // PPM P6 spec: exactly ONE whitespace byte separates maxval from raw RGB pixels.
+        if cur.pos >= ppm_bytes.len() {
+            return ImageId.invalid();
+        }
+        let ws = ppm_bytes[cur.pos];
+        if ws != 32u8 && ws != 9u8 && ws != 10u8 && ws != 13u8 {
+            return ImageId.invalid();
+        }
+        cur.pos += 1;
+
+        let px_count = width * height;
+        if ppm_bytes.len() - cur.pos < px_count * 3 {
+            return ImageId.invalid();
+        }
+
+        var rgba: Vec<u8> = Vec.new();
+        let _ = rgba.reserve(px_count * 4);
+        var i: i64 = 0;
+        while i < px_count {
+            let at = cur.pos + i * 3;
+            if maxval == 255 {
+                rgba.push(ppm_bytes[at]);
+                rgba.push(ppm_bytes[at + 1]);
+                rgba.push(ppm_bytes[at + 2]);
+            } else {
+                let r = (i64(ppm_bytes[at]) * 255 + maxval / 2) / maxval;
+                let g = (i64(ppm_bytes[at + 1]) * 255 + maxval / 2) / maxval;
+                let b = (i64(ppm_bytes[at + 2]) * 255 + maxval / 2) / maxval;
+                rgba.push(u8(zui_abi.i64_clamp(r, 0, 255)));
+                rgba.push(u8(zui_abi.i64_clamp(g, 0, 255)));
+                rgba.push(u8(zui_abi.i64_clamp(b, 0, 255)));
+            }
+            rgba.push(255u8);
+            i += 1;
+        }
+        return self.register_rgba(width, height, rgba.as_slice());
+    }
+
+    // Pure-ZIL SDF anti-aliased RGBA icon badge generator with smooth alpha edges (0..255).
+    // kind: 0 = checkmark badge, 1 = gear/settings ring, 2 = search magnifier, 3 = folder/document.
+    pub fn register_antialiased_icon_badge(
+        self~,
+        size: i64,
+        accent_r: u8,
+        accent_g: u8,
+        accent_b: u8,
+        kind: u32
+    ) -> ImageId {
+        if size < 4 || size > 1024 {
+            return ImageId.invalid();
+        }
+        let s = f64(size);
+        let cx = s * 0.5;
+        let cy = s * 0.5;
+        let margin = zui_abi.f64_max(1.0, s * 0.08);
+        let half = s * 0.5 - margin;
+        let corner_r = half * 0.42;
+
+        let ar = zui_abi.srgb_u8_to_linear(accent_r);
+        let ag = zui_abi.srgb_u8_to_linear(accent_g);
+        let ab = zui_abi.srgb_u8_to_linear(accent_b);
+
+        var rgba: Vec<u8> = Vec.new();
+        let _ = rgba.reserve(size * size * 4);
+
+        var y: i64 = 0;
+        while y < size {
+            let py = f64(y) + 0.5;
+            var x: i64 = 0;
+            while x < size {
+                let px = f64(x) + 0.5;
+                let sd_badge = rounded_box_sdf_f(px, py, cx, cy, half, half, corner_r);
+                let badge_cov = zui_abi.f64_clamp(0.5 - sd_badge, 0.0, 1.0);
+                if badge_cov <= 0.0001 {
+                    rgba.push(0u8);
+                    rgba.push(0u8);
+                    rgba.push(0u8);
+                    rgba.push(0u8);
+                } else {
+                    var glyph_cov: f64 = 0.0;
+                    if kind == 0u32 {
+                        // Checkmark
+                        let ax = cx - 0.44 * half;
+                        let ay = cy + 0.02 * half;
+                        let bx = cx - 0.12 * half;
+                        let by = cy + 0.34 * half;
+                        let ex = cx + 0.46 * half;
+                        let ey = cy - 0.32 * half;
+                        let d1 = point_to_segment_dist(px, py, ax, ay, bx, by);
+                        let d2 = point_to_segment_dist(px, py, bx, by, ex, ey);
+                        let sr = zui_abi.f64_max(0.85, half * 0.13);
+                        glyph_cov = zui_abi.f64_clamp(0.5 - (zui_abi.f64_min(d1, d2) - sr), 0.0, 1.0);
+                    } else if kind == 1u32 {
+                        // Gear / settings ring + 8 radial teeth
+                        let dx = px - cx;
+                        let dy = py - cy;
+                        let dist_c = zui_abi.f64_sqrt(dx * dx + dy * dy);
+                        let ring_sr = zui_abi.f64_max(0.8, half * 0.10);
+                        var d_best = zui_abi.f64_abs(dist_c - 0.34 * half) - ring_sr;
+                        let tooth_sr = zui_abi.f64_max(0.7, half * 0.09);
+                        var t: i64 = 0;
+                        while t < 8 {
+                            let ang = f64(t) * 0.7853981633974483;
+                            let ca = zui_abi.f64_cos(ang);
+                            let sa = zui_abi.f64_sin(ang);
+                            let dt = point_to_segment_dist(
+                                px, py,
+                                cx + ca * 0.36 * half, cy + sa * 0.36 * half,
+                                cx + ca * 0.56 * half, cy + sa * 0.56 * half
+                            ) - tooth_sr;
+                            d_best = zui_abi.f64_min(d_best, dt);
+                            t += 1;
+                        }
+                        glyph_cov = zui_abi.f64_clamp(0.5 - d_best, 0.0, 1.0);
+                    } else if kind == 2u32 {
+                        // Search magnifier (lens ring + diagonal handle)
+                        let lcx = cx - 0.12 * half;
+                        let lcy = cy - 0.12 * half;
+                        let dx = px - lcx;
+                        let dy = py - lcy;
+                        let dist_l = zui_abi.f64_sqrt(dx * dx + dy * dy);
+                        let d_lens = zui_abi.f64_abs(dist_l - 0.30 * half) - zui_abi.f64_max(0.8, half * 0.095);
+                        let d_handle = point_to_segment_dist(
+                            px, py,
+                            cx + 0.10 * half, cy + 0.10 * half,
+                            cx + 0.48 * half, cy + 0.48 * half
+                        ) - zui_abi.f64_max(0.85, half * 0.105);
+                        glyph_cov = zui_abi.f64_clamp(0.5 - zui_abi.f64_min(d_lens, d_handle), 0.0, 1.0);
+                    } else {
+                        // Folder / document icon
+                        let d_body = rounded_box_sdf_f(px, py, cx, cy + 0.08 * half, 0.46 * half, 0.32 * half, 0.09 * half);
+                        let d_tab = rounded_box_sdf_f(px, py, cx - 0.21 * half, cy - 0.28 * half, 0.24 * half, 0.12 * half, 0.07 * half);
+                        glyph_cov = zui_abi.f64_clamp(0.5 - zui_abi.f64_min(d_body, d_tab), 0.0, 1.0);
+                    }
+
+                    let g = f32(glyph_cov);
+                    let lr = ar + (1.0f32 - ar) * g;
+                    let lg = ag + (1.0f32 - ag) * g;
+                    let lb = ab + (1.0f32 - ab) * g;
+                    let out_a = u8(zui_abi.i64_clamp(i64(zui_abi.f64_round(badge_cov * 255.0)), 0, 255));
+                    rgba.push(zui_abi.linear_to_srgb_u8(lr));
+                    rgba.push(zui_abi.linear_to_srgb_u8(lg));
+                    rgba.push(zui_abi.linear_to_srgb_u8(lb));
+                    rgba.push(out_a);
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+        return self.register_rgba(size, size, rgba.as_slice());
+    }
 }
 
 // ============================================================================
@@ -958,6 +1527,192 @@ fn raster_glyph_run(
     }
 }
 
+fn build_srgb_lut() -> Vec<f32> {
+    var lut: Vec<f32> = Vec.new();
+    let _ = lut.reserve(256);
+    var i: i64 = 0;
+    while i < 256 {
+        lut.push(zui_abi.srgb_u8_to_linear(u8(i)));
+        i += 1;
+    }
+    return lut;
+}
+
+fn sample_texel_linear_premul(rgba: [u8]^, img_w: i64, ix: i64, iy: i64, srgb_lut: [f32]^) -> zui_abi.LinearRgba {
+    let off = (iy * img_w + ix) * 4;
+    let a_u8 = rgba[off + 3];
+    if a_u8 == 0u8 {
+        return zui_abi.LinearRgba.transparent();
+    }
+    let r = srgb_lut[i64(rgba[off])];
+    let g = srgb_lut[i64(rgba[off + 1])];
+    let b = srgb_lut[i64(rgba[off + 2])];
+    if a_u8 == 255u8 {
+        return zui_abi.LinearRgba { r: r, g: g, b: b, a: 1.0f32 };
+    }
+    let a = f32(f64(a_u8) / 255.0);
+    return zui_abi.LinearRgba { r: r * a, g: g * a, b: b * a, a: a };
+}
+
+fn resolve_image_src_rect(src_uv: zui_abi.RectF, img_w: i64, img_h: i64) -> zui_abi.RectF {
+    let fw = f64(img_w);
+    let fh = f64(img_h);
+    if src_uv.w <= 0.0 || src_uv.h <= 0.0 {
+        return zui_abi.RectF.new(0.0, 0.0, fw, fh);
+    }
+    // Normalized UV coordinates in [0, 1] x [0, 1] map to image texel bounds.
+    if src_uv.x >= 0.0 && src_uv.y >= 0.0 && src_uv.right() <= 1.0001 && src_uv.bottom() <= 1.0001 {
+        let sx0 = zui_abi.f64_clamp(src_uv.x * fw, 0.0, fw);
+        let sy0 = zui_abi.f64_clamp(src_uv.y * fh, 0.0, fh);
+        let sx1 = zui_abi.f64_clamp((src_uv.x + src_uv.w) * fw, sx0, fw);
+        let sy1 = zui_abi.f64_clamp((src_uv.y + src_uv.h) * fh, sy0, fh);
+        return zui_abi.RectF.new(sx0, sy0, sx1 - sx0, sy1 - sy0);
+    }
+    // Pixel-space sub-rectangle coordinates clamped to image dimensions.
+    let sx0 = zui_abi.f64_clamp(src_uv.x, 0.0, fw);
+    let sy0 = zui_abi.f64_clamp(src_uv.y, 0.0, fh);
+    let sx1 = zui_abi.f64_clamp(src_uv.x + src_uv.w, sx0, fw);
+    let sy1 = zui_abi.f64_clamp(src_uv.y + src_uv.h, sy0, fh);
+    return zui_abi.RectF.new(sx0, sy0, sx1 - sx0, sy1 - sy0);
+}
+
+fn raster_image_rect(
+    main_pixels: Vec<f32>~,
+    main_w: i64,
+    main_h: i64,
+    scale: f64,
+    layers: Vec<OpacityLayer>~,
+    clips: [ClipEntry]^,
+    active_clip: zui_abi.RectI,
+    tx: zui_abi.Transform2D,
+    img: SoftwareImage^,
+    srgb_lut: [f32]^,
+    op: ImageRectOp
+) {
+    if op.dst.is_empty() || !img.is_valid() { return; }
+    let world_rect = tx.apply_rect_bounds(op.dst);
+    let phys_rect = zui_abi.snap_rect_physical(world_rect, scale);
+    let draw_rect = phys_rect.intersect(active_clip);
+    if draw_rect.is_empty() { return; }
+
+    let src_px = resolve_image_src_rect(op.src_uv, img.width, img.height);
+    if src_px.is_empty() { return; }
+
+    let rgba = img.rgba_srgb.as_slice();
+    let img_w = img.width;
+    let img_h = img.height;
+    let min_ix = zui_abi.i64_clamp(i64(zui_abi.f64_floor(src_px.x)), 0, img_w - 1);
+    let max_ix = zui_abi.i64_clamp(i64(zui_abi.f64_ceil(src_px.x + src_px.w)) - 1, min_ix, img_w - 1);
+    let min_iy = zui_abi.i64_clamp(i64(zui_abi.f64_floor(src_px.y)), 0, img_h - 1);
+    let max_iy = zui_abi.i64_clamp(i64(zui_abi.f64_ceil(src_px.y + src_px.h)) - 1, min_iy, img_h - 1);
+
+    let rounded_clip = has_any_rounded_clip(clips);
+    let use_nearest = img.filter match {
+        ImageFilter.Nearest => true,
+        ImageFilter.Bilinear => false,
+    };
+    let axis_aligned = tx.m01 == 0.0 && tx.m10 == 0.0;
+    let eff_scale = if scale > 0.0 { scale } else { 1.0 };
+    let det = tx.m00 * tx.m11 - tx.m01 * tx.m10;
+    if !axis_aligned && zui_abi.f64_abs(det) < 0.000000001 {
+        return;
+    }
+
+    let phys_x0 = f64(phys_rect.x);
+    let phys_y0 = f64(phys_rect.y);
+    let inv_phys_w = 1.0 / f64(phys_rect.w);
+    let inv_phys_h = 1.0 / f64(phys_rect.h);
+    let flip_x = tx.m00 < 0.0;
+    let flip_y = tx.m11 < 0.0;
+
+    var y = draw_rect.y;
+    let y_end = draw_rect.bottom();
+    let x_start = draw_rect.x;
+    let x_end = draw_rect.right();
+    while y < y_end {
+        let py = f64(y) + 0.5;
+        var x = x_start;
+        while x < x_end {
+            let px = f64(x) + 0.5;
+            var nx: f64 = 0.0;
+            var ny: f64 = 0.0;
+            var inside = true;
+            if axis_aligned {
+                nx = (px - phys_x0) * inv_phys_w;
+                ny = (py - phys_y0) * inv_phys_h;
+                if flip_x { nx = 1.0 - nx; }
+                if flip_y { ny = 1.0 - ny; }
+            } else {
+                let wx = px / eff_scale - tx.tx;
+                let wy = py / eff_scale - tx.ty;
+                let lx = (tx.m11 * wx - tx.m01 * wy) / det;
+                let ly = (-tx.m10 * wx + tx.m00 * wy) / det;
+                if lx < op.dst.x || lx >= op.dst.x + op.dst.w || ly < op.dst.y || ly >= op.dst.y + op.dst.h {
+                    inside = false;
+                } else {
+                    nx = (lx - op.dst.x) / op.dst.w;
+                    ny = (ly - op.dst.y) / op.dst.h;
+                }
+            }
+
+            if inside {
+                var sampled = zui_abi.LinearRgba.transparent();
+                if use_nearest {
+                    let ix = zui_abi.i64_clamp(i64(zui_abi.f64_floor(src_px.x + nx * src_px.w)), min_ix, max_ix);
+                    let iy = zui_abi.i64_clamp(i64(zui_abi.f64_floor(src_px.y + ny * src_px.h)), min_iy, max_iy);
+                    sampled = sample_texel_linear_premul(rgba, img_w, ix, iy, srgb_lut);
+                } else {
+                    // Bilinear interpolation in premultiplied linear light (zero dark fringing on alpha edges).
+                    let src_x = zui_abi.f64_clamp(src_px.x + nx * src_px.w - 0.5, f64(min_ix), f64(max_ix));
+                    let src_y = zui_abi.f64_clamp(src_px.y + ny * src_px.h - 0.5, f64(min_iy), f64(max_iy));
+                    let ix0 = i64(zui_abi.f64_floor(src_x));
+                    let iy0 = i64(zui_abi.f64_floor(src_y));
+                    let ix1 = zui_abi.i64_min(ix0 + 1, max_ix);
+                    let iy1 = zui_abi.i64_min(iy0 + 1, max_iy);
+                    let fx = f32(src_x - f64(ix0));
+                    let fy = f32(src_y - f64(iy0));
+
+                    let t00 = sample_texel_linear_premul(rgba, img_w, ix0, iy0, srgb_lut);
+                    let t10 = sample_texel_linear_premul(rgba, img_w, ix1, iy0, srgb_lut);
+                    let t01 = sample_texel_linear_premul(rgba, img_w, ix0, iy1, srgb_lut);
+                    let t11 = sample_texel_linear_premul(rgba, img_w, ix1, iy1, srgb_lut);
+
+                    let one_fx = 1.0f32 - fx;
+                    let one_fy = 1.0f32 - fy;
+                    let w00 = one_fx * one_fy;
+                    let w10 = fx * one_fy;
+                    let w01 = one_fx * fy;
+                    let w11 = fx * fy;
+                    sampled = zui_abi.LinearRgba {
+                        r: t00.r * w00 + t10.r * w10 + t01.r * w01 + t11.r * w11,
+                        g: t00.g * w00 + t10.g * w10 + t01.g * w01 + t11.g * w11,
+                        b: t00.b * w00 + t10.b * w10 + t01.b * w01 + t11.b * w11,
+                        a: t00.a * w00 + t10.a * w10 + t01.a * w01 + t11.a * w11,
+                    };
+                }
+
+                // Both `sampled` and `op.tint` are premultiplied linear RGBA:
+                // (tr*ta) * (kr*ka) = (tr*kr) * (ta*ka).
+                var col = zui_abi.LinearRgba {
+                    r: sampled.r * op.tint.r,
+                    g: sampled.g * op.tint.g,
+                    b: sampled.b * op.tint.b,
+                    a: sampled.a * op.tint.a,
+                };
+                if rounded_clip && (col.a > 0.0f32 || col.r > 0.0f32 || col.g > 0.0f32 || col.b > 0.0f32) {
+                    let cov = eval_clip_coverage(clips, px, py);
+                    col = col.scale_alpha(cov);
+                }
+                if col.a > 0.0f32 || col.r > 0.0f32 || col.g > 0.0f32 || col.b > 0.0f32 {
+                    blend_active_target(main_pixels, main_w, main_h, layers, x, y, col);
+                }
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
 fn raster_external_surface_placeholder(
     main_pixels: Vec<f32>~,
     main_w: i64,
@@ -1118,10 +1873,34 @@ impl SoftwareSurface {
 
     pub fn rasterize(self~, list: DrawList^) {
         let empty_masks: Vec<zui_abi.GlyphMask> = Vec.new();
-        self.rasterize_with_masks(list, empty_masks.as_slice());
+        let empty_images = ImageStore.new();
+        self.rasterize_with_masks_and_images(list, empty_masks.as_slice(), empty_images^);
     }
 
     pub fn rasterize_with_masks(self~, list: DrawList^, extra_masks: [zui_abi.GlyphMask]^) {
+        let empty_images = ImageStore.new();
+        self.rasterize_with_masks_and_images(list, extra_masks, empty_images^);
+    }
+
+    pub fn rasterize_with_images(self~, list: DrawList^, images: ImageStore^) {
+        let empty_masks: Vec<zui_abi.GlyphMask> = Vec.new();
+        self.rasterize_with_masks_and_images(list, empty_masks.as_slice(), images);
+    }
+
+    pub fn render(self~, list: DrawList^, extra_masks: [zui_abi.GlyphMask]^) {
+        self.rasterize_with_masks(list, extra_masks);
+    }
+
+    pub fn render_with_images(self~, list: DrawList^, extra_masks: [zui_abi.GlyphMask]^, images: ImageStore^) {
+        self.rasterize_with_masks_and_images(list, extra_masks, images);
+    }
+
+    pub fn rasterize_with_masks_and_images(
+        self~,
+        list: DrawList^,
+        extra_masks: [zui_abi.GlyphMask]^,
+        images: ImageStore^
+    ) {
         if self.width <= 0 || self.height <= 0 { return; }
         let full_bounds = zui_abi.RectI.new(0, 0, self.width, self.height);
 
@@ -1137,6 +1916,7 @@ impl SoftwareSurface {
         tx_stack.push(zui_abi.Transform2D.identity());
 
         var layers: Vec<OpacityLayer> = Vec.new();
+        var srgb_lut: Vec<f32> = Vec.new();
 
         let ops = list.ops.as_slice();
         var i: i64 = 0;
@@ -1171,12 +1951,25 @@ impl SoftwareSurface {
                     );
                 }
                 DrawOp.ImageRect(iop) => {
-                    // Software fallback renders tinted rect into linear surface.
-                    raster_fill_rect(
-                        self.linear_pixels~, self.width, self.height, self.scale,
-                        layers~, clip_stack.as_slice(), active_clip, active_tx,
-                        FillRectOp { rect: iop.dst, radii: zui_abi.CornerRadiiF.zero(), color: iop.tint }
-                    );
+                    let img_idx = images.find_by_raw_id(iop.image_id);
+                    if img_idx >= 0 {
+                        if srgb_lut.len() == 0 {
+                            srgb_lut = build_srgb_lut();
+                        }
+                        let img_ref = images.images.as_slice()[img_idx]^;
+                        raster_image_rect(
+                            self.linear_pixels~, self.width, self.height, self.scale,
+                            layers~, clip_stack.as_slice(), active_clip, active_tx,
+                            img_ref, srgb_lut.as_slice(), iop
+                        );
+                    } else {
+                        // Graceful software fallback renders tinted rect when image is absent.
+                        raster_fill_rect(
+                            self.linear_pixels~, self.width, self.height, self.scale,
+                            layers~, clip_stack.as_slice(), active_clip, active_tx,
+                            FillRectOp { rect: iop.dst, radii: zui_abi.CornerRadiiF.zero(), color: iop.tint }
+                        );
+                    }
                 }
                 DrawOp.ExternalSurface(eop) => {
                     raster_external_surface_placeholder(
