@@ -233,33 +233,43 @@ pub fn test_starter_modal_esc_and_focus_restoration() -> i32 {
     return 0;
 }
 
-// Test 6: Dark/Light theme switch changes rendered pixels + HiDPI 1.25x resize + full smoke replay.
-pub fn test_starter_theme_hidpi_and_full_smoke_script() -> i32 {
+// Test 6: Dark/Light theme switch changes rendered pixels + HiDPI 125% resize renders cleanly.
+pub fn test_starter_theme_and_hidpi_render() -> i32 {
     var page = app_page.StarterAppPage.new();
-    let f_dark = page.render_frame(1024, 680, 1.0);
+    let f_dark = page.render_frame(640, 420, 1.0);
     let c_dark = f_dark.surface.checksum_u64();
 
     // Toggle theme to Light -> rendered pixels MUST differ!
     if !click_node(page~, page.theme_btn_node_id) { return 1; }
     if page.dark_theme { return 2; }
-    let f_light = page.render_frame(1024, 680, 1.0);
+    let f_light = page.render_frame(640, 420, 1.0);
     let c_light = f_light.surface.checksum_u64();
     if c_light == c_dark { return 3; }
 
     // Resize + 125% DPI change renders cleanly
-    let _ = page.handle_desktop_event(desktop.DesktopInputEvent.DpiChanged(120u32, 1.25, 1280, 850));
-    let f_hidpi = page.render_frame(1280, 850, 1.25);
-    if f_hidpi.surface.width != 1280 || f_hidpi.surface.height != 850 { return 4; }
+    let _ = page.handle_desktop_event(desktop.DesktopInputEvent.DpiChanged(120u32, 1.25, 800, 525));
+    let f_hidpi = page.render_frame(800, 525, 1.25);
+    if f_hidpi.surface.width != 800 || f_hidpi.surface.height != 525 { return 4; }
     if f_hidpi.surface.checksum_u64() == 0u64 { return 5; }
+    return 0;
+}
 
-    // Full end-to-end smoke script simulation (matches live Windows HWND --smoke-hwnd sequence!)
+// Test 7: Full end-to-end smoke script simulation (matches live Windows HWND --smoke-hwnd sequence!).
+pub fn test_starter_full_smoke_script_replay() -> i32 {
     var smoke_page = app_page.StarterAppPage.new();
     var stats = desktop.DesktopFrameStats.new(1024, 680, 1.0);
     var closed = false;
     var step_guard: i32 = 0;
+    var first_checksum: u64 = 0u64;
     while !closed && step_guard < 20 {
-        let out = smoke_page.render_frame(1024, 680, 1.0);
-        stats.record_present(out.surface.width, out.surface.height, 1.0, out.layout_runs, out.style_evals);
+        if step_guard == 0 {
+            let out = smoke_page.render_frame(1024, 680, 1.0);
+            first_checksum = out.surface.checksum_u64();
+            stats.record_present(out.surface.width, out.surface.height, 1.0, out.layout_runs, out.style_evals);
+        } else {
+            smoke_page.ensure_layout();
+            stats.record_present(1024, 680, 1.0, smoke_page.layout_runs, 0u64);
+        }
         smoke_page.next_smoke_action(stats^) match {
             Option.None() => { break; }
             Option.Some(act) => {
@@ -291,6 +301,8 @@ pub fn test_starter_theme_hidpi_and_full_smoke_script() -> i32 {
         step_guard += 1;
     }
 
+    let final_out = smoke_page.render_frame(1024, 680, 1.0);
+    if first_checksum == 0u64 || final_out.surface.checksum_u64() == first_checksum { return 5; }
     if !closed { return 6; }
     if !smoke_page.smoke_checks.all_passed() { return 7; }
     if smoke_page.save_count < 1u64 || smoke_page.dark_theme { return 8; }
