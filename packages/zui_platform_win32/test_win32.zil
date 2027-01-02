@@ -2094,8 +2094,220 @@ pub fn test_r24_win32_ime_wndproc_sync_extraction_queue_ordering() -> i32 {
     return 0;
 }
 
+// Round-25 Finding: Pre-queue over-cap rejection, exact 2-byte UTF-16LE NUL budget roundtrip,
+// and honest pre-Empty vs post-Empty error semantics.
+pub fn test_r25_win32_clipboard_overcap_prequeue_rejection_and_nul_budget() -> i32 {
+    if win32.win32_clipboard_max_utf8_bytes() != 1048576 { return 1; }
+    if win32.win32_clipboard_max_utf16_payload_bytes() != 2097152 { return 2; }
+    if win32.win32_clipboard_utf16_nul_bytes() != 2 { return 3; }
+    if win32.win32_clipboard_max_utf16_bytes() != 2097154 { return 4; }
 
+    let initial_utf8 = "KEEP_ME_旧剪贴板";
+    var host = win32.Win32Host.new(1u64, 800.0, 600.0, 96u32);
+    let gesture = host.driver.mint_gesture_token(1000u64);
 
+    // Build 1,048,577-byte ASCII payload (1 MiB + 1 byte = exact GPT-6 counterexample).
+    var ascii_over: Vec<u8> = Vec.new();
+    let _ = ascii_over.reserve(1048577);
+    var i: i64 = 0;
+    while i < 1048577 {
+        ascii_over.push(65u8); // 'A'
+        i += 1;
+    }
 
+    // 1. Exact GPT-6 counterexample: 1,048,577-byte ASCII via Win32Host.request_clipboard_write
+    //    with valid gesture MUST be rejected BEFORE queueing, take_pending returns None,
+    //    open_calls == 0, empty_calls == 0, and existing OS clipboard stays 100% untouched!
+    var os_keep = win32.Win32ClipboardWriteMockOs.with_initial_utf8(initial_utf8);
+    let r_over = host.request_clipboard_write(gesture, 10u64, 1u32, 1u64, ascii_over.as_slice());
+    let over_rej = r_over.status match { zui_host.ServiceStatus.PayloadTooLarge => true, _ => false };
+    if !over_rej { return 5; }
+    if !host.last_clipboard_write_error.eq(win32.Win32ClipboardDecodeError.PayloadTooLarge) { return 6; }
+    if host.driver.services.pending_count() != 0 || host.driver.services.entries.len() != 0 { return 7; }
+    host.take_pending_clipboard_write_utf16le() match {
+        Option.None() => {}
+        Option.Some(_) => { return 8; }
+    };
+    host.peek_pending_clipboard_write_utf16le() match {
+        Option.None() => {}
+        Option.Some(_) => { return 9; }
+    };
+    if os_keep.open_calls != 0
+        || os_keep.empty_calls != 0
+        || os_keep.trace.len() != 0
+        || os_keep.clipboard_emptied
+        || !bytes_eq_local(win32.decode_utf16_le_nul(os_keep.clipboard_bytes.as_slice()).as_slice(), initial_utf8)
+    {
+        return 10;
+    }
 
+    // 2. Exact-at-limit payload: 1,048,576 ASCII bytes -> 2,097,154 UTF-16LE bytes (2 MiB + 2-byte NUL)
+    //    MUST be accepted, written cleanly through Win32ClipboardWriteFsm, AND roundtrip 100% cleanly
+    //    through win32_clipboard_decode_cf_unicodetext_checked!
+    let exact_limit = ascii_over.as_slice()[0..1048576];
+    let r_max = host.request_clipboard_write(gesture, 10u64, 1u32, 1u64, exact_limit);
+    let max_pend = r_max.status match { zui_host.ServiceStatus.Pending => true, _ => false };
+    if !max_pend || host.driver.services.pending_count() != 1 { return 11; }
+    let (max_tkt, max_wide) = host.take_pending_clipboard_write_utf16le() match {
+        Option.Some(pair) => pair,
+        Option.None() => { return 12; }
+    };
+    if max_wide.len() != 2097154 { return 13; }
+    if max_wide.as_slice()[2097152] != 0u8 || max_wide.as_slice()[2097153] != 0u8 { return 14; }
 
+    var os_max = win32.Win32ClipboardWriteMockOs.with_initial_utf8(initial_utf8);
+    let out_max = win32.win32_clipboard_write_utf16le_with_mock(os_max~, max_wide.as_slice());
+    if !out_max.is_ok()
+        || os_max.open_calls != 1
+        || os_max.empty_calls != 1
+        || os_max.clipboard_bytes.len() != 2097154
+    {
+        return 15;
+    }
+    if !host.driver.services.fulfill(max_tkt, "", true) { return 16; }
+
+    let dec_max = win32.win32_clipboard_decode_cf_unicodetext_checked(
+        os_max.clipboard_bytes.as_slice(),
+        os_max.clipboard_bytes.len(),
+        win32.win32_clipboard_max_utf16_bytes(),
+    );
+    if !dec_max.is_ok() || dec_max.utf8_bytes.len() != 1048576 { return 17; }
+    let dec_max_s = dec_max.utf8_bytes.as_slice();
+    if dec_max_s[0] != 65u8 || dec_max_s[524288] != 65u8 || dec_max_s[1048575] != 65u8 { return 18; }
+
+    // 3. Exact-at-limit + 1 byte directly against checked encoder, FSM, AND checked decoder:
+    let enc_over = win32.win32_clipboard_encode_cf_unicodetext_checked(ascii_over.as_slice());
+    if enc_over.is_ok()
+        || !enc_over.err.eq(win32.Win32ClipboardDecodeError.PayloadTooLarge)
+        || enc_over.wide_nul.len() != 0
+    {
+        return 19;
+    }
+    // Raw 2,097,156-byte UTF-16LE (1,048,577 'A' + NUL = max_utf16_bytes + 2) passed directly to FSM:
+    var raw_over_wide: Vec<u8> = Vec.new();
+    let _ = raw_over_wide.reserve(2097156);
+    var k: i64 = 0;
+    while k < 1048577 {
+        raw_over_wide.push(65u8);
+        raw_over_wide.push(0u8);
+        k += 1;
+    }
+    raw_over_wide.push(0u8);
+    raw_over_wide.push(0u8);
+    var os_over_fsm = win32.Win32ClipboardWriteMockOs.with_initial_utf8(initial_utf8);
+    let out_over_fsm = win32.win32_clipboard_write_utf16le_with_mock(os_over_fsm~, raw_over_wide.as_slice());
+    if !out_over_fsm.eq(win32.Win32ClipboardWriteOutcome.PayloadTooLarge)
+        || !out_over_fsm.old_clipboard_preserved()
+        || os_over_fsm.open_calls != 0
+        || os_over_fsm.empty_calls != 0
+        || os_over_fsm.trace.len() != 0
+        || !bytes_eq_local(win32.decode_utf16_le_nul(os_over_fsm.clipboard_bytes.as_slice()).as_slice(), initial_utf8)
+    {
+        return 20;
+    }
+    let dec_over = win32.win32_clipboard_decode_cf_unicodetext_checked(
+        raw_over_wide.as_slice()[0..win32.win32_clipboard_max_utf16_bytes()],
+        raw_over_wide.len(),
+        win32.win32_clipboard_max_utf16_bytes(),
+    );
+    if dec_over.is_ok() || !dec_over.err.eq(win32.Win32ClipboardDecodeError.PayloadTooLarge) {
+        return 21;
+    }
+
+    // 4. Normal "A中" (4 UTF-8 bytes -> 6 UTF-16LE bytes [0x41, 0x00, 0x2D, 0x4E, 0x00, 0x00]) -> roundtrips cleanly!
+    let r_norm = host.request_clipboard_write(gesture, 10u64, 1u32, 1u64, "A中");
+    let norm_pend = r_norm.status match { zui_host.ServiceStatus.Pending => true, _ => false };
+    if !norm_pend { return 22; }
+    let (norm_tkt, norm_wide) = host.take_pending_clipboard_write_utf16le() match {
+        Option.Some(pair) => pair,
+        Option.None() => { return 23; }
+    };
+    if norm_wide.len() != 6 { return 24; }
+    let nw = norm_wide.as_slice();
+    if nw[0] != 65u8 || nw[1] != 0u8 || nw[2] != 45u8 || nw[3] != 78u8 || nw[4] != 0u8 || nw[5] != 0u8 {
+        return 25;
+    }
+    var os_norm = win32.Win32ClipboardWriteMockOs.with_initial_utf8(initial_utf8);
+    let out_norm = win32.win32_clipboard_write_utf16le_with_mock(os_norm~, norm_wide.as_slice());
+    if !out_norm.is_ok() || os_norm.open_calls != 1 || os_norm.empty_calls != 1 { return 26; }
+    if !host.driver.services.fulfill(norm_tkt, "", true) { return 27; }
+    let dec_norm = win32.win32_clipboard_decode_cf_unicodetext_checked(
+        os_norm.clipboard_bytes.as_slice(),
+        os_norm.clipboard_bytes.len(),
+        win32.win32_clipboard_max_utf16_bytes(),
+    );
+    if !dec_norm.is_ok() || !bytes_eq_local(dec_norm.utf8_bytes.as_slice(), "A中") { return 28; }
+
+    // 5. Intentional empty string "" (0 UTF-8 bytes -> 2 UTF-16LE bytes [0x00, 0x00]) -> accepted & roundtrips to ""!
+    let r_empty = host.request_clipboard_write(gesture, 10u64, 1u32, 1u64, "");
+    let empty_pend = r_empty.status match { zui_host.ServiceStatus.Pending => true, _ => false };
+    if !empty_pend { return 29; }
+    let (empty_tkt, empty_wide) = host.take_pending_clipboard_write_utf16le() match {
+        Option.Some(pair) => pair,
+        Option.None() => { return 30; }
+    };
+    if empty_wide.len() != 2 || empty_wide.as_slice()[0] != 0u8 || empty_wide.as_slice()[1] != 0u8 {
+        return 31;
+    }
+    var os_empty_str = win32.Win32ClipboardWriteMockOs.with_initial_utf8(initial_utf8);
+    let out_empty_str = win32.win32_clipboard_write_utf16le_with_mock(os_empty_str~, empty_wide.as_slice());
+    if !out_empty_str.is_ok() || os_empty_str.open_calls != 1 || os_empty_str.empty_calls != 1 {
+        return 32;
+    }
+    if !host.driver.services.fulfill(empty_tkt, "", true) { return 33; }
+    let dec_empty = win32.win32_clipboard_decode_cf_unicodetext_checked(
+        os_empty_str.clipboard_bytes.as_slice(),
+        os_empty_str.clipboard_bytes.len(),
+        win32.win32_clipboard_max_utf16_bytes(),
+    );
+    if !dec_empty.is_ok() || dec_empty.utf8_bytes.len() != 0 { return 34; }
+
+    // 6. Honest pre-Empty vs post-Empty SetClipboardData error distinction:
+    let o_inv = win32.Win32ClipboardWriteOutcome.InvalidPayload;
+    let o_big = win32.Win32ClipboardWriteOutcome.PayloadTooLarge;
+    let o_alloc = win32.Win32ClipboardWriteOutcome.AllocFailed;
+    let o_lock = win32.Win32ClipboardWriteOutcome.LockFailed;
+    let o_open = win32.Win32ClipboardWriteOutcome.OpenFailed;
+    let o_empty = win32.Win32ClipboardWriteOutcome.EmptyFailed;
+    let o_set = win32.Win32ClipboardWriteOutcome.SetDataFailed;
+    let o_ok = win32.Win32ClipboardWriteOutcome.Success;
+    if !o_inv.old_clipboard_preserved()
+        || !o_big.old_clipboard_preserved()
+        || !o_alloc.old_clipboard_preserved()
+        || !o_lock.old_clipboard_preserved()
+        || !o_open.old_clipboard_preserved()
+        || !o_empty.old_clipboard_preserved()
+        || o_set.old_clipboard_preserved()
+        || o_ok.old_clipboard_preserved()
+    {
+        return 35;
+    }
+
+    // 7. Defense-in-depth: even if an over-cap PendingServiceReq is manually present in
+    //    `host.driver.services.entries`, `take_pending_clipboard_write_utf16le` MUST reject it
+    //    with `ServiceStatus.PayloadTooLarge` and return `None` (NEVER emitting `[0x00, 0x00]`)!
+    var raw_over_str = string.empty();
+    let _ = string.append(raw_over_str~, ascii_over.as_slice(), 2097152);
+    let injected_tkt = zui_abi.AsyncReqTicket.new(host.driver.root, 99u64, 1u32, 1u64, 9999u64);
+    host.driver.services.entries.push(zui_host.PendingServiceReq {
+        ticket: injected_tkt,
+        kind: zui_host.ServiceKind.ClipboardWriteText,
+        status: zui_host.ServiceStatus.Pending,
+        payload: raw_over_str,
+    });
+    host.take_pending_clipboard_write_utf16le() match {
+        Option.None() => {}
+        Option.Some(_) => { return 36; }
+    };
+    let injected_rej = host.driver.services.poll_status(injected_tkt) match {
+        zui_host.ServiceStatus.PayloadTooLarge => true,
+        _ => false,
+    };
+    if !injected_rej
+        || !host.last_clipboard_write_error.eq(win32.Win32ClipboardDecodeError.PayloadTooLarge)
+        || host.driver.services.pending_count() != 0
+    {
+        return 37;
+    }
+    return 0;
+}

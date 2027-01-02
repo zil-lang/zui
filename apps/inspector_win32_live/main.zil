@@ -390,14 +390,16 @@ impl Drop for Imm32Api {
 }
 
 // Real Win32 CF_UNICODETEXT clipboard write driven by shared `win32.Win32ClipboardWriteFsm`:
-//   1. UTF-16LE + NUL already encoded & validated
+//   1. UTF-16LE + 2-byte NUL already encoded & validated (<= 2 MiB + 2 = 2,097,154 bytes)
 //   2. GlobalAlloc(GMEM_MOVEABLE, byte_len) -> if null, return error immediately (old clipboard untouched!)
 //   3. GlobalLock(hmem) -> if null, GlobalFree(hmem) and return error (old clipboard untouched!)
 //   4. Copy UTF-16LE + NUL bytes into locked memory, then GlobalUnlock(hmem)
-//   5. ONLY NOW OpenClipboard(window) -> if 0, GlobalFree(hmem) and return error
-//   6. EmptyClipboard() -> CHECK return value (!= 0)! If 0, GlobalFree(hmem), CloseClipboard(), return error
+//   5. ONLY NOW OpenClipboard(window) -> if 0, GlobalFree(hmem) and return error (old clipboard untouched!)
+//   6. EmptyClipboard() -> CHECK return value (!= 0)! If 0, GlobalFree(hmem), CloseClipboard(), return error (old clipboard untouched!)
 //   7. SetClipboardData(CF_UNICODETEXT, hmem) -> if null, GlobalFree(hmem), CloseClipboard(), return error
-//      (if SetClipboardData succeeds, OS owns hmem — NEVER GlobalFree!)
+//      (note: SetClipboardData happens AFTER EmptyClipboard succeeded, so Windows already cleared the old clipboard;
+//       `Win32ClipboardWriteOutcome.SetDataFailed.old_clipboard_preserved()` honestly reports `false`.
+//       If SetClipboardData succeeds, OS owns hmem — NEVER GlobalFree!)
 //   8. CloseClipboard() and return success!
 fn win32_os_clipboard_write_utf16le(window: c_handle, wide_nul: [u8]^) -> bool {
     var fsm = win32.Win32ClipboardWriteFsm.new(wide_nul);
@@ -485,8 +487,9 @@ struct Win32RawClipboardRead {
 }
 
 // Real Win32 CF_UNICODETEXT clipboard read (OpenClipboard -> GetClipboardData -> GlobalSize ->
-// bounded <= 2 MiB GlobalLock copy). Preserves real `GlobalSize` so `win32_clipboard_decode_cf_unicodetext_checked`
-// can verify an in-bounds UTF-16LE NUL terminator and reject over-cap payloads with PayloadTooLarge!
+// bounded <= 2 MiB + 2-byte NUL GlobalLock copy). Preserves real `GlobalSize` so `win32_clipboard_decode_cf_unicodetext_checked`
+// can verify an in-bounds UTF-16LE NUL terminator (including exact 1 MiB ASCII + 2-byte NUL = 2,097,154 bytes)
+// and reject over-cap payloads with PayloadTooLarge!
 fn win32_os_clipboard_read_utf16le(window: c_handle) -> Option<Win32RawClipboardRead> {
     let max_cap = win32.win32_clipboard_max_utf16_bytes();
     var out: Vec<u8> = Vec.new();
@@ -1347,7 +1350,7 @@ fn pump_live_win32_clipboard(
     var changed = false;
     var writes_done: i32 = 0;
     while writes_done < 8 {
-        host.peek_pending_clipboard_write_utf16le() match {
+        host.take_pending_clipboard_write_utf16le() match {
             Option.Some(pair) => {
                 let ticket = pair.0;
                 let wide = pair.1;

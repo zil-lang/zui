@@ -607,6 +607,7 @@ pub struct Win32Host {
     pub dpi: Win32Dpi,
     pub os_clipboard_utf8: string.String,
     pub last_clipboard_read_error: Win32ClipboardDecodeError,
+    pub last_clipboard_write_error: Win32ClipboardDecodeError,
     pub last_dib_checksum: u64,
     pub frames_presented: i64,
     pub next_output_seq: u64,
@@ -628,6 +629,7 @@ impl Win32Host {
             dpi: dpi,
             os_clipboard_utf8: string.empty(),
             last_clipboard_read_error: Win32ClipboardDecodeError.None,
+            last_clipboard_write_error: Win32ClipboardDecodeError.None,
             last_dib_checksum: 0u64,
             frames_presented: 0,
             next_output_seq: 1u64,
@@ -694,14 +696,27 @@ impl Win32Host {
                         }
                     }
                     zui_host.ServiceKind.ClipboardWriteText => {
-                        string.clear(self.os_clipboard_utf8~);
-                        string.append(
-                            self.os_clipboard_utf8~,
-                            string.as_bytes(self.driver.services.entries.as_slice()[i].payload^),
-                            1048576,
-                        ) match { .ok(_) => {} .err(_) => {} };
-                        if self.driver.services.fulfill(ticket, "", true) {
-                            fulfilled += 1;
+                        let raw_bytes = string.as_bytes(self.driver.services.entries.as_slice()[i].payload^);
+                        if !win32_clipboard_validate_utf8_budget(raw_bytes) {
+                            self.last_clipboard_write_error = Win32ClipboardDecodeError.PayloadTooLarge;
+                            let _ = self.driver.services.reject_pending_payload_too_large(ticket);
+                        } else {
+                            string.clone(
+                                self.driver.services.entries.as_slice()[i].payload^,
+                                win32_clipboard_max_utf8_bytes(),
+                            ) match {
+                                .ok(copy) => {
+                                    self.last_clipboard_write_error = Win32ClipboardDecodeError.None;
+                                    self.os_clipboard_utf8 = copy;
+                                    if self.driver.services.fulfill(ticket, "", true) {
+                                        fulfilled += 1;
+                                    }
+                                }
+                                .err(_) => {
+                                    self.last_clipboard_write_error = Win32ClipboardDecodeError.PayloadTooLarge;
+                                    let _ = self.driver.services.reject_pending_payload_too_large(ticket);
+                                }
+                            };
                         }
                     }
                     _ => {}
@@ -735,6 +750,10 @@ impl Win32Host {
     }
 
     // Token-guarded Win32 async clipboard write request (GM Rule #2).
+    // Validates BOTH UTF-8 cap (<= 1 MiB) AND UTF-16LE + 2-byte NUL budget
+    // (<= win32_clipboard_max_utf16_bytes() = 2 MiB + 2 = 2,097,154 bytes) BEFORE queueing!
+    // Oversized payloads are rejected immediately with `ServiceStatus.PayloadTooLarge` and NEVER
+    // enqueued as an empty `""` write. Intentional empty `""` (0 bytes) is valid and succeeds.
     pub fn request_clipboard_write(
         self~,
         gesture: zui_abi.GestureToken,
@@ -743,7 +762,41 @@ impl Win32Host {
         slot_gen: u64,
         utf8_text: [u8]^,
     ) -> zui_host.ServiceReceipt {
-        return self.driver.services.submit_request(
+        if !self.driver.services.caps.has_clipboard_async {
+            self.last_clipboard_write_error = Win32ClipboardDecodeError.None;
+            return self.driver.services.submit_request(
+                zui_host.ServiceKind.ClipboardWriteText,
+                gesture,
+                owner_gen,
+                slot,
+                slot_gen,
+                "",
+            );
+        }
+        if !gesture.is_valid() || !gesture.root.eq(self.driver.root) {
+            self.last_clipboard_write_error = Win32ClipboardDecodeError.None;
+            return self.driver.services.submit_request(
+                zui_host.ServiceKind.ClipboardWriteText,
+                gesture,
+                owner_gen,
+                slot,
+                slot_gen,
+                "",
+            );
+        }
+        if !win32_clipboard_validate_utf8_budget(utf8_text) {
+            self.last_clipboard_write_error = Win32ClipboardDecodeError.PayloadTooLarge;
+            let seq = self.driver.services.next_seq;
+            self.driver.services.next_seq += 1u64;
+            let ticket = zui_abi.AsyncReqTicket.new(self.driver.root, owner_gen, slot, slot_gen, seq);
+            return zui_host.ServiceReceipt {
+                ticket: ticket,
+                kind: zui_host.ServiceKind.ClipboardWriteText,
+                status: zui_host.ServiceStatus.PayloadTooLarge,
+                payload: string.empty(),
+            };
+        }
+        let receipt = self.driver.services.submit_request(
             zui_host.ServiceKind.ClipboardWriteText,
             gesture,
             owner_gen,
@@ -751,6 +804,16 @@ impl Win32Host {
             slot_gen,
             utf8_text,
         );
+        let is_too_large = receipt.status match {
+            zui_host.ServiceStatus.PayloadTooLarge => true,
+            _ => false,
+        };
+        if is_too_large {
+            self.last_clipboard_write_error = Win32ClipboardDecodeError.PayloadTooLarge;
+        } else {
+            self.last_clipboard_write_error = Win32ClipboardDecodeError.None;
+        }
+        return receipt;
     }
 
     pub fn revoke_clipboard_owner(self~, owner_gen: u64) {
@@ -808,7 +871,7 @@ impl Win32Host {
     }
 
     // Fulfill a pending Win32 clipboard read from raw OS `CF_UNICODETEXT` UTF-16LE bytes.
-    // Validates UTF-16LE NUL termination and 2 MiB cap; rejects unterminated/over-cap payloads.
+    // Validates UTF-16LE NUL termination and 2 MiB + 2-byte NUL cap; rejects unterminated/over-cap payloads.
     pub fn fulfill_clipboard_read_utf16le(
         self~,
         ticket: zui_abi.AsyncReqTicket,
@@ -833,8 +896,38 @@ impl Win32Host {
         return ok;
     }
 
-    // Find the first pending ClipboardWriteText entry and encode its UTF-8 payload as
+    // Find the first valid pending ClipboardWriteText entry and encode its UTF-8 payload as
     // NUL-terminated UTF-16LE bytes ready for Win32 `SetClipboardData(CF_UNICODETEXT, ...)`.
+    // Validates UTF-8 & UTF-16LE + 2-byte NUL budget before emitting: any over-cap pending
+    // entry is rejected immediately with `ServiceStatus.PayloadTooLarge` and NEVER emitted
+    // as an empty `[0x00, 0x00]` write!
+    pub fn take_pending_clipboard_write_utf16le(self~) -> Option<(zui_abi.AsyncReqTicket, Vec<u8>)> {
+        var i: i64 = 0;
+        while i < self.driver.services.entries.len() {
+            let entry_st = self.driver.services.entries.as_slice()[i].status;
+            let entry_kind = self.driver.services.entries.as_slice()[i].kind;
+            let is_pending = entry_st match { zui_host.ServiceStatus.Pending => true, _ => false };
+            let is_write = entry_kind match { zui_host.ServiceKind.ClipboardWriteText => true, _ => false };
+            if is_pending && is_write {
+                let ticket = self.driver.services.entries.as_slice()[i].ticket;
+                let enc = win32_clipboard_encode_cf_unicodetext_checked(
+                    string.as_bytes(self.driver.services.entries.as_slice()[i].payload^),
+                );
+                if enc.is_ok() {
+                    self.last_clipboard_write_error = Win32ClipboardDecodeError.None;
+                    return Option.<(zui_abi.AsyncReqTicket, Vec<u8>)>.Some((ticket, enc.wide_nul));
+                }
+                self.last_clipboard_write_error = enc.err;
+                let _ = self.driver.services.reject_pending_payload_too_large(ticket);
+            }
+            i += 1;
+        }
+        return Option.<(zui_abi.AsyncReqTicket, Vec<u8>)>.None();
+    }
+
+    // Immutable peek: returns the first valid pending ClipboardWriteText encoded as NUL-terminated
+    // UTF-16LE within the Win32 UTF-16LE + 2-byte NUL budget; skips any over-cap entry instead of
+    // truncating or emitting an empty `[0x00, 0x00]` write.
     pub fn peek_pending_clipboard_write_utf16le(self^) -> Option<(zui_abi.AsyncReqTicket, Vec<u8>)> {
         let es = self.driver.services.entries.as_slice();
         var i: i64 = 0;
@@ -842,8 +935,10 @@ impl Win32Host {
             let is_pending = es[i].status match { zui_host.ServiceStatus.Pending => true, _ => false };
             let is_write = es[i].kind match { zui_host.ServiceKind.ClipboardWriteText => true, _ => false };
             if is_pending && is_write {
-                let wide = win32_clipboard_encode_cf_unicodetext(string.as_bytes(es[i].payload^));
-                return Option.<(zui_abi.AsyncReqTicket, Vec<u8>)>.Some((es[i].ticket, wide));
+                let enc = win32_clipboard_encode_cf_unicodetext_checked(string.as_bytes(es[i].payload^));
+                if enc.is_ok() {
+                    return Option.<(zui_abi.AsyncReqTicket, Vec<u8>)>.Some((es[i].ticket, enc.wide_nul));
+                }
             }
             i += 1;
         }
@@ -2304,11 +2399,53 @@ pub fn decode_utf16_le_nul(utf16_bytes: [u8]^) -> Vec<u8> {
     return decode_utf16_le_units(utf16_bytes, utf16_bytes.len() / 2);
 }
 
+pub fn win32_clipboard_max_utf8_bytes() -> i64 { return 1048576; }          // 1 MiB UTF-8 cap
+pub fn win32_clipboard_max_utf16_payload_bytes() -> i64 { return 2097152; } // 2 MiB UTF-16LE character data cap
+pub fn win32_clipboard_utf16_nul_bytes() -> i64 { return 2; }               // 2-byte 0x0000 UTF-16LE NUL terminator
+pub fn win32_clipboard_max_utf16_bytes() -> i64 { return 2097154; }         // 2 MiB + 2-byte NUL = 2,097,154 bytes
+
+// Compute exact NUL-terminated UTF-16LE byte length (including trailing 2-byte 0x0000 NUL)
+// without allocating a buffer, matching `encode_utf16_le_nul` scalar-for-scalar.
+pub fn win32_clipboard_utf16_encoded_len(utf8_bytes: [u8]^) -> i64 {
+    var units: i64 = 0;
+    var at: i64 = 0;
+    while at < utf8_bytes.len() {
+        let sc = utf8.decode(utf8_bytes, at);
+        if sc.status == 1 {
+            let cp = sc.value;
+            if cp >= 65536 && cp <= 1114111 {
+                units += 2;
+            } else {
+                units += 1;
+            }
+            at = if sc.next > at { sc.next } else { at + 1 };
+        } else {
+            units += 1;
+            at += 1;
+        }
+    }
+    return (units + 1) * 2;
+}
+
+// Validate BOTH UTF-8 input cap (<= 1 MiB) AND encoded UTF-16LE + 2-byte NUL cap
+// (<= 2 MiB + 2 = 2,097,154 bytes) so every accepted write is guaranteed to roundtrip cleanly
+// through `win32_clipboard_decode_cf_unicodetext_checked` with exact 2-byte NUL budget.
+pub fn win32_clipboard_validate_utf8_budget(utf8_bytes: [u8]^) -> bool {
+    if utf8_bytes.len() > win32_clipboard_max_utf8_bytes() {
+        return false;
+    }
+    if utf8_bytes.len() * 2 + win32_clipboard_utf16_nul_bytes() <= win32_clipboard_max_utf16_bytes() {
+        return true;
+    }
+    return win32_clipboard_utf16_encoded_len(utf8_bytes) <= win32_clipboard_max_utf16_bytes();
+}
+
 // Encode UTF-8 into NUL-terminated UTF-16LE bounded for Win32 CF_UNICODETEXT (<= 1 MiB UTF-8).
 pub fn win32_clipboard_encode_cf_unicodetext(utf8_bytes: [u8]^) -> Vec<u8> {
-    if utf8_bytes.len() > 1048576 {
+    let max_utf8 = win32_clipboard_max_utf8_bytes();
+    if utf8_bytes.len() > max_utf8 {
         // Bounded safety cap: truncate cleanly at a valid UTF-8 scalar boundary <= 1 MiB.
-        var cut: i64 = 1048576;
+        var cut: i64 = max_utf8;
         while cut > 0 && (utf8_bytes[cut] & 192u8) == 128u8 {
             cut -= 1;
         }
@@ -2316,9 +2453,6 @@ pub fn win32_clipboard_encode_cf_unicodetext(utf8_bytes: [u8]^) -> Vec<u8> {
     }
     return encode_utf16_le_nul(utf8_bytes);
 }
-
-pub fn win32_clipboard_max_utf16_bytes() -> i64 { return 2097152; } // 2 MiB UTF-16LE cap
-pub fn win32_clipboard_max_utf8_bytes() -> i64 { return 1048576; }  // 1 MiB UTF-8 cap
 
 pub enum Win32ClipboardDecodeError {
     None,
@@ -2352,6 +2486,43 @@ impl Win32ClipboardDecodeError {
     }
 }
 
+pub struct Win32ClipboardEncodeResult {
+    pub err: Win32ClipboardDecodeError,
+    pub wide_nul: Vec<u8>,
+}
+
+impl Win32ClipboardEncodeResult {
+    pub fn is_ok(self^) -> bool {
+        return self.err.is_ok();
+    }
+}
+
+// Checked Win32 CF_UNICODETEXT encoder: rejects UTF-8 > 1 MiB OR UTF-16LE + 2-byte NUL
+// > win32_clipboard_max_utf16_bytes() (2,097,154 bytes) with `PayloadTooLarge` instead of
+// truncating or emitting an empty `[0x00, 0x00]` buffer. Intentional empty `""` succeeds with `[0x00, 0x00]`.
+pub fn win32_clipboard_encode_cf_unicodetext_checked(utf8_bytes: [u8]^) -> Win32ClipboardEncodeResult {
+    if !win32_clipboard_validate_utf8_budget(utf8_bytes) {
+        return Win32ClipboardEncodeResult {
+            err: Win32ClipboardDecodeError.PayloadTooLarge,
+            wide_nul: Vec.new(),
+        };
+    }
+    let wide = encode_utf16_le_nul(utf8_bytes);
+    if wide.len() < 2
+        || (wide.len() % 2) != 0
+        || wide.len() > win32_clipboard_max_utf16_bytes()
+    {
+        return Win32ClipboardEncodeResult {
+            err: Win32ClipboardDecodeError.PayloadTooLarge,
+            wide_nul: Vec.new(),
+        };
+    }
+    return Win32ClipboardEncodeResult {
+        err: Win32ClipboardDecodeError.None,
+        wide_nul: wide,
+    };
+}
+
 pub struct Win32ClipboardDecodeResult {
     pub err: Win32ClipboardDecodeError,
     pub utf8_bytes: Vec<u8>,
@@ -2364,7 +2535,8 @@ impl Win32ClipboardDecodeResult {
 }
 
 // Checked Win32 CF_UNICODETEXT decoder: verifies 2-byte UTF-16LE alignment, requires an explicit
-// 2-byte-aligned 0x0000 NUL terminator within `max_bytes`, and rejects over-cap payloads
+// 2-byte-aligned 0x0000 NUL terminator within `max_bytes` (default `win32_clipboard_max_utf16_bytes()`
+// = 2 MiB + 2-byte NUL = 2,097,154 bytes), and rejects over-cap payloads
 // (`total_global_size > max_bytes` without an in-bounds NUL, or decoded UTF-8 > 1 MiB) with
 // `PayloadTooLarge` instead of silently pasting a truncated prefix.
 pub fn win32_clipboard_decode_cf_unicodetext_checked(
@@ -2429,27 +2601,34 @@ pub fn win32_clipboard_decode_cf_unicodetext_checked(
     };
 }
 
-// Decode raw Win32 CF_UNICODETEXT UTF-16LE bytes (bounded <= 2 MiB) into valid UTF-8.
+// Decode raw Win32 CF_UNICODETEXT UTF-16LE bytes (bounded <= 2 MiB + 2-byte NUL) into valid UTF-8.
 pub fn win32_clipboard_decode_cf_unicodetext(utf16le_bytes: [u8]^) -> Vec<u8> {
-    let max_units = if utf16le_bytes.len() > 2097152 { 1048576 } else { utf16le_bytes.len() / 2 };
+    let max_bytes = win32_clipboard_max_utf16_bytes();
+    let max_units = if utf16le_bytes.len() > max_bytes { max_bytes / 2 } else { utf16le_bytes.len() / 2 };
     return decode_utf16_le_units(utf16le_bytes, max_units);
 }
 
 // --- Non-Destructive Win32 Clipboard Write State Machine & Mockable Sequence Executor ---
 // Enforces the exact safe Win32 ordering:
-//   1. Validate UTF-16LE + NUL payload (already encoded)
+//   1. Validate UTF-16LE + 2-byte NUL payload (even length, trailing 0x0000, <= 2,097,154 bytes)
 //   2. GlobalAlloc(GMEM_MOVEABLE, byte_len)
 //   3. GlobalLock(hmem) -> copy bytes -> GlobalUnlock(hmem)
 //   4. ONLY THEN OpenClipboard(hwnd)
 //   5. EmptyClipboard() — return value CHECKED (!= 0)!
 //   6. SetClipboardData(CF_UNICODETEXT, hmem) — OS takes ownership ONLY on non-null return!
 //   7. CloseClipboard()
-// Any failure before step 5 leaves the existing user clipboard 100% untouched; any un-transferred
-// `hmem` is ALWAYS freed via GlobalFree, and an open clipboard is ALWAYS closed via CloseClipboard.
+// Honest preservation guarantee:
+//   - Failures BEFORE EmptyClipboard succeeds (`InvalidPayload`, `PayloadTooLarge`, `AllocFailed`,
+//     `LockFailed`, `OpenFailed`, `EmptyFailed`) guarantee the previous user clipboard remains
+//     100% untouched (`old_clipboard_preserved() == true`).
+//   - Failure in `SetClipboardData` AFTER `EmptyClipboard()` succeeded returns `SetDataFailed`,
+//     frees `hmem` via `GlobalFree`, and closes the clipboard via `CloseClipboard`, while honestly
+//     reporting `old_clipboard_preserved() == false` (Windows has already emptied the old clipboard).
 
 pub enum Win32ClipboardWriteOutcome {
     Success,
     InvalidPayload,
+    PayloadTooLarge,
     AllocFailed,
     LockFailed,
     OpenFailed,
@@ -2462,20 +2641,22 @@ impl Win32ClipboardWriteOutcome {
         let a: i32 = self match {
             Win32ClipboardWriteOutcome.Success => 0,
             Win32ClipboardWriteOutcome.InvalidPayload => 1,
-            Win32ClipboardWriteOutcome.AllocFailed => 2,
-            Win32ClipboardWriteOutcome.LockFailed => 3,
-            Win32ClipboardWriteOutcome.OpenFailed => 4,
-            Win32ClipboardWriteOutcome.EmptyFailed => 5,
-            Win32ClipboardWriteOutcome.SetDataFailed => 6,
+            Win32ClipboardWriteOutcome.PayloadTooLarge => 2,
+            Win32ClipboardWriteOutcome.AllocFailed => 3,
+            Win32ClipboardWriteOutcome.LockFailed => 4,
+            Win32ClipboardWriteOutcome.OpenFailed => 5,
+            Win32ClipboardWriteOutcome.EmptyFailed => 6,
+            Win32ClipboardWriteOutcome.SetDataFailed => 7,
         };
         let b: i32 = other match {
             Win32ClipboardWriteOutcome.Success => 0,
             Win32ClipboardWriteOutcome.InvalidPayload => 1,
-            Win32ClipboardWriteOutcome.AllocFailed => 2,
-            Win32ClipboardWriteOutcome.LockFailed => 3,
-            Win32ClipboardWriteOutcome.OpenFailed => 4,
-            Win32ClipboardWriteOutcome.EmptyFailed => 5,
-            Win32ClipboardWriteOutcome.SetDataFailed => 6,
+            Win32ClipboardWriteOutcome.PayloadTooLarge => 2,
+            Win32ClipboardWriteOutcome.AllocFailed => 3,
+            Win32ClipboardWriteOutcome.LockFailed => 4,
+            Win32ClipboardWriteOutcome.OpenFailed => 5,
+            Win32ClipboardWriteOutcome.EmptyFailed => 6,
+            Win32ClipboardWriteOutcome.SetDataFailed => 7,
         };
         return a == b;
     }
@@ -2484,6 +2665,22 @@ impl Win32ClipboardWriteOutcome {
         return self match {
             Win32ClipboardWriteOutcome.Success => true,
             _ => false,
+        };
+    }
+
+    // Returns true ONLY for outcomes guaranteed to leave the previous OS clipboard untouched
+    // (every failure before `EmptyClipboard()` succeeds). `SetDataFailed` happens AFTER
+    // `EmptyClipboard()` has already cleared the OS clipboard, so it honestly returns `false`.
+    pub fn old_clipboard_preserved(self) -> bool {
+        return self match {
+            Win32ClipboardWriteOutcome.InvalidPayload => true,
+            Win32ClipboardWriteOutcome.PayloadTooLarge => true,
+            Win32ClipboardWriteOutcome.AllocFailed => true,
+            Win32ClipboardWriteOutcome.LockFailed => true,
+            Win32ClipboardWriteOutcome.OpenFailed => true,
+            Win32ClipboardWriteOutcome.EmptyFailed => true,
+            Win32ClipboardWriteOutcome.SetDataFailed => false,
+            Win32ClipboardWriteOutcome.Success => false,
         };
     }
 }
@@ -2547,12 +2744,23 @@ pub struct Win32ClipboardWriteFsm {
     pub byte_len: i64,
     pub hmem_owned: bool,
     pub clipboard_open: bool,
+    pub old_clipboard_preserved: bool,
     pub final_outcome: Win32ClipboardWriteOutcome,
 }
 
 impl Win32ClipboardWriteFsm {
     pub fn new(wide_nul: [u8]^) -> Win32ClipboardWriteFsm {
         let n = wide_nul.len();
+        if n > win32_clipboard_max_utf16_bytes() {
+            return Win32ClipboardWriteFsm {
+                phase: 8,
+                byte_len: 0,
+                hmem_owned: false,
+                clipboard_open: false,
+                old_clipboard_preserved: true,
+                final_outcome: Win32ClipboardWriteOutcome.PayloadTooLarge,
+            };
+        }
         let valid_nul = n >= 2
             && (n % 2) == 0
             && wide_nul[n - 2] == 0u8
@@ -2563,6 +2771,7 @@ impl Win32ClipboardWriteFsm {
                 byte_len: 0,
                 hmem_owned: false,
                 clipboard_open: false,
+                old_clipboard_preserved: true,
                 final_outcome: Win32ClipboardWriteOutcome.InvalidPayload,
             };
         }
@@ -2571,6 +2780,7 @@ impl Win32ClipboardWriteFsm {
             byte_len: n,
             hmem_owned: false,
             clipboard_open: false,
+            old_clipboard_preserved: true,
             final_outcome: Win32ClipboardWriteOutcome.Success,
         };
     }
@@ -2623,16 +2833,20 @@ impl Win32ClipboardWriteFsm {
     pub fn report_empty(self~, ok: bool) {
         if !ok {
             self.final_outcome = Win32ClipboardWriteOutcome.EmptyFailed;
-            self.phase = 6; // FreeHmem -> Close -> Done
+            self.phase = 6; // FreeHmem -> Close -> Done (EmptyClipboard failed; old clipboard preserved!)
             return;
         }
+        // EmptyClipboard succeeded: OS has now cleared the previous clipboard contents.
+        self.old_clipboard_preserved = false;
         self.phase = 5;
     }
 
     pub fn report_set_data(self~, ok: bool) {
         if !ok {
+            // Post-EmptyClipboard failure: OS already emptied old clipboard (`old_clipboard_preserved == false`),
+            // and OS did NOT take ownership of `hmem` — MUST GlobalFree(hmem) and CloseClipboard()!
             self.final_outcome = Win32ClipboardWriteOutcome.SetDataFailed;
-            self.phase = 6; // FreeHmem -> Close -> Done (OS did NOT take ownership!)
+            self.phase = 6; // FreeHmem -> Close -> Done
             return;
         }
         // SetClipboardData succeeded: OS now owns `hmem` — NEVER call GlobalFree!
@@ -2664,6 +2878,8 @@ pub struct Win32ClipboardWriteMockOs {
     pub clipboard_open: bool,
     pub clipboard_emptied: bool,
     pub locked: bool,
+    pub open_calls: i64,
+    pub empty_calls: i64,
     pub next_handle: u64,
     pub current_handle: u64,
     pub live_handles: i64,
@@ -2685,6 +2901,8 @@ impl Win32ClipboardWriteMockOs {
             clipboard_open: false,
             clipboard_emptied: false,
             locked: false,
+            open_calls: 0,
+            empty_calls: 0,
             next_handle: 1u64,
             current_handle: 0u64,
             live_handles: 0,
@@ -2729,6 +2947,7 @@ pub fn win32_clipboard_write_utf16le_with_mock(
             Win32ClipboardWriteAction.CopyAndUnlock => {
                 os.trace.push(Win32ClipboardWriteStep.CopyBytes);
                 os.staged_bytes.clear();
+                let _ = os.staged_bytes.reserve(wide_nul.len());
                 var k: i64 = 0;
                 while k < wide_nul.len() {
                     os.staged_bytes.push(wide_nul[k]);
@@ -2739,6 +2958,7 @@ pub fn win32_clipboard_write_utf16le_with_mock(
                 fsm.report_copy_and_unlock();
             }
             Win32ClipboardWriteAction.Open => {
+                os.open_calls += 1;
                 os.trace.push(Win32ClipboardWriteStep.OpenClipboard);
                 if os.fail_open {
                     fsm.report_open(false);
@@ -2748,6 +2968,7 @@ pub fn win32_clipboard_write_utf16le_with_mock(
                 }
             }
             Win32ClipboardWriteAction.Empty => {
+                os.empty_calls += 1;
                 os.trace.push(Win32ClipboardWriteStep.EmptyClipboard);
                 if os.fail_empty || !os.clipboard_open {
                     fsm.report_empty(false);
@@ -2764,6 +2985,7 @@ pub fn win32_clipboard_write_utf16le_with_mock(
                 } else {
                     os.clipboard_bytes.clear();
                     let sb = os.staged_bytes.as_slice();
+                    let _ = os.clipboard_bytes.reserve(sb.len());
                     var k: i64 = 0;
                     while k < sb.len() {
                         os.clipboard_bytes.push(sb[k]);

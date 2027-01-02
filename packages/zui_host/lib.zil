@@ -744,6 +744,8 @@ impl SemanticsTree {
 // Every request requires a valid GestureToken and returns a liveness-checked AsyncReqTicket receipt.
 
 
+pub fn service_max_payload_bytes() -> i64 { return 1048576; } // 1 MiB UTF-8 payload cap
+
 pub enum ServiceKind {
     ClipboardReadText,
     ClipboardWriteText,
@@ -757,6 +759,7 @@ pub enum ServiceStatus {
     Fulfilled,
     DeniedNoGesture,
     DeniedPermission,
+    PayloadTooLarge,
     Revoked,
     Cancelled,
     Unsupported,
@@ -793,6 +796,20 @@ impl AsyncServiceHub {
             entries: Vec.new(),
             discarded_stale_completions: 0,
         };
+    }
+
+    pub fn pending_count(self^) -> i64 {
+        var count: i64 = 0;
+        let s = self.entries.as_slice();
+        var i: i64 = 0;
+        while i < s.len() {
+            let is_pending = s[i].status match { ServiceStatus.Pending => true, _ => false };
+            if is_pending {
+                count += 1;
+            }
+            i += 1;
+        }
+        return count;
     }
 
     fn supports_kind(self^, kind: ServiceKind) -> bool {
@@ -834,9 +851,33 @@ impl AsyncServiceHub {
                 payload: string.empty(),
             };
         }
+        if write_payload.len() > service_max_payload_bytes() {
+            // Over-cap payload MUST be rejected BEFORE queueing — NEVER enqueue an empty `""` write!
+            return ServiceReceipt {
+                ticket: ticket,
+                kind: kind,
+                status: ServiceStatus.PayloadTooLarge,
+                payload: string.empty(),
+            };
+        }
 
+        // Intentional empty string (`write_payload.len() == 0`) is valid and enqueues cleanly;
+        // any non-empty bounded copy failure is rejected immediately without enqueueing.
         var data = string.empty();
-        string.append(data~, write_payload, 1048576) match { .ok(_) => {} .err(_) => {} };
+        if write_payload.len() > 0 {
+            let copied = string.append(data~, write_payload, service_max_payload_bytes()) match {
+                .ok(_) => true,
+                .err(_) => false,
+            };
+            if !copied {
+                return ServiceReceipt {
+                    ticket: ticket,
+                    kind: kind,
+                    status: ServiceStatus.PayloadTooLarge,
+                    payload: string.empty(),
+                };
+            }
+        }
         self.entries.push(PendingServiceReq {
             ticket: ticket,
             kind: kind,
@@ -851,8 +892,30 @@ impl AsyncServiceHub {
         };
     }
 
+    // Platform adapter rejects a pending request whose payload exceeds platform/service budget
+    // without silently converting it to an empty string or leaving it stuck Pending.
+    pub fn reject_pending_payload_too_large(self~, ticket: zui_abi.AsyncReqTicket) -> bool {
+        var i: i64 = 0;
+        while i < self.entries.len() {
+            if self.entries.as_slice()[i].ticket.eq(ticket) {
+                let st = self.entries.as_slice()[i].status;
+                let is_pending = st match { ServiceStatus.Pending => true, _ => false };
+                if !is_pending {
+                    self.discarded_stale_completions += 1;
+                    return false;
+                }
+                string.clear(self.entries.as_mut_slice()[i].payload~);
+                self.entries.as_mut_slice()[i].status = ServiceStatus.PayloadTooLarge;
+                return true;
+            }
+            i += 1;
+        }
+        self.discarded_stale_completions += 1;
+        return false;
+    }
+
     // Platform adapter delivers async completion (Win32 immediate or Wayland/Web/Mobile async).
-    // Returns false if ticket was already revoked/cancelled/unknown.
+    // Returns false if ticket was already revoked/cancelled/unknown or result exceeds payload cap.
     pub fn fulfill(self~, ticket: zui_abi.AsyncReqTicket, result_utf8: [u8]^, granted: bool) -> bool {
         var i: i64 = 0;
         while i < self.entries.len() {
@@ -867,11 +930,27 @@ impl AsyncServiceHub {
                     self.entries.as_mut_slice()[i].status = ServiceStatus.DeniedPermission;
                     return true;
                 }
+                if result_utf8.len() > service_max_payload_bytes() {
+                    string.clear(self.entries.as_mut_slice()[i].payload~);
+                    self.entries.as_mut_slice()[i].status = ServiceStatus.PayloadTooLarge;
+                    return false;
+                }
                 string.clear(self.entries.as_mut_slice()[i].payload~);
-                string.append(self.entries.as_mut_slice()[i].payload~, result_utf8, 1048576) match {
-                    .ok(_) => {}
-                    .err(_) => {}
-                };
+                if result_utf8.len() > 0 {
+                    let copied = string.append(
+                        self.entries.as_mut_slice()[i].payload~,
+                        result_utf8,
+                        service_max_payload_bytes(),
+                    ) match {
+                        .ok(_) => true,
+                        .err(_) => false,
+                    };
+                    if !copied {
+                        string.clear(self.entries.as_mut_slice()[i].payload~);
+                        self.entries.as_mut_slice()[i].status = ServiceStatus.PayloadTooLarge;
+                        return false;
+                    }
+                }
                 self.entries.as_mut_slice()[i].status = ServiceStatus.Fulfilled;
                 return true;
             }
@@ -930,7 +1009,7 @@ impl AsyncServiceHub {
             if s[i].ticket.eq(ticket) {
                 let ok = s[i].status match { ServiceStatus.Fulfilled => true, _ => false };
                 if ok {
-                    string.clone(s[i].payload^, 1048576) match {
+                    string.clone(s[i].payload^, service_max_payload_bytes()) match {
                         .ok(copy) => { return Option.Some(copy); }
                         .err(_) => { return Option.None(); }
                     };

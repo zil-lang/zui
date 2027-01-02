@@ -393,4 +393,65 @@ pub fn test_r6_monotonic_receipt_order_and_late_rejection_isolation() -> i32 {
     return 0;
 }
 
+pub fn test_r25_async_clipboard_overcap_prequeue_rejection_and_empty_string() -> i32 {
+    var host = zui_host.HostDriver.new_with_caps(
+        1u64, 800.0, 600.0, 1.0, zui_abi.HostCapabilities.desktop_win32()
+    );
+    let tok = host.mint_gesture_token(1000u64);
+    let max_cap = zui_host.service_max_payload_bytes(); // 1,048,576 (1 MiB)
+    if max_cap != 1048576 { return 1; }
 
+    // 1. Over-cap 1,048,577-byte ASCII write MUST be rejected BEFORE queueing (pending_count == 0, NOT queued as "")!
+    var over_cap: Vec<u8> = Vec.new();
+    let _ = over_cap.reserve(1048577);
+    var i: i64 = 0;
+    while i < 1048577 {
+        over_cap.push(65u8);
+        i += 1;
+    }
+    let r_over = host.services.submit_request(
+        zui_host.ServiceKind.ClipboardWriteText, tok, 10u64, 1u32, 1u64, over_cap.as_slice(),
+    );
+    let over_rej = r_over.status match { zui_host.ServiceStatus.PayloadTooLarge => true, _ => false };
+    if !over_rej { return 2; }
+    if host.services.pending_count() != 0 || host.services.entries.len() != 0 { return 3; }
+
+    // 2. Intentional empty string "" (0 bytes) write MUST be accepted cleanly!
+    let r_empty = host.services.submit_request(
+        zui_host.ServiceKind.ClipboardWriteText, tok, 10u64, 1u32, 1u64, "",
+    );
+    let empty_pend = r_empty.status match { zui_host.ServiceStatus.Pending => true, _ => false };
+    if !empty_pend { return 4; }
+    if host.services.pending_count() != 1 || host.services.entries.len() != 1 { return 5; }
+    if string.byte_len(host.services.entries.as_slice()[0].payload^) != 0 { return 6; }
+    if !host.services.fulfill(r_empty.ticket, "", true) { return 7; }
+    if host.services.pending_count() != 0 { return 8; }
+
+    // 3. Exact 1,048,576-byte (1 MiB) write MUST be accepted cleanly with full payload preserved!
+    let exact_slice = over_cap.as_slice()[0..1048576];
+    let r_exact = host.services.submit_request(
+        zui_host.ServiceKind.ClipboardWriteText, tok, 10u64, 1u32, 1u64, exact_slice,
+    );
+    let exact_pend = r_exact.status match { zui_host.ServiceStatus.Pending => true, _ => false };
+    if !exact_pend { return 9; }
+    if host.services.pending_count() != 1 { return 10; }
+    if string.byte_len(host.services.entries.as_slice()[1].payload^) != 1048576 { return 11; }
+    if !host.services.fulfill(r_exact.ticket, "", true) { return 12; }
+    if host.services.pending_count() != 0 { return 13; }
+
+    // 4. Over-cap fulfill (1,048,577 bytes) on pending read MUST fail with PayloadTooLarge (never Fulfilled as "")!
+    let r_read = host.services.submit_request(
+        zui_host.ServiceKind.ClipboardReadText, tok, 10u64, 1u32, 1u64, "",
+    );
+    if host.services.fulfill(r_read.ticket, over_cap.as_slice(), true) { return 14; }
+    let read_over_st = host.services.poll_status(r_read.ticket) match {
+        zui_host.ServiceStatus.PayloadTooLarge => true,
+        _ => false,
+    };
+    if !read_over_st { return 15; }
+    host.services.read_fulfilled_bytes(r_read.ticket) match {
+        Option.None() => {}
+        Option.Some(_) => { return 16; }
+    };
+    return 0;
+}
