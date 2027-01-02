@@ -1706,15 +1706,53 @@ pub fn create_linux_font_registry() -> zui_text.FontRegistry {
     var reg = zui_text.FontRegistry.with_native_libs(true, tbl);
     let f0 = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf";
     if fs.exists(f0) {
-        let _ = reg.register_font_file("DejaVu Sans", f0, 700u16, false);
+        reg.register_font_file_for_family(zui_abi.FontFamily.Ui, "DejaVu Sans", f0, 700u16, false) match {
+            .ok(id) => { reg.add_fallback_for_family(zui_abi.FontFamily.Ui, id); }
+            .err(_) => {}
+        };
     }
     let f1 = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
     if fs.exists(f1) {
-        let _ = reg.register_font_file("DejaVu Sans", f1, 400u16, false);
+        reg.register_font_file_for_family(zui_abi.FontFamily.Ui, "DejaVu Sans", f1, 400u16, false) match {
+            .ok(id) => { reg.add_fallback_for_family(zui_abi.FontFamily.Ui, id); }
+            .err(_) => {}
+        };
     }
     let f2 = "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc";
     if fs.exists(f2) {
-        let _ = reg.register_font_file("WenQuanYi Zen Hei", f2, 400u16, false);
+        reg.register_font_file_for_family(zui_abi.FontFamily.Ui, "WenQuanYi Zen Hei", f2, 400u16, false) match {
+            .ok(id) => { reg.add_fallback_for_family(zui_abi.FontFamily.Ui, id); }
+            .err(_) => {}
+        };
+    }
+    var mono_loaded = false;
+    let m0 = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf";
+    if !mono_loaded && fs.exists(m0) {
+        reg.register_font_file_for_family(zui_abi.FontFamily.Mono, "DejaVu Sans Mono", m0, 400u16, false) match {
+            .ok(id) => { reg.add_fallback_for_family(zui_abi.FontFamily.Mono, id); mono_loaded = true; }
+            .err(_) => {}
+        };
+    }
+    let m1 = "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf";
+    if !mono_loaded && fs.exists(m1) {
+        reg.register_font_file_for_family(zui_abi.FontFamily.Mono, "Liberation Mono", m1, 400u16, false) match {
+            .ok(id) => { reg.add_fallback_for_family(zui_abi.FontFamily.Mono, id); mono_loaded = true; }
+            .err(_) => {}
+        };
+    }
+    let m2 = "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf";
+    if !mono_loaded && fs.exists(m2) {
+        reg.register_font_file_for_family(zui_abi.FontFamily.Mono, "Noto Sans Mono", m2, 400u16, false) match {
+            .ok(id) => { reg.add_fallback_for_family(zui_abi.FontFamily.Mono, id); mono_loaded = true; }
+            .err(_) => {}
+        };
+    }
+    let m3 = "/usr/share/fonts/truetype/ubuntu/UbuntuMono-R.ttf";
+    if !mono_loaded && fs.exists(m3) {
+        reg.register_font_file_for_family(zui_abi.FontFamily.Mono, "Ubuntu Mono", m3, 400u16, false) match {
+            .ok(id) => { reg.add_fallback_for_family(zui_abi.FontFamily.Mono, id); mono_loaded = true; }
+            .err(_) => {}
+        };
     }
     return reg;
 }

@@ -642,8 +642,8 @@ pub fn main() -> i32 {
         let _ = io.println("FAIL: create_native_win32_gdi_font_registry() did not activate system glyph backend!");
         return 20;
     }
-    if reg.face_count() != 5 {
-        let _ = io.println("FAIL: Expected 5 registered system faces in Win32 GDI32 FontRegistry!");
+    if reg.face_count() != chain.len() {
+        let _ = io.println("FAIL: Unexpected registered system face count in Win32 GDI32 FontRegistry!");
         return 21;
     }
 

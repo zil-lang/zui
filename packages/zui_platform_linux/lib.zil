@@ -643,8 +643,9 @@ pub fn load_linux_font_libs() -> zui_text.NativeFontLibTable {
     };
 }
 
-fn push_existing_font_spec(
+fn push_existing_font_spec_for_family(
     out: Vec<zui_text.FontCandidateSpec>~,
+    font_family: zui_abi.FontFamily,
     family: [u8]^,
     path: [u8]^,
     weight: u16,
@@ -656,8 +657,18 @@ fn push_existing_font_spec(
     if !fs.exists(path) || fs.is_dir(path) {
         return false;
     }
-    out.push(zui_text.FontCandidateSpec.new(family, path, weight, italic));
+    out.push(zui_text.FontCandidateSpec.new_for_family(font_family, family, path, weight, italic));
     return true;
+}
+
+fn push_existing_font_spec(
+    out: Vec<zui_text.FontCandidateSpec>~,
+    family: [u8]^,
+    path: [u8]^,
+    weight: u16,
+    italic: bool
+) -> bool {
+    return push_existing_font_spec_for_family(out, zui_abi.FontFamily.Ui, family, path, weight, italic);
 }
 
 fn discover_first_linux_latin_sans(out: Vec<zui_text.FontCandidateSpec>~) {
@@ -708,19 +719,22 @@ fn discover_first_linux_cjk_bold(out: Vec<zui_text.FontCandidateSpec>~) {
 }
 
 fn discover_first_linux_mono(out: Vec<zui_text.FontCandidateSpec>~) {
-    if push_existing_font_spec(out, "DejaVu Sans Mono", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", 400u16, false) { return; }
-    if push_existing_font_spec(out, "DejaVu Sans Mono", "/usr/share/fonts/TTF/DejaVuSansMono.ttf", 400u16, false) { return; }
-    if push_existing_font_spec(out, "DejaVu Sans Mono", "/usr/share/fonts/dejavu/DejaVuSansMono.ttf", 400u16, false) { return; }
-    if push_existing_font_spec(out, "DejaVu Sans Mono", "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf", 400u16, false) { return; }
-    if push_existing_font_spec(out, "Liberation Mono", "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf", 400u16, false) { return; }
-    if push_existing_font_spec(out, "Liberation Mono", "/usr/share/fonts/truetype/liberation2/LiberationMono-Regular.ttf", 400u16, false) { return; }
-    if push_existing_font_spec(out, "Liberation Mono", "/usr/share/fonts/liberation-mono/LiberationMono-Regular.ttf", 400u16, false) { return; }
-    if push_existing_font_spec(out, "Noto Sans Mono", "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf", 400u16, false) { return; }
-    let _ = push_existing_font_spec(out, "FreeMono", "/usr/share/fonts/truetype/freefont/FreeMono.ttf", 400u16, false);
+    if push_existing_font_spec_for_family(out, zui_abi.FontFamily.Mono, "DejaVu Sans Mono", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", 400u16, false) { return; }
+    if push_existing_font_spec_for_family(out, zui_abi.FontFamily.Mono, "DejaVu Sans Mono", "/usr/share/fonts/TTF/DejaVuSansMono.ttf", 400u16, false) { return; }
+    if push_existing_font_spec_for_family(out, zui_abi.FontFamily.Mono, "DejaVu Sans Mono", "/usr/share/fonts/dejavu/DejaVuSansMono.ttf", 400u16, false) { return; }
+    if push_existing_font_spec_for_family(out, zui_abi.FontFamily.Mono, "DejaVu Sans Mono", "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf", 400u16, false) { return; }
+    if push_existing_font_spec_for_family(out, zui_abi.FontFamily.Mono, "Liberation Mono", "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf", 400u16, false) { return; }
+    if push_existing_font_spec_for_family(out, zui_abi.FontFamily.Mono, "Liberation Mono", "/usr/share/fonts/truetype/liberation2/LiberationMono-Regular.ttf", 400u16, false) { return; }
+    if push_existing_font_spec_for_family(out, zui_abi.FontFamily.Mono, "Liberation Mono", "/usr/share/fonts/liberation-mono/LiberationMono-Regular.ttf", 400u16, false) { return; }
+    if push_existing_font_spec_for_family(out, zui_abi.FontFamily.Mono, "Noto Sans Mono", "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf", 400u16, false) { return; }
+    if push_existing_font_spec_for_family(out, zui_abi.FontFamily.Mono, "Noto Sans Mono", "/usr/share/fonts/noto/NotoSansMono-Regular.ttf", 400u16, false) { return; }
+    if push_existing_font_spec_for_family(out, zui_abi.FontFamily.Mono, "Ubuntu Mono", "/usr/share/fonts/truetype/ubuntu/UbuntuMono-R.ttf", 400u16, false) { return; }
+    if push_existing_font_spec_for_family(out, zui_abi.FontFamily.Mono, "Ubuntu Mono", "/usr/share/fonts/truetype/ubuntu/UbuntuMono-Regular.ttf", 400u16, false) { return; }
+    let _ = push_existing_font_spec_for_family(out, zui_abi.FontFamily.Mono, "FreeMono", "/usr/share/fonts/truetype/freefont/FreeMono.ttf", 400u16, false);
 }
 
-// Discovers Linux system fonts honoring `ZUI_LATIN_FONT` and `ZUI_CJK_FONT` env vars
-// plus portable multi-distro Latin sans, CJK Regular/Bold, and Monospace fallback paths.
+// Discovers Linux system fonts honoring `ZUI_LATIN_FONT`, `ZUI_CJK_FONT`, and `ZUI_MONO_FONT` env vars
+// plus portable multi-distro Latin sans (`Ui`), CJK Regular/Bold (`Ui`), and Monospace (`Mono`) paths.
 pub fn discover_linux_system_fonts() -> Vec<zui_text.FontCandidateSpec> {
     var specs: Vec<zui_text.FontCandidateSpec> = Vec.new();
 
@@ -744,6 +758,15 @@ pub fn discover_linux_system_fonts() -> Vec<zui_text.FontCandidateSpec> {
     };
     discover_first_linux_cjk_regular(specs~);
     discover_first_linux_cjk_bold(specs~);
+
+    env.get("ZUI_MONO_FONT") match {
+        Option.Some(p) => {
+            if p.len() > 0 {
+                let _ = push_existing_font_spec_for_family(specs~, zui_abi.FontFamily.Mono, "ZUI Mono (env)", p.as_slice(), 400u16, false);
+            }
+        }
+        Option.None() => {}
+    };
     discover_first_linux_mono(specs~);
 
     return specs;
@@ -757,8 +780,10 @@ pub fn create_linux_font_registry() -> zui_text.FontRegistry {
     let specs = discover_linux_system_fonts();
     let loaded = reg.register_candidate_specs(specs.as_slice());
     if loaded == 0 || reg.face_count() == 0 {
-        let pf = reg.register_procedural_font("ZUI Procedural", 400u16, false);
-        reg.add_fallback(pf);
+        let pf_ui = reg.register_procedural_font_for_family(zui_abi.FontFamily.Ui, "ZUI Procedural", 400u16, false);
+        reg.add_fallback_for_family(zui_abi.FontFamily.Ui, pf_ui);
+        let pf_mono = reg.register_procedural_font_for_family(zui_abi.FontFamily.Mono, "ZUI Procedural Mono", 400u16, false);
+        reg.add_fallback_for_family(zui_abi.FontFamily.Mono, pf_mono);
     }
     return reg;
 }

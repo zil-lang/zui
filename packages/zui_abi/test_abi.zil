@@ -73,3 +73,33 @@ pub fn test_non_wrapping_generation_and_store_distinction() -> i32 {
     };
     return 0;
 }
+
+pub fn test_font_family_and_text_style_helpers() -> i32 {
+    if zui_abi.font_family_tag(zui_abi.FontFamily.Ui) != 0u8 { return 1; }
+    if zui_abi.font_family_tag(zui_abi.FontFamily.Mono) != 1u8 { return 2; }
+    if !zui_abi.font_family_eq(zui_abi.FontFamily.Ui, zui_abi.FontFamily.Ui) { return 3; }
+    if !zui_abi.font_family_eq(zui_abi.FontFamily.Mono, zui_abi.FontFamily.Mono) { return 4; }
+    if zui_abi.font_family_eq(zui_abi.FontFamily.Ui, zui_abi.FontFamily.Mono) { return 5; }
+
+    // Default body style MUST use FontFamily.Ui for 100% backward compatibility.
+    let body = zui_abi.TextStyle.default_body();
+    if !zui_abi.font_family_eq(body.font_family, zui_abi.FontFamily.Ui) { return 6; }
+
+    // Builder helper preserves all other fields and switches family cleanly.
+    let mono_body = body.with_font_family(zui_abi.FontFamily.Mono);
+    if !zui_abi.font_family_eq(mono_body.font_family, zui_abi.FontFamily.Mono) { return 7; }
+    if mono_body.font_size != body.font_size || mono_body.line_height != body.line_height || mono_body.weight != body.weight {
+        return 8;
+    }
+
+    // Convenience constructor TextStyle.mono(size_px)
+    let code13 = zui_abi.TextStyle.mono(13.0f32);
+    if !zui_abi.font_family_eq(code13.font_family, zui_abi.FontFamily.Mono) { return 9; }
+    if zui_abi.f64_abs(code13.font_size - 13.0) > 0.001 { return 10; }
+    if code13.line_height <= code13.font_size { return 11; }
+
+    let back_ui = code13.with_font_family(zui_abi.FontFamily.Ui);
+    if !zui_abi.font_family_eq(back_ui.font_family, zui_abi.FontFamily.Ui) { return 12; }
+    return 0;
+}
+

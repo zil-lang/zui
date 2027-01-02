@@ -3254,5 +3254,73 @@ pub fn test_w1_prepare_styles_and_layout_coalescing_and_encapsulation() -> i32 {
     return 0;
 }
 
+pub fn test_jl02_single_frame_draw_list_mixed_ui_and_mono_prepare_draw_list_glyphs() -> i32 {
+    var fonts = zui_text.FontRegistry.with_procedural_fallback();
+    let provider = zui_text.UnicodeProvider.builtin();
+    var cache = zui_text.GlyphRasterCache.new(1048576);
+
+    var ui_style = zui_abi.TextStyle.default_body();
+    ui_style.font_size = 16.0;
+    ui_style.line_height = 22.0;
+
+    let mono_style = ui_style.with_font_family(zui_abi.FontFamily.Mono);
+
+    // Lay out identical string "abc" at identical 16px size under BOTH Ui and Mono in the SAME FontRegistry.
+    let ui_para = zui_text.layout_paragraph("abc", 1u64, ui_style, 400.0, zui_abi.TextDirection.Ltr, fonts~, provider^);
+    let mono_para = zui_text.layout_paragraph("abc", 2u64, mono_style, 400.0, zui_abi.TextDirection.Ltr, fonts~, provider^);
+
+    if ui_para.glyphs.len() != 3 || mono_para.glyphs.len() != 3 { return 1; }
+    let f_ui = ui_para.glyphs.as_slice()[0].font;
+    let f_mono = mono_para.glyphs.as_slice()[0].font;
+    if !f_ui.is_valid() || !f_mono.is_valid() { return 2; }
+    // Ui and Mono MUST resolve to distinct FontFaceIds!
+    if f_ui.eq(f_mono) { return 3; }
+    if !zui_abi.font_family_eq(fonts.face_font_family(f_ui), zui_abi.FontFamily.Ui) { return 4; }
+    if !zui_abi.font_family_eq(fonts.face_font_family(f_mono), zui_abi.FontFamily.Mono) { return 5; }
+
+    // Record BOTH runs into ONE DrawList and prepare ALL glyphs in ONE prepare_draw_list_glyphs pass!
+    var dl = zui_2d.DrawList.new();
+    let col = zui_abi.LinearRgba.from_straight(1.0f32, 1.0f32, 1.0f32, 1.0f32);
+    dl.append_glyph_run(zui_abi.PointF.new(10.0, 20.0), ui_para.glyphs.as_slice(), col);
+    dl.append_glyph_run(zui_abi.PointF.new(10.0, 50.0), mono_para.glyphs.as_slice(), col);
+
+    let prepared = zui_controls.prepare_draw_list_glyphs(dl~, 1.0, fonts~, cache~);
+    // 3 glyphs ('a','b','c') x 2 distinct families = 6 distinct masks & 6 distinct cache entries (ZERO collision!)
+    if prepared != 6 { return 6; }
+    if dl.masks.len() != 6 { return 7; }
+    if cache.len() != 6 || cache.miss_count() != 6u64 || cache.hit_count() != 0u64 { return 8; }
+
+    let q4 = zui_abi.quantize_glyph_pixel_size_q4(16.0);
+    var gi: i64 = 0;
+    while gi < 3 {
+        let gu = ui_para.glyphs.as_slice()[gi];
+        let gm = mono_para.glyphs.as_slice()[gi];
+        let idx_u = dl.find_mask_index(gu.font, gu.glyph_id, q4);
+        let idx_m = dl.find_mask_index(gm.font, gm.glyph_id, q4);
+        if idx_u < 0 || idx_m < 0 || idx_u == idx_m { return 9; }
+        if !dl.masks.as_slice()[idx_u].font.eq(f_ui) { return 10; }
+        if !dl.masks.as_slice()[idx_m].font.eq(f_mono) { return 11; }
+        gi += 1;
+    }
+
+    // Second frame with same DrawList shape hits all 6 entries from cache with ZERO extra misses.
+    var dl2 = zui_2d.DrawList.new();
+    dl2.append_glyph_run(zui_abi.PointF.new(10.0, 20.0), ui_para.glyphs.as_slice(), col);
+    dl2.append_glyph_run(zui_abi.PointF.new(10.0, 50.0), mono_para.glyphs.as_slice(), col);
+    let prepared2 = zui_controls.prepare_draw_list_glyphs(dl2~, 1.0, fonts~, cache~);
+    if prepared2 != 6 { return 12; }
+    if cache.hit_count() != 6u64 || cache.miss_count() != 6u64 { return 13; }
+
+    // HiDPI 1.5x (24px) single pass populates 6 new physical-size entries (total 12) cleanly.
+    var dl150 = zui_2d.DrawList.new();
+    dl150.append_glyph_run(zui_abi.PointF.new(10.0, 20.0), ui_para.glyphs.as_slice(), col);
+    dl150.append_glyph_run(zui_abi.PointF.new(10.0, 50.0), mono_para.glyphs.as_slice(), col);
+    let prepared150 = zui_controls.prepare_draw_list_glyphs(dl150~, 1.5, fonts~, cache~);
+    if prepared150 != 6 || cache.len() != 12 { return 14; }
+
+    return 0;
+}
+
+
 
 

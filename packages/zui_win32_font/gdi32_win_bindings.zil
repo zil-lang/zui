@@ -120,8 +120,8 @@ pub fn native_win32_gdi32_table() -> win_font.Gdi32FunctionTable {
 }
 
 // One-call factory for real Windows desktop apps (`win_starter_app`, `inspector_win32_live`):
-// returns a `zui_text.FontRegistry` rendering real Segoe UI + Microsoft YaHei UI system glyphs
-// directly via native Windows `gdi32.dll`.
+// returns a `zui_text.FontRegistry` rendering real Segoe UI + Microsoft YaHei UI + SimSun (`Ui`)
+// and Consolas + Cascadia Mono + Courier New (`Mono`) system glyphs directly via native Windows `gdi32.dll`.
 pub fn create_native_win32_gdi_font_registry() -> zui_text.FontRegistry {
     return win_font.create_win32_gdi_font_registry(native_win32_gdi32_table());
 }

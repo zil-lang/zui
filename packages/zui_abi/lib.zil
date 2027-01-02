@@ -1290,6 +1290,22 @@ pub enum TextWrap {
     CharWrap,
 }
 
+pub enum FontFamily {
+    Ui,
+    Mono,
+}
+
+pub fn font_family_tag(f: FontFamily) -> u8 {
+    f match {
+        FontFamily.Ui => { return 0u8; }
+        FontFamily.Mono => { return 1u8; }
+    };
+}
+
+pub fn font_family_eq(a: FontFamily, b: FontFamily) -> bool {
+    return font_family_tag(a) == font_family_tag(b);
+}
+
 pub struct TextStyle {
     pub font_size: f64,
     pub line_height: f64,
@@ -1298,6 +1314,7 @@ pub struct TextStyle {
     pub align: TextAlign,
     pub wrap: TextWrap,
     pub color: LinearRgba,
+    pub font_family: FontFamily,
 }
 
 impl TextStyle {
@@ -1310,7 +1327,31 @@ impl TextStyle {
             align: TextAlign.Start,
             wrap: TextWrap.WordWrap,
             color: LinearRgba.from_srgb8_straight(Srgb8.rgb(230u8, 234u8, 240u8)),
+            font_family: FontFamily.Ui,
         };
+    }
+
+    pub fn with_font_family(self^, family: FontFamily) -> TextStyle {
+        return TextStyle {
+            font_size: self.font_size,
+            line_height: self.line_height,
+            weight: self.weight,
+            italic: self.italic,
+            align: self.align,
+            wrap: self.wrap,
+            color: self.color,
+            font_family: family,
+        };
+    }
+
+    pub fn mono(size_px: f32) -> TextStyle {
+        let sz = if size_px > 1.0f32 { f64(size_px) } else { 14.0 };
+        let lh = if sz == 14.0 { 20.0 } else { sz * 1.4 };
+        var st = TextStyle.default_body();
+        st.font_size = sz;
+        st.line_height = lh;
+        st.font_family = FontFamily.Mono;
+        return st;
     }
 }
 

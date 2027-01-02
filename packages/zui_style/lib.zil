@@ -1452,6 +1452,7 @@ impl ResolvedStyle {
             align: zui_abi.TextAlign.Start,
             wrap: wrap,
             color: self.text_color,
+            font_family: zui_abi.FontFamily.Ui,
         };
     }
 }

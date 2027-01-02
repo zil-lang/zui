@@ -1705,7 +1705,9 @@ pub fn discover_win32_system_fonts() -> Vec<zui_text.FontCandidateSpec> {
     specs.push(zui_text.FontCandidateSpec.new("Microsoft YaHei", "C:\\Windows\\Fonts\\msyh.ttc", 400u16, false));
     specs.push(zui_text.FontCandidateSpec.new("Microsoft YaHei", "C:\\Windows\\Fonts\\msyh.ttf", 400u16, false));
     specs.push(zui_text.FontCandidateSpec.new("SimHei", "C:\\Windows\\Fonts\\simhei.ttf", 400u16, false));
-    specs.push(zui_text.FontCandidateSpec.new("Consolas", "C:\\Windows\\Fonts\\consola.ttf", 400u16, false));
+    specs.push(zui_text.FontCandidateSpec.new_for_family(zui_abi.FontFamily.Mono, "Consolas", "C:\\Windows\\Fonts\\consola.ttf", 400u16, false));
+    specs.push(zui_text.FontCandidateSpec.new_for_family(zui_abi.FontFamily.Mono, "Cascadia Mono", "C:\\Windows\\Fonts\\CascadiaMono.ttf", 400u16, false));
+    specs.push(zui_text.FontCandidateSpec.new_for_family(zui_abi.FontFamily.Mono, "Courier New", "C:\\Windows\\Fonts\\cour.ttf", 400u16, false));
     return specs;
 }
 

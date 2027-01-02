@@ -1156,3 +1156,171 @@ pub fn test_external_system_backend_destroy_and_fixed_replay_strictness() -> i32
     return 0;
 }
 
+fn try_register_font_for_family(
+    fonts: zui_text.FontRegistry~,
+    font_family: zui_abi.FontFamily,
+    family: [u8]^,
+    path: [u8]^,
+    weight: u16,
+) -> Option<zui_abi.FontFaceId> {
+    fonts.register_font_for_family(font_family, family, path, weight, false) match {
+        .ok(id) => { return Option.Some(id); }
+        .err(_) => { return Option.None(); }
+    };
+}
+
+fn register_portable_mono_font(fonts: zui_text.FontRegistry~) -> Option<zui_abi.FontFaceId> {
+    try_register_font_for_family(fonts, zui_abi.FontFamily.Mono, "DejaVu Sans Mono", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    try_register_font_for_family(fonts, zui_abi.FontFamily.Mono, "Liberation Mono", "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    try_register_font_for_family(fonts, zui_abi.FontFamily.Mono, "Noto Sans Mono", "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    try_register_font_for_family(fonts, zui_abi.FontFamily.Mono, "Ubuntu Mono", "/usr/share/fonts/truetype/ubuntu/UbuntuMono-R.ttf", 400u16) match {
+        Option.Some(id) => { return Option.Some(id); }, Option.None() => {},
+    };
+    return Option.None();
+}
+
+// JL-02: Single FontRegistry resolves Ui vs Mono distinctly, falls back cleanly from Mono -> CJK Ui,
+// and keeps identical strings ("abc" @ 16px) collision-free in GlyphRasterCache!
+pub fn test_jl02_font_family_ui_vs_mono_cjk_fallback_and_cache_isolation() -> i32 {
+    let provider = zui_text.UnicodeProvider.builtin();
+
+    // 1. Procedural fallback mode: distinct Ui & Mono faces, uniform Mono advances ('i' == 'm')
+    {
+        var proc_fonts = zui_text.FontRegistry.with_procedural_fallback();
+        let pf_ui = proc_fonts.resolve_font_for_codepoint_for_family(zui_abi.FontFamily.Ui, 0x0041u32, 400u16, false) match {
+            Option.Some(f) => f,
+            Option.None() => { return 1; }
+        };
+        let pf_mono = proc_fonts.resolve_font_for_codepoint_for_family(zui_abi.FontFamily.Mono, 0x0041u32, 400u16, false) match {
+            Option.Some(f) => f,
+            Option.None() => { return 2; }
+        };
+        if pf_ui.eq(pf_mono) { return 3; }
+
+        let mono_st = zui_abi.TextStyle.mono(16.0f32);
+        let play = zui_text.layout_paragraph("im", 1u64, mono_st, 400.0, zui_abi.TextDirection.Ltr, proc_fonts~, provider^);
+        if play.glyphs.len() != 2 { return 4; }
+        if !play.glyphs.as_slice()[0].font.eq(pf_mono) { return 5; }
+        if zui_abi.f64_abs(play.glyphs.as_slice()[0].advance - play.glyphs.as_slice()[1].advance) > 0.001 {
+            return 6;
+        }
+    }
+
+    // 2. Real Linux FreeType + HarfBuzz FontRegistry with Ui (Sans + CJK) AND Mono registered in ONE registry
+    var fonts = zui_text.FontRegistry.with_native_libs(true, load_linux_ft_hb_libs());
+    if !fonts.has_freetype() {
+        return 0;
+    }
+
+    let ui_latin_id = register_portable_latin_sans(fonts~) match {
+        Option.Some(id) => id,
+        Option.None() => { return 7; }
+    };
+    fonts.add_fallback_for_family(zui_abi.FontFamily.Ui, ui_latin_id);
+
+    let ui_cjk_id = register_portable_cjk_font(fonts~, false) match {
+        Option.Some(id) => id,
+        Option.None() => { return 8; }
+    };
+    fonts.add_fallback_for_family(zui_abi.FontFamily.Ui, ui_cjk_id);
+
+    let mono_id = register_portable_mono_font(fonts~) match {
+        Option.Some(id) => id,
+        Option.None() => { return 9; }
+    };
+    fonts.add_fallback_for_family(zui_abi.FontFamily.Mono, mono_id);
+
+    // 2a. Verify exact per-family resolution within the SAME FontRegistry:
+    //     'A' under Ui -> ui_latin_id (NEVER mono_id!)
+    //     'A' under Mono -> mono_id (NEVER ui_latin_id!)
+    //     '中' & '渲染' under Mono -> ui_cjk_id (clean CJK fallback!)
+    let r_ui_a = fonts.resolve_font_for_codepoint(0x0041u32, 400u16, false) match {
+        Option.Some(f) => f,
+        Option.None() => { return 10; }
+    };
+    let r_mono_a = fonts.resolve_font_for_codepoint_for_family(zui_abi.FontFamily.Mono, 0x0041u32, 400u16, false) match {
+        Option.Some(f) => f,
+        Option.None() => { return 11; }
+    };
+    let r_mono_zhong = fonts.resolve_font_for_codepoint_for_family(zui_abi.FontFamily.Mono, 0x4E2Du32, 400u16, false) match {
+        Option.Some(f) => f,
+        Option.None() => { return 12; }
+    };
+    let r_mono_xuan = fonts.resolve_font_for_codepoint_for_family(zui_abi.FontFamily.Mono, 0x6E32u32, 400u16, false) match {
+        Option.Some(f) => f,
+        Option.None() => { return 13; }
+    };
+
+    if !r_ui_a.eq(ui_latin_id) { return 14; }
+    if !r_mono_a.eq(mono_id) { return 15; }
+    if r_ui_a.eq(r_mono_a) { return 16; }
+    if !r_mono_zhong.eq(ui_cjk_id) { return 17; }
+    if !r_mono_xuan.eq(ui_cjk_id) { return 18; }
+
+    // 2b. Mixed ASCII JSON + CJK paragraph in Mono style routes ASCII -> Mono and CJK -> UI CJK in ONE pass!
+    let json_style = zui_abi.TextStyle.mono(16.0f32);
+    let json_lay = zui_text.layout_paragraph("{\"k\":\"中渲染\"}", 1u64, json_style, 600.0, zui_abi.TextDirection.Ltr, fonts~, provider^);
+    if json_lay.missing_glyph_count != 0 || json_lay.glyphs.len() != 11 { return 19; }
+    // '{' (idx 0) and 'k' (idx 2) -> mono_id; '中' (idx 6), '渲' (idx 7), '染' (idx 8) -> ui_cjk_id; '}' (idx 10) -> mono_id
+    if !json_lay.glyphs.as_slice()[0].font.eq(mono_id) { return 20; }
+    if !json_lay.glyphs.as_slice()[2].font.eq(mono_id) { return 21; }
+    if !json_lay.glyphs.as_slice()[6].font.eq(ui_cjk_id) { return 22; }
+    if !json_lay.glyphs.as_slice()[7].font.eq(ui_cjk_id) { return 23; }
+    if !json_lay.glyphs.as_slice()[8].font.eq(ui_cjk_id) { return 24; }
+    if !json_lay.glyphs.as_slice()[10].font.eq(mono_id) { return 25; }
+
+    // 2c. Identical string "abc" at identical 16px size under Ui vs Mono MUST produce distinct FontFaceIds
+    //     and ZERO cache collision in GlyphRasterCache / rasterize_glyph_demands!
+    var st_ui = zui_abi.TextStyle.default_body();
+    st_ui.font_size = 16.0;
+    let st_mono = st_ui.with_font_family(zui_abi.FontFamily.Mono);
+
+    let lay_ui = zui_text.layout_paragraph("abc", 2u64, st_ui, 400.0, zui_abi.TextDirection.Ltr, fonts~, provider^);
+    let lay_mono = zui_text.layout_paragraph("abc", 3u64, st_mono, 400.0, zui_abi.TextDirection.Ltr, fonts~, provider^);
+    if lay_ui.glyphs.len() != 3 || lay_mono.glyphs.len() != 3 { return 26; }
+
+    var demands: Vec<zui_abi.GlyphRasterDemand> = Vec.new();
+    let q4 = zui_abi.quantize_glyph_pixel_size_q4(16.0);
+    var i: i64 = 0;
+    while i < 3 {
+        let gu = lay_ui.glyphs.as_slice()[i];
+        let gm = lay_mono.glyphs.as_slice()[i];
+        if !gu.font.eq(ui_latin_id) || !gm.font.eq(mono_id) { return 27; }
+        demands.push(zui_abi.GlyphRasterDemand {
+            font: gu.font, glyph_id: gu.glyph_id, codepoint: gu.codepoint, pixel_size_px: 16.0, pixel_size_q4: q4,
+        });
+        demands.push(zui_abi.GlyphRasterDemand {
+            font: gm.font, glyph_id: gm.glyph_id, codepoint: gm.codepoint, pixel_size_px: 16.0, pixel_size_q4: q4,
+        });
+        i += 1;
+    }
+
+    var cache = zui_text.GlyphRasterCache.new(1048576);
+    let masks = zui_text.rasterize_glyph_demands(demands.as_slice(), fonts~, cache~);
+    if masks.len() != 6 { return 28; }
+    if cache.len() != 6 || cache.miss_count() != 6u64 || cache.hit_count() != 0u64 { return 29; }
+
+    // Every pair (Ui, Mono) must have non-empty pixels and distinct FontFaceIds
+    i = 0;
+    while i < 3 {
+        let mu = masks.as_slice()[i * 2]^;
+        let mm = masks.as_slice()[i * 2 + 1]^;
+        if !mu.font.eq(ui_latin_id) || !mm.font.eq(mono_id) { return 30; }
+        if mu.width <= 0 || mu.height <= 0 || mm.width <= 0 || mm.height <= 0 { return 31; }
+        i += 1;
+    }
+
+    // Repeat demand pass hits 6/6 with ZERO extra misses
+    let _ = zui_text.rasterize_glyph_demands(demands.as_slice(), fonts~, cache~);
+    if cache.hit_count() != 6u64 || cache.miss_count() != 6u64 { return 32; }
+
+    return 0;
+}
+
+

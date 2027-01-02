@@ -463,6 +463,7 @@ pub struct Win32FontSlotSpec {
     pub family: Vec<u8>,
     pub weight: u16,
     pub italic: bool,
+    pub font_family: zui_abi.FontFamily,
 }
 
 fn clone_bytes(s: [u8]^) -> Vec<u8> {
@@ -483,23 +484,44 @@ impl Win32FontSlotSpec {
             family: clone_bytes(family),
             weight: weight,
             italic: italic,
+            font_family: zui_abi.FontFamily.Ui,
+        };
+    }
+
+    pub fn new_for_family(
+        slot: u32,
+        font_family: zui_abi.FontFamily,
+        family: [u8]^,
+        weight: u16,
+        italic: bool,
+    ) -> Win32FontSlotSpec {
+        return Win32FontSlotSpec {
+            slot: slot,
+            family: clone_bytes(family),
+            weight: weight,
+            italic: italic,
+            font_family: font_family,
         };
     }
 }
 
 // Ordered Windows 10/11 preinstalled system font chain (zero bundled font files needed!):
-//   Slot 0: "Segoe UI"            (Latin UI)
-//   Slot 1: "Microsoft YaHei UI"  (Simplified Chinese UI, preinstalled on Windows 10/11)
-//   Slot 2: "Microsoft YaHei"     (Fallback CJK)
-//   Slot 3: "SimSun"              (Universal Windows CJK fallback)
-//   Slot 4: "Consolas"            (Monospace)
+//   Slot 0: "Segoe UI"            (FontFamily.Ui   — Latin UI)
+//   Slot 1: "Microsoft YaHei UI"  (FontFamily.Ui   — Simplified Chinese UI, preinstalled on Windows 10/11)
+//   Slot 2: "Microsoft YaHei"     (FontFamily.Ui   — Fallback CJK)
+//   Slot 3: "SimSun"              (FontFamily.Ui   — Universal Windows CJK fallback)
+//   Slot 4: "Consolas"            (FontFamily.Mono — Primary Windows monospace)
+//   Slot 5: "Cascadia Mono"       (FontFamily.Mono — Modern Windows 11 monospace fallback)
+//   Slot 6: "Courier New"         (FontFamily.Mono — Universal Windows monospace fallback)
 pub fn win32_default_font_chain() -> Vec<Win32FontSlotSpec> {
     var chain: Vec<Win32FontSlotSpec> = Vec.new();
-    chain.push(Win32FontSlotSpec.new(0u32, "Segoe UI", 400u16, false));
-    chain.push(Win32FontSlotSpec.new(1u32, "Microsoft YaHei UI", 400u16, false));
-    chain.push(Win32FontSlotSpec.new(2u32, "Microsoft YaHei", 400u16, false));
-    chain.push(Win32FontSlotSpec.new(3u32, "SimSun", 400u16, false));
-    chain.push(Win32FontSlotSpec.new(4u32, "Consolas", 400u16, false));
+    chain.push(Win32FontSlotSpec.new_for_family(0u32, zui_abi.FontFamily.Ui, "Segoe UI", 400u16, false));
+    chain.push(Win32FontSlotSpec.new_for_family(1u32, zui_abi.FontFamily.Ui, "Microsoft YaHei UI", 400u16, false));
+    chain.push(Win32FontSlotSpec.new_for_family(2u32, zui_abi.FontFamily.Ui, "Microsoft YaHei", 400u16, false));
+    chain.push(Win32FontSlotSpec.new_for_family(3u32, zui_abi.FontFamily.Ui, "SimSun", 400u16, false));
+    chain.push(Win32FontSlotSpec.new_for_family(4u32, zui_abi.FontFamily.Mono, "Consolas", 400u16, false));
+    chain.push(Win32FontSlotSpec.new_for_family(5u32, zui_abi.FontFamily.Mono, "Cascadia Mono", 400u16, false));
+    chain.push(Win32FontSlotSpec.new_for_family(6u32, zui_abi.FontFamily.Mono, "Courier New", 400u16, false));
     return chain;
 }
 
@@ -1150,8 +1172,14 @@ pub fn create_win32_gdi_font_registry_for_dc(
     var i: i64 = 0;
     while i < count {
         let sp = chain[i]^;
-        let fid = reg.register_external_system_font(sp.family.as_slice(), sp.weight, sp.italic, u32(i));
-        reg.add_fallback(fid);
+        let fid = reg.register_external_system_font_for_family(
+            sp.font_family,
+            sp.family.as_slice(),
+            sp.weight,
+            sp.italic,
+            u32(i),
+        );
+        reg.add_fallback_for_family(sp.font_family, fid);
         i += 1;
     }
     return reg;
@@ -1167,8 +1195,8 @@ pub fn create_win32_gdi_font_registry_with_chain(
 }
 
 // Primary Win32 GDI32 system font registry factory:
-// Registers Segoe UI -> Microsoft YaHei UI -> Microsoft YaHei -> SimSun -> Consolas
-// with zero third-party DLLs and zero `dlopen`!
+// Registers Ui chain (Segoe UI -> Microsoft YaHei UI -> Microsoft YaHei -> SimSun) and
+// Mono chain (Consolas -> Cascadia Mono -> Courier New) with zero third-party DLLs and zero `dlopen`!
 pub fn create_win32_gdi_font_registry(gdi: Gdi32FunctionTable) -> zui_text.FontRegistry {
     let chain = win32_default_font_chain();
     return create_win32_gdi_font_registry_with_chain(gdi, chain.as_slice(), true);
