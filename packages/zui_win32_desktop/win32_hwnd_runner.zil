@@ -14,6 +14,8 @@ import std.time;
 import std.utf8;
 import zui_abi;
 import lib as desktop;
+import win32_wake;
+import win32_platform_services as services;
 
 // ============================================================================
 // 1. Win32 x64 Native Structs & Standard OS FFI (user32 + gdi32 + kernel32)
@@ -87,11 +89,25 @@ struct WinCompositionForm {
     rc_area: WinRect,
 }
 
+// Win32 MINMAXINFO (40 bytes on x64: 5 x POINT)
+struct WinMinMaxInfo {
+    pt_reserved: WinPoint,
+    pt_max_size: WinPoint,
+    pt_max_position: WinPoint,
+    pt_min_track_size: WinPoint,
+    pt_max_track_size: WinPoint,
+}
+
 // kernel32.dll
 extern "C" fn GetModuleHandleW(name: c_handle) -> c_handle;
 extern "C" fn LoadLibraryA(lib_name: u8^&) -> c_handle;
 extern "C" fn FreeLibrary(module: c_handle) -> i32;
 extern "C" fn GetProcAddress(module: c_handle, proc_name: u8^&) -> c_handle;
+extern "C" fn GlobalAlloc(flags: u32, bytes: usize) -> c_handle;
+extern "C" fn GlobalLock(mem: c_handle) -> c_handle;
+extern "C" fn GlobalUnlock(mem: c_handle) -> i32;
+extern "C" fn GlobalFree(mem: c_handle) -> c_handle;
+extern "C" fn GlobalSize(mem: c_handle) -> usize;
 
 // user32.dll
 extern "C" fn RegisterClassExW(value: WinWindowClass^&) -> u16;
@@ -150,6 +166,12 @@ extern "C" fn SetWindowPos(
     cy: i32,
     flags: u32,
 ) -> i32;
+extern "C" fn OpenClipboard(window: c_handle) -> i32;
+extern "C" fn CloseClipboard() -> i32;
+extern "C" fn EmptyClipboard() -> i32;
+extern "C" fn IsClipboardFormatAvailable(format: u32) -> i32;
+extern "C" fn GetClipboardData(format: u32) -> c_handle;
+extern "C" fn SetClipboardData(format: u32, mem: c_handle) -> c_handle;
 
 // gdi32.dll
 extern "C" fn StretchDIBits(
@@ -186,6 +208,20 @@ struct Win32ImeBridge {
     caret_x_px: i32,
     caret_y_px: i32,
     queue: desktop.Win32ImeEventQueue,
+    // Dynamic shell32.dll bridge for WM_DROPFILES (zero static shell32.lib dependency)
+    shell32_mod: c_handle,
+    p_drag_accept_files: c_handle,
+    p_drag_query_file_w: c_handle,
+    p_drag_finish: c_handle,
+    drop_files_enabled: i32,
+    drop_queue: services.Win32DropFileQueue,
+    // WM_GETMINMAXINFO logical min window size & DPI configuration
+    min_logical_width: i64,
+    min_logical_height: i64,
+    dpi_override_num: u32,
+    window_style: i32,
+    // Defense-in-depth pointer to WakeState for WM_DESTROY invalidation
+    wake_state_ptr: i64,
 }
 
 fn c_str_bytes(src: [u8]^) -> Vec<u8> {
@@ -197,6 +233,17 @@ fn c_str_bytes(src: [u8]^) -> Vec<u8> {
         i += 1;
     }
     out.push(0u8);
+    return out;
+}
+
+fn clone_bytes_local(src: [u8]^) -> Vec<u8> {
+    var out: Vec<u8> = Vec.new();
+    let _ = out.reserve(src.len());
+    var i: i64 = 0;
+    while i < src.len() {
+        out.push(src[i]);
+        i += 1;
+    }
     return out;
 }
 
@@ -213,12 +260,33 @@ fn resolve_win32_proc(module: c_handle, proc_name: [u8]^) -> c_handle {
     return p;
 }
 
-fn init_win32_ime_bridge() -> Win32ImeBridge {
+fn init_win32_ime_bridge(
+    min_logical_width: i64,
+    min_logical_height: i64,
+    dpi_override_num: u32,
+    window_style: i32,
+    accept_drop_files: bool,
+    wake_state_ptr: i64,
+) -> Win32ImeBridge {
     let dll_name = c_str_bytes("imm32.dll");
     let dll_view = dll_name.as_slice();
     var mod_h = c_null();
     trust {
         mod_h = LoadLibraryA(dll_view[0]^);
+    }
+    var shell_h = c_null();
+    var p_accept = c_null();
+    var p_query = c_null();
+    var p_finish = c_null();
+    if accept_drop_files {
+        let sh_name = c_str_bytes("shell32.dll");
+        let sh_view = sh_name.as_slice();
+        trust {
+            shell_h = LoadLibraryA(sh_view[0]^);
+        }
+        p_accept = resolve_win32_proc(shell_h, "DragAcceptFiles");
+        p_query = resolve_win32_proc(shell_h, "DragQueryFileW");
+        p_finish = resolve_win32_proc(shell_h, "DragFinish");
     }
     return Win32ImeBridge {
         imm32_mod: mod_h,
@@ -230,6 +298,17 @@ fn init_win32_ime_bridge() -> Win32ImeBridge {
         caret_x_px: 0,
         caret_y_px: 0,
         queue: desktop.Win32ImeEventQueue.new(),
+        shell32_mod: shell_h,
+        p_drag_accept_files: p_accept,
+        p_drag_query_file_w: p_query,
+        p_drag_finish: p_finish,
+        drop_files_enabled: if accept_drop_files && p_accept != c_null() && p_query != c_null() && p_finish != c_null() { 1 } else { 0 },
+        drop_queue: services.Win32DropFileQueue.new(),
+        min_logical_width: min_logical_width,
+        min_logical_height: min_logical_height,
+        dpi_override_num: dpi_override_num,
+        window_style: window_style,
+        wake_state_ptr: wake_state_ptr,
     };
 }
 
@@ -273,16 +352,57 @@ fn apply_ime_candidate_pos(window: c_handle, b: Win32ImeBridge^) {
     }
 }
 
+fn invalidate_wake_state_raw(wake_ptr_raw: i64) {
+    if wake_ptr_raw == 0i64 {
+        return;
+    }
+    let wp_copy = wake_ptr_raw;
+    trust {
+        let ws_ptr = (wp_copy.^&.cast.<win32_wake.WakeState^&>()).*;
+        ws_ptr.*.invalidate();
+    }
+}
+
+fn call_drag_accept_files(p_accept: c_handle, window: c_handle, enable: i32) {
+    if p_accept == c_null() || window == c_null() {
+        return;
+    }
+    let p = p_accept;
+    trust {
+        let f_accept = (p.^&.cast.<extern "C" fn(c_handle, i32) -> ()>()).*;
+        f_accept(window, enable);
+    }
+}
+
+struct WakeDetachGuard {
+    wake_state_ptr: i64,
+}
+
+impl Drop for WakeDetachGuard {
+    fn drop(self~) {
+        invalidate_wake_state_raw(self.wake_state_ptr);
+    }
+}
+
 struct ImeBridgeGuard {
     window: c_handle,
     imm32_mod: c_handle,
+    shell32_mod: c_handle,
+    p_drag_accept_files: c_handle,
+    drop_files_enabled: i32,
 }
 
 impl Drop for ImeBridgeGuard {
     fn drop(self~) {
+        if self.drop_files_enabled != 0 {
+            call_drag_accept_files(self.p_drag_accept_files, self.window, 0);
+        }
         trust {
             if self.window != c_null() {
                 let _ = SetWindowLongPtrW(self.window, desktop.gwlp_userdata(), 0);
+            }
+            if self.shell32_mod != c_null() {
+                let _ = FreeLibrary(self.shell32_mod);
             }
             if self.imm32_mod != c_null() {
                 let _ = FreeLibrary(self.imm32_mod);
@@ -458,8 +578,148 @@ fn wndproc_on_ime_composition(window: c_handle, lparam: i64, bridge: Win32ImeBri
     }
 }
 
+fn shell_drag_query_file_w_thunk(
+    ctx: c_handle,
+    hdrop: c_handle,
+    file_index: u32,
+    buf: c_handle,
+    cch: u32,
+) -> u32 {
+    if ctx == c_null() {
+        return 0u32;
+    }
+    var p = ctx;
+    trust {
+        let f_query = (p.^&.cast.<extern "C" fn(c_handle, u32, c_handle, u32) -> u32>()).*;
+        return f_query(hdrop, file_index, buf, cch);
+    }
+}
+
+fn shell_drag_finish_thunk(ctx: c_handle, hdrop: c_handle) {
+    if ctx == c_null() {
+        return;
+    }
+    var p = ctx;
+    trust {
+        let f_finish = (p.^&.cast.<extern "C" fn(c_handle) -> ()>()).*;
+        f_finish(hdrop);
+    }
+}
+
+fn wndproc_on_getminmaxinfo(window: c_handle, lparam: i64, bridge: Win32ImeBridge^) -> bool {
+    if lparam == 0 || (bridge.min_logical_width <= 0 && bridge.min_logical_height <= 0) {
+        return false;
+    }
+    let eff_dpi = if bridge.dpi_override_num >= 48u32 {
+        bridge.dpi_override_num
+    } else {
+        query_window_dpi(window)
+    };
+    var pad_w: i64 = 0;
+    var pad_h: i64 = 0;
+    var sample = WinRect { left: 0, top: 0, right: 100, bottom: 100 };
+    trust {
+        if AdjustWindowRectEx(sample~, bridge.window_style, 0, 0) != 0 {
+            let ow = i64(sample.right - sample.left);
+            let oh = i64(sample.bottom - sample.top);
+            if ow > 100 { pad_w = ow - 100; }
+            if oh > 100 { pad_h = oh - 100; }
+        }
+    }
+    let (px_w, px_h) = services.compute_min_track_size_px(
+        bridge.min_logical_width,
+        bridge.min_logical_height,
+        eff_dpi,
+        pad_w,
+        pad_h,
+    );
+    if px_w <= 0 && px_h <= 0 {
+        return false;
+    }
+    let lp_copy = lparam;
+    trust {
+        let mmi_ptr = (lp_copy.^&.cast.<WinMinMaxInfo~&>()).*;
+        if px_w > 0 {
+            mmi_ptr.*.pt_min_track_size.x = px_w;
+        }
+        if px_h > 0 {
+            mmi_ptr.*.pt_min_track_size.y = px_h;
+        }
+    }
+    return true;
+}
+
+fn wndproc_on_dropfiles(window: c_handle, wparam: i64, bridge: Win32ImeBridge~) -> bool {
+    if bridge.p_drag_query_file_w == c_null() || bridge.p_drag_finish == c_null() || wparam == 0 {
+        return false;
+    }
+    let wp_copy = wparam;
+    var hdrop = c_null();
+    trust {
+        hdrop = (wp_copy.^&.cast.<c_handle>()).*;
+    }
+    // Extract dropped paths using dynamic shell32.dll pointers and ALWAYS invoke DragFinish.
+    let p_query = bridge.p_drag_query_file_w;
+    let p_finish = bridge.p_drag_finish;
+    let count = i64(shell_drag_query_file_w_thunk(
+        p_query,
+        hdrop,
+        services.drag_query_file_count_index(),
+        c_null(),
+        0u32,
+    ));
+    var added: i64 = 0;
+    let max_chars = services.drop_file_max_utf16_chars();
+    var idx: i64 = 0;
+    while idx < count {
+        let needed = i64(shell_drag_query_file_w_thunk(p_query, hdrop, u32(idx), c_null(), 0u32));
+        if needed > 0 && needed < max_chars {
+            let buf_chars = needed + 1;
+            var u16_buf = alloc_zero_bytes(buf_chars * 2);
+            var dst_h = c_null();
+            trust {
+                let p = u16_buf.as_mut_slice()[0].~&;
+                dst_h = (p.^&.cast.<c_handle>()).*;
+            }
+            let copied = i64(shell_drag_query_file_w_thunk(
+                p_query,
+                hdrop,
+                u32(idx),
+                dst_h,
+                u32(buf_chars),
+            ));
+            if copied > 0 {
+                let used = if copied * 2 <= u16_buf.len() { copied * 2 } else { u16_buf.len() };
+                if bridge.drop_queue.push_utf16_path(u16_buf.as_slice()[0..used]^) {
+                    added += 1;
+                }
+            }
+        }
+        idx += 1;
+    }
+    shell_drag_finish_thunk(p_finish, hdrop);
+    if added > 0 {
+        trust {
+            let _ = PostMessageW(window, 32775, 0, 0); // WM_APP_DROPFILES
+        }
+    }
+    return true;
+}
+
 fn desktop_host_wnd_proc(window: c_handle, message: i32, wparam: i64, lparam: i64) -> i64 {
     trust {
+        if message == 36 {
+            // WM_GETMINMAXINFO (0x0024): enforce DPI-scaled logical minimum window size.
+            let ud = GetWindowLongPtrW(window, -21);
+            if ud != 0 {
+                let ud_copy = ud;
+                let b_ptr = (ud_copy.^&.cast.<Win32ImeBridge^&>()).*;
+                if wndproc_on_getminmaxinfo(window, lparam, b_ptr.*^) {
+                    return 0;
+                }
+            }
+            return DefWindowProcW(window, message, wparam, lparam);
+        }
         if message == 5 {
             // WM_SIZE: forward client (w, h) to the main event loop.
             let new_w = lparam & 65535;
@@ -491,6 +751,18 @@ fn desktop_host_wnd_proc(window: c_handle, message: i32, wparam: i64, lparam: i6
             }
             let _ = PostMessageW(window, 32771, wparam, 0);
             return 0;
+        }
+        if message == 563 {
+            // WM_DROPFILES (0x0233): decode dropped UTF-16 paths via dynamic shell32.dll.
+            let ud = GetWindowLongPtrW(window, -21);
+            if ud != 0 {
+                let ud_copy = ud;
+                let b_ptr = (ud_copy.^&.cast.<Win32ImeBridge~&>()).*;
+                if wndproc_on_dropfiles(window, wparam, b_ptr.*~) {
+                    return 0;
+                }
+            }
+            return DefWindowProcW(window, message, wparam, lparam);
         }
         if message == 269 {
             // WM_IME_STARTCOMPOSITION (0x010D): synchronously position IME candidate window at caret.
@@ -545,7 +817,13 @@ fn desktop_host_wnd_proc(window: c_handle, message: i32, wparam: i64, lparam: i6
             return 0;
         }
         if message == 2 {
-            // WM_DESTROY
+            // WM_DESTROY: defense-in-depth atomic wake invalidation before HWND recycling.
+            let ud = GetWindowLongPtrW(window, -21);
+            if ud != 0 {
+                let ud_copy = ud;
+                let b_ptr = (ud_copy.^&.cast.<Win32ImeBridge^&>()).*;
+                invalidate_wake_state_raw(b_ptr.*.wake_state_ptr);
+            }
             return 0;
         }
         return DefWindowProcW(window, message, wparam, lparam);
@@ -683,9 +961,39 @@ fn post_smoke_action_to_hwnd(window: c_handle, dpi_scale: f64, act: desktop.Smok
 // top-down BGRA32 `StretchDIBits` presentation, UTF-16 surrogate pair input decoding,
 // optional `--smoke-hwnd` scripted automation, and optional PPM export on clean exit.
 
+fn win32_post_wake_thunk(hwnd_raw: i64, msg: i32, wparam: i64, lparam: i64, _ctx: i64) -> i32 {
+    if hwnd_raw == 0i64 {
+        return 0;
+    }
+    let h_copy = hwnd_raw;
+    trust {
+        let h = (h_copy.^&.cast.<c_handle>()).*;
+        return PostMessageW(h, msg, wparam, lparam);
+    }
+}
+
 pub fn run_win32_desktop_app<App>(
     config: desktop.DesktopWindowConfig^,
     app: App~,
+    on_event: fn(App~, desktop.DesktopInputEvent) -> desktop.DesktopEventOutcome,
+    on_render: fn(App~, i64, i64, f64) -> desktop.DesktopRenderOutput,
+    on_smoke_step: fn(App~, desktop.DesktopFrameStats^) -> Option<desktop.SmokeAction>,
+) -> (i32, desktop.DesktopFrameStats) {
+    let internal_wake = win32_wake.WakeState.new();
+    return run_win32_desktop_app_with_wake(
+        config,
+        app,
+        internal_wake^,
+        on_event,
+        on_render,
+        on_smoke_step,
+    );
+}
+
+pub fn run_win32_desktop_app_with_wake<App>(
+    config: desktop.DesktopWindowConfig^,
+    app: App~,
+    wake_state: win32_wake.WakeState^,
     on_event: fn(App~, desktop.DesktopInputEvent) -> desktop.DesktopEventOutcome,
     on_render: fn(App~, i64, i64, f64) -> desktop.DesktopRenderOutput,
     on_smoke_step: fn(App~, desktop.DesktopFrameStats^) -> Option<desktop.SmokeAction>,
@@ -698,6 +1006,7 @@ pub fn run_win32_desktop_app<App>(
 
     let class_utf16 = desktop.encode_utf16_le_nul(config.class_name.as_slice());
     let title_utf16 = desktop.encode_utf16_le_nul(config.title.as_slice());
+    let ws_style: i32 = 0x00CF0000; // WS_OVERLAPPEDWINDOW
 
     var raw_instance = c_null();
     var raw_window = c_null();
@@ -725,7 +1034,6 @@ pub fn run_win32_desktop_app<App>(
             let atom = RegisterClassExW(wc^);
             if atom != 0u16 {
                 class_ok = true;
-                let ws_style: i32 = 0x00CF0000; // WS_OVERLAPPEDWINDOW
                 var wr = WinRect {
                     left: 0,
                     top: 0,
@@ -771,17 +1079,54 @@ pub fn run_win32_desktop_app<App>(
     let window = OwnedWindowGuard { raw: raw_window };
     set_window_title_utf8(window.raw, config.title.as_slice());
 
-    // Attach stack-resident IMM32 bridge via GWLP_USERDATA (RAII guard detaches BEFORE DestroyWindow).
-    var ime_bridge = init_win32_ime_bridge();
+    let dpi_override_num = if config.dpi_scale_override > 0.0 {
+        u32(zui_abi.f64_round(config.dpi_scale_override * 96.0))
+    } else {
+        0u32
+    };
+    var wake_ptr_raw: i64 = 0i64;
+    var hwnd_raw_i64: i64 = 0i64;
+    trust {
+        let wp = wake_state.^&;
+        wake_ptr_raw = (wp.^&.cast.<i64>()).*;
+        let hw = window.raw;
+        hwnd_raw_i64 = (hw.^&.cast.<i64>()).*;
+    }
+
+    // Attach stack-resident IMM32/Shell32/MinMax bridge via GWLP_USERDATA
+    // (RAII guards invalidate WakeState + detach GWLP_USERDATA BEFORE DestroyWindow).
+    var ime_bridge = init_win32_ime_bridge(
+        config.min_logical_width,
+        config.min_logical_height,
+        dpi_override_num,
+        ws_style,
+        config.accept_drop_files,
+        wake_ptr_raw,
+    );
     let ime_guard = ImeBridgeGuard {
         window: window.raw,
         imm32_mod: ime_bridge.imm32_mod,
+        shell32_mod: ime_bridge.shell32_mod,
+        p_drag_accept_files: ime_bridge.p_drag_accept_files,
+        drop_files_enabled: ime_bridge.drop_files_enabled,
     };
     trust {
         let b_ref = ime_bridge.~&;
         let b_addr = (b_ref.^&.cast.<i64>()).*;
         let _ = SetWindowLongPtrW(window.raw, desktop.gwlp_userdata(), b_addr);
     }
+    if ime_bridge.drop_files_enabled != 0 {
+        call_drag_accept_files(ime_bridge.p_drag_accept_files, window.raw, 1);
+    }
+
+    // Attach thread-safe coalesced WakeState to the live HWND with RAII post-destroy guard.
+    let _ = wake_state.attach_hwnd(
+        hwnd_raw_i64,
+        desktop.wm_app_wake(),
+        win32_post_wake_thunk,
+        0i64,
+    );
+    let wake_guard = WakeDetachGuard { wake_state_ptr: wake_ptr_raw };
 
     let (init_cw, init_ch) = query_client_size(window.raw, config.initial_width, config.initial_height);
     var client_w: i64 = init_cw;
@@ -991,6 +1336,26 @@ pub fn run_win32_desktop_app<App>(
             }
         } else if m == desktop.wm_app_ime_event() {
             // Already drained in FIFO order above!
+        } else if m == desktop.wm_app_wake() {
+            // Reset wake_pending BEFORE invoking on_event so concurrent background completions
+            // cannot lose a wakeup while the UI thread processes this Wake event.
+            wake_state.on_wake_dequeued();
+            let out = on_event(app, desktop.DesktopInputEvent.Wake);
+            if out.needs_redraw { needs_redraw = true; }
+            if out.should_close { should_close = true; }
+        } else if m == desktop.wm_app_dropfiles() {
+            let dropped_paths = ime_bridge.drop_queue.drain_all();
+            let dslice = dropped_paths.as_slice();
+            var di: i64 = 0;
+            while di < dslice.len() {
+                let out = on_event(
+                    app,
+                    desktop.DesktopInputEvent.DropFile(clone_bytes_local(dslice[di].as_slice())),
+                );
+                if out.needs_redraw { needs_redraw = true; }
+                if out.should_close { should_close = true; }
+                di += 1;
+            }
         } else if m == desktop.wm_size() || m == desktop.wm_app_resize() {
             let (nw, nh) = if m == desktop.wm_size() {
                 desktop.unpack_size_lparam(msg.lparam)
@@ -1070,9 +1435,186 @@ pub fn run_win32_desktop_app<App>(
         stats.mark_clean_shutdown();
     }
 
-    // Explicit RAII cleanup order: detach GWLP_USERDATA + FreeLibrary(imm32) -> DestroyWindow -> UnregisterClassW.
+    // Explicit RAII cleanup order:
+    //   1. invalidate WakeState (alive=false, hwnd=0, drain in-flight posts)
+    //   2. detach GWLP_USERDATA + DragAcceptFiles(0) + FreeLibrary(shell32, imm32)
+    //   3. DestroyWindow -> UnregisterClassW
+    let _ = wake_guard;
     let _ = ime_guard;
     let _ = window;
     let _ = registered;
     return (exit_code, stats);
 }
+
+// ============================================================================
+// 4. Native Win32 CF_UNICODETEXT Clipboard & Dynamic comdlg32.dll File Dialog
+// ============================================================================
+// - Clipboard uses ONLY standard `user32.dll` + `kernel32.dll` symbols (zero extra static libs).
+// - File Open Dialog dynamically loads `comdlg32.dll` (`GetOpenFileNameW`, `CommDlgExtendedError`)
+//   via `LoadLibraryA` + `GetProcAddress` with RAII `FreeLibrary` cleanup (zero `comdlg32.lib`,
+//   zero `dlopen`/`dlsym`/`dlclose`).
+
+fn native_open_clipboard_thunk(_ctx: c_handle, hwnd: c_handle) -> i32 {
+    trust { return OpenClipboard(hwnd); }
+}
+
+fn native_close_clipboard_thunk(_ctx: c_handle) -> i32 {
+    trust { return CloseClipboard(); }
+}
+
+fn native_empty_clipboard_thunk(_ctx: c_handle) -> i32 {
+    trust { return EmptyClipboard(); }
+}
+
+fn native_is_format_available_thunk(_ctx: c_handle, format: u32) -> i32 {
+    trust { return IsClipboardFormatAvailable(format); }
+}
+
+fn native_get_clipboard_data_thunk(_ctx: c_handle, format: u32) -> c_handle {
+    trust { return GetClipboardData(format); }
+}
+
+fn native_set_clipboard_data_thunk(_ctx: c_handle, format: u32, hmem: c_handle) -> c_handle {
+    trust { return SetClipboardData(format, hmem); }
+}
+
+fn native_global_alloc_thunk(_ctx: c_handle, flags: u32, bytes: usize) -> c_handle {
+    trust { return GlobalAlloc(flags, bytes); }
+}
+
+fn native_global_lock_thunk(_ctx: c_handle, hmem: c_handle) -> c_handle {
+    trust { return GlobalLock(hmem); }
+}
+
+fn native_global_unlock_thunk(_ctx: c_handle, hmem: c_handle) -> i32 {
+    trust { return GlobalUnlock(hmem); }
+}
+
+fn native_global_free_thunk(_ctx: c_handle, hmem: c_handle) -> c_handle {
+    trust { return GlobalFree(hmem); }
+}
+
+fn native_global_size_thunk(_ctx: c_handle, hmem: c_handle) -> usize {
+    trust { return GlobalSize(hmem); }
+}
+
+pub fn native_win32_clipboard_ops() -> services.Win32ClipboardOps {
+    return services.Win32ClipboardOps {
+        ctx: c_null(),
+        open_clipboard: native_open_clipboard_thunk,
+        close_clipboard: native_close_clipboard_thunk,
+        empty_clipboard: native_empty_clipboard_thunk,
+        is_format_available: native_is_format_available_thunk,
+        get_clipboard_data: native_get_clipboard_data_thunk,
+        set_clipboard_data: native_set_clipboard_data_thunk,
+        global_alloc: native_global_alloc_thunk,
+        global_lock: native_global_lock_thunk,
+        global_unlock: native_global_unlock_thunk,
+        global_free: native_global_free_thunk,
+        global_size: native_global_size_thunk,
+    };
+}
+
+pub fn win32_clipboard_read_utf8(hwnd: c_handle) -> services.ClipboardReadResult {
+    let ops = native_win32_clipboard_ops();
+    return services.win32_clipboard_read_utf8_with_ops(ops^, hwnd);
+}
+
+pub fn win32_clipboard_write_utf8(hwnd: c_handle, text_utf8: [u8]^) -> services.ClipboardWriteResult {
+    let ops = native_win32_clipboard_ops();
+    return services.win32_clipboard_write_utf8_with_ops(ops^, hwnd, text_utf8);
+}
+
+pub fn create_native_desktop_clipboard(hwnd: c_handle) -> services.DesktopClipboard {
+    return services.DesktopClipboard.from_win32_ops(native_win32_clipboard_ops(), hwnd);
+}
+
+struct Comdlg32ModuleGuard {
+    module: c_handle,
+}
+
+impl Drop for Comdlg32ModuleGuard {
+    fn drop(self~) {
+        trust {
+            if self.module != c_null() {
+                let _ = FreeLibrary(self.module);
+            }
+        }
+    }
+}
+
+struct Comdlg32ProcCtx {
+    p_get_open_file_name_w: c_handle,
+    p_comm_dlg_extended_error: c_handle,
+}
+
+fn native_get_open_file_name_w_thunk(ctx: c_handle, ofn_ptr: c_handle) -> i32 {
+    if ctx == c_null() {
+        return 0;
+    }
+    var c = ctx;
+    trust {
+        let holder = (c.^&.cast.<Comdlg32ProcCtx^&>()).*;
+        let p = holder.*.p_get_open_file_name_w;
+        if p == c_null() {
+            return 0;
+        }
+        let f = (p.^&.cast.<extern "C" fn(c_handle) -> i32>()).*;
+        return f(ofn_ptr);
+    }
+}
+
+fn native_comm_dlg_extended_error_thunk(ctx: c_handle) -> u32 {
+    if ctx == c_null() {
+        return 0u32;
+    }
+    var c = ctx;
+    trust {
+        let holder = (c.^&.cast.<Comdlg32ProcCtx^&>()).*;
+        let p = holder.*.p_comm_dlg_extended_error;
+        if p == c_null() {
+            return 0u32;
+        }
+        let f = (p.^&.cast.<extern "C" fn() -> u32>()).*;
+        return f();
+    }
+}
+
+// Opens a native Windows File Open Dialog via dynamically loaded `comdlg32.dll` (`GetOpenFileNameW`).
+pub fn open_file_dialog(hwnd: c_handle, req: services.OpenFileRequest^) -> services.OpenFileResult {
+    let dll_name = c_str_bytes("comdlg32.dll");
+    let dll_view = dll_name.as_slice();
+    var mod_h = c_null();
+    trust {
+        mod_h = LoadLibraryA(dll_view[0]^);
+    }
+    if mod_h == c_null() {
+        return services.OpenFileResult.unavailable();
+    }
+    let mod_guard = Comdlg32ModuleGuard { module: mod_h };
+    let p_open = resolve_win32_proc(mod_h, "GetOpenFileNameW");
+    let p_err = resolve_win32_proc(mod_h, "CommDlgExtendedError");
+    if p_open == c_null() {
+        let _ = mod_guard;
+        return services.OpenFileResult.unavailable();
+    }
+
+    let proc_ctx = Comdlg32ProcCtx {
+        p_get_open_file_name_w: p_open,
+        p_comm_dlg_extended_error: p_err,
+    };
+    var ctx_h = c_null();
+    trust {
+        let p = proc_ctx.^&;
+        ctx_h = (p.^&.cast.<c_handle>()).*;
+    }
+    let ops = services.Win32FileDialogOps {
+        ctx: ctx_h,
+        get_open_file_name_w: native_get_open_file_name_w_thunk,
+        comm_dlg_extended_error: native_comm_dlg_extended_error_thunk,
+    };
+    let res = services.open_file_dialog_with_ops(ops^, hwnd, req);
+    let _ = mod_guard;
+    return res;
+}
+
