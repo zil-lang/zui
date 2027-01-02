@@ -606,6 +606,7 @@ pub struct Win32Host {
     pub driver: zui_host.HostDriver,
     pub dpi: Win32Dpi,
     pub os_clipboard_utf8: string.String,
+    pub last_clipboard_read_error: Win32ClipboardDecodeError,
     pub last_dib_checksum: u64,
     pub frames_presented: i64,
     pub next_output_seq: u64,
@@ -626,6 +627,7 @@ impl Win32Host {
             driver: drv,
             dpi: dpi,
             os_clipboard_utf8: string.empty(),
+            last_clipboard_read_error: Win32ClipboardDecodeError.None,
             last_dib_checksum: 0u64,
             frames_presented: 0,
             next_output_seq: 1u64,
@@ -761,30 +763,73 @@ impl Win32Host {
         }
     }
 
-    // Fulfill a pending Win32 clipboard read from raw OS `CF_UNICODETEXT` UTF-16LE bytes.
+    // Fulfill a pending Win32 clipboard read from raw OS `CF_UNICODETEXT` UTF-16LE bytes with
+    // explicit NUL-termination and `GlobalSize` cap validation.
+    // Over-cap (> `max_bytes` without an in-bounds UTF-16LE NUL), unterminated, or odd-length
+    // buffers are rejected cleanly (failing the ticket, never silently pasting a truncated prefix).
     // Strictly token/liveness guarded: revoked scopes or mismatched RootId receive ZERO delivery.
+    pub fn fulfill_clipboard_read_utf16le_checked(
+        self~,
+        ticket: zui_abi.AsyncReqTicket,
+        utf16le_bytes: [u8]^,
+        total_global_size: i64,
+        max_bytes: i64,
+        granted: bool,
+    ) -> (bool, Win32ClipboardDecodeError) {
+        if !ticket.root.eq(self.driver.root) {
+            self.driver.services.discarded_stale_completions += 1;
+            return (false, Win32ClipboardDecodeError.None);
+        }
+        if !granted {
+            self.last_clipboard_read_error = Win32ClipboardDecodeError.None;
+            let _ = self.driver.services.fulfill(ticket, "", false);
+            return (false, Win32ClipboardDecodeError.None);
+        }
+        let decoded = win32_clipboard_decode_cf_unicodetext_checked(
+            utf16le_bytes,
+            total_global_size,
+            max_bytes,
+        );
+        if !decoded.is_ok() {
+            self.last_clipboard_read_error = decoded.err;
+            let _ = self.driver.services.fulfill(ticket, "", false);
+            return (false, decoded.err);
+        }
+        self.last_clipboard_read_error = Win32ClipboardDecodeError.None;
+        let ok = self.driver.services.fulfill(ticket, decoded.utf8_bytes.as_slice(), true);
+        if ok {
+            string.clear(self.os_clipboard_utf8~);
+            string.append(self.os_clipboard_utf8~, decoded.utf8_bytes.as_slice(), win32_clipboard_max_utf8_bytes()) match {
+                .ok(_) => {}
+                .err(_) => {}
+            };
+        }
+        return (ok, Win32ClipboardDecodeError.None);
+    }
+
+    // Fulfill a pending Win32 clipboard read from raw OS `CF_UNICODETEXT` UTF-16LE bytes.
+    // Validates UTF-16LE NUL termination and 2 MiB cap; rejects unterminated/over-cap payloads.
     pub fn fulfill_clipboard_read_utf16le(
         self~,
         ticket: zui_abi.AsyncReqTicket,
         utf16le_bytes: [u8]^,
         granted: bool,
     ) -> bool {
-        if !ticket.root.eq(self.driver.root) {
-            self.driver.services.discarded_stale_completions += 1;
-            return false;
-        }
         if !granted {
+            if !ticket.root.eq(self.driver.root) {
+                self.driver.services.discarded_stale_completions += 1;
+                return false;
+            }
+            self.last_clipboard_read_error = Win32ClipboardDecodeError.None;
             return self.driver.services.fulfill(ticket, "", false);
         }
-        let decoded = win32_clipboard_decode_cf_unicodetext(utf16le_bytes);
-        let ok = self.driver.services.fulfill(ticket, decoded.as_slice(), true);
-        if ok {
-            string.clear(self.os_clipboard_utf8~);
-            string.append(self.os_clipboard_utf8~, decoded.as_slice(), 1048576) match {
-                .ok(_) => {}
-                .err(_) => {}
-            };
-        }
+        let (ok, _err) = self.fulfill_clipboard_read_utf16le_checked(
+            ticket,
+            utf16le_bytes,
+            utf16le_bytes.len(),
+            win32_clipboard_max_utf16_bytes(),
+            true,
+        );
         return ok;
     }
 
@@ -2272,10 +2317,484 @@ pub fn win32_clipboard_encode_cf_unicodetext(utf8_bytes: [u8]^) -> Vec<u8> {
     return encode_utf16_le_nul(utf8_bytes);
 }
 
+pub fn win32_clipboard_max_utf16_bytes() -> i64 { return 2097152; } // 2 MiB UTF-16LE cap
+pub fn win32_clipboard_max_utf8_bytes() -> i64 { return 1048576; }  // 1 MiB UTF-8 cap
+
+pub enum Win32ClipboardDecodeError {
+    None,
+    PayloadTooLarge,
+    UnterminatedUtf16,
+    OddByteLength,
+}
+
+impl Win32ClipboardDecodeError {
+    pub fn eq(self, other: Win32ClipboardDecodeError) -> bool {
+        let a: i32 = self match {
+            Win32ClipboardDecodeError.None => 0,
+            Win32ClipboardDecodeError.PayloadTooLarge => 1,
+            Win32ClipboardDecodeError.UnterminatedUtf16 => 2,
+            Win32ClipboardDecodeError.OddByteLength => 3,
+        };
+        let b: i32 = other match {
+            Win32ClipboardDecodeError.None => 0,
+            Win32ClipboardDecodeError.PayloadTooLarge => 1,
+            Win32ClipboardDecodeError.UnterminatedUtf16 => 2,
+            Win32ClipboardDecodeError.OddByteLength => 3,
+        };
+        return a == b;
+    }
+
+    pub fn is_ok(self) -> bool {
+        return self match {
+            Win32ClipboardDecodeError.None => true,
+            _ => false,
+        };
+    }
+}
+
+pub struct Win32ClipboardDecodeResult {
+    pub err: Win32ClipboardDecodeError,
+    pub utf8_bytes: Vec<u8>,
+}
+
+impl Win32ClipboardDecodeResult {
+    pub fn is_ok(self^) -> bool {
+        return self.err.is_ok();
+    }
+}
+
+// Checked Win32 CF_UNICODETEXT decoder: verifies 2-byte UTF-16LE alignment, requires an explicit
+// 2-byte-aligned 0x0000 NUL terminator within `max_bytes`, and rejects over-cap payloads
+// (`total_global_size > max_bytes` without an in-bounds NUL, or decoded UTF-8 > 1 MiB) with
+// `PayloadTooLarge` instead of silently pasting a truncated prefix.
+pub fn win32_clipboard_decode_cf_unicodetext_checked(
+    utf16_bytes: [u8]^,
+    total_global_size: i64,
+    max_bytes: i64,
+) -> Win32ClipboardDecodeResult {
+    if max_bytes < 2 {
+        return Win32ClipboardDecodeResult {
+            err: Win32ClipboardDecodeError.PayloadTooLarge,
+            utf8_bytes: Vec.new(),
+        };
+    }
+    if (utf16_bytes.len() % 2) != 0 {
+        return Win32ClipboardDecodeResult {
+            err: Win32ClipboardDecodeError.OddByteLength,
+            utf8_bytes: Vec.new(),
+        };
+    }
+    if total_global_size < 2 || utf16_bytes.len() < 2 {
+        return Win32ClipboardDecodeResult {
+            err: Win32ClipboardDecodeError.UnterminatedUtf16,
+            utf8_bytes: Vec.new(),
+        };
+    }
+
+    let scan_cap = if utf16_bytes.len() > max_bytes { max_bytes } else { utf16_bytes.len() };
+    let scan_units = scan_cap / 2;
+    var nul_unit: i64 = -1;
+    var idx: i64 = 0;
+    while idx < scan_units {
+        if utf16_bytes[idx * 2] == 0u8 && utf16_bytes[idx * 2 + 1] == 0u8 {
+            nul_unit = idx;
+            break;
+        }
+        idx += 1;
+    }
+
+    if nul_unit < 0 {
+        if total_global_size > max_bytes || utf16_bytes.len() > max_bytes {
+            return Win32ClipboardDecodeResult {
+                err: Win32ClipboardDecodeError.PayloadTooLarge,
+                utf8_bytes: Vec.new(),
+            };
+        }
+        return Win32ClipboardDecodeResult {
+            err: Win32ClipboardDecodeError.UnterminatedUtf16,
+            utf8_bytes: Vec.new(),
+        };
+    }
+
+    let decoded = decode_utf16_le_units(utf16_bytes, nul_unit);
+    if decoded.len() > win32_clipboard_max_utf8_bytes() {
+        return Win32ClipboardDecodeResult {
+            err: Win32ClipboardDecodeError.PayloadTooLarge,
+            utf8_bytes: Vec.new(),
+        };
+    }
+    return Win32ClipboardDecodeResult {
+        err: Win32ClipboardDecodeError.None,
+        utf8_bytes: decoded,
+    };
+}
+
 // Decode raw Win32 CF_UNICODETEXT UTF-16LE bytes (bounded <= 2 MiB) into valid UTF-8.
 pub fn win32_clipboard_decode_cf_unicodetext(utf16le_bytes: [u8]^) -> Vec<u8> {
     let max_units = if utf16le_bytes.len() > 2097152 { 1048576 } else { utf16le_bytes.len() / 2 };
     return decode_utf16_le_units(utf16le_bytes, max_units);
+}
+
+// --- Non-Destructive Win32 Clipboard Write State Machine & Mockable Sequence Executor ---
+// Enforces the exact safe Win32 ordering:
+//   1. Validate UTF-16LE + NUL payload (already encoded)
+//   2. GlobalAlloc(GMEM_MOVEABLE, byte_len)
+//   3. GlobalLock(hmem) -> copy bytes -> GlobalUnlock(hmem)
+//   4. ONLY THEN OpenClipboard(hwnd)
+//   5. EmptyClipboard() — return value CHECKED (!= 0)!
+//   6. SetClipboardData(CF_UNICODETEXT, hmem) — OS takes ownership ONLY on non-null return!
+//   7. CloseClipboard()
+// Any failure before step 5 leaves the existing user clipboard 100% untouched; any un-transferred
+// `hmem` is ALWAYS freed via GlobalFree, and an open clipboard is ALWAYS closed via CloseClipboard.
+
+pub enum Win32ClipboardWriteOutcome {
+    Success,
+    InvalidPayload,
+    AllocFailed,
+    LockFailed,
+    OpenFailed,
+    EmptyFailed,
+    SetDataFailed,
+}
+
+impl Win32ClipboardWriteOutcome {
+    pub fn eq(self, other: Win32ClipboardWriteOutcome) -> bool {
+        let a: i32 = self match {
+            Win32ClipboardWriteOutcome.Success => 0,
+            Win32ClipboardWriteOutcome.InvalidPayload => 1,
+            Win32ClipboardWriteOutcome.AllocFailed => 2,
+            Win32ClipboardWriteOutcome.LockFailed => 3,
+            Win32ClipboardWriteOutcome.OpenFailed => 4,
+            Win32ClipboardWriteOutcome.EmptyFailed => 5,
+            Win32ClipboardWriteOutcome.SetDataFailed => 6,
+        };
+        let b: i32 = other match {
+            Win32ClipboardWriteOutcome.Success => 0,
+            Win32ClipboardWriteOutcome.InvalidPayload => 1,
+            Win32ClipboardWriteOutcome.AllocFailed => 2,
+            Win32ClipboardWriteOutcome.LockFailed => 3,
+            Win32ClipboardWriteOutcome.OpenFailed => 4,
+            Win32ClipboardWriteOutcome.EmptyFailed => 5,
+            Win32ClipboardWriteOutcome.SetDataFailed => 6,
+        };
+        return a == b;
+    }
+
+    pub fn is_ok(self) -> bool {
+        return self match {
+            Win32ClipboardWriteOutcome.Success => true,
+            _ => false,
+        };
+    }
+}
+
+pub enum Win32ClipboardWriteStep {
+    GlobalAlloc,
+    GlobalLock,
+    CopyBytes,
+    GlobalUnlock,
+    OpenClipboard,
+    EmptyClipboard,
+    SetClipboardData,
+    CloseClipboard,
+    GlobalFree,
+}
+
+impl Win32ClipboardWriteStep {
+    pub fn eq(self, other: Win32ClipboardWriteStep) -> bool {
+        let a: i32 = self match {
+            Win32ClipboardWriteStep.GlobalAlloc => 0,
+            Win32ClipboardWriteStep.GlobalLock => 1,
+            Win32ClipboardWriteStep.CopyBytes => 2,
+            Win32ClipboardWriteStep.GlobalUnlock => 3,
+            Win32ClipboardWriteStep.OpenClipboard => 4,
+            Win32ClipboardWriteStep.EmptyClipboard => 5,
+            Win32ClipboardWriteStep.SetClipboardData => 6,
+            Win32ClipboardWriteStep.CloseClipboard => 7,
+            Win32ClipboardWriteStep.GlobalFree => 8,
+        };
+        let b: i32 = other match {
+            Win32ClipboardWriteStep.GlobalAlloc => 0,
+            Win32ClipboardWriteStep.GlobalLock => 1,
+            Win32ClipboardWriteStep.CopyBytes => 2,
+            Win32ClipboardWriteStep.GlobalUnlock => 3,
+            Win32ClipboardWriteStep.OpenClipboard => 4,
+            Win32ClipboardWriteStep.EmptyClipboard => 5,
+            Win32ClipboardWriteStep.SetClipboardData => 6,
+            Win32ClipboardWriteStep.CloseClipboard => 7,
+            Win32ClipboardWriteStep.GlobalFree => 8,
+        };
+        return a == b;
+    }
+}
+
+pub enum Win32ClipboardWriteAction {
+    Alloc(i64),
+    Lock,
+    CopyAndUnlock,
+    Open,
+    Empty,
+    SetData,
+    FreeHmem,
+    Close,
+    Done(Win32ClipboardWriteOutcome),
+}
+
+// Pure protocol FSM shared between live Win32 FFI (`apps/inspector_win32_live`) and unit tests.
+pub struct Win32ClipboardWriteFsm {
+    // Phases: 0=Alloc, 1=Lock, 2=CopyAndUnlock, 3=Open, 4=Empty, 5=SetData, 6=FreeHmem, 7=Close, 8=Done
+    pub phase: i32,
+    pub byte_len: i64,
+    pub hmem_owned: bool,
+    pub clipboard_open: bool,
+    pub final_outcome: Win32ClipboardWriteOutcome,
+}
+
+impl Win32ClipboardWriteFsm {
+    pub fn new(wide_nul: [u8]^) -> Win32ClipboardWriteFsm {
+        let n = wide_nul.len();
+        let valid_nul = n >= 2
+            && (n % 2) == 0
+            && wide_nul[n - 2] == 0u8
+            && wide_nul[n - 1] == 0u8;
+        if !valid_nul {
+            return Win32ClipboardWriteFsm {
+                phase: 8,
+                byte_len: 0,
+                hmem_owned: false,
+                clipboard_open: false,
+                final_outcome: Win32ClipboardWriteOutcome.InvalidPayload,
+            };
+        }
+        return Win32ClipboardWriteFsm {
+            phase: 0,
+            byte_len: n,
+            hmem_owned: false,
+            clipboard_open: false,
+            final_outcome: Win32ClipboardWriteOutcome.Success,
+        };
+    }
+
+    pub fn next_action(self^) -> Win32ClipboardWriteAction {
+        if self.phase == 0 { return Win32ClipboardWriteAction.Alloc(self.byte_len); }
+        if self.phase == 1 { return Win32ClipboardWriteAction.Lock; }
+        if self.phase == 2 { return Win32ClipboardWriteAction.CopyAndUnlock; }
+        if self.phase == 3 { return Win32ClipboardWriteAction.Open; }
+        if self.phase == 4 { return Win32ClipboardWriteAction.Empty; }
+        if self.phase == 5 { return Win32ClipboardWriteAction.SetData; }
+        if self.phase == 6 { return Win32ClipboardWriteAction.FreeHmem; }
+        if self.phase == 7 { return Win32ClipboardWriteAction.Close; }
+        return Win32ClipboardWriteAction.Done(self.final_outcome);
+    }
+
+    pub fn report_alloc(self~, ok: bool) {
+        if !ok {
+            self.final_outcome = Win32ClipboardWriteOutcome.AllocFailed;
+            self.phase = 8;
+            return;
+        }
+        self.hmem_owned = true;
+        self.phase = 1;
+    }
+
+    pub fn report_lock(self~, ok: bool) {
+        if !ok {
+            self.final_outcome = Win32ClipboardWriteOutcome.LockFailed;
+            self.phase = 6; // FreeHmem -> Done (clipboard was NEVER opened or emptied!)
+            return;
+        }
+        self.phase = 2;
+    }
+
+    pub fn report_copy_and_unlock(self~) {
+        self.phase = 3; // ONLY NOW may OpenClipboard be called!
+    }
+
+    pub fn report_open(self~, ok: bool) {
+        if !ok {
+            self.final_outcome = Win32ClipboardWriteOutcome.OpenFailed;
+            self.phase = 6; // FreeHmem -> Done (clipboard was NOT opened or emptied!)
+            return;
+        }
+        self.clipboard_open = true;
+        self.phase = 4;
+    }
+
+    pub fn report_empty(self~, ok: bool) {
+        if !ok {
+            self.final_outcome = Win32ClipboardWriteOutcome.EmptyFailed;
+            self.phase = 6; // FreeHmem -> Close -> Done
+            return;
+        }
+        self.phase = 5;
+    }
+
+    pub fn report_set_data(self~, ok: bool) {
+        if !ok {
+            self.final_outcome = Win32ClipboardWriteOutcome.SetDataFailed;
+            self.phase = 6; // FreeHmem -> Close -> Done (OS did NOT take ownership!)
+            return;
+        }
+        // SetClipboardData succeeded: OS now owns `hmem` — NEVER call GlobalFree!
+        self.hmem_owned = false;
+        self.final_outcome = Win32ClipboardWriteOutcome.Success;
+        self.phase = 7; // Close -> Done
+    }
+
+    pub fn report_free_hmem(self~) {
+        self.hmem_owned = false;
+        self.phase = if self.clipboard_open { 7 } else { 8 };
+    }
+
+    pub fn report_close(self~) {
+        self.clipboard_open = false;
+        self.phase = 8;
+    }
+}
+
+// Deterministic mock Win32 clipboard/HGLOBAL backend for testing every failure point of Win32ClipboardWriteFsm.
+pub struct Win32ClipboardWriteMockOs {
+    pub fail_alloc: bool,
+    pub fail_lock: bool,
+    pub fail_open: bool,
+    pub fail_empty: bool,
+    pub fail_set_data: bool,
+    pub clipboard_bytes: Vec<u8>,
+    pub staged_bytes: Vec<u8>,
+    pub clipboard_open: bool,
+    pub clipboard_emptied: bool,
+    pub locked: bool,
+    pub next_handle: u64,
+    pub current_handle: u64,
+    pub live_handles: i64,
+    pub freed_handles: i64,
+    pub os_owned_handle: u64,
+    pub trace: Vec<Win32ClipboardWriteStep>,
+}
+
+impl Win32ClipboardWriteMockOs {
+    pub fn with_initial_utf8(initial_utf8: [u8]^) -> Win32ClipboardWriteMockOs {
+        return Win32ClipboardWriteMockOs {
+            fail_alloc: false,
+            fail_lock: false,
+            fail_open: false,
+            fail_empty: false,
+            fail_set_data: false,
+            clipboard_bytes: encode_utf16_le_nul(initial_utf8),
+            staged_bytes: Vec.new(),
+            clipboard_open: false,
+            clipboard_emptied: false,
+            locked: false,
+            next_handle: 1u64,
+            current_handle: 0u64,
+            live_handles: 0,
+            freed_handles: 0,
+            os_owned_handle: 0u64,
+            trace: Vec.new(),
+        };
+    }
+}
+
+pub fn win32_clipboard_write_utf16le_with_mock(
+    os: Win32ClipboardWriteMockOs~,
+    wide_nul: [u8]^,
+) -> Win32ClipboardWriteOutcome {
+    var fsm = Win32ClipboardWriteFsm.new(wide_nul);
+    var guard: i32 = 0;
+    while guard < 16 {
+        guard += 1;
+        let act = fsm.next_action();
+        act match {
+            Win32ClipboardWriteAction.Alloc(n) => {
+                os.trace.push(Win32ClipboardWriteStep.GlobalAlloc);
+                if os.fail_alloc || n <= 0 {
+                    fsm.report_alloc(false);
+                } else {
+                    os.current_handle = os.next_handle;
+                    os.next_handle += 1u64;
+                    os.live_handles += 1;
+                    os.staged_bytes.clear();
+                    fsm.report_alloc(true);
+                }
+            }
+            Win32ClipboardWriteAction.Lock => {
+                os.trace.push(Win32ClipboardWriteStep.GlobalLock);
+                if os.fail_lock || os.current_handle == 0u64 {
+                    fsm.report_lock(false);
+                } else {
+                    os.locked = true;
+                    fsm.report_lock(true);
+                }
+            }
+            Win32ClipboardWriteAction.CopyAndUnlock => {
+                os.trace.push(Win32ClipboardWriteStep.CopyBytes);
+                os.staged_bytes.clear();
+                var k: i64 = 0;
+                while k < wide_nul.len() {
+                    os.staged_bytes.push(wide_nul[k]);
+                    k += 1;
+                }
+                os.trace.push(Win32ClipboardWriteStep.GlobalUnlock);
+                os.locked = false;
+                fsm.report_copy_and_unlock();
+            }
+            Win32ClipboardWriteAction.Open => {
+                os.trace.push(Win32ClipboardWriteStep.OpenClipboard);
+                if os.fail_open {
+                    fsm.report_open(false);
+                } else {
+                    os.clipboard_open = true;
+                    fsm.report_open(true);
+                }
+            }
+            Win32ClipboardWriteAction.Empty => {
+                os.trace.push(Win32ClipboardWriteStep.EmptyClipboard);
+                if os.fail_empty || !os.clipboard_open {
+                    fsm.report_empty(false);
+                } else {
+                    os.clipboard_emptied = true;
+                    os.clipboard_bytes.clear();
+                    fsm.report_empty(true);
+                }
+            }
+            Win32ClipboardWriteAction.SetData => {
+                os.trace.push(Win32ClipboardWriteStep.SetClipboardData);
+                if os.fail_set_data || !os.clipboard_open || os.current_handle == 0u64 {
+                    fsm.report_set_data(false);
+                } else {
+                    os.clipboard_bytes.clear();
+                    let sb = os.staged_bytes.as_slice();
+                    var k: i64 = 0;
+                    while k < sb.len() {
+                        os.clipboard_bytes.push(sb[k]);
+                        k += 1;
+                    }
+                    os.os_owned_handle = os.current_handle;
+                    os.current_handle = 0u64;
+                    os.live_handles -= 1;
+                    fsm.report_set_data(true);
+                }
+            }
+            Win32ClipboardWriteAction.FreeHmem => {
+                os.trace.push(Win32ClipboardWriteStep.GlobalFree);
+                if os.current_handle != 0u64 {
+                    os.current_handle = 0u64;
+                    os.live_handles -= 1;
+                    os.freed_handles += 1;
+                }
+                fsm.report_free_hmem();
+            }
+            Win32ClipboardWriteAction.Close => {
+                os.trace.push(Win32ClipboardWriteStep.CloseClipboard);
+                os.clipboard_open = false;
+                fsm.report_close();
+            }
+            Win32ClipboardWriteAction.Done(outcome) => {
+                return outcome;
+            }
+        };
+    }
+    return Win32ClipboardWriteOutcome.InvalidPayload;
 }
 
 // Stateful WM_CHAR UTF-16 surrogate-pair accumulator:
@@ -2668,6 +3187,272 @@ impl Win32ImeCompositionState {
                 ts.cancel_preedit(session_id, s)
             }
             _ => zui_host.EditStatus.Accepted,
+        };
+    }
+
+    // Consume an immutable QueuedImeEvent that was synchronously extracted & UTF-8-decoded
+    // inside WndProc during WM_IME_STARTCOMPOSITION / WM_IME_COMPOSITION / WM_IME_ENDCOMPOSITION.
+    pub fn on_queued_event(self~, ev: QueuedImeEvent) -> Win32ImeEvent {
+        return ev.kind match {
+            QueuedImeEventKind.Start => self.on_start_composition(),
+            QueuedImeEventKind.Commit => {
+                self.preedit_active = false;
+                self.committed_in_current = true;
+                self.commits_count += 1u64;
+                Win32ImeEvent {
+                    kind: Win32ImeEventKind.CommitResult,
+                    preedit_utf8: Vec.new(),
+                    preedit_cursor_utf16: 0,
+                    preedit_cursor_utf8_byte: 0,
+                    result_utf8: ev.text_utf8,
+                }
+            }
+            QueuedImeEventKind.Preedit => {
+                if ev.text_utf8.len() == 0 {
+                    let was_pre = self.preedit_active;
+                    self.preedit_active = false;
+                    self.last_cursor_utf16 = 0;
+                    if was_pre {
+                        self.cancels_count += 1u64;
+                        Win32ImeEvent {
+                            kind: Win32ImeEventKind.CancelComposition,
+                            preedit_utf8: Vec.new(),
+                            preedit_cursor_utf16: 0,
+                            preedit_cursor_utf8_byte: 0,
+                            result_utf8: Vec.new(),
+                        }
+                    } else {
+                        Win32ImeEvent.none()
+                    }
+                } else {
+                    self.composing = true;
+                    self.preedit_active = true;
+                    self.last_cursor_utf16 = ev.cursor_utf16;
+                    Win32ImeEvent {
+                        kind: Win32ImeEventKind.UpdatePreedit,
+                        preedit_utf8: ev.text_utf8,
+                        preedit_cursor_utf16: ev.cursor_utf16,
+                        preedit_cursor_utf8_byte: ev.cursor_utf8_byte,
+                        result_utf8: Vec.new(),
+                    }
+                }
+            }
+            QueuedImeEventKind.Cancel => {
+                let was_pre = self.preedit_active;
+                self.preedit_active = false;
+                self.last_cursor_utf16 = 0;
+                if was_pre {
+                    self.cancels_count += 1u64;
+                    Win32ImeEvent {
+                        kind: Win32ImeEventKind.CancelComposition,
+                        preedit_utf8: Vec.new(),
+                        preedit_cursor_utf16: 0,
+                        preedit_cursor_utf8_byte: 0,
+                        result_utf8: Vec.new(),
+                    }
+                } else {
+                    Win32ImeEvent.none()
+                }
+            }
+            QueuedImeEventKind.End => self.on_end_composition(),
+        };
+    }
+}
+
+// --- Synchronous WndProc IME Event Queue (Ordered Immutable UTF-8 Snapshots) ---
+// Win32 IMM32 guarantees the composition buffer matches a WM_IME_COMPOSITION message ONLY during
+// synchronous WndProc dispatch. Extracting UTF-16LE and decoding to immutable UTF-8 immediately
+// inside WndProc prevents dropped or duplicated characters during rapid compose -> commit -> next-word.
+
+pub enum QueuedImeEventKind {
+    Start,
+    Commit,
+    Preedit,
+    Cancel,
+    End,
+}
+
+impl QueuedImeEventKind {
+    pub fn eq(self, other: QueuedImeEventKind) -> bool {
+        let a: i32 = self match {
+            QueuedImeEventKind.Start => 0,
+            QueuedImeEventKind.Commit => 1,
+            QueuedImeEventKind.Preedit => 2,
+            QueuedImeEventKind.Cancel => 3,
+            QueuedImeEventKind.End => 4,
+        };
+        let b: i32 = other match {
+            QueuedImeEventKind.Start => 0,
+            QueuedImeEventKind.Commit => 1,
+            QueuedImeEventKind.Preedit => 2,
+            QueuedImeEventKind.Cancel => 3,
+            QueuedImeEventKind.End => 4,
+        };
+        return a == b;
+    }
+}
+
+pub struct QueuedImeEvent {
+    pub kind: QueuedImeEventKind,
+    pub text_utf8: Vec<u8>,
+    pub cursor_utf16: i64,
+    pub cursor_utf8_byte: i64,
+}
+
+impl QueuedImeEvent {
+    pub fn start() -> QueuedImeEvent {
+        return QueuedImeEvent {
+            kind: QueuedImeEventKind.Start,
+            text_utf8: Vec.new(),
+            cursor_utf16: 0,
+            cursor_utf8_byte: 0,
+        };
+    }
+
+    pub fn commit(utf8_bytes: Vec<u8>) -> QueuedImeEvent {
+        return QueuedImeEvent {
+            kind: QueuedImeEventKind.Commit,
+            text_utf8: utf8_bytes,
+            cursor_utf16: 0,
+            cursor_utf8_byte: 0,
+        };
+    }
+
+    pub fn preedit(utf8_bytes: Vec<u8>, cursor_utf16: i64, cursor_utf8_byte: i64) -> QueuedImeEvent {
+        return QueuedImeEvent {
+            kind: QueuedImeEventKind.Preedit,
+            text_utf8: utf8_bytes,
+            cursor_utf16: cursor_utf16,
+            cursor_utf8_byte: cursor_utf8_byte,
+        };
+    }
+
+    pub fn cancel() -> QueuedImeEvent {
+        return QueuedImeEvent {
+            kind: QueuedImeEventKind.Cancel,
+            text_utf8: Vec.new(),
+            cursor_utf16: 0,
+            cursor_utf8_byte: 0,
+        };
+    }
+
+    pub fn end() -> QueuedImeEvent {
+        return QueuedImeEvent {
+            kind: QueuedImeEventKind.End,
+            text_utf8: Vec.new(),
+            cursor_utf16: 0,
+            cursor_utf8_byte: 0,
+        };
+    }
+}
+
+// Strict FIFO two-stack queue populated synchronously inside WndProc and drained by the main loop.
+pub struct Win32ImeEventQueue {
+    pub in_events: Vec<QueuedImeEvent>,
+    pub out_events: Vec<QueuedImeEvent>,
+    pub total_enqueued: u64,
+    pub total_drained: u64,
+}
+
+impl Win32ImeEventQueue {
+    pub fn new() -> Win32ImeEventQueue {
+        return Win32ImeEventQueue {
+            in_events: Vec.new(),
+            out_events: Vec.new(),
+            total_enqueued: 0u64,
+            total_drained: 0u64,
+        };
+    }
+
+    pub fn pending_len(self^) -> i64 {
+        return self.in_events.len() + self.out_events.len();
+    }
+
+    pub fn is_empty(self^) -> bool {
+        return self.in_events.len() == 0 && self.out_events.len() == 0;
+    }
+
+    pub fn push(self~, ev: QueuedImeEvent) {
+        self.in_events.push(ev);
+        self.total_enqueued += 1u64;
+    }
+
+    pub fn enqueue_start(self~) {
+        self.push(QueuedImeEvent.start());
+    }
+
+    pub fn enqueue_end(self~) {
+        self.push(QueuedImeEvent.end());
+    }
+
+    // Immediately decode UTF-16LE IMM32 snapshots captured inside WndProc into ordered immutable
+    // UTF-8 QueuedImeEvent entries:
+    // - lparam == 0 -> Cancel
+    // - GCS_RESULTSTR -> Commit(utf8) FIRST
+    // - GCS_COMPSTR   -> Preedit(utf8, cursor) SECOND (or Cancel if empty without GCS_RESULTSTR)
+    // Returns the number of queued events enqueued (0, 1, or 2).
+    pub fn enqueue_composition_utf16(
+        self~,
+        lparam_gcs: u32,
+        comp_utf16le: [u8]^,
+        comp_units: i64,
+        cursor_utf16: i64,
+        result_utf16le: [u8]^,
+        result_units: i64,
+    ) -> i64 {
+        if lparam_gcs == 0u32 {
+            self.push(QueuedImeEvent.cancel());
+            return 1;
+        }
+        let has_res = (lparam_gcs & gcs_resultstr()) != 0u32;
+        let has_comp = (lparam_gcs & gcs_compstr()) != 0u32;
+        let has_cur = (lparam_gcs & gcs_cursorpos()) != 0u32;
+
+        var added: i64 = 0;
+        if has_res {
+            let res_utf8 = if result_units > 0 {
+                decode_utf16_le_units(result_utf16le, result_units)
+            } else {
+                Vec.new()
+            };
+            self.push(QueuedImeEvent.commit(res_utf8));
+            added += 1;
+        }
+        if has_comp {
+            if comp_units > 0 {
+                let comp_utf8 = decode_utf16_le_units(comp_utf16le, comp_units);
+                if comp_utf8.len() > 0 {
+                    let eff_cur_u16 = if has_cur && cursor_utf16 >= 0 { cursor_utf16 } else { comp_units };
+                    let eff_cur_byte = clamp_utf16_cursor_to_utf8_byte(comp_utf8.as_slice(), eff_cur_u16);
+                    self.push(QueuedImeEvent.preedit(comp_utf8, eff_cur_u16, eff_cur_byte));
+                    added += 1;
+                } else if !has_res {
+                    self.push(QueuedImeEvent.cancel());
+                    added += 1;
+                }
+            } else if !has_res {
+                self.push(QueuedImeEvent.cancel());
+                added += 1;
+            }
+        }
+        return added;
+    }
+
+    pub fn pop_front(self~) -> Option<QueuedImeEvent> {
+        if self.out_events.len() == 0 {
+            while self.in_events.len() > 0 {
+                self.in_events.pop() match {
+                    Option.Some(ev) => { self.out_events.push(ev); }
+                    Option.None() => {}
+                };
+            }
+        }
+        return self.out_events.pop() match {
+            Option.Some(ev) => {
+                self.total_drained += 1u64;
+                Option.<QueuedImeEvent>.Some(ev)
+            }
+            Option.None() => Option.<QueuedImeEvent>.None(),
         };
     }
 }

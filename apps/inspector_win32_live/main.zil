@@ -159,6 +159,8 @@ extern "C" fn CloseClipboard() -> i32;
 extern "C" fn EmptyClipboard() -> i32;
 extern "C" fn GetClipboardData(format: u32) -> c_handle;
 extern "C" fn SetClipboardData(format: u32, mem: c_handle) -> c_handle;
+extern "C" fn GetWindowLongPtrW(window: c_handle, index: i32) -> i64;
+extern "C" fn SetWindowLongPtrW(window: c_handle, index: i32, value: i64) -> i64;
 
 // kernel32.dll (kernel-atomic exclusive temp-file creation, OS file-identity, clipboard global memory & dynamic imm32.dll lookup)
 struct WinByHandleFileInfo {
@@ -387,70 +389,145 @@ impl Drop for Imm32Api {
     }
 }
 
-// Real Win32 CF_UNICODETEXT clipboard write (OpenClipboard -> EmptyClipboard -> GlobalAlloc -> SetClipboardData).
+// Real Win32 CF_UNICODETEXT clipboard write driven by shared `win32.Win32ClipboardWriteFsm`:
+//   1. UTF-16LE + NUL already encoded & validated
+//   2. GlobalAlloc(GMEM_MOVEABLE, byte_len) -> if null, return error immediately (old clipboard untouched!)
+//   3. GlobalLock(hmem) -> if null, GlobalFree(hmem) and return error (old clipboard untouched!)
+//   4. Copy UTF-16LE + NUL bytes into locked memory, then GlobalUnlock(hmem)
+//   5. ONLY NOW OpenClipboard(window) -> if 0, GlobalFree(hmem) and return error
+//   6. EmptyClipboard() -> CHECK return value (!= 0)! If 0, GlobalFree(hmem), CloseClipboard(), return error
+//   7. SetClipboardData(CF_UNICODETEXT, hmem) -> if null, GlobalFree(hmem), CloseClipboard(), return error
+//      (if SetClipboardData succeeds, OS owns hmem — NEVER GlobalFree!)
+//   8. CloseClipboard() and return success!
 fn win32_os_clipboard_write_utf16le(window: c_handle, wide_nul: [u8]^) -> bool {
-    if wide_nul.len() < 2 {
-        return false;
-    }
-    var ok = false;
-    trust {
-        if OpenClipboard(window) != 0 {
-            let _ = EmptyClipboard();
-            let hmem = GlobalAlloc(win32.gmem_moveable(), usize(wide_nul.len()));
-            if hmem != c_null() {
-                let dst = GlobalLock(hmem);
-                if dst != c_null() {
-                    let _ = memcpy(dst, wide_nul[0]^, usize(wide_nul.len()));
+    var fsm = win32.Win32ClipboardWriteFsm.new(wide_nul);
+    var hmem = c_null();
+    var locked_ptr = c_null();
+    var guard: i32 = 0;
+    while guard < 16 {
+        guard += 1;
+        let act = fsm.next_action();
+        act match {
+            win32.Win32ClipboardWriteAction.Alloc(n) => {
+                trust {
+                    hmem = GlobalAlloc(win32.gmem_moveable(), usize(n));
+                }
+                fsm.report_alloc(hmem != c_null());
+            }
+            win32.Win32ClipboardWriteAction.Lock => {
+                trust {
+                    locked_ptr = GlobalLock(hmem);
+                }
+                fsm.report_lock(locked_ptr != c_null());
+            }
+            win32.Win32ClipboardWriteAction.CopyAndUnlock => {
+                trust {
+                    let _ = memcpy(locked_ptr, wide_nul[0]^, usize(wide_nul.len()));
                     let _ = GlobalUnlock(hmem);
-                    let placed = SetClipboardData(win32.cf_unicodetext(), hmem);
-                    if placed != c_null() {
-                        ok = true;
-                    } else {
-                        let _ = GlobalFree(hmem);
-                    }
+                }
+                locked_ptr = c_null();
+                fsm.report_copy_and_unlock();
+            }
+            win32.Win32ClipboardWriteAction.Open => {
+                var opened: i32 = 0;
+                trust {
+                    opened = OpenClipboard(window);
+                }
+                fsm.report_open(opened != 0);
+            }
+            win32.Win32ClipboardWriteAction.Empty => {
+                var emptied: i32 = 0;
+                trust {
+                    emptied = EmptyClipboard();
+                }
+                fsm.report_empty(emptied != 0);
+            }
+            win32.Win32ClipboardWriteAction.SetData => {
+                var placed = c_null();
+                trust {
+                    placed = SetClipboardData(win32.cf_unicodetext(), hmem);
+                }
+                if placed != c_null() {
+                    // Ownership transferred to Windows OS; clear local handle so we never free it.
+                    hmem = c_null();
+                    fsm.report_set_data(true);
                 } else {
-                    let _ = GlobalFree(hmem);
+                    fsm.report_set_data(false);
                 }
             }
-            let _ = CloseClipboard();
-        }
+            win32.Win32ClipboardWriteAction.FreeHmem => {
+                if hmem != c_null() {
+                    let to_free = hmem;
+                    hmem = c_null();
+                    trust {
+                        let _ = GlobalFree(to_free);
+                    }
+                }
+                fsm.report_free_hmem();
+            }
+            win32.Win32ClipboardWriteAction.Close => {
+                trust {
+                    let _ = CloseClipboard();
+                }
+                fsm.report_close();
+            }
+            win32.Win32ClipboardWriteAction.Done(outcome) => {
+                return outcome.is_ok();
+            }
+        };
     }
-    return ok;
+    return false;
 }
 
-// Real Win32 CF_UNICODETEXT clipboard read (OpenClipboard -> GetClipboardData -> GlobalLock -> bounded copy).
-fn win32_os_clipboard_read_utf16le(window: c_handle) -> Option<Vec<u8>> {
+struct Win32RawClipboardRead {
+    bytes: Vec<u8>,
+    total_global_size: i64,
+}
+
+// Real Win32 CF_UNICODETEXT clipboard read (OpenClipboard -> GetClipboardData -> GlobalSize ->
+// bounded <= 2 MiB GlobalLock copy). Preserves real `GlobalSize` so `win32_clipboard_decode_cf_unicodetext_checked`
+// can verify an in-bounds UTF-16LE NUL terminator and reject over-cap payloads with PayloadTooLarge!
+fn win32_os_clipboard_read_utf16le(window: c_handle) -> Option<Win32RawClipboardRead> {
+    let max_cap = win32.win32_clipboard_max_utf16_bytes();
     var out: Vec<u8> = Vec.new();
+    var total_size: i64 = 0;
     var ok = false;
     trust {
         if OpenClipboard(window) != 0 {
             let hmem = GetClipboardData(win32.cf_unicodetext());
             if hmem != c_null() {
                 let sz = GlobalSize(hmem);
-                let cap_bytes: i64 = if i64(sz) > 2097152 { 2097152 } else { i64(sz) };
-                if cap_bytes >= 2 {
+                total_size = if sz > 2147483647usize { max_cap + 2 } else { i64(sz) };
+                let copy_bytes: i64 = if total_size > max_cap { max_cap } else { total_size };
+                if copy_bytes > 0 {
                     let src = GlobalLock(hmem);
                     if src != c_null() {
-                        let _ = out.reserve(cap_bytes);
+                        let _ = out.reserve(copy_bytes);
                         var z: i64 = 0;
-                        while z < cap_bytes {
+                        while z < copy_bytes {
                             out.push(0u8);
                             z += 1;
                         }
                         let m = out.as_mut_slice();
-                        let _ = memmove(m[0]~, src, usize(cap_bytes));
+                        let _ = memmove(m[0]~, src, usize(copy_bytes));
                         let _ = GlobalUnlock(hmem);
                         ok = true;
                     }
+                } else {
+                    // Empty HGLOBAL (0 bytes) — return to checked decoder for explicit UnterminatedUtf16 rejection.
+                    ok = true;
                 }
             }
             let _ = CloseClipboard();
         }
     }
     if !ok {
-        return Option.<Vec<u8>>.None();
+        return Option.<Win32RawClipboardRead>.None();
     }
-    return Option.<Vec<u8>>.Some(out);
+    return Option.<Win32RawClipboardRead>.Some(Win32RawClipboardRead {
+        bytes: out,
+        total_global_size: total_size,
+    });
 }
 
 // Real Win32 OS leaf-name equivalence comparator using kernel32 `CompareStringOrdinal`
@@ -948,13 +1025,92 @@ fn current_key_modifiers() -> zui_abi.Modifiers {
     return zui_abi.Modifiers.new(shift, ctrl, alt, false);
 }
 
+// Synchronous WndProc -> main-loop IME bridge stored in GWLP_USERDATA (-21).
+// Lifetime invariant: `AttachedWndProcBridge.drop()` clears GWLP_USERDATA back to 0 BEFORE
+// `OwnedWindow.drop()` calls DestroyWindow, and `WndProcImeBridge` outlives `OwnedWindow`.
+struct WndProcImeBridge {
+    imm32: Imm32Api,
+    ime_queue: win32.Win32ImeEventQueue,
+}
+
+struct AttachedWndProcBridge {
+    window: c_handle,
+}
+
+impl Drop for AttachedWndProcBridge {
+    fn drop(self~) {
+        if self.window != c_null() {
+            let w = self.window;
+            self.window = c_null();
+            trust {
+                let _ = SetWindowLongPtrW(w, -21, 0);
+            }
+        }
+    }
+}
+
+fn wnd_proc_bridge_to_i64(p: WndProcImeBridge~&) -> i64 {
+    var x = p;
+    trust {
+        return (x.^&.cast.<i64>()).*;
+    }
+}
+
+fn wndproc_enqueue_ime_start(bridge: WndProcImeBridge~) {
+    bridge.ime_queue.enqueue_start();
+}
+
+fn wndproc_enqueue_ime_end(bridge: WndProcImeBridge~) {
+    bridge.ime_queue.enqueue_end();
+}
+
+// Synchronously extract GCS_RESULTSTR and GCS_COMPSTR + GCS_CURSORPOS during WM_IME_COMPOSITION
+// while IMM32 guarantees the composition buffer matches this exact message, decode to immutable
+// UTF-8 immediately, and enqueue ordered QueuedImeEvent entries in strict FIFO order.
+fn wndproc_extract_and_enqueue_ime_comp(
+    window: c_handle,
+    bridge: WndProcImeBridge~,
+    gcs_flags: u32,
+) {
+    var comp_buf: Vec<u8> = Vec.new();
+    var comp_units: i64 = 0;
+    var res_buf: Vec<u8> = Vec.new();
+    var res_units: i64 = 0;
+    var cur_u16: i64 = 0;
+    if gcs_flags != 0u32 && bridge.imm32.is_available() {
+        let himc = bridge.imm32.get_context(window);
+        if himc != c_null() {
+            if (gcs_flags & win32.gcs_resultstr()) != 0u32 {
+                let r_pair = bridge.imm32.read_comp_str_utf16(himc, win32.gcs_resultstr());
+                res_buf = r_pair.0;
+                res_units = r_pair.1;
+            }
+            if (gcs_flags & win32.gcs_compstr()) != 0u32 {
+                let c_pair = bridge.imm32.read_comp_str_utf16(himc, win32.gcs_compstr());
+                comp_buf = c_pair.0;
+                comp_units = c_pair.1;
+            }
+            if (gcs_flags & win32.gcs_cursorpos()) != 0u32 {
+                cur_u16 = bridge.imm32.read_cursor_pos_utf16(himc);
+            }
+            bridge.imm32.release_context(window, himc);
+        }
+    }
+    let _ = bridge.ime_queue.enqueue_composition_utf16(
+        gcs_flags,
+        comp_buf.as_slice(),
+        comp_units,
+        cur_u16,
+        res_buf.as_slice(),
+        res_units,
+    );
+}
+
 // Custom app-private messages forwarded from synchronous WndProc callbacks into GetMessageW loop.
 fn wm_app_resize() -> i32 { return 32769; }       // WM_APP + 1
 fn wm_app_close() -> i32 { return 32770; }        // WM_APP + 2
 fn wm_app_dpi_changed() -> i32 { return 32771; }  // WM_APP + 3
-fn wm_app_ime_start() -> i32 { return 32772; }    // WM_APP + 4
-fn wm_app_ime_comp() -> i32 { return 32773; }     // WM_APP + 5
-fn wm_app_ime_end() -> i32 { return 32774; }      // WM_APP + 6
+fn wm_app_ime_wake() -> i32 { return 32772; }     // WM_APP + 4 (wakes loop to drain synchronous IME queue)
 fn wm_app_killfocus() -> i32 { return 32775; }    // WM_APP + 7
 
 fn inspector_wnd_proc(window: c_handle, message: i32, wparam: i64, lparam: i64) -> i64 {
@@ -989,13 +1145,27 @@ fn inspector_wnd_proc(window: c_handle, message: i32, wparam: i64, lparam: i64) 
             return 0;
         }
         if message == 269 {
-            // WM_IME_STARTCOMPOSITION
-            let _ = PostMessageW(window, 32772, 0, 0);
+            // WM_IME_STARTCOMPOSITION: enqueue Start synchronously in FIFO order.
+            let raw_ptr = GetWindowLongPtrW(window, -21);
+            if raw_ptr != 0 {
+                var rp = raw_ptr;
+                let bp = (rp.^&.cast.<WndProcImeBridge~&>()).*;
+                wndproc_enqueue_ime_start(bp.*~);
+                let _ = PostMessageW(window, 32772, 0, 0);
+            }
             return DefWindowProcW(window, message, wparam, lparam);
         }
         if message == 271 {
-            // WM_IME_COMPOSITION: forward GCS_* flags (lparam) to main loop for IMM32 UTF-16 extraction.
-            let _ = PostMessageW(window, 32773, wparam, lparam);
+            // WM_IME_COMPOSITION: synchronously extract GCS_RESULTSTR / GCS_COMPSTR / GCS_CURSORPOS
+            // from IMM32 while this exact message is active, decode to immutable UTF-8, and enqueue!
+            let raw_ptr = GetWindowLongPtrW(window, -21);
+            if raw_ptr != 0 {
+                var rp = raw_ptr;
+                let bp = (rp.^&.cast.<WndProcImeBridge~&>()).*;
+                let gcs_flags = u32(lparam & 4294967295);
+                wndproc_extract_and_enqueue_ime_comp(window, bp.*~, gcs_flags);
+                let _ = PostMessageW(window, 32772, 0, 0);
+            }
             if lparam == 0 || (lparam & 2056) != 0 {
                 // Suppress duplicate DefWindowProcW WM_CHAR synthesis for GCS_RESULTSTR/GCS_COMPSTR.
                 return 0;
@@ -1003,8 +1173,14 @@ fn inspector_wnd_proc(window: c_handle, message: i32, wparam: i64, lparam: i64) 
             return DefWindowProcW(window, message, wparam, lparam);
         }
         if message == 270 {
-            // WM_IME_ENDCOMPOSITION
-            let _ = PostMessageW(window, 32774, 0, 0);
+            // WM_IME_ENDCOMPOSITION: enqueue End synchronously in FIFO order.
+            let raw_ptr = GetWindowLongPtrW(window, -21);
+            if raw_ptr != 0 {
+                var rp = raw_ptr;
+                let bp = (rp.^&.cast.<WndProcImeBridge~&>()).*;
+                wndproc_enqueue_ime_end(bp.*~);
+                let _ = PostMessageW(window, 32772, 0, 0);
+            }
             return DefWindowProcW(window, message, wparam, lparam);
         }
         if message == 8 {
@@ -1188,8 +1364,15 @@ fn pump_live_win32_clipboard(
         host.peek_pending_clipboard_read_ticket() match {
             Option.Some(ticket) => {
                 win32_os_clipboard_read_utf16le(window) match {
-                    Option.Some(wide) => {
-                        if host.fulfill_clipboard_read_utf16le(ticket, wide.as_slice(), true) {
+                    Option.Some(raw) => {
+                        let (ok_read, _decode_err) = host.fulfill_clipboard_read_utf16le_checked(
+                            ticket,
+                            raw.bytes.as_slice(),
+                            raw.total_global_size,
+                            win32.win32_clipboard_max_utf16_bytes(),
+                            true,
+                        );
+                        if ok_read {
                             if core.swap_editor.apply_paste_completion(host.driver.services^, ticket, ts_ns) {
                                 core.mark_layout_dirty(host.driver~);
                                 changed = true;
@@ -1200,7 +1383,13 @@ fn pump_live_win32_clipboard(
                         }
                     }
                     Option.None() => {
-                        let _ = host.fulfill_clipboard_read_utf16le(ticket, "", false);
+                        let _ = host.fulfill_clipboard_read_utf16le_checked(
+                            ticket,
+                            "",
+                            0,
+                            win32.win32_clipboard_max_utf16_bytes(),
+                            false,
+                        );
                     }
                 };
                 reads_done += 1;
@@ -1536,7 +1725,16 @@ pub fn main() -> i32 {
         let _ = registered;
         return 12;
     }
+    var ime_bridge = WndProcImeBridge {
+        imm32: Imm32Api.load(),
+        ime_queue: win32.Win32ImeEventQueue.new(),
+    };
     let window = OwnedWindow { raw: raw_window };
+    trust {
+        let bridge_ptr = wnd_proc_bridge_to_i64(ime_bridge.~&);
+        let _ = SetWindowLongPtrW(window.raw, -21, bridge_ptr);
+    }
+    let ime_bridge_guard = AttachedWndProcBridge { window: window.raw };
     set_window_title_utf8(window.raw, "ZUI 中文回放检查器 v0.6.2");
 
     // Initialize shared InspectorCore + Win32Host matching the actual Win32 client rect
@@ -1558,7 +1756,9 @@ pub fn main() -> i32 {
         let lout = core.load_external_pair(host.driver~, path_a.as_slice(), path_b.as_slice());
         if !lout.ok {
             let _ = io.println(string.as_bytes(lout.message^));
+            let _ = ime_bridge_guard;
             let _ = window;
+            let _ = ime_bridge;
             let _ = registered;
             return lout.error_code;
         }
@@ -1566,7 +1766,9 @@ pub fn main() -> i32 {
         let lout = core.load_single_recording(host.driver~, path_a.as_slice());
         if !lout.ok {
             let _ = io.println(string.as_bytes(lout.message^));
+            let _ = ime_bridge_guard;
             let _ = window;
+            let _ = ime_bridge;
             let _ = registered;
             return lout.error_code;
         }
@@ -1602,7 +1804,6 @@ pub fn main() -> i32 {
     var smoke_ticks: i32 = 0;
     var smoke_only_diff_verified = false;
     var smoke_locate_verified = false;
-    var imm32 = Imm32Api.load();
     var ime_state = win32.Win32ImeCompositionState.new();
     var char_surrogate_acc = win32.Win32CharSurrogateAccumulator.new();
     var message = zero_win_msg();
@@ -1785,55 +1986,8 @@ pub fn main() -> i32 {
             host.on_dpi_changed(dpi_ev.dpi_y, dpi_ev.logical_w, dpi_ev.logical_h);
             core.on_viewport_resized(host.driver~, dpi_ev.logical_w, dpi_ev.logical_h);
             needs_redraw = true;
-        } else if msg == wm_app_ime_start() || msg == win32.wm_ime_startcomposition() {
-            char_surrogate_acc.reset();
-            let _ = ime_state.on_start_composition();
-            position_ime_candidate_window(window.raw, imm32^, host^, core^);
-        } else if msg == wm_app_ime_comp() || msg == win32.wm_ime_composition() {
-            let ts = time.monotonic_ns();
-            let gcs_flags = u32(message.lparam & 4294967295);
-            var comp_buf: Vec<u8> = Vec.new();
-            var comp_units: i64 = 0;
-            var res_buf: Vec<u8> = Vec.new();
-            var res_units: i64 = 0;
-            var cur_u16: i64 = 0;
-            if gcs_flags != 0u32 && imm32.is_available() {
-                let himc = imm32.get_context(window.raw);
-                if himc != c_null() {
-                    if (gcs_flags & win32.gcs_compstr()) != 0u32 {
-                        let c_pair = imm32.read_comp_str_utf16(himc, win32.gcs_compstr());
-                        comp_buf = c_pair.0;
-                        comp_units = c_pair.1;
-                    }
-                    if (gcs_flags & win32.gcs_resultstr()) != 0u32 {
-                        let r_pair = imm32.read_comp_str_utf16(himc, win32.gcs_resultstr());
-                        res_buf = r_pair.0;
-                        res_units = r_pair.1;
-                    }
-                    if (gcs_flags & win32.gcs_cursorpos()) != 0u32 {
-                        cur_u16 = imm32.read_cursor_pos_utf16(himc);
-                    }
-                    imm32.release_context(window.raw, himc);
-                }
-            }
-            let ime_ev = ime_state.on_composition_utf16(
-                gcs_flags,
-                comp_buf.as_slice(),
-                comp_units,
-                cur_u16,
-                res_buf.as_slice(),
-                res_units,
-            );
-            if apply_ime_event_to_core(host~, core~, ime_ev^, ts) {
-                position_ime_candidate_window(window.raw, imm32^, host^, core^);
-                needs_redraw = true;
-            }
-        } else if msg == wm_app_ime_end() || msg == win32.wm_ime_endcomposition() {
-            let ts = time.monotonic_ns();
-            let ime_ev = ime_state.on_end_composition();
-            if apply_ime_event_to_core(host~, core~, ime_ev^, ts) {
-                needs_redraw = true;
-            }
+        } else if msg == wm_app_ime_wake() {
+            // Wakeup posted by inspector_wnd_proc after synchronous IMM32 extraction; drained below.
         } else if msg == wm_app_killfocus() || msg == win32.wm_killfocus() {
             char_surrogate_acc.reset();
         } else if msg == win32.wm_size() || msg == wm_app_resize() {
@@ -1864,6 +2018,35 @@ pub fn main() -> i32 {
             trust {
                 let _ = TranslateMessage(message^);
                 let _ = DispatchMessageW(message^);
+            }
+        }
+
+        // Drain all ordered immutable IME events synchronously extracted inside inspector_wnd_proc.
+        // Popping one owned QueuedImeEvent at a time releases the queue borrow before any Win32 call.
+        var ime_drained: i32 = 0;
+        while ime_drained < 64 {
+            let popped = ime_bridge.ime_queue.pop_front();
+            popped match {
+                Option.Some(qev) => {
+                    let ime_ts = time.monotonic_ns();
+                    if qev.kind.eq(win32.QueuedImeEventKind.Start) {
+                        char_surrogate_acc.reset();
+                    }
+                    let ime_ev = ime_state.on_queued_event(qev);
+                    if ime_ev.kind.eq(win32.Win32ImeEventKind.StartComposition) {
+                        position_ime_candidate_window(window.raw, ime_bridge.imm32^, host^, core^);
+                    } else if apply_ime_event_to_core(host~, core~, ime_ev^, ime_ts) {
+                        position_ime_candidate_window(window.raw, ime_bridge.imm32^, host^, core^);
+                        needs_redraw = true;
+                    }
+                    ime_drained += 1;
+                }
+                Option.None() => { break; }
+            };
+        }
+        if !ime_bridge.ime_queue.is_empty() && !should_close {
+            trust {
+                let _ = PostMessageW(window.raw, wm_app_ime_wake(), 0, 0);
             }
         }
 
@@ -1948,8 +2131,10 @@ pub fn main() -> i32 {
     let final_selected = core.selected_step;
     let final_rebuilds = core.tree_rebuilds;
 
-    // Explicit RAII cleanup: DestroyWindow + UnregisterClassW before returning.
+    // Explicit RAII cleanup: detach GWLP_USERDATA -> DestroyWindow -> free IME bridge -> UnregisterClassW.
+    let _ = ime_bridge_guard;
     let _ = window;
+    let _ = ime_bridge;
     let _ = registered;
 
     if exit_code != 0 {
