@@ -7,6 +7,7 @@ import std.io;
 import zui_abi;
 import zui_win32_desktop as desktop;
 import zui_win32_desktop.win32_hwnd_runner as win32_runner;
+import zui_win32_font.gdi32_win_bindings as win32_gdi_fonts;
 import app_page;
 
 fn bytes_eq(a: [u8]^, b: [u8]^) -> bool {
@@ -110,11 +111,13 @@ pub fn main() -> i32 {
         i += 1;
     }
 
-    var page = if data_file_path.len() > 0 {
-        app_page.StarterAppPage.new_with_data_file(data_file_path.as_slice())
-    } else {
-        app_page.StarterAppPage.new()
-    };
+    // Native Windows GDI32 system fonts (Segoe UI + Microsoft YaHei UI + SimSun + Consolas)
+    // wired cleanly into BOTH default in-memory mode AND `--data-file` disk mode!
+    let native_fonts = win32_gdi_fonts.create_native_win32_gdi_font_registry();
+    var page = app_page.StarterAppPage.new_with_fonts_and_data_file(
+        native_fonts,
+        data_file_path.as_slice(),
+    );
 
     if verify_data_file {
         if !page.loaded_from_disk || page.persistence_load_error || page.tasks.len() == 0 {
@@ -166,6 +169,8 @@ pub fn main() -> i32 {
         let _ = io.print_i64(i64(stats.idle_waits));
         let _ = io.print(" dark_theme=");
         let _ = io.print_i64(if page.dark_theme { 1 } else { 0 });
+        let _ = io.print(" gdi32_fonts=");
+        let _ = io.print_i64(if page.fonts.has_system_glyph_backend() { 1 } else { 0 });
         let _ = io.print(" disk_mode=");
         let _ = io.print_i64(if page.is_disk_persistence_enabled() { 1 } else { 0 });
         let _ = io.print(" loaded_from_disk=");

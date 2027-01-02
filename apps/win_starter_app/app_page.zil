@@ -492,6 +492,10 @@ fn slice_starts_with(s: [u8]^, prefix: [u8]^) -> bool {
     return true;
 }
 
+pub fn starter_max_tasks() -> i64 {
+    return 4096;
+}
+
 pub fn serialize_starter_tasks_v1(tasks: [TaskItem]^, next_task_id: i64) -> Vec<u8> {
     var body: Vec<u8> = Vec.new();
     append_bytes(body~, "ZUI_STARTER_DATA_V1\n");
@@ -673,7 +677,7 @@ pub fn parse_starter_tasks_v1(raw: [u8]^) -> Option<(Vec<TaskItem>, i64)> {
         Option.Some(v) => v,
         Option.None() => { return Option.<(Vec<TaskItem>, i64)>.None(); }
     };
-    if count <= 0 || count > 4096 || nlines != count + 4 {
+    if count <= 0 || count > starter_max_tasks() || nlines != count + 4 {
         return Option.<(Vec<TaskItem>, i64)>.None();
     }
 
@@ -1899,6 +1903,11 @@ impl StarterAppPage {
     }
 
     pub fn create_new_task(self~, ts_ns: u64) {
+        if self.tasks.len() >= starter_max_tasks() {
+            self.set_status_banner("任务数量已达上限（4096 条），无法继续新建任务");
+            self.sync_ui_nodes();
+            return;
+        }
         // Persist any unsaved draft on the currently selected task before switching to the new task!
         self.persist_current_draft();
 
@@ -1965,6 +1974,15 @@ impl StarterAppPage {
         if !self.is_disk_persistence_enabled() {
             return true;
         }
+        // P0-1 guard: if the target data file failed to load (corrupt/truncated/unreadable),
+        // strictly refuse to overwrite the user's original file with fallback defaults!
+        if self.persistence_load_error {
+            return false;
+        }
+        // P0-2 guard: never write a file exceeding `starter_max_tasks()` (4096) that cannot be reopened!
+        if self.tasks.len() <= 0 || self.tasks.len() > starter_max_tasks() {
+            return false;
+        }
         self.disk_write_nonce += 1u64;
         let encoded = serialize_starter_tasks_v1(self.tasks.as_slice(), self.next_task_id);
         return atomic_write_starter_file(
@@ -1972,6 +1990,20 @@ impl StarterAppPage {
             encoded.as_slice(),
             self.disk_write_nonce,
         );
+    }
+
+    fn format_disk_persist_error_banner(self^, action_prefix: [u8]^) -> Vec<u8> {
+        var err_msg: Vec<u8> = Vec.new();
+        if self.persistence_load_error {
+            append_bytes(err_msg~, "原文件加载失败受保护，禁止覆盖原件；请另存为或修复后重新打开：");
+            append_bytes(err_msg~, self.data_file_path.as_slice());
+        } else if self.tasks.len() > starter_max_tasks() {
+            append_bytes(err_msg~, "任务数量超出上限（最多 4096 条），禁止写入无法重新打开的文件");
+        } else {
+            append_bytes(err_msg~, action_prefix);
+            append_bytes(err_msg~, self.data_file_path.as_slice());
+        }
+        return err_msg;
     }
 
     pub fn save_draft_in_memory(self~) -> bool {
@@ -2000,12 +2032,10 @@ impl StarterAppPage {
 
         if self.is_disk_persistence_enabled() {
             if !self.persist_tasks_to_disk_if_enabled() {
-                // Disk write failed: rollback in-memory task commit and preserve user's unsaved draft!
+                // Disk write refused or failed: rollback in-memory task commit and preserve user's unsaved draft!
                 self.tasks.as_mut_slice()[tidx] = prev;
                 self.draft_dirty = self.recompute_draft_dirty();
-                var err_msg: Vec<u8> = Vec.new();
-                append_bytes(err_msg~, "原子保存失败（原文件未改动）：");
-                append_bytes(err_msg~, self.data_file_path.as_slice());
+                let err_msg = self.format_disk_persist_error_banner("原子保存失败（原文件未改动）：");
                 self.set_status_banner(err_msg.as_slice());
                 self.sync_ui_nodes();
                 return false;
@@ -2096,9 +2126,7 @@ impl StarterAppPage {
                         // Rollback undo & restore undo_stack entry if atomic disk write fails!
                         self.tasks.as_mut_slice()[snap.task_index] = prev_committed;
                         self.undo_stack.push(snap);
-                        var err_msg: Vec<u8> = Vec.new();
-                        append_bytes(err_msg~, "撤销写盘失败（原文件未改动）：");
-                        append_bytes(err_msg~, self.data_file_path.as_slice());
+                        let err_msg = self.format_disk_persist_error_banner("撤销写盘失败（原文件未改动）：");
                         self.set_status_banner(err_msg.as_slice());
                         self.sync_ui_nodes();
                         return false;
@@ -2200,10 +2228,46 @@ impl StarterAppPage {
         return false;
     }
 
+    fn cancel_all_ime_preedits(self~) -> bool {
+        var changed = false;
+        if self.search_editor.has_preedit() {
+            let _ = self.search_editor.cancel_ime_preedit();
+            changed = true;
+        }
+        if self.title_editor.has_preedit() {
+            let _ = self.title_editor.cancel_ime_preedit();
+            changed = true;
+        }
+        if self.note_editor.has_preedit() {
+            let _ = self.note_editor.cancel_ime_preedit();
+            changed = true;
+        }
+        return changed;
+    }
+
+    fn cancel_inactive_ime_preedits(self~) -> bool {
+        let fnid = self.focus.focused_node_id;
+        var changed = false;
+        if fnid != self.search_input_node_id && self.search_editor.has_preedit() {
+            let _ = self.search_editor.cancel_ime_preedit();
+            changed = true;
+        }
+        if fnid != self.title_input_node_id && self.title_editor.has_preedit() {
+            let _ = self.title_editor.cancel_ime_preedit();
+            changed = true;
+        }
+        if fnid != self.note_input_node_id && self.note_editor.has_preedit() {
+            let _ = self.note_editor.cancel_ime_preedit();
+            changed = true;
+        }
+        return changed;
+    }
+
     pub fn open_confirm_modal(self~) {
         if self.modal_open {
             return;
         }
+        let _ = self.cancel_all_ime_preedits();
         // Ensure focus is anchored on the trigger button so FocusManager.pop_modal restores back to it!
         let _ = self.focus.focus_node(self.tree~, self.modal_trigger_btn_node_id);
         self.modal_open = true;
@@ -2225,7 +2289,8 @@ impl StarterAppPage {
                 if self.is_disk_persistence_enabled() {
                     if !self.persist_tasks_to_disk_if_enabled() {
                         self.tasks.as_mut_slice()[self.selected_task_idx].reviewed = prev_rev;
-                        self.set_status_banner("确认复核写盘失败（原文件未改动）");
+                        let err_msg = self.format_disk_persist_error_banner("确认复核写盘失败（原文件未改动）：");
+                        self.set_status_banner(err_msg.as_slice());
                     } else {
                         var ok_msg: Vec<u8> = Vec.new();
                         append_bytes(ok_msg~, "确认弹层已执行 · 已原子保存到磁盘：");
@@ -2600,6 +2665,9 @@ impl StarterAppPage {
                 if pout.activated {
                     let _ = self.apply_action_id(pout.action.action_id, pe.timestamp_ns);
                 }
+                if self.cancel_inactive_ime_preedits() {
+                    self.sync_ui_nodes();
+                }
                 self.dirty_paint = true;
                 return desktop.DesktopEventOutcome.redraw();
             }
@@ -2643,6 +2711,9 @@ impl StarterAppPage {
                 let pout = self.arena.process_pointer_event(self.tree~, self.focus~, self.router~, pe);
                 if pout.activated {
                     let _ = self.apply_action_id(pout.action.action_id, pe.timestamp_ns);
+                }
+                if self.cancel_inactive_ime_preedits() {
+                    self.sync_ui_nodes();
                 }
                 self.dirty_paint = true;
                 return desktop.DesktopEventOutcome.redraw();
@@ -2763,6 +2834,9 @@ impl StarterAppPage {
                 if zui_controls.action_status_is_ok(act.status) {
                     let _ = self.apply_action_id(act.action_id, ke.timestamp_ns);
                 }
+                if self.cancel_inactive_ime_preedits() {
+                    self.sync_ui_nodes();
+                }
                 self.dirty_paint = true;
                 return desktop.DesktopEventOutcome.redraw();
             }
@@ -2861,20 +2935,7 @@ impl StarterAppPage {
                 return desktop.DesktopEventOutcome.ignored();
             }
             desktop.DesktopInputEvent.ImeCancel => {
-                var changed = false;
-                if self.search_editor.has_preedit() {
-                    let _ = self.search_editor.cancel_ime_preedit();
-                    changed = true;
-                }
-                if self.title_editor.has_preedit() {
-                    let _ = self.title_editor.cancel_ime_preedit();
-                    changed = true;
-                }
-                if self.note_editor.has_preedit() {
-                    let _ = self.note_editor.cancel_ime_preedit();
-                    changed = true;
-                }
-                if changed {
+                if self.cancel_all_ime_preedits() {
                     self.sync_ui_nodes();
                     return desktop.DesktopEventOutcome.redraw();
                 }
@@ -2904,7 +2965,10 @@ impl StarterAppPage {
                 self.dirty_paint = true;
                 return desktop.DesktopEventOutcome.redraw();
             }
-            desktop.DesktopInputEvent.FocusChanged(_) => {
+            desktop.DesktopInputEvent.FocusChanged(focused) => {
+                if !focused && self.cancel_all_ime_preedits() {
+                    self.sync_ui_nodes();
+                }
                 self.dirty_paint = true;
                 return desktop.DesktopEventOutcome.redraw();
             }

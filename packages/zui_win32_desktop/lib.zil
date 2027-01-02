@@ -844,12 +844,112 @@ impl SmokeScriptRunner {
 }
 
 // ============================================================================
-// 7. Win64-Pure Font Registry Factory (Zero dlopen / dlsym / dlclose)
+// 7. Ordered FIFO Win32 IME Event Queue (Arbitrary-Length UTF-16LE, Zero Overwrite)
 // ============================================================================
 
-// Creates a pure cross-platform / Win64-safe FontRegistry without any POSIX dlopen symbols.
-// Uses procedural fallback glyphs until native Windows GDI32/DirectWrite font rasterization
-// is plugged into zui_text.
+pub fn win32_ime_max_utf16_bytes() -> i64 {
+    return 262144; // 256 KiB safety ceiling (131,072 UTF-16 code units; no 1024B truncation!)
+}
+
+pub struct QueuedImeEvent {
+    pub kind: i32, // 0 = Commit, 1 = Preedit, 2 = Cancel
+    pub text_utf8: Vec<u8>,
+    pub cursor_byte: i64,
+}
+
+impl QueuedImeEvent {
+    pub fn to_desktop_event(self^) -> DesktopInputEvent {
+        if self.kind == 0 {
+            return DesktopInputEvent.ImeCommit(clone_bytes(self.text_utf8.as_slice()));
+        }
+        if self.kind == 1 {
+            return DesktopInputEvent.ImePreedit(clone_bytes(self.text_utf8.as_slice()), self.cursor_byte);
+        }
+        return DesktopInputEvent.ImeCancel;
+    }
+}
+
+pub struct Win32ImeEventQueue {
+    pub events: Vec<QueuedImeEvent>,
+}
+
+impl Win32ImeEventQueue {
+    pub fn new() -> Win32ImeEventQueue {
+        return Win32ImeEventQueue { events: Vec.new() };
+    }
+
+    pub fn len(self^) -> i64 {
+        return self.events.len();
+    }
+
+    pub fn is_empty(self^) -> bool {
+        return self.events.len() == 0;
+    }
+
+    pub fn clear(self~) {
+        self.events.clear();
+    }
+
+    // Decodes an arbitrary-length UTF-16LE byte slice (no 1024B cap) and enqueues `ImeCommit`
+    // in strict FIFO order so rapid back-to-back IME commits never overwrite each other.
+    pub fn push_commit_utf16(self~, utf16_bytes: [u8]^) -> bool {
+        let even_len = (utf16_bytes.len() / 2) * 2;
+        if even_len < 2 {
+            return false;
+        }
+        let decoded = decode_utf16_le_bytes(utf16_bytes[0..even_len]^);
+        if decoded.len() == 0 {
+            return false;
+        }
+        self.events.push(QueuedImeEvent { kind: 0, text_utf8: decoded, cursor_byte: 0 });
+        return true;
+    }
+
+    // Decodes an arbitrary-length UTF-16LE preedit buffer + UTF-16 cursor offset and enqueues
+    // `ImePreedit` in strict FIFO order.
+    pub fn push_preedit_utf16(self~, utf16_bytes: [u8]^, cursor_u16: i64) -> bool {
+        let even_len = (utf16_bytes.len() / 2) * 2;
+        if even_len < 2 {
+            self.events.push(QueuedImeEvent { kind: 2, text_utf8: Vec.new(), cursor_byte: 0 });
+            return true;
+        }
+        let pre_slice = utf16_bytes[0..even_len]^;
+        let decoded = decode_utf16_le_bytes(pre_slice);
+        let cur_utf8 = utf16_units_to_utf8_byte_offset(pre_slice, cursor_u16);
+        self.events.push(QueuedImeEvent { kind: 1, text_utf8: decoded, cursor_byte: cur_utf8 });
+        return true;
+    }
+
+    pub fn push_cancel(self~) {
+        self.events.push(QueuedImeEvent { kind: 2, text_utf8: Vec.new(), cursor_byte: 0 });
+    }
+
+    pub fn drain_all(self~) -> Vec<QueuedImeEvent> {
+        var out: Vec<QueuedImeEvent> = Vec.new();
+        let evs = self.events.as_slice();
+        let _ = out.reserve(evs.len());
+        var i: i64 = 0;
+        while i < evs.len() {
+            out.push(QueuedImeEvent {
+                kind: evs[i].kind,
+                text_utf8: clone_bytes(evs[i].text_utf8.as_slice()),
+                cursor_byte: evs[i].cursor_byte,
+            });
+            i += 1;
+        }
+        self.events.clear();
+        return out;
+    }
+}
+
+// ============================================================================
+// 8. Win64-Pure Fallback Font Registry Factory (Zero dlopen / dlsym / dlclose)
+// ============================================================================
+
+// Creates a pure cross-platform / headless fallback FontRegistry without any OS font bindings.
+// Real Windows x64 apps wire `zui_win32_font.gdi32_win_bindings.create_native_win32_gdi_font_registry()`
+// directly at their Windows entrypoint while keeping shared page code 100% platform-neutral.
 pub fn create_desktop_font_registry() -> zui_text.FontRegistry {
     return zui_text.FontRegistry.with_procedural_fallback();
 }
+

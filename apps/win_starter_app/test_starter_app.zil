@@ -799,3 +799,157 @@ pub fn test_starter_disk_persistence_save_reopen_and_failure_safety() -> i32 {
     let _ = fs.remove_file(corrupt_path.as_slice());
     return 0;
 }
+
+// Test 12 (P0-1 Regression): Opening a truncated/corrupt data file MUST refuse BOTH normal Save
+// and Modal Confirm writes, keeping the damaged original file byte-for-byte untouched & draft intact!
+pub fn test_starter_corrupt_file_refuses_save_and_modal_confirm_overwrite() -> i32 {
+    let tmp_dir = resolve_test_temp_dir();
+    let stamp = i64(time.monotonic_ns());
+
+    var corrupt_path: Vec<u8> = Vec.new();
+    append_bytes(corrupt_path~, tmp_dir.as_slice());
+    append_bytes(corrupt_path~, "/zui_starter_p01_corrupt_");
+    append_i64(corrupt_path~, stamp);
+    append_bytes(corrupt_path~, ".zdata");
+    let _ = fs.remove_file(corrupt_path.as_slice());
+
+    // Produce a valid serialized file, then truncate by 12 bytes (exact GPT-6 Round-25 repro!)
+    var seed_page = app_page.StarterAppPage.new();
+    let valid_bytes = app_page.serialize_starter_tasks_v1(seed_page.tasks.as_slice(), seed_page.next_task_id);
+    let trunc_len = valid_bytes.len() - 12;
+    let damaged_bytes = clone_bytes(valid_bytes.as_slice()[0..trunc_len]^);
+    let wrote = fs.write_bytes(corrupt_path.as_slice(), damaged_bytes.as_slice()) match {
+        .ok(_) => true,
+        .err(_) => false,
+    };
+    if !wrote { return 1; }
+
+    var page = app_page.StarterAppPage.new_with_data_file(corrupt_path.as_slice());
+    page.ensure_layout();
+    if page.loaded_from_disk || !page.persistence_load_error { return 2; }
+    if page.tasks.len() != 7 { return 3; }
+
+    // 1. Edit default task and click Save -> MUST be refused!
+    if !click_node(page~, page.title_input_node_id) { return 4; }
+    let _ = page.handle_desktop_event(desktop.DesktopInputEvent.TextInput(clone_bytes(" [尝试覆盖]")));
+    if !page.draft_dirty { return 5; }
+    if page.save_draft_in_memory() { return 6; }
+    if page.save_count != 0u64 || !page.draft_dirty { return 7; }
+    if !bytes_contains(page.status_banner.as_slice(), "禁止覆盖原件") { return 8; }
+
+    let after_save = fs.read_to_bytes(corrupt_path.as_slice()) match {
+        .ok(b) => b,
+        .err(_) => { return 9; }
+    };
+    if !bytes_eq(after_save.as_slice(), damaged_bytes.as_slice()) { return 10; }
+
+    // 2. Open Confirm Modal and click Confirm -> MUST ALSO refuse overwrite and rollback `reviewed`!
+    let prev_rev = page.tasks.as_slice()[page.selected_task_idx].reviewed;
+    page.open_confirm_modal();
+    if !page.modal_open { return 11; }
+    page.close_confirm_modal(true);
+    if page.modal_open { return 12; }
+    if page.tasks.as_slice()[page.selected_task_idx].reviewed != prev_rev { return 13; }
+    if !bytes_contains(page.status_banner.as_slice(), "禁止覆盖原件") { return 14; }
+
+    let after_modal = fs.read_to_bytes(corrupt_path.as_slice()) match {
+        .ok(b) => b,
+        .err(_) => { return 15; }
+    };
+    if !bytes_eq(after_modal.as_slice(), damaged_bytes.as_slice()) { return 16; }
+
+    let _ = fs.remove_file(corrupt_path.as_slice());
+    return 0;
+}
+
+// Test 13 (P0-2 Regression): Unified 4096-task cap (`starter_max_tasks()`) enforced across
+// parse, create_new_task, and disk save — NEVER writes an unopenable 4097-task file!
+pub fn test_starter_4096_task_cap_prevents_unopenable_save() -> i32 {
+    let tmp_dir = resolve_test_temp_dir();
+    let stamp = i64(time.monotonic_ns());
+
+    var cap_path: Vec<u8> = Vec.new();
+    append_bytes(cap_path~, tmp_dir.as_slice());
+    append_bytes(cap_path~, "/zui_starter_p02_4096_");
+    append_i64(cap_path~, stamp);
+    append_bytes(cap_path~, ".zdata");
+    let _ = fs.remove_file(cap_path.as_slice());
+
+    let max_n = app_page.starter_max_tasks();
+    if max_n != 4096 { return 1; }
+
+    // Build a valid 4096-task file (exact GPT-6 Round-25 repro!)
+    var bulk: Vec<app_page.TaskItem> = Vec.new();
+    let _ = bulk.reserve(max_n);
+    var i: i64 = 1;
+    while i <= max_n {
+        var code: Vec<u8> = Vec.new();
+        append_bytes(code~, "T-");
+        append_i64(code~, i);
+        bulk.push(app_page.TaskItem.new(i, code.as_slice(), "任务", "备注", "P1", false, 50));
+        i += 1;
+    }
+    let raw_4096 = app_page.serialize_starter_tasks_v1(bulk.as_slice(), max_n + 1);
+    let wrote = fs.write_bytes(cap_path.as_slice(), raw_4096.as_slice()) match {
+        .ok(_) => true,
+        .err(_) => false,
+    };
+    if !wrote { return 2; }
+
+    var page = app_page.StarterAppPage.new_with_data_file(cap_path.as_slice());
+    page.ensure_layout();
+    if !page.loaded_from_disk || page.persistence_load_error || page.tasks.len() != 4096 { return 3; }
+
+    // 1. Clicking "+ 新建任务" at 4096 MUST be refused before allocating next_task_id or pushing!
+    let prev_next_id = page.next_task_id;
+    page.create_new_task(1000u64);
+    if page.tasks.len() != 4096 || page.next_task_id != prev_next_id { return 4; }
+    if !bytes_contains(page.status_banner.as_slice(), "4096") { return 5; }
+
+    // 2. Saving an edit at 4096 succeeds and reopens cleanly!
+    page.toggle_draft_completed();
+    if !page.save_draft_in_memory() { return 6; }
+    var reopened = app_page.StarterAppPage.new_with_data_file(cap_path.as_slice());
+    if !reopened.loaded_from_disk || reopened.persistence_load_error || reopened.tasks.len() != 4096 { return 7; }
+
+    // 3. Defense-in-depth: even if tasks somehow exceeds 4096 in memory, disk save MUST refuse!
+    page.tasks.push(app_page.TaskItem.new(4097, "T-4097", "越界任务", "不应落盘", "P1", false, 50));
+    page.toggle_draft_completed();
+    if page.save_draft_in_memory() { return 8; }
+    if !bytes_contains(page.status_banner.as_slice(), "4096") { return 9; }
+
+    // File on disk MUST STILL be valid & reopenable with 4096 tasks!
+    var reopened2 = app_page.StarterAppPage.new_with_data_file(cap_path.as_slice());
+    if !reopened2.loaded_from_disk || reopened2.persistence_load_error || reopened2.tasks.len() != 4096 { return 10; }
+
+    let _ = fs.remove_file(cap_path.as_slice());
+    return 0;
+}
+
+// Test 14: Focus-switch cancels stale IME preedit cleanly & rapid back-to-back IME commits preserve order.
+pub fn test_starter_ime_focus_switch_cancels_preedit_and_rapid_commits() -> i32 {
+    var page = app_page.StarterAppPage.new();
+    page.ensure_layout();
+
+    // Focus title input -> rapid back-to-back Chinese IME commits preserve order
+    if !click_node(page~, page.title_input_node_id) { return 1; }
+    let _ = page.handle_desktop_event(desktop.DesktopInputEvent.ImeCommit(clone_bytes("甲乙")));
+    let _ = page.handle_desktop_event(desktop.DesktopInputEvent.ImeCommit(clone_bytes("丙丁")));
+    if !bytes_contains(page.draft_title_bytes(), "甲乙丙丁") { return 2; }
+
+    // Start IME preedit in title input, then click note input -> title preedit MUST cancel cleanly!
+    let _ = page.handle_desktop_event(desktop.DesktopInputEvent.ImePreedit(clone_bytes("ceshi"), 5));
+    if !page.title_editor.has_preedit() { return 3; }
+
+    if !click_node(page~, page.note_input_node_id) { return 4; }
+    if page.title_editor.has_preedit() { return 5; }
+    if page.focus.focused_node_id != page.note_input_node_id { return 6; }
+
+    // Start IME preedit in note input, then window loses focus -> note preedit MUST cancel cleanly!
+    let _ = page.handle_desktop_event(desktop.DesktopInputEvent.ImePreedit(clone_bytes("beizhu"), 6));
+    if !page.note_editor.has_preedit() { return 7; }
+    let _ = page.handle_desktop_event(desktop.DesktopInputEvent.FocusChanged(false));
+    if page.note_editor.has_preedit() { return 8; }
+    return 0;
+}
+

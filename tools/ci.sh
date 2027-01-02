@@ -264,4 +264,16 @@ else
   echo "--- Win64 Cross-Check (apps/inspector_win32_live): skipped (apps/inspector_win32_live/Zil.toml not present) ---"
 fi
 
+if [[ -f "$ROOT/apps/win_starter_app/Zil.toml" ]]; then
+  echo "--- Cross-Platform Starter & Win32 Desktop/Font Unit Tests (Linux host) ---"
+  python3 "$ROOT/tools/verify_ci_tests.py" \
+    --zil "$ZIL" \
+    --root "$ROOT" \
+    packages/zui_win32_font \
+    packages/zui_win32_desktop \
+    apps/win_starter_app
+  verify_win64_target "apps/win_starter_app" CreateWindowExW StretchDIBits GetGlyphOutlineW CreateFontIndirectW LoadLibraryA GetProcAddress
+fi
+
 echo "=== ALL ZUI CHECKS PASSED ==="
+

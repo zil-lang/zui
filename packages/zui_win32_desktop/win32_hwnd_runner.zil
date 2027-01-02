@@ -172,10 +172,10 @@ extern "C" fn StretchDIBits(
 // 2. RAII Guards, Dynamic IMM32 Bridge, WndProc & OS Helpers
 // ============================================================================
 
-// Stack-resident POD bridge attached to HWND via GWLP_USERDATA while the window is alive.
+// Stack-resident bridge attached to HWND via GWLP_USERDATA while the window is alive.
 // Dynamically resolves imm32.dll via LoadLibraryA + GetProcAddress (ZERO imm32.lib linker flags,
-// ZERO dlopen/dlsym/dlclose) and uses fixed UTF-16LE buffers so synchronous WndProc callbacks
-// perform ZERO heap allocations!
+// ZERO dlopen/dlsym/dlclose) and buffers arbitrary-length UTF-16LE IME events in an ordered FIFO
+// queue so rapid back-to-back Chinese commits never overwrite or truncate each other.
 struct Win32ImeBridge {
     imm32_mod: c_handle,
     p_get_context: c_handle,
@@ -185,14 +185,7 @@ struct Win32ImeBridge {
     caret_active: i32,
     caret_x_px: i32,
     caret_y_px: i32,
-    has_commit: i32,
-    commit_len: i32,
-    commit_utf16: [u8; 1024],
-    has_preedit: i32,
-    preedit_len: i32,
-    preedit_cursor_u16: i32,
-    preedit_utf16: [u8; 1024],
-    has_cancel: i32,
+    queue: desktop.Win32ImeEventQueue,
 }
 
 fn c_str_bytes(src: [u8]^) -> Vec<u8> {
@@ -236,14 +229,7 @@ fn init_win32_ime_bridge() -> Win32ImeBridge {
         caret_active: 0,
         caret_x_px: 0,
         caret_y_px: 0,
-        has_commit: 0,
-        commit_len: 0,
-        commit_utf16: [0u8; 1024],
-        has_preedit: 0,
-        preedit_len: 0,
-        preedit_cursor_u16: 0,
-        preedit_utf16: [0u8; 1024],
-        has_cancel: 0,
+        queue: desktop.Win32ImeEventQueue.new(),
     };
 }
 
@@ -393,6 +379,17 @@ fn query_key_modifiers() -> zui_abi.Modifiers {
     return zui_abi.Modifiers.new(shift, ctrl, alt, false);
 }
 
+fn alloc_zero_bytes(n: i64) -> Vec<u8> {
+    var v: Vec<u8> = Vec.new();
+    let _ = v.reserve(n);
+    var i: i64 = 0;
+    while i < n {
+        v.push(0u8);
+        i += 1;
+    }
+    return v;
+}
+
 fn wndproc_on_ime_composition(window: c_handle, lparam: i64, bridge: Win32ImeBridge~) -> bool {
     if !ime_bridge_ready(bridge) {
         return false;
@@ -400,6 +397,7 @@ fn wndproc_on_ime_composition(window: c_handle, lparam: i64, bridge: Win32ImeBri
     let p_get = bridge.p_get_context;
     let p_str = bridge.p_get_comp_str_w;
     let p_rel = bridge.p_release_context;
+    let max_bytes = desktop.win32_ime_max_utf16_bytes();
     trust {
         let f_get = (p_get.^&.cast.<extern "C" fn(c_handle) -> c_handle>()).*;
         let f_len = (p_str.^&.cast.<extern "C" fn(c_handle, u32, c_handle, u32) -> i32>()).*;
@@ -411,44 +409,44 @@ fn wndproc_on_ime_composition(window: c_handle, lparam: i64, bridge: Win32ImeBri
         }
         apply_ime_candidate_pos_with_himc(bridge, himc);
         var posted = false;
-        // GCS_RESULTSTR (0x0800 = 2048): committed Chinese/IME text
+        // GCS_RESULTSTR (0x0800 = 2048): committed Chinese/IME text (dynamically sized, FIFO queued)
         if (lparam & 2048) != 0 {
-            let bytes_needed = f_len(himc, 2048u32, c_null(), 0u32);
+            let bytes_needed = i64(f_len(himc, 2048u32, c_null(), 0u32));
             if bytes_needed > 0 {
-                var cap_bytes = bytes_needed;
-                if cap_bytes > 1024 { cap_bytes = 1024; }
+                var cap_bytes = if bytes_needed <= max_bytes { bytes_needed } else { max_bytes };
                 cap_bytes = (cap_bytes / 2) * 2;
-                if cap_bytes > 0 {
-                    let got = f_read(himc, 2048u32, bridge.commit_utf16[0]~, u32(cap_bytes));
-                    if got > 0 {
-                        bridge.commit_len = if got <= cap_bytes { got } else { cap_bytes };
-                        bridge.has_commit = 1;
-                        posted = true;
+                if cap_bytes >= 2 {
+                    var buf = alloc_zero_bytes(cap_bytes);
+                    let got = i64(f_read(himc, 2048u32, buf.as_mut_slice()[0]~, u32(cap_bytes)));
+                    if got >= 2 {
+                        let used = if got <= cap_bytes { got } else { cap_bytes };
+                        if bridge.queue.push_commit_utf16(buf.as_slice()[0..used]^) {
+                            posted = true;
+                        }
                     }
                 }
             }
         }
         // GCS_COMPSTR (0x0008 = 8): live IME preedit string + GCS_CURSORPOS (0x0080 = 128)
         if (lparam & 8) != 0 {
-            let comp_bytes = f_len(himc, 8u32, c_null(), 0u32);
+            let comp_bytes = i64(f_len(himc, 8u32, c_null(), 0u32));
             if comp_bytes > 0 {
-                var cap_c = comp_bytes;
-                if cap_c > 1024 { cap_c = 1024; }
+                var cap_c = if comp_bytes <= max_bytes { comp_bytes } else { max_bytes };
                 cap_c = (cap_c / 2) * 2;
-                if cap_c > 0 {
-                    let got_c = f_read(himc, 8u32, bridge.preedit_utf16[0]~, u32(cap_c));
-                    if got_c > 0 {
-                        bridge.preedit_len = if got_c <= cap_c { got_c } else { cap_c };
-                        let cur_u16 = f_len(himc, 128u32, c_null(), 0u32);
-                        bridge.preedit_cursor_u16 = if cur_u16 >= 0 { cur_u16 } else { bridge.preedit_len / 2 };
-                        bridge.has_preedit = 1;
-                        posted = true;
+                if cap_c >= 2 {
+                    var cbuf = alloc_zero_bytes(cap_c);
+                    let got_c = i64(f_read(himc, 8u32, cbuf.as_mut_slice()[0]~, u32(cap_c)));
+                    if got_c >= 2 {
+                        let used_c = if got_c <= cap_c { got_c } else { cap_c };
+                        let cur_u16 = i64(f_len(himc, 128u32, c_null(), 0u32));
+                        let eff_cur = if cur_u16 >= 0 { cur_u16 } else { used_c / 2 };
+                        if bridge.queue.push_preedit_utf16(cbuf.as_slice()[0..used_c]^, eff_cur) {
+                            posted = true;
+                        }
                     }
                 }
             } else {
-                bridge.preedit_len = 0;
-                bridge.has_preedit = 0;
-                bridge.has_cancel = 1;
+                bridge.queue.push_cancel();
                 posted = true;
             }
         }
@@ -517,12 +515,12 @@ fn desktop_host_wnd_proc(window: c_handle, message: i32, wparam: i64, lparam: i6
             return DefWindowProcW(window, message, wparam, lparam);
         }
         if message == 270 {
-            // WM_IME_ENDCOMPOSITION (0x010E): clear any remaining preedit cleanly.
+            // WM_IME_ENDCOMPOSITION (0x010E): enqueue IME cancel in strict FIFO order.
             let ud = GetWindowLongPtrW(window, -21);
             if ud != 0 {
                 let ud_copy = ud;
                 let b_ptr = (ud_copy.^&.cast.<Win32ImeBridge~&>()).*;
-                b_ptr.*.has_cancel = 1;
+                b_ptr.*.queue.push_cancel();
                 let _ = PostMessageW(window, 32773, 1, 0);
             }
             return 0;
@@ -852,6 +850,28 @@ pub fn run_win32_desktop_app<App>(
 
         var should_close = false;
 
+        // Flush any queued IME events in strict FIFO order BEFORE handling pointer/key/focus events
+        // so already-committed IME strings land in the previously focused field rather than leaking
+        // across a focus switch!
+        if !ime_bridge.queue.is_empty()
+            && (m == desktop.wm_app_ime_event()
+                || m == desktop.wm_lbuttondown()
+                || m == desktop.wm_rbuttondown()
+                || m == desktop.wm_keydown()
+                || m == desktop.wm_char()
+                || m == desktop.wm_app_focus())
+        {
+            let pending_ime = ime_bridge.queue.drain_all();
+            var qi: i64 = 0;
+            let qslice = pending_ime.as_slice();
+            while qi < qslice.len() {
+                let out = on_event(app, qslice[qi].to_desktop_event());
+                if out.needs_redraw { needs_redraw = true; }
+                if out.should_close { should_close = true; }
+                qi += 1;
+            }
+        }
+
         if m == desktop.wm_paint() {
             let rendered = on_render(app, client_w, client_h, dpi_scale);
             if rendered.title_override.len() > 0 {
@@ -970,38 +990,7 @@ pub fn run_win32_desktop_app<App>(
                 };
             }
         } else if m == desktop.wm_app_ime_event() {
-            if ime_bridge.has_commit != 0 {
-                let clen = zui_abi.i64_clamp(i64(ime_bridge.commit_len), 0, 1024);
-                ime_bridge.has_commit = 0;
-                ime_bridge.commit_len = 0;
-                if clen >= 2 {
-                    let committed_utf8 = desktop.decode_utf16_le_bytes(ime_bridge.commit_utf16[0..clen]^);
-                    if committed_utf8.len() > 0 {
-                        let out = on_event(app, desktop.DesktopInputEvent.ImeCommit(committed_utf8));
-                        if out.needs_redraw { needs_redraw = true; }
-                        if out.should_close { should_close = true; }
-                    }
-                }
-            }
-            if ime_bridge.has_preedit != 0 {
-                let plen = zui_abi.i64_clamp(i64(ime_bridge.preedit_len), 0, 1024);
-                let cur_u16 = i64(ime_bridge.preedit_cursor_u16);
-                ime_bridge.has_preedit = 0;
-                ime_bridge.preedit_len = 0;
-                if plen >= 2 {
-                    let pre_slice = ime_bridge.preedit_utf16[0..plen]^;
-                    let pre_utf8 = desktop.decode_utf16_le_bytes(pre_slice);
-                    let cur_utf8 = desktop.utf16_units_to_utf8_byte_offset(pre_slice, cur_u16);
-                    let out = on_event(app, desktop.DesktopInputEvent.ImePreedit(pre_utf8, cur_utf8));
-                    if out.needs_redraw { needs_redraw = true; }
-                    if out.should_close { should_close = true; }
-                }
-            } else if ime_bridge.has_cancel != 0 {
-                ime_bridge.has_cancel = 0;
-                let out = on_event(app, desktop.DesktopInputEvent.ImeCancel);
-                if out.needs_redraw { needs_redraw = true; }
-                if out.should_close { should_close = true; }
-            }
+            // Already drained in FIFO order above!
         } else if m == desktop.wm_size() || m == desktop.wm_app_resize() {
             let (nw, nh) = if m == desktop.wm_size() {
                 desktop.unpack_size_lparam(msg.lparam)

@@ -233,3 +233,59 @@ pub fn test_ime_utf16_decoding_cursor_mapping_and_events() -> i32 {
     if !rout.ime_caret_active || rout.ime_caret_x != 142.5 || rout.ime_caret_y != 88.0 { return 14; }
     return 0;
 }
+
+// Test 7: Ordered FIFO Win32ImeEventQueue preserves burst commits and >1024B UTF-16LE strings without truncation.
+pub fn test_ime_fifo_queue_burst_and_large_utf16_no_truncation() -> i32 {
+    var q = desktop.Win32ImeEventQueue.new();
+    if !q.is_empty() || q.len() != 0 { return 1; }
+
+    // 1. Rapid back-to-back commits + preedit + cancel BEFORE message pump drains -> strict FIFO order!
+    let c1 = desktop.encode_utf16_le_nul("第一段中文");
+    let c2 = desktop.encode_utf16_le_nul("第二段中文");
+    let p1 = desktop.encode_utf16_le_nul("pinyin");
+    if !q.push_commit_utf16(c1.as_slice()[0..(c1.len() - 2)]^) { return 2; }
+    if !q.push_commit_utf16(c2.as_slice()[0..(c2.len() - 2)]^) { return 3; }
+    if !q.push_preedit_utf16(p1.as_slice()[0..(p1.len() - 2)]^, 3) { return 4; }
+    q.push_cancel();
+    if q.len() != 4 { return 5; }
+
+    let drained = q.drain_all();
+    if !q.is_empty() || drained.len() != 4 { return 6; }
+
+    let ds = drained.as_slice();
+    if ds[0].kind != 0 || !bytes_eq(ds[0].text_utf8.as_slice(), "第一段中文") { return 7; }
+    if ds[1].kind != 0 || !bytes_eq(ds[1].text_utf8.as_slice(), "第二段中文") { return 8; }
+    if ds[2].kind != 1 || !bytes_eq(ds[2].text_utf8.as_slice(), "pinyin") || ds[2].cursor_byte != 3 { return 9; }
+    if ds[3].kind != 2 { return 10; }
+    let ev0 = ds[0].to_desktop_event();
+    let ev2 = ds[2].to_desktop_event();
+    let ev3 = ds[3].to_desktop_event();
+    if desktop.desktop_input_event_tag(ev0^) != 11 { return 11; }
+    if desktop.desktop_input_event_tag(ev2^) != 10 { return 12; }
+    if desktop.desktop_input_event_tag(ev3^) != 12 { return 13; }
+
+    // 2. Large >1024-byte UTF-16LE commit (800 Chinese characters = 1600 UTF-16LE bytes = 2400 UTF-8 bytes)
+    var big_utf8: Vec<u8> = Vec.new();
+    var rep: i64 = 0;
+    while rep < 200 {
+        let chunk = "中文字体"; // 4 CJK chars = 12 UTF-8 bytes = 8 UTF-16LE bytes
+        var ci: i64 = 0;
+        while ci < chunk.len() {
+            big_utf8.push(chunk[ci]);
+            ci += 1;
+        }
+        rep += 1;
+    }
+    let big_u16 = desktop.encode_utf16_le_nul(big_utf8.as_slice());
+    let big_u16_len = big_u16.len() - 2; // 1600 bytes (> 1024!)
+    if big_u16_len != 1600 { return 14; }
+    if !q.push_commit_utf16(big_u16.as_slice()[0..big_u16_len]^) { return 15; }
+
+    let drained2 = q.drain_all();
+    if drained2.len() != 1 { return 16; }
+    if drained2.as_slice()[0].kind != 0 || !bytes_eq(drained2.as_slice()[0].text_utf8.as_slice(), big_utf8.as_slice()) {
+        return 17;
+    }
+    return 0;
+}
+
