@@ -795,8 +795,20 @@ impl ImageStore {
         return img_id;
     }
 
-    // Pure-ZIL uncompressed 32-bit BGRA/BI_BITFIELDS-RGBA & 24-bit BGR BMP decoder.
+    // Pure-ZIL uncompressed 32-bit BMP (standard BI_RGB BGRX opaque; real alpha ONLY when the
+    // header specifies a non-zero alpha bitmask via BI_BITFIELDS/BI_ALPHABITFIELDS or
+    // BITMAPV4HEADER/BITMAPV5HEADER) & 24-bit BGR BMP decoder.
     pub fn register_bmp_rgba32(self~, bmp_bytes: [u8]^) -> ImageId {
+        return self.register_bmp_internal(bmp_bytes, false);
+    }
+
+    // Dedicated explicit 32-bit BGRA-with-alpha BMP decoder for non-standard BI_RGB 32-bit files
+    // intentionally carrying straight alpha in byte 3.
+    pub fn register_bmp_bgra32_alpha(self~, bmp_bytes: [u8]^) -> ImageId {
+        return self.register_bmp_internal(bmp_bytes, true);
+    }
+
+    fn register_bmp_internal(self~, bmp_bytes: [u8]^, trust_bi_rgb_alpha: bool) -> ImageId {
         if bmp_bytes.len() < 54 {
             return ImageId.invalid();
         }
@@ -826,25 +838,53 @@ impl ImageStore {
         if bpp != 24u16 && bpp != 32u16 {
             return ImageId.invalid();
         }
-        if compression != 0u32 && !(compression == 3u32 && bpp == 32u16) {
+        let is_bitfields = compression == 3u32 || compression == 6u32;
+        if compression != 0u32 && !(is_bitfields && bpp == 32u16) {
             return ImageId.invalid();
         }
 
         var mask_r: u32 = 0x00FF0000u32;
         var mask_g: u32 = 0x0000FF00u32;
         var mask_b: u32 = 0x000000FFu32;
-        var mask_a: u32 = 0xFF000000u32;
-        if compression == 3u32 {
-            if bmp_bytes.len() < 66 {
-                return ImageId.invalid();
-            }
-            mask_r = read_u32_le_at(bmp_bytes, 54);
-            mask_g = read_u32_le_at(bmp_bytes, 58);
-            mask_b = read_u32_le_at(bmp_bytes, 62);
-            if dib_size >= 56 && bmp_bytes.len() >= 70 {
-                mask_a = read_u32_le_at(bmp_bytes, 66);
+        var mask_a: u32 = 0u32;
+        var use_bitmasks: bool = false;
+        var use_bi_rgb_byte3_alpha: bool = false;
+
+        if bpp == 32u16 {
+            if is_bitfields {
+                if pixel_offset < 66 || bmp_bytes.len() < 66 {
+                    return ImageId.invalid();
+                }
+                if compression == 6u32 && (pixel_offset < 70 || bmp_bytes.len() < 70) {
+                    return ImageId.invalid();
+                }
+                mask_r = read_u32_le_at(bmp_bytes, 54);
+                mask_g = read_u32_le_at(bmp_bytes, 58);
+                mask_b = read_u32_le_at(bmp_bytes, 62);
+                if (compression == 6u32 || dib_size >= 56) && pixel_offset >= 70 && bmp_bytes.len() >= 70 {
+                    mask_a = read_u32_le_at(bmp_bytes, 66);
+                } else {
+                    mask_a = 0u32;
+                }
+                use_bitmasks = true;
             } else {
-                mask_a = 0u32;
+                // compression == 0u32 (BI_RGB):
+                // Standard 40-byte BITMAPINFOHEADER stores BGRX (byte 3 is reserved, NOT alpha).
+                // Real alpha is preserved ONLY when:
+                //   1. BITMAPV4HEADER / BITMAPV5HEADER (dib_size >= 108) specifies a non-zero
+                //      alpha bitmask (bV4AlphaMask at offset 66), OR
+                //   2. Caller explicitly invoked register_bmp_bgra32_alpha (trust_bi_rgb_alpha == true).
+                if dib_size >= 108 {
+                    let v4_mask_a = read_u32_le_at(bmp_bytes, 66);
+                    if v4_mask_a != 0u32 {
+                        mask_a = v4_mask_a;
+                        use_bitmasks = true;
+                    } else if trust_bi_rgb_alpha {
+                        use_bi_rgb_byte3_alpha = true;
+                    }
+                } else if trust_bi_rgb_alpha {
+                    use_bi_rgb_byte3_alpha = true;
+                }
             }
         }
 
@@ -871,18 +911,22 @@ impl ImageStore {
                     rgba.push(bmp_bytes[p + 1]); // G
                     rgba.push(bmp_bytes[p]);     // B
                     rgba.push(255u8);            // A
-                } else if compression == 0u32 {
-                    let p = row_off + x * 4;
-                    rgba.push(bmp_bytes[p + 2]); // R
-                    rgba.push(bmp_bytes[p + 1]); // G
-                    rgba.push(bmp_bytes[p]);     // B
-                    rgba.push(bmp_bytes[p + 3]); // A
-                } else {
+                } else if use_bitmasks {
                     let px = read_u32_le_at(bmp_bytes, row_off + x * 4);
                     rgba.push(extract_bmp_masked_channel(px, mask_r, 0u8));
                     rgba.push(extract_bmp_masked_channel(px, mask_g, 0u8));
                     rgba.push(extract_bmp_masked_channel(px, mask_b, 0u8));
                     rgba.push(extract_bmp_masked_channel(px, mask_a, 255u8));
+                } else {
+                    let p = row_off + x * 4;
+                    rgba.push(bmp_bytes[p + 2]); // R
+                    rgba.push(bmp_bytes[p + 1]); // G
+                    rgba.push(bmp_bytes[p]);     // B
+                    if use_bi_rgb_byte3_alpha {
+                        rgba.push(bmp_bytes[p + 3]); // Explicit BGRA straight alpha
+                    } else {
+                        rgba.push(255u8);            // Standard BGRX opaque
+                    }
                 }
                 x += 1;
             }

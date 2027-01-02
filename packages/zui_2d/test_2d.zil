@@ -766,14 +766,15 @@ pub fn test_image_scaling_hidpi_crop_clip_opacity_and_zorder() -> i32 {
 }
 
 pub fn test_bmp_rgba32_bmp24_and_ppm_p6_decode_roundtrip() -> i32 {
-    // Test 3: Decode 32-bit BGRA BMP (with transparent pixels), 24-bit padded BGR BMP, and PPM P6.
+    // Test 3: Decode standard 40-byte BI_RGB 32-bit BGRX BMP (opaque), 24-bit padded BGR BMP, and PPM P6.
     var store = zui_2d.ImageStore.new();
     let empty_masks: Vec<zui_abi.GlyphMask> = Vec.new();
     let white = zui_abi.LinearRgba.from_straight(1.0f32, 1.0f32, 1.0f32, 1.0f32);
 
-    // 3a. Build a 2x2 bottom-up 32-bit BGRA BMP:
-    //   Top row (y=0, stored second):    (255, 0, 0, 255) Red,       (0, 0, 0, 0) Transparent
-    //   Bottom row (y=1, stored first):  (0, 255, 0, 255) Green,     (0, 0, 255, 128) Semi-blue
+    // 3a. Build a standard 2x2 bottom-up 40-byte BITMAPINFOHEADER BI_RGB 32-bit BGRX BMP
+    // where reserved byte 3 is 0x00 (standard Windows/GDI BGRX — NOT alpha!):
+    //   Top row (y=0, stored second):    Red (00 00 FF 00),       Green (00 FF 00 00)
+    //   Bottom row (y=1, stored first):  Blue (FF 00 00 00),      White (FF FF FF 00)
     var bmp32: Vec<u8> = Vec.new();
     // BITMAPFILEHEADER (14 bytes)
     bmp32.push(66u8); bmp32.push(77u8); // "BM"
@@ -793,33 +794,33 @@ pub fn test_bmp_rgba32_bmp24_and_ppm_p6_decode_roundtrip() -> i32 {
     push_u32_le_test(bmp32~, 2835u32);
     push_u32_le_test(bmp32~, 0u32);
     push_u32_le_test(bmp32~, 0u32);
-    // Stored row 0 (bottom y=1): BGRA Green (0, 255, 0, 255), BGRA Semi-blue (255, 0, 0, 128)
-    bmp32.push(0u8); bmp32.push(255u8); bmp32.push(0u8); bmp32.push(255u8);
-    bmp32.push(255u8); bmp32.push(0u8); bmp32.push(0u8); bmp32.push(128u8);
-    // Stored row 1 (top y=0): BGRA Red (0, 0, 255, 255), BGRA Transparent (0, 0, 0, 0)
-    bmp32.push(0u8); bmp32.push(0u8); bmp32.push(255u8); bmp32.push(255u8);
-    bmp32.push(0u8); bmp32.push(0u8); bmp32.push(0u8); bmp32.push(0u8);
+    // Stored row 0 (bottom y=1): BGRX Blue (FF 00 00 00), BGRX White (FF FF FF 00)
+    bmp32.push(255u8); bmp32.push(0u8); bmp32.push(0u8); bmp32.push(0u8);
+    bmp32.push(255u8); bmp32.push(255u8); bmp32.push(255u8); bmp32.push(0u8);
+    // Stored row 1 (top y=0): BGRX Red (00 00 FF 00), BGRX Green (00 FF 00 00)
+    bmp32.push(0u8); bmp32.push(0u8); bmp32.push(255u8); bmp32.push(0u8);
+    bmp32.push(0u8); bmp32.push(255u8); bmp32.push(0u8); bmp32.push(0u8);
 
     let bmp_id = store.register_bmp_rgba32(bmp32.as_slice());
     if !bmp_id.is_valid() { return 1; }
 
-    // Render 2x2 BMP over yellow (255, 255, 0) background at 1:1 scale.
-    let yellow_srgb = zui_abi.Srgb8.rgb(255u8, 255u8, 0u8);
+    // Render 2x2 BGRX BMP over contrasting dark blue (10, 20, 40) background at 1:1 scale.
+    let bg_srgb = zui_abi.Srgb8.rgb(10u8, 20u8, 40u8);
     var surf_bmp = zui_2d.SoftwareSurface.new(4, 4, 1.0, zui_abi.SurfaceId.new(40u64, 1u64));
-    surf_bmp.clear(zui_abi.LinearRgba.from_srgb8_straight(yellow_srgb));
+    surf_bmp.clear(zui_abi.LinearRgba.from_srgb8_straight(bg_srgb));
     var dl_bmp = zui_2d.DrawList.new();
     dl_bmp.image_rect_id(zui_abi.RectF.new(1.0, 1.0, 2.0, 2.0), zui_abi.RectF.zero(), bmp_id, white);
     surf_bmp.render_with_images(dl_bmp^, empty_masks.as_slice(), store^);
 
-    // (1,1) = top-left Red; (2,1) = top-right transparent -> exact yellow; (1,2) = bottom-left Green; (2,2) = semi-blue over yellow.
+    // Every pixel MUST render opaque (A == 255), NOT invisible background blue!
     let p00 = surf_bmp.get_srgb8(1, 1);
     let p10 = surf_bmp.get_srgb8(2, 1);
     let p01 = surf_bmp.get_srgb8(1, 2);
     let p11 = surf_bmp.get_srgb8(2, 2);
-    if p00.r != 255u8 || p00.g != 0u8 || p00.b != 0u8 { return 2; }
-    if !p10.eq(yellow_srgb) { return 3; }
-    if p01.r != 0u8 || p01.g != 255u8 || p01.b != 0u8 { return 4; }
-    if p11.b < 180u8 || p11.b > 195u8 || p11.r < 180u8 || p11.r > 195u8 { return 5; }
+    if p00.r != 255u8 || p00.g != 0u8 || p00.b != 0u8 || p00.a != 255u8 { return 2; }
+    if p10.r != 0u8 || p10.g != 255u8 || p10.b != 0u8 || p10.a != 255u8 { return 3; }
+    if p01.r != 0u8 || p01.g != 0u8 || p01.b != 255u8 || p01.a != 255u8 { return 4; }
+    if p11.r != 255u8 || p11.g != 255u8 || p11.b != 255u8 || p11.a != 255u8 { return 5; }
 
     // 3b. 24-bit BGR BMP with non-4-aligned width = 3 (row stride = 12 bytes = 9 + 3 pad bytes), height = 1.
     var bmp24: Vec<u8> = Vec.new();
@@ -870,7 +871,232 @@ pub fn test_bmp_rgba32_bmp24_and_ppm_p6_decode_roundtrip() -> i32 {
     // Invalid BMP & PPM inputs must fail cleanly with invalid ImageId.
     let bad: Vec<u8> = Vec.new();
     if store.register_bmp_rgba32(bad.as_slice()).is_valid() { return 11; }
-    if store.register_ppm_p6(bad.as_slice()).is_valid() { return 12; }
+    if store.register_bmp_bgra32_alpha(bad.as_slice()).is_valid() { return 12; }
+    if store.register_ppm_p6(bad.as_slice()).is_valid() { return 13; }
+    return 0;
+}
+
+fn push_bmp_v4_2x2_header(
+    out: Vec<u8>~,
+    compression: u32,
+    mask_r: u32,
+    mask_g: u32,
+    mask_b: u32,
+    mask_a: u32
+) {
+    // BITMAPFILEHEADER (14 bytes)
+    out.push(66u8); out.push(77u8);       // "BM"
+    push_u32_le_test(out, 138u32);        // file size = 14 + 108 + 16
+    push_u16_le_test(out, 0u16);
+    push_u16_le_test(out, 0u16);
+    push_u32_le_test(out, 122u32);        // pixel offset = 14 + 108
+    // BITMAPV4HEADER (108 bytes)
+    push_u32_le_test(out, 108u32);        // dib_size = 108 (BITMAPV4HEADER)
+    push_u32_le_test(out, 2u32);          // width = 2
+    push_u32_le_test(out, 2u32);          // height = +2 (bottom-up)
+    push_u16_le_test(out, 1u16);          // planes = 1
+    push_u16_le_test(out, 32u16);         // bpp = 32
+    push_u32_le_test(out, compression);   // BI_BITFIELDS (3) or BI_RGB (0)
+    push_u32_le_test(out, 16u32);         // image size
+    push_u32_le_test(out, 2835u32);
+    push_u32_le_test(out, 2835u32);
+    push_u32_le_test(out, 0u32);
+    push_u32_le_test(out, 0u32);
+    push_u32_le_test(out, mask_r);        // offset 54: bV4RedMask
+    push_u32_le_test(out, mask_g);        // offset 58: bV4GreenMask
+    push_u32_le_test(out, mask_b);        // offset 62: bV4BlueMask
+    push_u32_le_test(out, mask_a);        // offset 66: bV4AlphaMask
+    push_u32_le_test(out, 0x73524742u32); // offset 70: LCS_sRGB ("BGRs")
+    // bV4Endpoints (36 bytes = 9 x u32) + bV4GammaRed/Green/Blue (12 bytes = 3 x u32)
+    var zi: i64 = 0;
+    while zi < 12 {
+        push_u32_le_test(out, 0u32);
+        zi += 1;
+    }
+}
+
+pub fn test_bmp32_bgrx_opaque_v4_bitfields_and_explicit_bgra_alpha() -> i32 {
+    // Regression test for BMP32 BGRX opaque semantics vs explicit alpha bitmasks & explicit BGRA entry point.
+    var store = zui_2d.ImageStore.new();
+    let empty_masks: Vec<zui_abi.GlyphMask> = Vec.new();
+    let white = zui_abi.LinearRgba.from_straight(1.0f32, 1.0f32, 1.0f32, 1.0f32);
+    let bg_srgb = zui_abi.Srgb8.rgb(10u8, 20u8, 40u8);
+    let bg_lin = zui_abi.LinearRgba.from_srgb8_straight(bg_srgb);
+    let expected_semi_green = zui_abi.LinearRgba.from_srgb8_straight(
+        zui_abi.Srgb8.rgba(0u8, 255u8, 0u8, 128u8)
+    ).over(bg_lin).to_srgb8_straight();
+
+    // 1. Standard 40-byte BI_RGB 32-bit BGRX (`00 00 FF 00` red with reserved byte 0x00)
+    //    decoded via register_bmp_rgba32 -> MUST render opaque red (255, 0, 0), NOT dark blue!
+    var bgrx: Vec<u8> = Vec.new();
+    bgrx.push(66u8); bgrx.push(77u8);
+    push_u32_le_test(bgrx~, 70u32);
+    push_u16_le_test(bgrx~, 0u16);
+    push_u16_le_test(bgrx~, 0u16);
+    push_u32_le_test(bgrx~, 54u32);
+    push_u32_le_test(bgrx~, 40u32); // BITMAPINFOHEADER
+    push_u32_le_test(bgrx~, 2u32);
+    push_u32_le_test(bgrx~, 2u32);
+    push_u16_le_test(bgrx~, 1u16);
+    push_u16_le_test(bgrx~, 32u16);
+    push_u32_le_test(bgrx~, 0u32);  // BI_RGB
+    push_u32_le_test(bgrx~, 16u32);
+    push_u32_le_test(bgrx~, 2835u32);
+    push_u32_le_test(bgrx~, 2835u32);
+    push_u32_le_test(bgrx~, 0u32);
+    push_u32_le_test(bgrx~, 0u32);
+    // Stored row 0 (bottom y=1): BGRX Blue (FF 00 00 00), BGRX Red w/ non-zero reserved byte (00 00 FF 80)
+    bgrx.push(255u8); bgrx.push(0u8); bgrx.push(0u8); bgrx.push(0u8);
+    bgrx.push(0u8); bgrx.push(0u8); bgrx.push(255u8); bgrx.push(128u8);
+    // Stored row 1 (top y=0): BGRX Red (00 00 FF 00), BGRX Green (00 FF 00 00)
+    bgrx.push(0u8); bgrx.push(0u8); bgrx.push(255u8); bgrx.push(0u8);
+    bgrx.push(0u8); bgrx.push(255u8); bgrx.push(0u8); bgrx.push(0u8);
+
+    let bgrx_id = store.register_bmp_rgba32(bgrx.as_slice());
+    if !bgrx_id.is_valid() { return 1; }
+    var surf1 = zui_2d.SoftwareSurface.new(4, 4, 1.0, zui_abi.SurfaceId.new(43u64, 1u64));
+    surf1.clear(bg_lin);
+    var dl1 = zui_2d.DrawList.new();
+    dl1.image_rect_id(zui_abi.RectF.new(1.0, 1.0, 2.0, 2.0), zui_abi.RectF.zero(), bgrx_id, white);
+    surf1.render_with_images(dl1^, empty_masks.as_slice(), store^);
+
+    // Top-left (1,1): opaque red (255, 0, 0), NOT dark blue (10, 20, 40)!
+    let s1_tl = surf1.get_srgb8(1, 1);
+    let s1_tr = surf1.get_srgb8(2, 1);
+    let s1_bl = surf1.get_srgb8(1, 2);
+    let s1_br = surf1.get_srgb8(2, 2);
+    if s1_tl.r != 255u8 || s1_tl.g != 0u8 || s1_tl.b != 0u8 || s1_tl.a != 255u8 { return 2; }
+    if s1_tr.r != 0u8 || s1_tr.g != 255u8 || s1_tr.b != 0u8 || s1_tr.a != 255u8 { return 3; }
+    if s1_bl.r != 0u8 || s1_bl.g != 0u8 || s1_bl.b != 255u8 || s1_bl.a != 255u8 { return 4; }
+    // Reserved byte 0x80 must also remain opaque red (255, 0, 0), NOT semi-transparent!
+    if s1_br.r != 255u8 || s1_br.g != 0u8 || s1_br.b != 0u8 || s1_br.a != 255u8 { return 5; }
+    // Outside image stays untouched background dark blue.
+    if !surf1.get_srgb8(0, 0).eq(bg_srgb) { return 6; }
+
+    // 2a. Explicit BITMAPV4HEADER (dib_size == 108) + BI_BITFIELDS (compression == 3)
+    //     with explicit a_mask = 0xFF000000:
+    //       TL: opaque red (255, 0, 0, 255)
+    //       TR: semi-transparent green edge (0, 255, 0, 128)
+    //       BL: fully transparent blue (0, 0, 255, 0) -> leaves dark blue bg untouched!
+    //       BR: opaque white (255, 255, 255, 255)
+    var v4_bf: Vec<u8> = Vec.new();
+    push_bmp_v4_2x2_header(v4_bf~, 3u32, 0x00FF0000u32, 0x0000FF00u32, 0x000000FFu32, 0xFF000000u32);
+    // Stored row 0 (bottom y=1): transparent blue (FF 00 00 00), opaque white (FF FF FF FF)
+    v4_bf.push(255u8); v4_bf.push(0u8); v4_bf.push(0u8); v4_bf.push(0u8);
+    v4_bf.push(255u8); v4_bf.push(255u8); v4_bf.push(255u8); v4_bf.push(255u8);
+    // Stored row 1 (top y=0): opaque red (00 00 FF FF), semi-transparent green (00 FF 00 80)
+    v4_bf.push(0u8); v4_bf.push(0u8); v4_bf.push(255u8); v4_bf.push(255u8);
+    v4_bf.push(0u8); v4_bf.push(255u8); v4_bf.push(0u8); v4_bf.push(128u8);
+
+    let v4_bf_id = store.register_bmp_rgba32(v4_bf.as_slice());
+    if !v4_bf_id.is_valid() { return 7; }
+    var surf2 = zui_2d.SoftwareSurface.new(4, 4, 1.0, zui_abi.SurfaceId.new(44u64, 1u64));
+    surf2.clear(bg_lin);
+    var dl2 = zui_2d.DrawList.new();
+    dl2.image_rect_id(zui_abi.RectF.new(1.0, 1.0, 2.0, 2.0), zui_abi.RectF.zero(), v4_bf_id, white);
+    surf2.render_with_images(dl2^, empty_masks.as_slice(), store^);
+
+    let s2_tl = surf2.get_srgb8(1, 1);
+    let s2_tr = surf2.get_srgb8(2, 1);
+    let s2_bl = surf2.get_srgb8(1, 2);
+    let s2_br = surf2.get_srgb8(2, 2);
+    if s2_tl.r != 255u8 || s2_tl.g != 0u8 || s2_tl.b != 0u8 || s2_tl.a != 255u8 { return 8; }
+    if !s2_tr.eq(expected_semi_green) { return 9; }
+    if s2_tr.g < 180u8 || s2_tr.g > 195u8 || s2_tr.b <= 10u8 || s2_tr.b >= 40u8 { return 10; }
+    if !s2_bl.eq(bg_srgb) { return 11; }
+    if s2_br.r != 255u8 || s2_br.g != 255u8 || s2_br.b != 255u8 || s2_br.a != 255u8 { return 12; }
+
+    // 2b. Explicit BITMAPV4HEADER (dib_size == 108) + BI_RGB (compression == 0) with a_mask = 0xFF000000
+    //     MUST also preserve real alpha; whereas BITMAPV4HEADER with a_mask = 0 MUST decode opaque!
+    var v4_rgb_alpha: Vec<u8> = Vec.new();
+    push_bmp_v4_2x2_header(v4_rgb_alpha~, 0u32, 0u32, 0u32, 0u32, 0xFF000000u32);
+    v4_rgb_alpha.push(255u8); v4_rgb_alpha.push(0u8); v4_rgb_alpha.push(0u8); v4_rgb_alpha.push(0u8);
+    v4_rgb_alpha.push(255u8); v4_rgb_alpha.push(255u8); v4_rgb_alpha.push(255u8); v4_rgb_alpha.push(255u8);
+    v4_rgb_alpha.push(0u8); v4_rgb_alpha.push(0u8); v4_rgb_alpha.push(255u8); v4_rgb_alpha.push(255u8);
+    v4_rgb_alpha.push(0u8); v4_rgb_alpha.push(255u8); v4_rgb_alpha.push(0u8); v4_rgb_alpha.push(128u8);
+
+    let v4_rgb_a_id = store.register_bmp_rgba32(v4_rgb_alpha.as_slice());
+    if !v4_rgb_a_id.is_valid() { return 13; }
+    var surf2b = zui_2d.SoftwareSurface.new(4, 4, 1.0, zui_abi.SurfaceId.new(45u64, 1u64));
+    surf2b.clear(bg_lin);
+    var dl2b = zui_2d.DrawList.new();
+    dl2b.image_rect_id(zui_abi.RectF.new(1.0, 1.0, 2.0, 2.0), zui_abi.RectF.zero(), v4_rgb_a_id, white);
+    surf2b.render_with_images(dl2b^, empty_masks.as_slice(), store^);
+    if surf2b.get_srgb8(1, 1).r != 255u8 || surf2b.get_srgb8(1, 1).g != 0u8 || surf2b.get_srgb8(1, 1).b != 0u8 { return 14; }
+    if !surf2b.get_srgb8(2, 1).eq(expected_semi_green) { return 15; }
+    if !surf2b.get_srgb8(1, 2).eq(bg_srgb) { return 16; }
+
+    var v4_no_alpha: Vec<u8> = Vec.new();
+    push_bmp_v4_2x2_header(v4_no_alpha~, 3u32, 0x00FF0000u32, 0x0000FF00u32, 0x000000FFu32, 0u32);
+    v4_no_alpha.push(255u8); v4_no_alpha.push(0u8); v4_no_alpha.push(0u8); v4_no_alpha.push(0u8);
+    v4_no_alpha.push(255u8); v4_no_alpha.push(255u8); v4_no_alpha.push(255u8); v4_no_alpha.push(0u8);
+    v4_no_alpha.push(0u8); v4_no_alpha.push(0u8); v4_no_alpha.push(255u8); v4_no_alpha.push(0u8);
+    v4_no_alpha.push(0u8); v4_no_alpha.push(255u8); v4_no_alpha.push(0u8); v4_no_alpha.push(0u8);
+    let v4_no_a_id = store.register_bmp_rgba32(v4_no_alpha.as_slice());
+    if !v4_no_a_id.is_valid() { return 17; }
+    var surf2c = zui_2d.SoftwareSurface.new(4, 4, 1.0, zui_abi.SurfaceId.new(46u64, 1u64));
+    surf2c.clear(bg_lin);
+    var dl2c = zui_2d.DrawList.new();
+    dl2c.image_rect_id(zui_abi.RectF.new(1.0, 1.0, 2.0, 2.0), zui_abi.RectF.zero(), v4_no_a_id, white);
+    surf2c.render_with_images(dl2c^, empty_masks.as_slice(), store^);
+    if surf2c.get_srgb8(1, 1).r != 255u8 || surf2c.get_srgb8(1, 1).g != 0u8 || surf2c.get_srgb8(1, 1).b != 0u8 { return 18; }
+
+    // 3. Dedicated register_bmp_bgra32_alpha with 40-byte BI_RGB 32-bit BGRA carrying
+    //    opaque red (255), semi-transparent green (128), transparent blue (0), opaque yellow (255).
+    var bgra: Vec<u8> = Vec.new();
+    bgra.push(66u8); bgra.push(77u8);
+    push_u32_le_test(bgra~, 70u32);
+    push_u16_le_test(bgra~, 0u16);
+    push_u16_le_test(bgra~, 0u16);
+    push_u32_le_test(bgra~, 54u32);
+    push_u32_le_test(bgra~, 40u32); // BITMAPINFOHEADER
+    push_u32_le_test(bgra~, 2u32);
+    push_u32_le_test(bgra~, 2u32);
+    push_u16_le_test(bgra~, 1u16);
+    push_u16_le_test(bgra~, 32u16);
+    push_u32_le_test(bgra~, 0u32);  // BI_RGB
+    push_u32_le_test(bgra~, 16u32);
+    push_u32_le_test(bgra~, 2835u32);
+    push_u32_le_test(bgra~, 2835u32);
+    push_u32_le_test(bgra~, 0u32);
+    push_u32_le_test(bgra~, 0u32);
+    // Stored row 0 (bottom y=1): transparent blue (FF 00 00 00), opaque yellow (00 FF FF FF)
+    bgra.push(255u8); bgra.push(0u8); bgra.push(0u8); bgra.push(0u8);
+    bgra.push(0u8); bgra.push(255u8); bgra.push(255u8); bgra.push(255u8);
+    // Stored row 1 (top y=0): opaque red (00 00 FF FF), semi-transparent green (00 FF 00 80)
+    bgra.push(0u8); bgra.push(0u8); bgra.push(255u8); bgra.push(255u8);
+    bgra.push(0u8); bgra.push(255u8); bgra.push(0u8); bgra.push(128u8);
+
+    let bgra_id = store.register_bmp_bgra32_alpha(bgra.as_slice());
+    if !bgra_id.is_valid() { return 19; }
+    var surf3 = zui_2d.SoftwareSurface.new(4, 4, 1.0, zui_abi.SurfaceId.new(47u64, 1u64));
+    surf3.clear(bg_lin);
+    var dl3 = zui_2d.DrawList.new();
+    dl3.image_rect_id(zui_abi.RectF.new(1.0, 1.0, 2.0, 2.0), zui_abi.RectF.zero(), bgra_id, white);
+    surf3.render_with_images(dl3^, empty_masks.as_slice(), store^);
+
+    let s3_tl = surf3.get_srgb8(1, 1);
+    let s3_tr = surf3.get_srgb8(2, 1);
+    let s3_bl = surf3.get_srgb8(1, 2);
+    let s3_br = surf3.get_srgb8(2, 2);
+    if s3_tl.r != 255u8 || s3_tl.g != 0u8 || s3_tl.b != 0u8 || s3_tl.a != 255u8 { return 20; }
+    if !s3_tr.eq(expected_semi_green) { return 21; }
+    if !s3_bl.eq(bg_srgb) { return 22; }
+    if s3_br.r != 255u8 || s3_br.g != 255u8 || s3_br.b != 0u8 || s3_br.a != 255u8 { return 23; }
+
+    // Decoding the EXACT SAME mixed-alpha 40-byte BI_RGB buffer via register_bmp_rgba32 MUST STILL
+    // treat it as opaque BGRX (proving ZERO pixel-scanning heuristic!).
+    let no_guess_id = store.register_bmp_rgba32(bgra.as_slice());
+    if !no_guess_id.is_valid() { return 24; }
+    var surf3_opaque = zui_2d.SoftwareSurface.new(4, 4, 1.0, zui_abi.SurfaceId.new(48u64, 1u64));
+    surf3_opaque.clear(bg_lin);
+    var dl3_opaque = zui_2d.DrawList.new();
+    dl3_opaque.image_rect_id(zui_abi.RectF.new(1.0, 1.0, 2.0, 2.0), zui_abi.RectF.zero(), no_guess_id, white);
+    surf3_opaque.render_with_images(dl3_opaque^, empty_masks.as_slice(), store^);
+    let ng_tr = surf3_opaque.get_srgb8(2, 1);
+    let ng_bl = surf3_opaque.get_srgb8(1, 2);
+    if ng_tr.r != 0u8 || ng_tr.g != 255u8 || ng_tr.b != 0u8 || ng_tr.a != 255u8 { return 25; }
+    if ng_bl.r != 0u8 || ng_bl.g != 0u8 || ng_bl.b != 255u8 || ng_bl.a != 255u8 { return 26; }
     return 0;
 }
 
