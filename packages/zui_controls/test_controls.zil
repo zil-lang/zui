@@ -2881,3 +2881,283 @@ pub fn test_w1_outer_batch_survives_inner_tx_abort_declarative_sync() -> i32 {
     if !bytes_match(tree.nodes.as_slice()[bidx].text.as_slice(), "切换浅色") { return 34; }
     return 0;
 }
+
+// Test 27 (W1 Fine-Grained ZSS Per-Node Style Dirty Queue, Zero-Scan Static Repaint, & Eviction-Safe Global Invalidation):
+//   - 50-control tree: static `update_styles_for_paint` -> 0 cache hits, 0 evals, 0 token copies!
+//   - Viewport resize alone -> STILL 0 cache hits & 0 evals!
+//   - Hover / Focus / Disable 1 node -> ONLY 1 node evaluated & 1 cache hit (NOT 50!)
+//   - Theme switch, high_contrast toggle, and StyleRegistry rule mutation (`rules_rev()` bump) ->
+//     global invalidation refreshes all visible nodes cleanly even under tiny cache capacity (`max_entries=2` FIFO eviction!)
+//   - Hidden subtree mutated/theme-switched while hidden -> unhiding marks subtree dirty & resolves fresh!
+pub fn test_w1_zss_per_node_style_dirty_queue_and_invalidation() -> i32 {
+    let root = zui_abi.RootId.new(270u64, 1u64);
+    var u = zui_controls.UiBuilder.begin(root, 1u64);
+    let container = u.col("Panel p-8 gap-4", [][0..0]^);
+    let hidden_group = u.col("Panel p-4", [][0..0]^);
+    let root_el = u.col2("bg-back p-8 gap-6", container, hidden_group);
+    var tree = u.finish_build(root_el) match {
+        .ok(t) => t,
+        .err(_) => { return 1; }
+    };
+
+    var btn_ids: Vec<u64> = Vec.new();
+    var k: i64 = 0;
+    while k < 50 {
+        let nid = tree.mount_child_node(
+            zui_core.ScopeHandle.invalid(),
+            container.node_id,
+            zui_controls.ControlKind.Button,
+            "Sec foc:bd-main dis:bg-mut px-8 py-4",
+            zui_style.DynamicStyleParams.with_size(80.0, 26.0),
+            "项",
+            "项",
+            false,
+            false,
+            false,
+            8000u32 + u32(k),
+            true,
+        );
+        if nid == 0u64 { return 2; }
+        btn_ids.push(nid);
+        k += 1;
+    }
+
+    // Mount 2 children inside `hidden_group` and hide the group before initial layout
+    let h_child = tree.mount_child_node(
+        zui_core.ScopeHandle.invalid(),
+        hidden_group.node_id,
+        zui_controls.ControlKind.Button,
+        "Sec px-8 py-4",
+        zui_style.DynamicStyleParams.with_size(80.0, 26.0),
+        "隐藏项",
+        "隐藏项",
+        false,
+        false,
+        false,
+        8900u32,
+        true,
+    );
+    if h_child == 0u64 { return 3; }
+    if !tree.set_node_hidden(hidden_group.node_id, true) { return 4; }
+
+    let env = zui_abi.LayoutEnv.desktop(800.0, 600.0, 1.0, 1u64);
+    var styles = zui_style.StyleRegistry.new();
+    let dark = zui_style.Theme.dark();
+    let light = zui_style.Theme.light();
+    let hc_dark = zui_style.Theme.high_contrast_dark();
+    var fonts = zui_text.FontRegistry.with_procedural_fallback();
+    let provider = zui_text.UnicodeProvider.builtin();
+
+    // Visible nodes: root + container + 50 buttons = 52 (hidden_group + h_child excluded!)
+    zui_controls.layout_controls(tree~, env^, styles~, dark^, fonts~, provider^);
+    if !tree.has_valid_style_pass || tree.last_style_evals != 52 || tree.last_style_token_copies != 0 {
+        return 5;
+    }
+
+    // 1. Static `update_styles_for_paint` right after `layout_controls`: 0 evals, 0 cache hits, 0 token copies!
+    let hits0 = styles.cache_hits();
+    zui_controls.update_styles_for_paint(tree~, env^, styles~, dark^);
+    if styles.cache_hits() != hits0 || tree.last_style_evals != 0 || tree.last_style_token_copies != 0 {
+        return 6;
+    }
+
+    // Viewport-only resize does NOT invalidate logical ZSS styles!
+    let env_resized = zui_abi.LayoutEnv.desktop(1024.0, 768.0, 1.0, 2u64);
+    zui_controls.update_styles_for_paint(tree~, env_resized^, styles~, dark^);
+    if styles.cache_hits() != hits0 || tree.last_style_evals != 0 || tree.last_style_token_copies != 0 {
+        return 7;
+    }
+
+    // 2. Hover 1 node -> ONLY 1 eval & 1 cache hit (NOT 52)!
+    let nid0 = btn_ids.as_slice()[0];
+    let idx0 = tree.find_index_by_node_id(nid0);
+    let bg_idle0 = tree.nodes.as_slice()[idx0].resolved_style.bg_color;
+    let hits_b_hov = styles.cache_hits();
+    if !tree.set_node_hovered(nid0, true) { return 8; }
+    zui_controls.update_styles_for_paint(tree~, env^, styles~, dark^);
+    if styles.cache_hits() - hits_b_hov != 1u64 || tree.last_style_evals != 1 || tree.last_style_token_copies != 0 {
+        return 9;
+    }
+    let bg_hov0 = tree.nodes.as_slice()[idx0].resolved_style.bg_color;
+    if zui_style.linear_rgba_approx_eq(bg_idle0, bg_hov0, 0.001) { return 10; }
+    if !zui_style.linear_rgba_approx_eq(bg_hov0, dark.line.default_shade(), 0.01) { return 11; }
+
+    // 3. Focus 1 node via FocusManager -> ONLY 1 eval & 1 cache hit!
+    var focus = zui_controls.FocusManager.new();
+    let nid1 = btn_ids.as_slice()[1];
+    let idx1 = tree.find_index_by_node_id(nid1);
+    let bd_idle1 = tree.nodes.as_slice()[idx1].resolved_style.border_color;
+    let hits_b_foc = styles.cache_hits();
+    if !focus.focus_node(tree~, nid1) { return 12; }
+    zui_controls.update_styles_for_paint(tree~, env^, styles~, dark^);
+    if styles.cache_hits() - hits_b_foc != 1u64 || tree.last_style_evals != 1 || tree.last_style_token_copies != 0 {
+        return 13;
+    }
+    let bd_foc1 = tree.nodes.as_slice()[idx1].resolved_style.border_color;
+    if zui_style.linear_rgba_approx_eq(bd_idle1, bd_foc1, 0.01) { return 14; }
+    if !zui_style.linear_rgba_approx_eq(bd_foc1, dark.main.default_shade(), 0.01) { return 15; }
+
+    // 4. Disable 1 node -> ONLY 1 eval & 1 cache hit!
+    let nid2 = btn_ids.as_slice()[2];
+    let idx2 = tree.find_index_by_node_id(nid2);
+    let hits_b_dis = styles.cache_hits();
+    if !tree.set_node_disabled(nid2, true) { return 16; }
+    zui_controls.update_styles_for_paint(tree~, env^, styles~, dark^);
+    if styles.cache_hits() - hits_b_dis != 1u64 || tree.last_style_evals != 1 || tree.last_style_token_copies != 0 {
+        return 17;
+    }
+    if !zui_style.linear_rgba_approx_eq(tree.nodes.as_slice()[idx2].resolved_style.bg_color, dark.muted.default_shade(), 0.01) {
+        return 18;
+    }
+
+    // 5. Global invalidation: dark -> light theme refreshes all 52 visible nodes!
+    let hits_b_theme = styles.cache_hits();
+    zui_controls.update_styles_for_paint(tree~, env^, styles~, light^);
+    if styles.cache_hits() - hits_b_theme != 52u64 || tree.last_style_evals != 52 {
+        return 19;
+    }
+    let idx3 = tree.find_index_by_node_id(btn_ids.as_slice()[3]);
+    if !zui_style.linear_rgba_approx_eq(tree.nodes.as_slice()[idx3].resolved_style.bg_color, light.fore.default_shade(), 0.01) {
+        return 20;
+    }
+
+    // 6. Global invalidation: high_contrast toggle refreshes all 52 visible nodes!
+    var env_hc = zui_abi.LayoutEnv.desktop(800.0, 600.0, 1.0, 3u64);
+    env_hc.high_contrast = zui_abi.HighContrast.Forced;
+    let hits_b_hc = styles.cache_hits();
+    zui_controls.update_styles_for_paint(tree~, env_hc^, styles~, hc_dark^);
+    if styles.cache_hits() - hits_b_hc != 52u64 || tree.last_style_evals != 52 {
+        return 21;
+    }
+
+    // 7. Hidden subtree unhidden after theme/HC switch: evaluates ONLY the 2 unhidden nodes (NOT all 54!)
+    //    (First-ever evaluation of these 2 nodes may populate StyleRegistry cache misses, so check total lookups == 2!)
+    let h_idx = tree.find_index_by_node_id(h_child);
+    let lookups_b_unhide = styles.cache_hits() + styles.cache_misses();
+    if !tree.set_node_hidden(hidden_group.node_id, false) { return 22; }
+    zui_controls.update_styles_for_paint(tree~, env_hc^, styles~, hc_dark^);
+    let lookups_a_unhide = styles.cache_hits() + styles.cache_misses();
+    if lookups_a_unhide - lookups_b_unhide != 2u64 || tree.last_style_evals != 2 {
+        return 23;
+    }
+    if !zui_style.linear_rgba_approx_eq(tree.nodes.as_slice()[h_idx].resolved_style.bg_color, hc_dark.fore.default_shade(), 0.01) {
+        return 24;
+    }
+
+    // 8. Tiny cache capacity (`max_entries = 2`, forcing heavy FIFO eviction) + `StyleRegistry` rule mutation:
+    //    NO raw cache indices are held on ControlNode, so eviction & rule updates work 100% safely!
+    var tiny_styles = zui_style.StyleRegistry.with_cache_capacity(2);
+    if !tiny_styles.add_rule("accent-pill", "bg-ok tx-back") { return 25; }
+    let rev_before = tiny_styles.rules_rev();
+    if !tree.set_node_style_tokens(nid0, "accent-pill px-8 py-4") { return 26; }
+    zui_controls.update_styles_for_paint(tree~, env^, tiny_styles~, light^);
+    if tree.last_style_evals != 54 { return 27; }
+    if !zui_style.linear_rgba_approx_eq(tree.nodes.as_slice()[idx0].resolved_style.bg_color, light.ok.default_shade(), 0.01) {
+        return 28;
+    }
+
+    // Force multiple evictions in tiny_styles (capacity=2) with unrelated tokens
+    let _ = tiny_styles.parse_cached_index("bg-warn px-2");
+    let _ = tiny_styles.parse_cached_index("bg-err px-4");
+    let _ = tiny_styles.parse_cached_index("bg-main px-6");
+
+    // Static repaint after eviction STILL does 0 evals & uses node's own resolved_style safely!
+    let hits_after_evict = tiny_styles.cache_hits();
+    let misses_after_evict = tiny_styles.cache_misses();
+    zui_controls.update_styles_for_paint(tree~, env^, tiny_styles~, light^);
+    if tiny_styles.cache_hits() != hits_after_evict || tiny_styles.cache_misses() != misses_after_evict || tree.last_style_evals != 0 {
+        return 29;
+    }
+
+    // Mutate rule `accent-pill` -> `bg-err tx-back`: bumps `rules_rev()` -> global invalidation refreshes all 54 nodes cleanly!
+    if !tiny_styles.add_rule("accent-pill", "bg-err tx-back") { return 30; }
+    if tiny_styles.rules_rev() <= rev_before { return 31; }
+    zui_controls.update_styles_for_paint(tree~, env^, tiny_styles~, light^);
+    if tree.last_style_evals != 54 { return 32; }
+    if !zui_style.linear_rgba_approx_eq(tree.nodes.as_slice()[idx0].resolved_style.bg_color, light.err.default_shade(), 0.01) {
+        return 33;
+    }
+
+    return 0;
+}
+
+// Test 28 (W1 Round-20 Regression — Distinct StyleRegistry Instances with Identical `rules_rev()`):
+//   - Two separate `StyleRegistry.new()` instances `A` (`"accent-pill" -> "bg-ok tx-back"`) and
+//     `B` (`"accent-pill" -> "bg-err tx-back"`) share the exact same `rules_rev()`, yet MUST NOT
+//     cross-contaminate cached styles across `update_styles_for_paint` OR `layout_controls`!
+pub fn test_w1_switch_same_version_distinct_style_registries_invalidates_paint_and_layout() -> i32 {
+    var styles_a = zui_style.StyleRegistry.new();
+    var styles_b = zui_style.StyleRegistry.new();
+    if !styles_a.add_rule("accent-pill", "bg-ok tx-back") { return 1; }
+    if !styles_b.add_rule("accent-pill", "bg-err tx-back") { return 2; }
+    if styles_a.rules_rev() != styles_b.rules_rev() { return 3; }
+    if styles_a.identity_stamp().eq(styles_b.identity_stamp()) { return 4; }
+
+    // Explicit distinct registry IDs also produce distinct stamps even with identical rules!
+    let id_reg_1 = zui_style.StyleRegistry.new_with_id(1u64);
+    let id_reg_2 = zui_style.StyleRegistry.new_with_id(2u64);
+    if id_reg_1.identity_stamp().eq(id_reg_2.identity_stamp()) { return 5; }
+
+    let root = zui_abi.RootId.new(280u64, 1u64);
+    var u = zui_controls.UiBuilder.begin(root, 1u64);
+    let btn = u.btn("accent-pill px-8 py-4", "徽章", 1u32);
+    var tree = u.finish_build(btn) match {
+        .ok(t) => t,
+        .err(_) => { return 6; }
+    };
+    let bidx = tree.find_index_by_node_id(btn.node_id);
+    if bidx < 0 { return 7; }
+
+    let env = zui_abi.LayoutEnv.desktop(400.0, 200.0, 1.0, 1u64);
+    let light = zui_style.Theme.light();
+    var fonts = zui_text.FontRegistry.with_procedural_fallback();
+    let provider = zui_text.UnicodeProvider.builtin();
+
+    // 1. Initial layout with registry A -> resolves `bg-ok`
+    zui_controls.layout_controls(tree~, env^, styles_a~, light^, fonts~, provider^);
+    if tree.last_style_evals != 1 { return 8; }
+    if !zui_style.linear_rgba_approx_eq(tree.nodes.as_slice()[bidx].resolved_style.bg_color, light.ok.default_shade(), 0.01) {
+        return 9;
+    }
+
+    // 2. Switch to registry B (same `rules_rev()`!) and call `update_styles_for_paint` WITHOUT manual dirtying:
+    //    MUST immediately invalidate & resolve `bg-err`!
+    zui_controls.update_styles_for_paint(tree~, env^, styles_b~, light^);
+    if tree.last_style_evals != 1 { return 10; }
+    if !zui_style.linear_rgba_approx_eq(tree.nodes.as_slice()[bidx].resolved_style.bg_color, light.err.default_shade(), 0.01) {
+        return 11;
+    }
+
+    // 3. Subsequent static `update_styles_for_paint` with B -> 0 evals, 0 cache hits, stays `bg-err`!
+    let b_hits_before = styles_b.cache_hits();
+    zui_controls.update_styles_for_paint(tree~, env^, styles_b~, light^);
+    if tree.last_style_evals != 0 || styles_b.cache_hits() != b_hits_before { return 12; }
+    if !zui_style.linear_rgba_approx_eq(tree.nodes.as_slice()[bidx].resolved_style.bg_color, light.err.default_shade(), 0.01) {
+        return 13;
+    }
+
+    // 4. Switch back from B to A via `update_styles_for_paint` -> immediately returns to `bg-ok`!
+    zui_controls.update_styles_for_paint(tree~, env^, styles_a~, light^);
+    if tree.last_style_evals != 1 { return 14; }
+    if !zui_style.linear_rgba_approx_eq(tree.nodes.as_slice()[bidx].resolved_style.bg_color, light.ok.default_shade(), 0.01) {
+        return 15;
+    }
+
+    // 5. Switch directly from A to B via `layout_controls` alone -> immediately updates to `bg-err`!
+    zui_controls.layout_controls(tree~, env^, styles_b~, light^, fonts~, provider^);
+    if tree.last_style_evals != 1 { return 16; }
+    if !zui_style.linear_rgba_approx_eq(tree.nodes.as_slice()[bidx].resolved_style.bg_color, light.err.default_shade(), 0.01) {
+        return 17;
+    }
+
+    // 6. Switch directly back from B to A via `layout_controls` alone -> immediately returns to `bg-ok`!
+    zui_controls.layout_controls(tree~, env^, styles_a~, light^, fonts~, provider^);
+    if tree.last_style_evals != 1 { return 18; }
+    if !zui_style.linear_rgba_approx_eq(tree.nodes.as_slice()[bidx].resolved_style.bg_color, light.ok.default_shade(), 0.01) {
+        return 19;
+    }
+
+    return 0;
+}
+
+

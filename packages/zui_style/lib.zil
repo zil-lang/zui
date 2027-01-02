@@ -67,6 +67,33 @@ fn hash_bytes_fnv1a(s: [u8]^) -> u64 {
     return h;
 }
 
+fn fnv1a_fold_u8(h: u64, b: u8) -> u64 {
+    return (h |^ u64(b)) *% 1099511628211u64;
+}
+
+fn fnv1a_fold_u64(h: u64, v: u64) -> u64 {
+    var cur = h;
+    cur = fnv1a_fold_u8(cur, u8(v & 255u64));
+    cur = fnv1a_fold_u8(cur, u8((v >> 8u64) & 255u64));
+    cur = fnv1a_fold_u8(cur, u8((v >> 16u64) & 255u64));
+    cur = fnv1a_fold_u8(cur, u8((v >> 24u64) & 255u64));
+    cur = fnv1a_fold_u8(cur, u8((v >> 32u64) & 255u64));
+    cur = fnv1a_fold_u8(cur, u8((v >> 40u64) & 255u64));
+    cur = fnv1a_fold_u8(cur, u8((v >> 48u64) & 255u64));
+    cur = fnv1a_fold_u8(cur, u8((v >> 56u64) & 255u64));
+    return cur;
+}
+
+fn fnv1a_fold_bytes(h: u64, s: [u8]^) -> u64 {
+    var cur = fnv1a_fold_u64(h, u64(s.len()));
+    var i: i64 = 0;
+    while i < s.len() {
+        cur = fnv1a_fold_u8(cur, s[i]);
+        i += 1;
+    }
+    return cur;
+}
+
 fn is_ws(b: u8) -> bool {
     return b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8;
 }
@@ -1991,8 +2018,32 @@ pub struct StyleCacheEntry {
     pub pack: StylePack,
 }
 
+pub struct StyleRegistryStamp {
+    pub registry_id: u64,
+    pub rules_rev: u64,
+    pub rules_fingerprint: u64,
+}
+
+impl StyleRegistryStamp {
+    pub fn zero() -> StyleRegistryStamp {
+        return StyleRegistryStamp {
+            registry_id: 0u64,
+            rules_rev: 0u64,
+            rules_fingerprint: 0u64,
+        };
+    }
+
+    pub fn eq(self^, other: StyleRegistryStamp) -> bool {
+        return self.registry_id == other.registry_id
+            && self.rules_rev == other.rules_rev
+            && self.rules_fingerprint == other.rules_fingerprint;
+    }
+}
+
 pub struct StyleRegistry {
+    registry_id: u64,
     rules_version: u64,
+    rules_fingerprint: u64,
     custom_rules: Vec<CustomRule>,
     recipes: Vec<RecipeDef>,
     cache: Vec<StyleCacheEntry>,
@@ -2003,8 +2054,14 @@ pub struct StyleRegistry {
 
 impl StyleRegistry {
     pub fn new() -> StyleRegistry {
+        return StyleRegistry.new_with_id(0u64);
+    }
+
+    pub fn new_with_id(registry_id: u64) -> StyleRegistry {
         var reg = StyleRegistry {
+            registry_id: registry_id,
             rules_version: 1u64,
+            rules_fingerprint: 14695981039346656037u64,
             custom_rules: Vec.new(),
             recipes: Vec.new(),
             cache: Vec.new(),
@@ -2030,6 +2087,16 @@ impl StyleRegistry {
     }
 
     pub fn version(self^) -> u64 { return self.rules_version; }
+    pub fn rules_rev(self^) -> u64 { return self.rules_version; }
+    pub fn registry_id(self^) -> u64 { return self.registry_id; }
+    pub fn rules_fingerprint(self^) -> u64 { return self.rules_fingerprint; }
+    pub fn identity_stamp(self^) -> StyleRegistryStamp {
+        return StyleRegistryStamp {
+            registry_id: self.registry_id,
+            rules_rev: self.rules_version,
+            rules_fingerprint: self.rules_fingerprint,
+        };
+    }
     pub fn cache_len(self^) -> i64 { return self.cache.len(); }
     pub fn cache_hits(self^) -> u64 { return self.cache_hits; }
     pub fn cache_misses(self^) -> u64 { return self.cache_misses; }
@@ -2145,6 +2212,10 @@ impl StyleRegistry {
             self.custom_rules.push(CustomRule { name: copy_bytes(name), decls: parsed });
         }
         self.rules_version += 1u64;
+        var fp = fnv1a_fold_u8(self.rules_fingerprint, 1u8);
+        fp = fnv1a_fold_bytes(fp, name);
+        fp = fnv1a_fold_bytes(fp, expansion_tokens);
+        self.rules_fingerprint = fp;
         self.cache.truncate(0);
         return true;
     }
@@ -2184,6 +2255,10 @@ impl StyleRegistry {
             self.recipes.push(RecipeDef { name: copy_bytes(name), decls: parsed });
         }
         self.rules_version += 1u64;
+        var fp = fnv1a_fold_u8(self.rules_fingerprint, 2u8);
+        fp = fnv1a_fold_bytes(fp, name);
+        fp = fnv1a_fold_bytes(fp, tokens);
+        self.rules_fingerprint = fp;
         self.cache.truncate(0);
         return true;
     }
