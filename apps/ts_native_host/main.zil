@@ -672,10 +672,7 @@ impl TsNativeHost {
         let txt_copy = clone_bytes(self.input_sessions.as_slice()[sidx].session.visible_committed_bytes());
         let sb = self.input_sessions.as_slice()[sidx].session.selection_start_byte();
         let eb = self.input_sessions.as_slice()[sidx].session.selection_end_byte();
-        let tnodes_mut = self.tree.nodes.as_mut_slice();
-        tnodes_mut[tidx].text = txt_copy;
-        tnodes_mut[tidx].sel_start_byte = sb;
-        tnodes_mut[tidx].sel_end_byte = eb;
+        let _ = self.tree.set_node_text_and_selection_at(tidx, txt_copy.as_slice(), sb, eb);
     }
 
     // Reconcile canonical editing sessions against `self.pending_batch` right after `bridge.commit_batch`
@@ -882,23 +879,37 @@ impl TsNativeHost {
                 }
 
                 let sess_idx = if is_input { self.find_input_session_for_binding(bn.node_id, bn.binding) } else { -1 };
-                let tnodes_mut = self.tree.nodes.as_mut_slice();
-                tnodes_mut[i].binding = bn.binding;
-                tnodes_mut[i].style_tokens = clone_bytes(bn.zss_tokens.as_slice());
-                tnodes_mut[i].dynamic_style = dyn_params;
+                var next_sel_start = self.tree.nodes.as_slice()[i].sel_start_byte;
+                var next_sel_end = self.tree.nodes.as_slice()[i].sel_end_byte;
                 if sess_idx >= 0 {
                     let sess = self.input_sessions.as_slice()[sess_idx].session^;
                     let canonical_txt = sess.visible_committed_bytes();
-                    if !bytes_eq(tnodes_mut[i].text.as_slice(), canonical_txt) {
-                        tnodes_mut[i].text = clone_bytes(canonical_txt);
-                    }
-                    tnodes_mut[i].sel_start_byte = zui_ts_bridge.clamp_to_utf8_boundary(
-                        tnodes_mut[i].text.as_slice(),
+                    next_sel_start = zui_ts_bridge.clamp_to_utf8_boundary(
+                        canonical_txt,
                         sess.selection_start_byte(),
                     );
-                    tnodes_mut[i].sel_end_byte = zui_ts_bridge.clamp_to_utf8_boundary(
-                        tnodes_mut[i].text.as_slice(),
+                    next_sel_end = zui_ts_bridge.clamp_to_utf8_boundary(
+                        canonical_txt,
                         sess.selection_end_byte(),
+                    );
+                    let _ = self.tree.update_projected_node_at(
+                        i,
+                        bn.binding,
+                        bn.zss_tokens.as_slice(),
+                        dyn_params,
+                        canonical_txt,
+                        bn.placeholder_text.as_slice(),
+                        bn.aria_label.as_slice(),
+                        u32(bn.click_handler_id),
+                        bn.checked,
+                        bn.aria_expanded,
+                        bn.disabled,
+                        bn.hidden,
+                        bn.split_ratio,
+                        bn.split_min_first,
+                        bn.split_min_second,
+                        next_sel_start,
+                        next_sel_end,
                     );
                 } else {
                     let next_txt = if is_input {
@@ -906,33 +917,38 @@ impl TsNativeHost {
                     } else {
                         bn.text_content.as_slice()
                     };
-                    if !bytes_eq(tnodes_mut[i].text.as_slice(), next_txt) {
-                        let remapped_s = zui_ts_bridge.remap_selection_on_controlled_rewrite(
-                            tnodes_mut[i].text.as_slice(),
-                            tnodes_mut[i].sel_start_byte,
+                    if !bytes_eq(self.tree.nodes.as_slice()[i].text.as_slice(), next_txt) {
+                        next_sel_start = zui_ts_bridge.remap_selection_on_controlled_rewrite(
+                            self.tree.nodes.as_slice()[i].text.as_slice(),
+                            next_sel_start,
                             next_txt,
                         );
-                        let remapped_e = zui_ts_bridge.remap_selection_on_controlled_rewrite(
-                            tnodes_mut[i].text.as_slice(),
-                            tnodes_mut[i].sel_end_byte,
+                        next_sel_end = zui_ts_bridge.remap_selection_on_controlled_rewrite(
+                            self.tree.nodes.as_slice()[i].text.as_slice(),
+                            next_sel_end,
                             next_txt,
                         );
-                        tnodes_mut[i].text = clone_bytes(next_txt);
-                        tnodes_mut[i].sel_start_byte = remapped_s;
-                        tnodes_mut[i].sel_end_byte = remapped_e;
                     }
+                    let _ = self.tree.update_projected_node_at(
+                        i,
+                        bn.binding,
+                        bn.zss_tokens.as_slice(),
+                        dyn_params,
+                        next_txt,
+                        bn.placeholder_text.as_slice(),
+                        bn.aria_label.as_slice(),
+                        u32(bn.click_handler_id),
+                        bn.checked,
+                        bn.aria_expanded,
+                        bn.disabled,
+                        bn.hidden,
+                        bn.split_ratio,
+                        bn.split_min_first,
+                        bn.split_min_second,
+                        next_sel_start,
+                        next_sel_end,
+                    );
                 }
-                tnodes_mut[i].placeholder = clone_bytes(bn.placeholder_text.as_slice());
-                tnodes_mut[i].a11y_name = clone_bytes(bn.aria_label.as_slice());
-                tnodes_mut[i].action_id = u32(bn.click_handler_id);
-                tnodes_mut[i].checked = bn.checked;
-                tnodes_mut[i].expanded = bn.aria_expanded;
-                tnodes_mut[i].disabled = bn.disabled;
-                tnodes_mut[i].hidden = bn.hidden;
-                tnodes_mut[i].split_ratio = bn.split_ratio;
-                tnodes_mut[i].split_min_a = bn.split_min_first;
-                tnodes_mut[i].split_min_b = bn.split_min_second;
-                tnodes_mut[i].resolved_style = bn.resolved_style;
                 i += 1;
             }
             self.incremental_updates += 1u64;
@@ -1004,52 +1020,29 @@ impl TsNativeHost {
                     }
                 }
 
-                new_tree.nodes.push(zui_controls.ControlNode {
-                    node_id: bn.node_id,
-                    slot: u32(i + 1),
-                    binding: bn.binding,
-                    scope: zui_core.ScopeHandle.invalid(),
-                    parent_id: bn.parent_id,
-                    kind: kind,
-                    style_tokens: clone_bytes(bn.zss_tokens.as_slice()),
-                    dynamic_style: dyn_params,
-                    text: txt_vec,
-                    placeholder: clone_bytes(bn.placeholder_text.as_slice()),
-                    a11y_name: clone_bytes(bn.aria_label.as_slice()),
-                    action_id: u32(bn.click_handler_id),
-                    item_key: zui_abi.ItemKey.invalid(),
-                    instance_key: zui_abi.InstanceKey.invalid(),
-                    checked: bn.checked,
-                    is_controlled: true,
-                    selected: false,
-                    expanded: bn.aria_expanded,
-                    disabled: bn.disabled,
-                    hidden: bn.hidden,
-                    password: false,
-                    incomplete_content: false,
-                    modal: false,
-                    owner_node_id: 0u64,
-                    popup_anchor: zui_abi.PopupAnchor.below(zui_abi.RectF.zero()),
-                    split_ratio: bn.split_ratio,
-                    split_min_a: bn.split_min_first,
-                    split_min_b: bn.split_min_second,
-                    active_tab_key: 0u32,
-                    is_active_tab: false,
-                    tab_keys: Vec.new(),
-                    tab_titles: Vec.new(),
-                    hovered: false,
-                    pressed: false,
-                    focused: false,
-                    focusable: is_focusable,
-                    children: Vec.new(),
-                    mounted: true,
-                    rect: zui_abi.RectF.zero(),
-                    resolved_style: bn.resolved_style,
-                    has_caret: false,
-                    caret_rect: zui_abi.RectF.zero(),
-                    sel_start_byte: preserved_sel_start,
-                    sel_end_byte: preserved_sel_end,
-                });
+                let _ = new_tree.append_projected_node(
+                    bn.node_id,
+                    u32(i + 1),
+                    bn.binding,
+                    bn.parent_id,
+                    kind,
+                    bn.zss_tokens.as_slice(),
+                    dyn_params,
+                    txt_vec.as_slice(),
+                    bn.placeholder_text.as_slice(),
+                    bn.aria_label.as_slice(),
+                    u32(bn.click_handler_id),
+                    bn.checked,
+                    bn.aria_expanded,
+                    bn.disabled,
+                    bn.hidden,
+                    is_focusable,
+                    bn.split_ratio,
+                    bn.split_min_first,
+                    bn.split_min_second,
+                    preserved_sel_start,
+                    preserved_sel_end,
+                );
                 i += 1;
             }
 
@@ -1066,7 +1059,7 @@ impl TsNativeHost {
                     }
                     k += 1;
                 }
-                new_tree.nodes.as_mut_slice()[i].children = c_indices;
+                new_tree.set_node_children_at(i, c_indices);
                 i += 1;
             }
 
@@ -1577,8 +1570,7 @@ impl TsNativeHost {
                 let txt_sl = self.tree.nodes.as_slice()[tidx].text.as_slice();
                 sb = zui_ts_bridge.clamp_to_utf8_boundary(txt_sl, raw_start);
                 eb = zui_ts_bridge.clamp_to_utf8_boundary(txt_sl, raw_end);
-                self.tree.nodes.as_mut_slice()[tidx].sel_start_byte = sb;
-                self.tree.nodes.as_mut_slice()[tidx].sel_end_byte = eb;
+                let _ = self.tree.set_node_selection_at(tidx, sb, eb);
             }
             zui_controls.layout_controls(
                 self.tree~,
