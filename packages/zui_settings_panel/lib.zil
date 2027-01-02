@@ -11,6 +11,7 @@ import zui_abi;
 import zui_core;
 import zui_style;
 import zui_controls;
+import zui_components;
 import zui_host;
 import zui_2d;
 import zui_text;
@@ -34,6 +35,36 @@ pub fn act_settings_toggle_power_lock() -> u32 { return 5108u32; }
 pub fn act_settings_edit_display_name() -> u32 { return 5109u32; }
 pub fn act_settings_edit_notes() -> u32 { return 5110u32; }
 pub fn act_settings_redo() -> u32 { return 5111u32; }
+pub fn act_settings_search_focus() -> u32 { return 5112u32; }
+pub fn act_settings_search_clear() -> u32 { return 5113u32; }
+
+fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        return b + 32u8;
+    }
+    return b;
+}
+
+fn bytes_contains_ci(haystack: [u8]^, needle: [u8]^) -> bool {
+    if needle.len() == 0 { return true; }
+    if needle.len() > haystack.len() { return false; }
+    let max_start = haystack.len() - needle.len();
+    var i: i64 = 0;
+    while i <= max_start {
+        var matched = true;
+        var j: i64 = 0;
+        while j < needle.len() {
+            if ascii_lower_byte(haystack[i + j]) != ascii_lower_byte(needle[j]) {
+                matched = false;
+                break;
+            }
+            j += 1;
+        }
+        if matched { return true; }
+        i += 1;
+    }
+    return false;
+}
 
 // ============================================================================
 // Single-Source Declarative Label Resolvers (Declared ONCE!)
@@ -204,6 +235,10 @@ pub struct SettingsWorkbench {
     pub slider_drag_key: zui_controls.PointerKey,
     pub slider_drag_origin_x: f64,
 
+    // Reusable `zui_components` widgets (shared with `apps/gallery`)
+    pub high_refresh_switch: zui_components.SwitchField,
+    pub settings_search: zui_components.SearchField,
+
     // Node IDs (for test/host inspection & action routing — ZERO manual label patching!)
     pub root_node_id: u64,
     pub group_body_node_id: u64,
@@ -293,7 +328,7 @@ impl SettingsWorkbench {
         let sig_saved_display_name = graph.create_sig_str(str_from_bytes("")) match { .ok(h) => h, .err(_) => zui_core.SigHandle.invalid() };
         let sig_saved_notes_text = graph.create_sig_str(str_from_bytes("")) match { .ok(h) => h, .err(_) => zui_core.SigHandle.invalid() };
 
-        // Build clean structural skeleton with UiBuilder, then mount declarative W1 controls ONCE!
+        // Build clean structural skeleton with UiBuilder, then mount declarative controls & `zui_components` ONCE!
         var u = zui_controls.UiBuilder.begin(root_id, 1u64);
         let empty_kids: Vec<zui_controls.El> = Vec.new();
         let header_row = u.row("gap-8 items-center", empty_kids.as_slice());
@@ -308,14 +343,13 @@ impl SettingsWorkbench {
             .err(_) => zui_controls.ControlTree.empty(root_id),
         };
 
-        // 1. Expand/collapse group button ("渲染与外观设置")
-        let group_toggle_id = zui_controls.declare_bound_button(
+        // 1. Expand/collapse group button ("渲染与外观设置") via `zui_components.mount_button`
+        let group_toggle_id = zui_components.mount_button(
             tree~,
             graph^,
             panel_scope,
             header_row.node_id,
             zui_controls.TextSource.derived1(sig_group_expanded, resolve_group_header_label),
-            zui_controls.TextSource.same_as_label(),
             zui_controls.BoolSource.constant(false),
             "Sec px-10 py-6 fs-13 lh-18 dis:bg-dis dis:tx-dis dis:bd-dis",
             zui_controls.ZssBinding.static_params(zui_style.DynamicStyleParams.with_size(180.0, 32.0)),
@@ -323,58 +357,80 @@ impl SettingsWorkbench {
         );
         let _ = tree.set_node_expanded(group_toggle_id, true);
 
-        // 2. Theme toggle button declared ONCE via `declare_bound_button`:
+        // 2. Theme toggle button declared ONCE via `zui_components.mount_button`:
         //    Includes dynamic bg color override AND dedicated high-contrast `dis:bg-dis dis:tx-dis dis:bd-dis`
         //    so disabled text remains crisp & readable (>= 4.5:1 contrast) while strictly overriding dynamic bg/hover/active!
         var theme_zss = zui_controls.ZssBinding.static_params(zui_style.DynamicStyleParams.with_size(104.0, 32.0));
         theme_zss.bg_rgba_sig = sig_theme_bg_rgba;
-        let theme_btn_id = zui_controls.declare_bound_button(
+        let theme_btn_id = zui_components.mount_button(
             tree~,
             graph^,
             panel_scope,
             header_row.node_id,
             zui_controls.TextSource.derived2(sig_dark_theme, sig_compact_mode, resolve_settings_theme_label),
-            zui_controls.TextSource.same_as_label(),
             zui_controls.BoolSource.signal(sig_disabled_lock),
             "Sec px-8 py-4 fs-13 lh-18 hov:bg-main dis:bg-dis dis:tx-dis dis:bd-dis",
             theme_zss,
             act_settings_toggle_theme(),
         );
 
-        // 3. Controlled switch ("启用高刷新帧限") declared ONCE via `declare_controlled_switch`!
-        let high_refresh_id = zui_controls.declare_controlled_switch(
+        // 2b. Shared reusable Search filter (`zui_components.SearchField`) mounted in `header_row`:
+        //     Preserves exact header height (32px) so `group_body`, slider, and `footer_row` coordinates
+        //     and `apps/vulkan_hud_host` 480x340 HUD layout remain 100% unchanged!
+        let search_cfg = zui_components.SearchConfig.new(
+            "筛选设置项...",
+            act_settings_search_focus(),
+            act_settings_search_clear(),
+        )
+            .with_semantic_name("筛选设置项")
+            .with_disabled_sig(sig_disabled_lock)
+            .with_size(150.0, 32.0);
+        let settings_search = zui_components.SearchField.mount(
+            tree~,
+            graph^,
+            panel_scope,
+            header_row.node_id,
+            search_cfg,
+        );
+
+        // 3. Controlled switch ("启用高刷新帧限") migrated to `zui_components.SwitchField`!
+        //    `SwitchField` owns disabled guard, controlled target calculation, policy rejection
+        //    visual/semantic restoration, and request/accept/reject accounting.
+        let hr_cfg = zui_components.SwitchConfig.controlled(
+            zui_controls.TextSource.derived2(sig_high_refresh, sig_power_saver_lock, resolve_high_refresh_label),
+            sig_high_refresh,
+            act_settings_toggle_controlled_opt(),
+        )
+            .with_disabled(zui_controls.BoolSource.signal(sig_disabled_lock))
+            .with_zss_rule("px-6 py-4 r-4 fs-13 lh-18 dis:bg-dis dis:tx-dis dis:bd-dis")
+            .with_size(280.0, 28.0);
+        let high_refresh_switch = zui_components.SwitchField.mount(
             tree~,
             graph^,
             panel_scope,
             group_body.node_id,
-            zui_controls.TextSource.derived2(sig_high_refresh, sig_power_saver_lock, resolve_high_refresh_label),
-            zui_controls.TextSource.same_as_label(),
-            zui_controls.ControlledValue.controlled(sig_high_refresh, act_settings_toggle_controlled_opt()),
-            zui_controls.BoolSource.signal(sig_disabled_lock),
-            "px-6 py-4 r-4 fs-13 lh-18 dis:bg-dis dis:tx-dis dis:bd-dis",
-            zui_controls.ZssBinding.static_params(zui_style.DynamicStyleParams.with_size(280.0, 28.0)),
+            hr_cfg,
         );
+        let high_refresh_id = high_refresh_switch.node_id;
 
         // 4. Policy lock & Disabled lock controls inside `lock_row`
-        let disabled_lock_id = zui_controls.declare_bound_button(
+        let disabled_lock_id = zui_components.mount_button(
             tree~,
             graph^,
             panel_scope,
             lock_row.node_id,
             zui_controls.TextSource.derived1(sig_disabled_lock, resolve_disabled_lock_label),
-            zui_controls.TextSource.same_as_label(),
             zui_controls.BoolSource.constant(false),
             "Sec px-8 py-4 fs-13 lh-18 dis:bg-dis dis:tx-dis dis:bd-dis",
             zui_controls.ZssBinding.static_params(zui_style.DynamicStyleParams.with_size(120.0, 30.0)),
             act_settings_toggle_disabled_lock(),
         );
-        let power_lock_id = zui_controls.declare_bound_button(
+        let power_lock_id = zui_components.mount_button(
             tree~,
             graph^,
             panel_scope,
             lock_row.node_id,
             zui_controls.TextSource.derived1(sig_power_saver_lock, resolve_power_lock_label),
-            zui_controls.TextSource.same_as_label(),
             zui_controls.BoolSource.constant(false),
             "Sec px-8 py-4 fs-13 lh-18 dis:bg-dis dis:tx-dis dis:bd-dis",
             zui_controls.ZssBinding.static_params(zui_style.DynamicStyleParams.with_size(144.0, 30.0)),
@@ -425,39 +481,37 @@ impl SettingsWorkbench {
             act_settings_edit_notes(),
         );
 
-        // 7. Save & Undo buttons (static fast path: constant text, constant disabled, constant style!)
-        let save_btn_id = zui_controls.declare_bound_button(
+        // 7. Save & Undo buttons + Status text via `zui_components.mount_button` / `mount_text`
+        let save_btn_id = zui_components.mount_button(
             tree~,
             graph^,
             panel_scope,
             footer_row.node_id,
             zui_controls.TextSource.constant("保存设置"),
-            zui_controls.TextSource.same_as_label(),
             zui_controls.BoolSource.constant(false),
             "Act px-10 py-6 fs-13 lh-18 dis:bg-dis dis:tx-dis dis:bd-dis",
             zui_controls.ZssBinding.static_params(zui_style.DynamicStyleParams.with_size(96.0, 32.0)),
             act_settings_save(),
         );
-        let undo_btn_id = zui_controls.declare_bound_button(
+        let undo_btn_id = zui_components.mount_button(
             tree~,
             graph^,
             panel_scope,
             footer_row.node_id,
             zui_controls.TextSource.constant("撤销"),
-            zui_controls.TextSource.same_as_label(),
             zui_controls.BoolSource.constant(false),
             "Sec px-10 py-6 fs-13 lh-18 dis:bg-dis dis:tx-dis dis:bd-dis",
             zui_controls.ZssBinding.static_params(zui_style.DynamicStyleParams.with_size(76.0, 32.0)),
             act_settings_undo(),
         );
-        let status_id = zui_controls.declare_bound_text(
+        let status_id = zui_components.mount_text(
             tree~,
             graph^,
             panel_scope,
             footer_row.node_id,
             zui_controls.TextSource.from_str_sig(sig_status_text),
             "tx-mut fs-12 lh-16",
-            zui_controls.ZssBinding.static_params(zui_style.DynamicStyleParams.with_size(260.0, 24.0)),
+            zui_style.DynamicStyleParams.with_size(260.0, 24.0),
         );
 
         let inactive_sess = zui_host.TextSession.open(
@@ -509,6 +563,8 @@ impl SettingsWorkbench {
             slider_dragging: false,
             slider_drag_key: zui_controls.PointerKey { device_id: 0u64, pointer_id: 0u64, seq_gen: 0u64 },
             slider_drag_origin_x: 0.0,
+            high_refresh_switch: high_refresh_switch,
+            settings_search: settings_search,
             root_node_id: root_el.node_id,
             group_body_node_id: group_body.node_id,
             group_toggle_node_id: group_toggle_id,
@@ -550,7 +606,7 @@ impl SettingsWorkbench {
     }
 
     pub fn is_high_refresh_enabled(self^) -> bool {
-        return self.graph.get_bool(self.sig_high_refresh) match { .ok(v) => v, .err(_) => false };
+        return self.high_refresh_switch.is_checked(self.graph^);
     }
 
     pub fn is_disabled_locked(self^) -> bool {
@@ -577,6 +633,91 @@ impl SettingsWorkbench {
             .ok(s) => s,
             .err(_) => str_from_bytes(""),
         };
+    }
+
+    pub fn search_query_bytes(self^) -> [u8]^ {
+        return self.settings_search.value_bytes();
+    }
+
+    pub fn matches_search_filter(self^, item_label: [u8]^) -> bool {
+        return bytes_contains_ci(item_label, self.settings_search.value_bytes());
+    }
+
+    pub fn filtered_match_count(self^) -> i64 {
+        var count: i64 = 0;
+        if self.matches_search_filter("切换深色/浅色 Theme") { count += 1; }
+        if self.matches_search_filter("启用高刷新帧限 120Hz 60Hz Refresh") { count += 1; }
+        if self.matches_search_filter("UI 缩放/面板宽度 Slider Scale") { count += 1; }
+        if self.matches_search_filter("显示名称 Display Name") { count += 1; }
+        if self.matches_search_filter("配置备注 Notes") { count += 1; }
+        return count;
+    }
+
+    fn on_search_query_changed(self~, cleared: bool) {
+        let msg = if cleared || self.settings_search.value_bytes().len() == 0 {
+            "已清空设置筛选"
+        } else {
+            "已按关键字筛选设置项"
+        };
+        let _ = self.graph.set_str(self.sig_status_text, str_from_bytes(msg));
+    }
+
+    fn finish_search_change(self~, sc: zui_components.SearchChange) -> zui_components.SearchChange {
+        if !sc.handled {
+            return sc;
+        }
+        if sc.value_changed {
+            self.on_search_query_changed(sc.cleared);
+            self.sync_bindings_after_action();
+        }
+        if self.tree.layout_dirty {
+            self.pending_layout = true;
+        }
+        if sc.needs_redraw {
+            self.dirty_paint = true;
+        }
+        let _ = zui_controls.sync_semantics_live(self.tree^, self.a11y_tree~);
+        return sc;
+    }
+
+    pub fn handle_search_text_input(self~, utf8_bytes: [u8]^, ts_ns: u64) -> zui_components.SearchChange {
+        if !self.mounted || self.unmounted {
+            return zui_components.SearchChange.ignored();
+        }
+        let sc = self.settings_search.handle_text_input(self.tree~, utf8_bytes, ts_ns);
+        return self.finish_search_change(sc);
+    }
+
+    pub fn handle_search_ime_preedit(self~, preedit_utf8: [u8]^, cursor_byte: i64) -> zui_components.SearchChange {
+        if !self.mounted || self.unmounted {
+            return zui_components.SearchChange.ignored();
+        }
+        let sc = self.settings_search.handle_ime_preedit(self.tree~, preedit_utf8, cursor_byte);
+        return self.finish_search_change(sc);
+    }
+
+    pub fn handle_search_ime_commit(self~, commit_utf8: [u8]^, ts_ns: u64) -> zui_components.SearchChange {
+        if !self.mounted || self.unmounted {
+            return zui_components.SearchChange.ignored();
+        }
+        let sc = self.settings_search.handle_ime_commit(self.tree~, commit_utf8, ts_ns);
+        return self.finish_search_change(sc);
+    }
+
+    pub fn handle_search_ime_cancel(self~) -> zui_components.SearchChange {
+        if !self.mounted || self.unmounted {
+            return zui_components.SearchChange.ignored();
+        }
+        let sc = self.settings_search.handle_ime_cancel(self.tree~);
+        return self.finish_search_change(sc);
+    }
+
+    pub fn clear_search(self~, ts_ns: u64) -> zui_components.SearchChange {
+        if !self.mounted || self.unmounted {
+            return zui_components.SearchChange.ignored();
+        }
+        let sc = self.settings_search.clear(self.tree~, ts_ns);
+        return self.finish_search_change(sc);
     }
 
     fn is_text_input_node(self^, node_id: u64) -> bool {
@@ -815,6 +956,14 @@ impl SettingsWorkbench {
                 self.revoke_active_ime_session();
                 changed = true;
             }
+        }
+
+        // 3. Cancel any active IME preedit on `settings_search` if focus moved away or disabled lock engaged.
+        if (!self.settings_search.is_focused(self.focus^) || self.is_disabled_locked())
+            && self.settings_search.has_preedit()
+        {
+            self.settings_search.on_focus_lost(self.tree~);
+            changed = true;
         }
 
         if changed {
@@ -1078,7 +1227,7 @@ impl SettingsWorkbench {
 
         let _ = self.graph.begin_batch();
         let _ = self.graph.set_bool(self.sig_dark_theme, saved_dark);
-        let _ = self.graph.set_bool(self.sig_high_refresh, saved_hr);
+        self.high_refresh_switch.set_external_checked(self.graph~, saved_hr);
         let _ = self.graph.set_f64(self.sig_slider_width, f64(saved_w));
         let _ = self.graph.set_str(self.sig_display_name, saved_dn);
         let _ = self.graph.set_str(self.sig_notes_text, saved_notes);
@@ -1156,22 +1305,25 @@ impl SettingsWorkbench {
             let _ = self.graph.set_bool(self.sig_dark_theme, next_dark);
         } else if act.action_id == act_settings_toggle_controlled_opt() {
             let power_locked = self.graph.get_bool(self.sig_power_saver_lock) match { .ok(v) => v, .err(_) => false };
-            let desired = !self.is_high_refresh_enabled();
-            if power_locked && desired {
-                // External validation policy REJECTS enabling high refresh under power-saver lock!
+            let _ = self.graph.begin_batch();
+            let sw_res = self.high_refresh_switch.request_toggle(self.tree~, self.graph~, !power_locked);
+            if !sw_res.requested {
+                let _ = self.graph.end_batch();
+                res.handled = false;
+                return res;
+            }
+            if sw_res.rejected {
                 self.validation_rejections += 1u64;
                 let _ = self.graph.set_str(
                     self.sig_status_text,
                     str_from_bytes("校验拒绝：电源省电锁开启，禁止启用高刷新帧限"),
                 );
                 res.rejected_by_policy = true;
-            } else {
-                let msg = if desired { "已启用高刷新帧限" } else { "已恢复标准刷新率" };
-                let _ = self.graph.begin_batch();
-                let _ = self.graph.set_bool(self.sig_high_refresh, desired);
+            } else if sw_res.accepted {
+                let msg = if sw_res.current_checked { "已启用高刷新帧限" } else { "已恢复标准刷新率" };
                 let _ = self.graph.set_str(self.sig_status_text, str_from_bytes(msg));
-                let _ = self.graph.end_batch();
             }
+            let _ = self.graph.end_batch();
         } else if act.action_id == act_settings_toggle_disabled_lock() {
             let next_lock = !self.is_disabled_locked();
             let msg = if next_lock { "已开启禁用锁（dis: 样式生效）" } else { "已解除禁用锁" };
@@ -1196,6 +1348,20 @@ impl SettingsWorkbench {
         } else if act.action_id == act_settings_redo() {
             let _ = self.perform_redo();
             already_synced = true;
+        } else if act.action_id == act_settings_search_focus()
+            || act.action_id == act_settings_search_clear()
+        {
+            let sc = self.settings_search.handle_action(self.tree~, act.action_id, timestamp_ns);
+            if !sc.handled {
+                res.handled = false;
+                return res;
+            }
+            if sc.value_changed {
+                self.on_search_query_changed(sc.cleared);
+            }
+            if self.tree.layout_dirty {
+                self.pending_layout = true;
+            }
         } else {
             res.handled = false;
             return res;
@@ -1287,8 +1453,27 @@ impl SettingsWorkbench {
 
     pub fn handle_key_event(self~, ke: zui_abi.KeyEvent) -> SettingsActionResult {
         if !self.mounted || self.unmounted { return SettingsActionResult.none(); }
+        let is_tab = ke.intent match {
+            zui_abi.KeyIntent.TabNext => true,
+            zui_abi.KeyIntent.TabPrev => true,
+            _ => false,
+        };
+        if !is_tab && self.settings_search.is_focused(self.focus^) {
+            let sc_raw = self.settings_search.handle_key_event(self.tree~, self.unicode^, ke);
+            let sc = self.finish_search_change(sc_raw);
+            if sc.handled {
+                return SettingsActionResult {
+                    handled: true,
+                    rejected_by_policy: false,
+                    action_id: if sc.cleared { act_settings_search_clear() } else { act_settings_search_focus() },
+                    needs_redraw: sc.needs_redraw,
+                };
+            }
+            return SettingsActionResult.none();
+        }
         let prev_focus = self.focus.focused_node_id;
-        let has_preedit = self.text_session.active && self.text_session.preedit_active;
+        let has_preedit = (self.text_session.active && self.text_session.preedit_active)
+            || self.settings_search.has_preedit();
         let act = self.router.dispatch_key_event(self.tree~, self.focus~, ke, has_preedit);
         var res = self.apply_dispatched_action(act, ke.timestamp_ns);
         self.reconcile_focus_and_text_session();
@@ -1554,6 +1739,8 @@ impl SettingsWorkbench {
         if self.unmounted || !self.mounted { return 0; }
         self.slider_dragging = false;
         self.revoke_active_ime_session();
+        self.high_refresh_switch.unmount(self.tree~);
+        self.settings_search.unmount(self.tree~);
         let revoked = zui_controls.unmount_scope(self.tree~, self.panel_scope);
         let _ = self.core_root.revoke_scope(self.panel_scope);
         self.focus.clear_focus(self.tree~);

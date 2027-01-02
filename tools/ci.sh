@@ -275,5 +275,16 @@ if [[ -f "$ROOT/apps/win_starter_app/Zil.toml" ]]; then
   verify_win64_target "apps/win_starter_app" CreateWindowExW StretchDIBits GetGlyphOutlineW CreateFontIndirectW LoadLibraryA GetProcAddress
 fi
 
+if [[ -f "$ROOT/apps/gallery/Zil.toml" ]]; then
+  echo "--- Standard Components & Native Gallery Unit Tests (Linux host) ---"
+  python3 "$ROOT/tools/verify_ci_tests.py" \
+    --zil "$ZIL" \
+    --root "$ROOT" \
+    packages/zui_components \
+    apps/gallery
+  verify_win64_target "apps/gallery" CreateWindowExW StretchDIBits GetGlyphOutlineW CreateFontIndirectW LoadLibraryA GetProcAddress
+fi
+
 echo "=== ALL ZUI CHECKS PASSED ==="
+
 
