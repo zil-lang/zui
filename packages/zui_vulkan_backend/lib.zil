@@ -239,10 +239,145 @@ fn copy_mapped_to_vec(src_mapped: c_handle, n: i64) -> Vec<u8> {
 
 pub fn vk_format_r8_unorm() -> u32 { return 9u32; }
 pub fn vk_format_r8g8b8a8_unorm() -> u32 { return 37u32; }
+pub fn vk_format_r8g8b8a8_srgb() -> u32 { return 43u32; }
+pub fn vk_format_b8g8r8a8_unorm() -> u32 { return 44u32; }
+pub fn vk_format_b8g8r8a8_srgb() -> u32 { return 50u32; }
+pub fn vk_format_r16g16b16a16_sfloat() -> u32 { return 97u32; }
 pub fn vk_format_r32_uint() -> u32 { return 98u32; }
 pub fn vk_format_r32_sfloat() -> u32 { return 100u32; }
 pub fn vk_format_r32g32b32_sfloat() -> u32 { return 106u32; }
 pub fn vk_format_r32g32b32a32_sfloat() -> u32 { return 109u32; }
+
+// Explicit render-target color encoding ownership (v0.6.2 §5.4):
+//   - `Srgb8` (e.g. VK_FORMAT_R8G8B8A8_SRGB = 43, VK_FORMAT_B8G8R8A8_SRGB = 50): GPU decodes dst
+//     sRGB->linear for linear-light blending and encodes linear->sRGB on write with full 8-bit
+//     dark-tone precision. Display export preserves sRGB values WITHOUT double-encoding.
+//   - `LinearUnorm8` (e.g. VK_FORMAT_R8G8B8A8_UNORM = 37, VK_FORMAT_B8G8R8A8_UNORM = 44): borrowed
+//     linear target; raw readback preserves linear bytes for numeric checks, and display export
+//     applies IEC 61966-2-1 linear->sRGB ONCE.
+pub enum TargetColorEncoding {
+    Srgb8,
+    LinearUnorm8,
+}
+
+pub fn target_color_encoding_eq(a: TargetColorEncoding, b: TargetColorEncoding) -> bool {
+    let ta = a match {
+        TargetColorEncoding.Srgb8 => 1u32,
+        TargetColorEncoding.LinearUnorm8 => 2u32,
+    };
+    let tb = b match {
+        TargetColorEncoding.Srgb8 => 1u32,
+        TargetColorEncoding.LinearUnorm8 => 2u32,
+    };
+    return ta == tb;
+}
+
+// Explicit render-target memory channel order for 4-byte offscreen color targets:
+//   - `Rgba`: byte order [R, G, B, A] (VK_FORMAT_R8G8B8A8_UNORM = 37, VK_FORMAT_R8G8B8A8_SRGB = 43)
+//   - `Bgra`: byte order [B, G, R, A] (VK_FORMAT_B8G8R8A8_UNORM = 44, VK_FORMAT_B8G8R8A8_SRGB = 50)
+pub enum TargetChannelOrder {
+    Rgba,
+    Bgra,
+}
+
+pub fn target_channel_order_eq(a: TargetChannelOrder, b: TargetChannelOrder) -> bool {
+    let ta = a match {
+        TargetChannelOrder.Rgba => 1u32,
+        TargetChannelOrder.Bgra => 2u32,
+    };
+    let tb = b match {
+        TargetChannelOrder.Rgba => 1u32,
+        TargetChannelOrder.Bgra => 2u32,
+    };
+    return ta == tb;
+}
+
+pub struct OffscreenColorFormatInfo {
+    pub supported: bool,
+    pub bytes_per_pixel: u32,
+    pub encoding: TargetColorEncoding,
+    pub channel_order: TargetChannelOrder,
+}
+
+// Authoritative offscreen color format metadata & validation table.
+// Strictly accepts the 4 supported 4-byte formats (37/43/44/50) and rejects all other formats
+// (including 8B/px R16G16B16A16_SFLOAT = 97 or unknown IDs) BEFORE any Vulkan resources are allocated.
+pub fn inspect_offscreen_color_format(vk_format: u32) -> OffscreenColorFormatInfo {
+    if vk_format == vk_format_r8g8b8a8_unorm() {
+        return OffscreenColorFormatInfo {
+            supported: true,
+            bytes_per_pixel: 4u32,
+            encoding: TargetColorEncoding.LinearUnorm8,
+            channel_order: TargetChannelOrder.Rgba,
+        };
+    }
+    if vk_format == vk_format_r8g8b8a8_srgb() {
+        return OffscreenColorFormatInfo {
+            supported: true,
+            bytes_per_pixel: 4u32,
+            encoding: TargetColorEncoding.Srgb8,
+            channel_order: TargetChannelOrder.Rgba,
+        };
+    }
+    if vk_format == vk_format_b8g8r8a8_unorm() {
+        return OffscreenColorFormatInfo {
+            supported: true,
+            bytes_per_pixel: 4u32,
+            encoding: TargetColorEncoding.LinearUnorm8,
+            channel_order: TargetChannelOrder.Bgra,
+        };
+    }
+    if vk_format == vk_format_b8g8r8a8_srgb() {
+        return OffscreenColorFormatInfo {
+            supported: true,
+            bytes_per_pixel: 4u32,
+            encoding: TargetColorEncoding.Srgb8,
+            channel_order: TargetChannelOrder.Bgra,
+        };
+    }
+    return OffscreenColorFormatInfo {
+        supported: false,
+        bytes_per_pixel: 0u32,
+        encoding: TargetColorEncoding.LinearUnorm8,
+        channel_order: TargetChannelOrder.Rgba,
+    };
+}
+
+pub fn try_encoding_from_vk_format(fmt: u32) -> Option<TargetColorEncoding> {
+    let info = inspect_offscreen_color_format(fmt);
+    if !info.supported {
+        return Option.<TargetColorEncoding>.None();
+    }
+    return Option.<TargetColorEncoding>.Some(info.encoding);
+}
+
+pub fn encoding_from_vk_format(fmt: u32) -> TargetColorEncoding {
+    return inspect_offscreen_color_format(fmt).encoding;
+}
+
+pub fn channel_order_from_vk_format(fmt: u32) -> TargetChannelOrder {
+    return inspect_offscreen_color_format(fmt).channel_order;
+}
+
+pub fn vk_format_label(fmt: u32) -> [u8]^ {
+    if fmt == vk_format_r8g8b8a8_srgb() {
+        return "VK_FORMAT_R8G8B8A8_SRGB (43)";
+    }
+    if fmt == vk_format_r8g8b8a8_unorm() {
+        return "VK_FORMAT_R8G8B8A8_UNORM (37)";
+    }
+    if fmt == vk_format_b8g8r8a8_srgb() {
+        return "VK_FORMAT_B8G8R8A8_SRGB (50)";
+    }
+    if fmt == vk_format_b8g8r8a8_unorm() {
+        return "VK_FORMAT_B8G8R8A8_UNORM (44)";
+    }
+    return "VK_FORMAT_UNKNOWN";
+}
+
+pub fn linear_unorm8_to_srgb8_channel(v: u8) -> u8 {
+    return zui_abi.linear_to_srgb_u8(f32(f64(v) / 255.0));
+}
 
 pub fn vk_phys_dev_type_other() -> u32 { return 0u32; }
 pub fn vk_phys_dev_type_integrated_gpu() -> u32 { return 1u32; }
@@ -2144,6 +2279,14 @@ fn mix_renderer_id(seed0: u64, seed1: u64, seed2: u64, seed3: u64, seed4: u64) -
 }
 
 impl ZuiVulkanRenderer {
+    pub fn target_encoding(self^) -> TargetColorEncoding {
+        return encoding_from_vk_format(self.color_format);
+    }
+
+    pub fn target_channel_order(self^) -> TargetChannelOrder {
+        return channel_order_from_vk_format(self.color_format);
+    }
+
     // Initializes ZUI GPU pipelines, R8 glyph atlas, and triple-buffered upload slots on
     // BORROWED host handles. NEVER creates a VkDevice, window, queue, or render pass!
     pub fn init_borrowed(
@@ -3259,7 +3402,10 @@ pub struct GpuRenderResult {
     pub width: u32,
     pub height: u32,
     pub target_format: u32,
+    pub target_encoding: TargetColorEncoding,
+    pub channel_order: TargetChannelOrder,
     pub adapter: VulkanAdapterInfo,
+    pub raw_pixels: Vec<u8>,
     pub rgba_pixels: Vec<u8>,
     pub cold_pipeline_create_us: u64,
     pub cold_frame_total_us: u64,
@@ -3290,8 +3436,11 @@ impl GpuRenderResult {
             error_stage: stage,
             width: 0u32,
             height: 0u32,
-            target_format: vk_format_r8g8b8a8_unorm(),
+            target_format: vk_format_r8g8b8a8_srgb(),
+            target_encoding: TargetColorEncoding.Srgb8,
+            channel_order: TargetChannelOrder.Rgba,
             adapter: VulkanAdapterInfo.empty(),
+            raw_pixels: Vec.new(),
             rgba_pixels: Vec.new(),
             cold_pipeline_create_us: 0u64,
             cold_frame_total_us: 0u64,
@@ -3422,6 +3571,8 @@ pub struct VulkanHostHarness {
     pub width: u32,
     pub height: u32,
     pub color_format: u32,
+    pub color_encoding: TargetColorEncoding,
+    pub channel_order: TargetChannelOrder,
     pub adapter: VulkanAdapterInfo,
     pub host_queue_submits: u64,
     pub device_idle_failed: bool,
@@ -3594,8 +3745,20 @@ fn push_3d_vertex(out: Vec<Host3DVertex>~, x: f32, y: f32, z: f32, r: f32, g: f3
     out.push(Host3DVertex { x: x, y: y, z: z, _pad0: 0.0f32, r: r, g: g, b: b, a: a });
 }
 
+fn push_3d_vertex_srgb(out: Vec<Host3DVertex>~, x: f32, y: f32, z: f32, sr: f32, sg: f32, sb: f32, a: f32) {
+    let lr = f32(zui_abi.srgb_channel_to_linear(f64(sr)));
+    let lg = f32(zui_abi.srgb_channel_to_linear(f64(sg)));
+    let lb = f32(zui_abi.srgb_channel_to_linear(f64(sb)));
+    out.push(Host3DVertex { x: x, y: y, z: z, _pad0: 0.0f32, r: lr, g: lg, b: lb, a: a });
+}
+
 impl VulkanHostHarness {
     pub fn create(width: u32, height: u32, shader_dir: [u8]^) -> VulkanHostHarness {
+        return VulkanHostHarness.create_with_format(width, height, shader_dir, vk_format_r8g8b8a8_srgb());
+    }
+
+    pub fn create_with_format(width: u32, height: u32, shader_dir: [u8]^, color_format: u32) -> VulkanHostHarness {
+        let fmt_info = inspect_offscreen_color_format(color_format);
         let ns_seed = monotonic_now_ns();
         let base_rid = (ns_seed & 281474976710655u64) << 16u64;
         let start_rid = if base_rid != 0u64 { base_rid +% 1u64 } else { 65537u64 };
@@ -3603,7 +3766,9 @@ impl VulkanHostHarness {
             ready: false,
             width: width,
             height: height,
-            color_format: vk_format_r8g8b8a8_unorm(),
+            color_format: color_format,
+            color_encoding: fmt_info.encoding,
+            channel_order: fmt_info.channel_order,
             adapter: VulkanAdapterInfo.empty(),
             host_queue_submits: 0u64,
             device_idle_failed: false,
@@ -3634,6 +3799,9 @@ impl VulkanHostHarness {
             host_3d_pipeline: 0u64,
             host_3d_vbuf: VkBufferAlloc.empty(),
         };
+        if !fmt_info.supported || fmt_info.bytes_per_pixel != 4u32 || width == 0u32 || height == 0u32 {
+            return h;
+        }
         if !zui_gfx.verify_gpu_instance_abi_layout() { return h; }
 
         h.vk_lib = vk_dlopen("libvulkan.so.1");
@@ -3916,7 +4084,7 @@ impl VulkanHostHarness {
         trust { rc = (hdt.create_framebuffer)(h.device, fbci.^&, c_null(), h.framebuffer.~&); }
         if rc != 0 { h.destroy(); return h; }
 
-        let rb_bytes = u64(width) * u64(height) * 4u64;
+        let rb_bytes = u64(width) * u64(height) * u64(fmt_info.bytes_per_pixel);
         h.readback_buf = create_host_visible_buffer(dt^, h.device, h.mem_props^, rb_bytes, 2u32); // TRANSFER_DST
         if h.readback_buf.buf == 0u64 { h.destroy(); return h; }
 
@@ -3932,28 +4100,29 @@ impl VulkanHostHarness {
         h.host_3d_vbuf = create_host_visible_buffer(dt^, h.device, h.mem_props^, 4096u64, 128u32);
         if h.host_3d_vbuf.buf == 0u64 { h.destroy(); return h; }
 
-        // Populate host 3D scene geometry using typed #[align(16)] 32B `Host3DVertex` structs:
+        // Populate host 3D scene geometry using typed #[align(16)] 32B `Host3DVertex` structs
+        // (vertex colors converted sRGB -> linear light so host_3d_scene.frag outputs linear light):
         //   Vertices 0..6 (2 triangles): Background 3D floor quad + vibrant green/emerald mountain prism
         //   Vertices 6..9 (1 triangle):  Background 3D large emerald/teal triangle across viewport center
         //   Vertices 9..12 (1 triangle): Foreground 3D gold marker drawn AFTER ZUI HUD returns!
         var verts: Vec<Host3DVertex> = Vec.new();
         // Background 3D floor quad (bottom half, rich teal-blue 3D ground)
-        push_3d_vertex(verts~, -0.92f32, 0.25f32, 0.5f32,  0.10f32, 0.45f32, 0.52f32, 1.0f32);
-        push_3d_vertex(verts~,  0.92f32, 0.25f32, 0.5f32,  0.12f32, 0.52f32, 0.48f32, 1.0f32);
-        push_3d_vertex(verts~,  0.92f32, 0.90f32, 0.5f32,  0.08f32, 0.30f32, 0.38f32, 1.0f32);
-        push_3d_vertex(verts~, -0.92f32, 0.25f32, 0.5f32,  0.10f32, 0.45f32, 0.52f32, 1.0f32);
-        push_3d_vertex(verts~,  0.92f32, 0.90f32, 0.5f32,  0.08f32, 0.30f32, 0.38f32, 1.0f32);
-        push_3d_vertex(verts~, -0.92f32, 0.90f32, 0.5f32,  0.08f32, 0.30f32, 0.38f32, 1.0f32);
+        push_3d_vertex_srgb(verts~, -0.92f32, 0.25f32, 0.5f32,  0.10f32, 0.45f32, 0.52f32, 1.0f32);
+        push_3d_vertex_srgb(verts~,  0.92f32, 0.25f32, 0.5f32,  0.12f32, 0.52f32, 0.48f32, 1.0f32);
+        push_3d_vertex_srgb(verts~,  0.92f32, 0.90f32, 0.5f32,  0.08f32, 0.30f32, 0.38f32, 1.0f32);
+        push_3d_vertex_srgb(verts~, -0.92f32, 0.25f32, 0.5f32,  0.10f32, 0.45f32, 0.52f32, 1.0f32);
+        push_3d_vertex_srgb(verts~,  0.92f32, 0.90f32, 0.5f32,  0.08f32, 0.30f32, 0.38f32, 1.0f32);
+        push_3d_vertex_srgb(verts~, -0.92f32, 0.90f32, 0.5f32,  0.08f32, 0.30f32, 0.38f32, 1.0f32);
 
         // Background 3D hero prism triangle (bright emerald/cyan/amber spanning left-to-right & behind HUD!)
-        push_3d_vertex(verts~,  0.00f32, -0.82f32, 0.3f32,  0.15f32, 0.92f32, 0.45f32, 1.0f32);
-        push_3d_vertex(verts~,  0.86f32,  0.70f32, 0.3f32,  0.10f32, 0.85f32, 0.55f32, 1.0f32);
-        push_3d_vertex(verts~, -0.86f32,  0.70f32, 0.3f32,  0.20f32, 0.88f32, 0.40f32, 1.0f32);
+        push_3d_vertex_srgb(verts~,  0.00f32, -0.82f32, 0.3f32,  0.15f32, 0.92f32, 0.45f32, 1.0f32);
+        push_3d_vertex_srgb(verts~,  0.86f32,  0.70f32, 0.3f32,  0.10f32, 0.85f32, 0.55f32, 1.0f32);
+        push_3d_vertex_srgb(verts~, -0.86f32,  0.70f32, 0.3f32,  0.20f32, 0.88f32, 0.40f32, 1.0f32);
 
-        // Foreground 3D marker triangle (bright gold [1.0, 0.84, 0.08] in bottom-right region, drawn AFTER ZUI HUD!)
-        push_3d_vertex(verts~,  0.62f32,  0.18f32, 0.1f32,  1.00f32, 0.84f32, 0.08f32, 1.0f32);
-        push_3d_vertex(verts~,  0.92f32,  0.86f32, 0.1f32,  1.00f32, 0.84f32, 0.08f32, 1.0f32);
-        push_3d_vertex(verts~,  0.32f32,  0.86f32, 0.1f32,  1.00f32, 0.84f32, 0.08f32, 1.0f32);
+        // Foreground 3D marker triangle (bright gold sRGB [1.0, 0.84, 0.08] in bottom-right region, drawn AFTER ZUI HUD!)
+        push_3d_vertex_srgb(verts~,  0.62f32,  0.18f32, 0.1f32,  1.00f32, 0.84f32, 0.08f32, 1.0f32);
+        push_3d_vertex_srgb(verts~,  0.92f32,  0.86f32, 0.1f32,  1.00f32, 0.84f32, 0.08f32, 1.0f32);
+        push_3d_vertex_srgb(verts~,  0.32f32,  0.86f32, 0.1f32,  1.00f32, 0.84f32, 0.08f32, 1.0f32);
 
         let vsl = verts.as_slice();
         trust {
@@ -4174,9 +4343,59 @@ impl VulkanHostHarness {
         return zui.on_host_fence_completed(lease);
     }
 
-    pub fn readback_rgba(self^) -> Vec<u8> {
+    pub fn has_any_vulkan_handles(self^) -> bool {
+        return self.vk_lib != c_null()
+            || self.instance != c_null()
+            || self.device != c_null()
+            || self.color_image != 0u64
+            || self.color_view != 0u64
+            || self.render_pass != 0u64
+            || self.framebuffer != 0u64
+            || self.readback_buf.buf != 0u64;
+    }
+
+    pub fn target_encoding(self^) -> TargetColorEncoding {
+        return self.color_encoding;
+    }
+
+    pub fn target_channel_order(self^) -> TargetChannelOrder {
+        return self.channel_order;
+    }
+
+    // Returns untouched raw framebuffer bytes in the target's native channel order & encoding
+    // (RGBA for 37/43, BGRA for 44/50; Srgb8 for 43/50, linear UNORM8 for 37/44).
+    pub fn readback_raw_pixels(self^) -> Vec<u8> {
         let total = i64(self.width) * i64(self.height) * 4;
         return copy_mapped_to_vec(self.readback_buf.mapped, total);
+    }
+
+    pub fn readback_raw_rgba(self^) -> Vec<u8> {
+        return self.readback_raw_pixels();
+    }
+
+    // Normalizes raw readback channel order to [R, G, B, A] ONCE (swizzles BGRA -> RGBA for 44/50),
+    // preserving the target's numeric encoding (sRGB8 for 43/50, linear UNORM8 for 37/44).
+    pub fn readback_normalized_rgba(self^) -> Vec<u8> {
+        let raw = self.readback_raw_pixels();
+        return normalize_target_pixels_to_rgba(raw.as_slice(), self.width, self.height, self.channel_order);
+    }
+
+    // Normalizes raw readback to display-ready sRGB8 [R, G, B, A]:
+    //   - Swizzles BGRA -> RGBA ONCE for 44/50
+    //   - Encodes linear UNORM8 -> sRGB8 ONCE for 37/44; copies sRGB8 verbatim for 43/50.
+    pub fn readback_display_srgb_rgba(self^) -> Vec<u8> {
+        let raw = self.readback_raw_pixels();
+        return convert_rgba_to_display_srgb8_with_order(
+            raw.as_slice(),
+            self.width,
+            self.height,
+            self.color_encoding,
+            self.channel_order
+        );
+    }
+
+    pub fn readback_rgba(self^) -> Vec<u8> {
+        return self.readback_raw_rgba();
     }
 
     pub fn cmd_buf_handle(self^) -> c_handle {
@@ -4271,25 +4490,25 @@ fn build_mode1_batch_draw_list(fonts: zui_text.FontRegistry~) -> zui_2d.DrawList
     //    Pixels inside (40..180, 40..140) are coral orange; pixels outside clip (e.g. (24, 24), (200, 90))
     //    MUST remain untouched background navy!
     dl.push_clip(zui_abi.RectF.new(40.0, 40.0, 140.0, 100.0), zui_abi.CornerRadiiF.zero());
-    let coral = zui_abi.LinearRgba.from_straight(0.95f32, 0.36f32, 0.18f32, 1.0f32);
+    let coral = zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(242u8, 92u8, 46u8));
     dl.fill_rect(zui_abi.RectF.new(16.0, 16.0, 220.0, 160.0), zui_abi.CornerRadiiF.all(14.0), coral);
     // Crisp border inside clip
-    let cream = zui_abi.LinearRgba.from_straight(1.0f32, 0.94f32, 0.86f32, 0.9f32);
+    let cream = zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgba(255u8, 240u8, 219u8, 230u8));
     dl.stroke_rect(zui_abi.RectF.new(48.0, 48.0, 124.0, 84.0), zui_abi.CornerRadiiF.all(10.0), 2.5, cream);
     dl.pop_clip();
 
-    // 2. Semi-transparent premultiplied rounded rect over opaque teal card:
-    //    Teal card: (220, 40, 180, 120), RGBA = (0.0, 0.65, 0.72, 1.0)
-    //    Overlapping 50%-alpha magenta/rose: (260, 70, 180, 110), straight (0.94, 0.24, 0.48, 0.50)
-    let teal = zui_abi.LinearRgba.from_straight(0.0f32, 0.65f32, 0.72f32, 1.0f32);
+    // 2. Semi-transparent premultiplied rounded rect over opaque teal card (blended in linear light!):
+    //    Teal card: (220, 40, 180, 120), sRGB(0, 166, 184)
+    //    Overlapping 50%-alpha magenta/rose: (260, 70, 180, 110), sRGB(240, 61, 122, a=128)
+    let teal = zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(0u8, 166u8, 184u8));
     dl.fill_rect(zui_abi.RectF.new(220.0, 40.0, 180.0, 120.0), zui_abi.CornerRadiiF.all(12.0), teal);
-    let semi_rose = zui_abi.LinearRgba.from_straight(0.94f32, 0.24f32, 0.48f32, 0.50f32);
+    let semi_rose = zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgba(240u8, 61u8, 122u8, 128u8));
     dl.fill_rect(zui_abi.RectF.new(260.0, 70.0, 180.0, 110.0), zui_abi.CornerRadiiF.all(14.0), semi_rose);
 
     // 3. Dark caption pill + real prepared FreeType glyph atlas text ("ZUI VK 1.3 GPU")
-    let pill_bg = zui_abi.LinearRgba.from_straight(0.11f32, 0.16f32, 0.28f32, 0.92f32);
+    let pill_bg = zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgba(28u8, 41u8, 71u8, 235u8));
     dl.fill_rect(zui_abi.RectF.new(40.0, 200.0, 400.0, 80.0), zui_abi.CornerRadiiF.all(12.0), pill_bg);
-    let text_white = zui_abi.LinearRgba.from_straight(0.96f32, 0.98f32, 1.0f32, 1.0f32);
+    let text_white = zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(245u8, 250u8, 255u8));
     append_shaped_text_to_draw_list(dl~, fonts, "ZUI VK 1.3 GPU", 58.0, 224.0, 30.0, text_white);
 
     // 4. One deliberate unprepared/missing glyph (mask NOT in atlas) to verify explicit degradation
@@ -4305,7 +4524,7 @@ fn build_mode1_batch_draw_list(fonts: zui_text.FontRegistry~) -> zui_2d.DrawList
         byte_end: 3,
         font_size_px: 24.0f32,
     });
-    let amber = zui_abi.LinearRgba.from_straight(1.0f32, 0.78f32, 0.20f32, 1.0f32);
+    let amber = zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(255u8, 199u8, 51u8));
     dl.append_glyph_run(zui_abi.PointF.new(404.0, 250.0), missing_arr.as_slice(), amber);
 
     return dl;
@@ -4315,22 +4534,22 @@ fn build_mode2_hud_draw_list(fonts: zui_text.FontRegistry~) -> zui_2d.DrawList {
     var dl = zui_2d.DrawList.new();
 
     // 1. Semi-transparent HUD panel over the 3D emerald scene (leaves left/right/bottom 3D scene visible
-    //    AND blends translucently over center-top 3D triangle!)
-    let hud_glass = zui_abi.LinearRgba.from_straight(0.06f32, 0.09f32, 0.18f32, 0.58f32);
+    //    AND blends translucently over center-top 3D triangle in linear light!)
+    let hud_glass = zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgba(15u8, 23u8, 46u8, 148u8));
     dl.fill_rect(zui_abi.RectF.new(32.0, 24.0, 300.0, 136.0), zui_abi.CornerRadiiF.all(14.0), hud_glass);
-    let hud_border = zui_abi.LinearRgba.from_straight(0.32f32, 0.86f32, 1.0f32, 0.85f32);
+    let hud_border = zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgba(82u8, 219u8, 255u8, 217u8));
     dl.stroke_rect(zui_abi.RectF.new(32.0, 24.0, 300.0, 136.0), zui_abi.CornerRadiiF.all(14.0), 2.0, hud_border);
 
     // 2. Clipped HUD telemetry bar (clip=(48, 114, 150, 26), bar width=260 extends far beyond clip!)
-    let bar_track = zui_abi.LinearRgba.from_straight(0.15f32, 0.20f32, 0.30f32, 0.85f32);
+    let bar_track = zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgba(38u8, 51u8, 77u8, 217u8));
     dl.fill_rect(zui_abi.RectF.new(48.0, 114.0, 260.0, 26.0), zui_abi.CornerRadiiF.all(6.0), bar_track);
     dl.push_clip(zui_abi.RectF.new(48.0, 114.0, 150.0, 26.0), zui_abi.CornerRadiiF.zero());
-    let bar_fill = zui_abi.LinearRgba.from_straight(0.14f32, 0.82f32, 0.96f32, 0.95f32);
+    let bar_fill = zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgba(36u8, 209u8, 245u8, 242u8));
     dl.fill_rect(zui_abi.RectF.new(48.0, 114.0, 260.0, 26.0), zui_abi.CornerRadiiF.all(6.0), bar_fill);
     dl.pop_clip();
 
     // 3. Prepared FreeType glyph atlas HUD text ("HUD 3D PASS")
-    let hud_text = zui_abi.LinearRgba.from_straight(0.98f32, 0.99f32, 1.0f32, 1.0f32);
+    let hud_text = zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(250u8, 252u8, 255u8));
     append_shaped_text_to_draw_list(dl~, fonts, "HUD 3D PASS", 50.0, 44.0, 26.0, hud_text);
 
     return dl;
@@ -4350,7 +4569,16 @@ fn clone_adapter_info(a: VulkanAdapterInfo^) -> VulkanAdapterInfo {
 
 // Mode 1: Standalone Device Batch Draw (Cold Frame 1 + Steady-State Frame 2)
 pub fn run_standalone_batch_draw(shader_dir: [u8]^, width: u32, height: u32) -> GpuRenderResult {
-    var host = VulkanHostHarness.create(width, height, shader_dir);
+    return run_standalone_batch_draw_with_format(shader_dir, width, height, vk_format_r8g8b8a8_srgb());
+}
+
+pub fn run_standalone_batch_draw_with_format(
+    shader_dir: [u8]^,
+    width: u32,
+    height: u32,
+    color_format: u32
+) -> GpuRenderResult {
+    var host = VulkanHostHarness.create_with_format(width, height, shader_dir, color_format);
     if !host.ready {
         host.destroy();
         return GpuRenderResult.failed(1);
@@ -4406,8 +4634,11 @@ pub fn run_standalone_batch_draw(shader_dir: [u8]^, width: u32, height: u32) -> 
     let prep1 = zui.prepare_prepared_batches_before_pass(host.cmd_buf, gpu_batches^, dl.masks.as_slice(), t1, true);
     if !prep1.valid { zui.destroy(); host.destroy(); return GpuRenderResult.failed(6); }
 
-    // Deep navy clear background: rgba(15, 23, 42, 255)
-    host.begin_render_pass(15.0f32 / 255.0f32, 23.0f32 / 255.0f32, 42.0f32 / 255.0f32, 1.0f32);
+    // Deep navy clear background in linear light for sRGB(15, 23, 42)
+    let bg_r = zui_abi.srgb_u8_to_linear(15u8);
+    let bg_g = zui_abi.srgb_u8_to_linear(23u8);
+    let bg_b = zui_abi.srgb_u8_to_linear(42u8);
+    host.begin_render_pass(bg_r, bg_g, bg_b, 1.0f32);
     if !zui.record_into_borrowed_render_pass(host.cmd_buf, width, height, prep1^) {
         let _ = zui.cancel_prepared_frame(prep1.lease);
         zui.destroy(); host.destroy(); return GpuRenderResult.failed(7);
@@ -4432,7 +4663,7 @@ pub fn run_standalone_batch_draw(shader_dir: [u8]^, width: u32, height: u32) -> 
     let prep2 = zui.prepare_prepared_batches_before_pass(host.cmd_buf, gpu_batches^, dl.masks.as_slice(), t2, false);
     if !prep2.valid { zui.destroy(); host.destroy(); return GpuRenderResult.failed(12); }
 
-    host.begin_render_pass(15.0f32 / 255.0f32, 23.0f32 / 255.0f32, 42.0f32 / 255.0f32, 1.0f32);
+    host.begin_render_pass(bg_r, bg_g, bg_b, 1.0f32);
     if !zui.record_into_borrowed_render_pass(host.cmd_buf, width, height, prep2^) {
         let _ = zui.cancel_prepared_frame(prep2.lease);
         zui.destroy(); host.destroy(); return GpuRenderResult.failed(13);
@@ -4445,7 +4676,14 @@ pub fn run_standalone_batch_draw(shader_dir: [u8]^, width: u32, height: u32) -> 
         zui.destroy(); host.destroy(); return GpuRenderResult.failed(15);
     }
     let _ = dev_state.complete_ticket(t2);
-    let rgba = host.readback_rgba();
+    let raw = host.readback_raw_pixels();
+    let rgba = convert_rgba_to_display_srgb8_with_order(
+        raw.as_slice(),
+        width,
+        height,
+        host.color_encoding,
+        host.channel_order
+    );
     let f2_t1 = monotonic_now_ns();
 
     let out = GpuRenderResult {
@@ -4454,7 +4692,10 @@ pub fn run_standalone_batch_draw(shader_dir: [u8]^, width: u32, height: u32) -> 
         width: width,
         height: height,
         target_format: host.color_format,
+        target_encoding: host.color_encoding,
+        channel_order: host.channel_order,
         adapter: clone_adapter_info(host.adapter^),
+        raw_pixels: raw,
         rgba_pixels: rgba,
         cold_pipeline_create_us: zui.cold_pipeline_create_us,
         cold_frame_total_us: if f1_t1 >= f1_t0 { (f1_t1 - f1_t0) / 1000u64 } else { 0u64 },
@@ -4490,7 +4731,16 @@ pub fn run_standalone_batch_draw(shader_dir: [u8]^, width: u32, height: u32) -> 
 //     4. Host rebinds host_3d_scene.spv & draws foreground 3D gold marker AFTER ZUI returns!
 //     5. Host ends render pass, submits once, waits fence, reclaims ZUI slot, reads back GPU pixels!
 pub fn run_borrowed_pass_3d_hud(shader_dir: [u8]^, width: u32, height: u32) -> GpuRenderResult {
-    var host = VulkanHostHarness.create(width, height, shader_dir);
+    return run_borrowed_pass_3d_hud_with_format(shader_dir, width, height, vk_format_r8g8b8a8_srgb());
+}
+
+pub fn run_borrowed_pass_3d_hud_with_format(
+    shader_dir: [u8]^,
+    width: u32,
+    height: u32,
+    color_format: u32
+) -> GpuRenderResult {
+    var host = VulkanHostHarness.create_with_format(width, height, shader_dir, color_format);
     if !host.ready {
         host.destroy();
         return GpuRenderResult.failed(1);
@@ -4542,8 +4792,11 @@ pub fn run_borrowed_pass_3d_hud(shader_dir: [u8]^, width: u32, height: u32) -> G
     let prep1 = zui.prepare_prepared_batches_before_pass(host.cmd_buf, hud_batches^, hud_dl.masks.as_slice(), t1, true);
     if !prep1.valid { zui.destroy(); host.destroy(); return GpuRenderResult.failed(6); }
 
-    // Host opens ONE render pass: clear dark 3D sky rgba(18, 24, 48, 255)
-    host.begin_render_pass(18.0f32 / 255.0f32, 24.0f32 / 255.0f32, 48.0f32 / 255.0f32, 1.0f32);
+    // Host opens ONE render pass: clear dark 3D sky in linear light for sRGB(18, 24, 48)
+    let sky_r = zui_abi.srgb_u8_to_linear(18u8);
+    let sky_g = zui_abi.srgb_u8_to_linear(24u8);
+    let sky_b = zui_abi.srgb_u8_to_linear(48u8);
+    host.begin_render_pass(sky_r, sky_g, sky_b, 1.0f32);
     // 1) Host draws 3D background scene (vertices 0..9: floor quad + emerald hero prism)
     host.draw_host_3d_range(0u32, 9u32);
     // 2) ZUI borrows the SAME open render pass to overlay HUD
@@ -4574,7 +4827,7 @@ pub fn run_borrowed_pass_3d_hud(shader_dir: [u8]^, width: u32, height: u32) -> G
     let prep2 = zui.prepare_prepared_batches_before_pass(host.cmd_buf, hud_batches^, hud_dl.masks.as_slice(), t2, false);
     if !prep2.valid { zui.destroy(); host.destroy(); return GpuRenderResult.failed(12); }
 
-    host.begin_render_pass(18.0f32 / 255.0f32, 24.0f32 / 255.0f32, 48.0f32 / 255.0f32, 1.0f32);
+    host.begin_render_pass(sky_r, sky_g, sky_b, 1.0f32);
     host.draw_host_3d_range(0u32, 9u32);
     if !zui.record_into_borrowed_render_pass(host.cmd_buf, width, height, prep2^) {
         let _ = zui.cancel_prepared_frame(prep2.lease);
@@ -4590,7 +4843,14 @@ pub fn run_borrowed_pass_3d_hud(shader_dir: [u8]^, width: u32, height: u32) -> G
         zui.destroy(); host.destroy(); return GpuRenderResult.failed(15);
     }
     let _ = dev_state.complete_ticket(t2);
-    let rgba = host.readback_rgba();
+    let raw = host.readback_raw_pixels();
+    let rgba = convert_rgba_to_display_srgb8_with_order(
+        raw.as_slice(),
+        width,
+        height,
+        host.color_encoding,
+        host.channel_order
+    );
     let f2_t1 = monotonic_now_ns();
 
     let out = GpuRenderResult {
@@ -4599,7 +4859,10 @@ pub fn run_borrowed_pass_3d_hud(shader_dir: [u8]^, width: u32, height: u32) -> G
         width: width,
         height: height,
         target_format: host.color_format,
+        target_encoding: host.color_encoding,
+        channel_order: host.channel_order,
         adapter: clone_adapter_info(host.adapter^),
+        raw_pixels: raw,
         rgba_pixels: rgba,
         cold_pipeline_create_us: zui.cold_pipeline_create_us,
         cold_frame_total_us: if f1_t1 >= f1_t0 { (f1_t1 - f1_t0) / 1000u64 } else { 0u64 },
@@ -4708,14 +4971,18 @@ pub fn verify_mode1_batch_result(res: GpuRenderResult^) -> i32 {
     let clip_in = sample_pixel(res, 100u32, 90u32);
     if !pixel_near(clip_in, 242u8, 92u8, 46u8, 8) { return 13; }
 
-    // 3. Premultiplied alpha blending proved:
-    //    Teal-only pixel at (235, 60): (0, 166, 184)
-    //    Overlap of 50%-alpha rose (240, 61, 122, a=0.5) over teal (0, 166, 184) at (320, 115):
-    //    expected = 0.5*(240,61,122) + 0.5*(0,166,184) = (120, 114, 153)!
+    // 3. Premultiplied linear-light alpha blending proved (v0.6.2 §5.4):
+    //    Teal-only pixel at (235, 60): sRGB(0, 166, 184)
+    //    Overlap of 50%-alpha rose sRGB(240, 61, 122, a=128) over teal sRGB(0, 166, 184) at (320, 115):
+    //    Blended in linear light and encoded once to sRGB8 by VK_FORMAT_R8G8B8A8_SRGB -> matches
+    //    `semi_rose.over(teal).to_srgb8_straight()` == (177, 127, 157)!
     let teal_only = sample_pixel(res, 235u32, 60u32);
-    if !pixel_near(teal_only, 0u8, 166u8, 184u8, 8) { return 14; }
+    if !pixel_near(teal_only, 0u8, 166u8, 184u8, 4) { return 14; }
+    let teal_lin = zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(0u8, 166u8, 184u8));
+    let rose_lin = zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgba(240u8, 61u8, 122u8, 128u8));
+    let exp_blend = rose_lin.over(teal_lin).to_srgb8_straight();
     let blended = sample_pixel(res, 320u32, 115u32);
-    if !pixel_near(blended, 120u8, 114u8, 153u8, 12) { return 15; }
+    if !pixel_near(blended, exp_blend.r, exp_blend.g, exp_blend.b, 4) { return 15; }
 
     // 4. Prepared glyph atlas quads visibly rendered on GPU inside caption pill (54..395, 215..265)
     let bright_glyph_px = count_bright_pixels_in_rect(res, 54u32, 215u32, 395u32, 265u32, 420);
@@ -4795,33 +5062,186 @@ fn push_decimal_u64(out: Vec<u8>~, v: u64) {
     }
 }
 
-pub fn write_result_ppm(res: GpuRenderResult^, path: [u8]^) -> bool {
-    if !res.ok || res.width == 0u32 || res.height == 0u32 { return false; }
-    let count = i64(res.width) * i64(res.height);
-    let s = res.rgba_pixels.as_slice();
-    if s.len() < count * 4 { return false; }
-
+// Normalizes raw 4-byte-per-pixel target bytes into [R, G, B, A] channel order ONCE:
+//   - `TargetChannelOrder.Rgba`: preserves [R, G, B, A].
+//   - `TargetChannelOrder.Bgra`: swizzles [B, G, R, A] -> [R, G, B, A].
+// Numeric channel encoding (Srgb8 vs LinearUnorm8) is preserved untouched.
+pub fn normalize_target_pixels_to_rgba(
+    raw: [u8]^,
+    width: u32,
+    height: u32,
+    channel_order: TargetChannelOrder
+) -> Vec<u8> {
     var out: Vec<u8> = Vec.new();
-    let _ = out.reserve(32 + count * 3);
-    out.push(80u8); // 'P'
-    out.push(54u8); // '6'
-    out.push(10u8); // '\n'
-    push_decimal_u64(out~, u64(res.width));
-    out.push(32u8);
-    push_decimal_u64(out~, u64(res.height));
-    out.push(10u8);
-    out.push(50u8); out.push(53u8); out.push(53u8); out.push(10u8); // "255\n"
+    if width == 0u32 || height == 0u32 { return out; }
+    let count = i64(width) * i64(height);
+    if raw.len() < count * 4 { return out; }
+    let _ = out.reserve(count * 4);
+    let is_bgra = target_channel_order_eq(channel_order, TargetChannelOrder.Bgra);
 
     var i: i64 = 0;
     while i < count {
         let at = i * 4;
-        out.push(s[at]);
-        out.push(s[at + 1]);
-        out.push(s[at + 2]);
+        if is_bgra {
+            out.push(raw[at + 2]);
+            out.push(raw[at + 1]);
+            out.push(raw[at]);
+            out.push(raw[at + 3]);
+        } else {
+            out.push(raw[at]);
+            out.push(raw[at + 1]);
+            out.push(raw[at + 2]);
+            out.push(raw[at + 3]);
+        }
         i += 1;
     }
-    return fs.write_bytes(path, out.as_slice()) match {
+    return out;
+}
+
+// Converts raw framebuffer bytes into display sRGB8 RGBA bytes with explicit encoding & channel order:
+//   - `TargetChannelOrder.Bgra`: swaps B <-> R ONCE into [R, G, B, A].
+//   - `TargetColorEncoding.Srgb8`: copies sRGB8 RGB without double-encoding!
+//   - `TargetColorEncoding.LinearUnorm8`: applies IEC 61966-2-1 linear->sRGB to RGB ONCE (alpha stays linear).
+pub fn convert_rgba_to_display_srgb8_with_order(
+    raw: [u8]^,
+    width: u32,
+    height: u32,
+    encoding: TargetColorEncoding,
+    channel_order: TargetChannelOrder
+) -> Vec<u8> {
+    var out: Vec<u8> = Vec.new();
+    if width == 0u32 || height == 0u32 { return out; }
+    let count = i64(width) * i64(height);
+    if raw.len() < count * 4 { return out; }
+    let _ = out.reserve(count * 4);
+    let already_srgb = target_color_encoding_eq(encoding, TargetColorEncoding.Srgb8);
+    let is_bgra = target_channel_order_eq(channel_order, TargetChannelOrder.Bgra);
+
+    var i: i64 = 0;
+    while i < count {
+        let at = i * 4;
+        let r_raw = if is_bgra { raw[at + 2] } else { raw[at] };
+        let g_raw = raw[at + 1];
+        let b_raw = if is_bgra { raw[at] } else { raw[at + 2] };
+        let a_raw = raw[at + 3];
+        if already_srgb {
+            out.push(r_raw);
+            out.push(g_raw);
+            out.push(b_raw);
+            out.push(a_raw);
+        } else {
+            out.push(linear_unorm8_to_srgb8_channel(r_raw));
+            out.push(linear_unorm8_to_srgb8_channel(g_raw));
+            out.push(linear_unorm8_to_srgb8_channel(b_raw));
+            out.push(a_raw);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+pub fn convert_rgba_to_display_srgb8(
+    rgba: [u8]^,
+    width: u32,
+    height: u32,
+    encoding: TargetColorEncoding
+) -> Vec<u8> {
+    return convert_rgba_to_display_srgb8_with_order(
+        rgba,
+        width,
+        height,
+        encoding,
+        TargetChannelOrder.Rgba
+    );
+}
+
+// Encodes raw framebuffer bytes as binary P6 PPM (RGB) for display inspection:
+//   - `TargetChannelOrder.Bgra`: swaps B <-> R ONCE into RGB order.
+//   - `TargetColorEncoding.Srgb8`: writes sRGB8 RGB bytes directly (ZERO double-encoding!).
+//   - `TargetColorEncoding.LinearUnorm8`: converts linear UNORM8 -> sRGB8 ONCE via `zui_abi` IEC 61966-2-1.
+pub fn encode_display_srgb_ppm_with_order(
+    raw: [u8]^,
+    width: u32,
+    height: u32,
+    encoding: TargetColorEncoding,
+    channel_order: TargetChannelOrder
+) -> Vec<u8> {
+    var out: Vec<u8> = Vec.new();
+    if width == 0u32 || height == 0u32 { return out; }
+    let count = i64(width) * i64(height);
+    if raw.len() < count * 4 { return out; }
+
+    let _ = out.reserve(32 + count * 3);
+    out.push(80u8); // 'P'
+    out.push(54u8); // '6'
+    out.push(10u8); // '\n'
+    push_decimal_u64(out~, u64(width));
+    out.push(32u8);
+    push_decimal_u64(out~, u64(height));
+    out.push(10u8);
+    out.push(50u8); out.push(53u8); out.push(53u8); out.push(10u8); // "255\n"
+
+    let already_srgb = target_color_encoding_eq(encoding, TargetColorEncoding.Srgb8);
+    let is_bgra = target_channel_order_eq(channel_order, TargetChannelOrder.Bgra);
+    var i: i64 = 0;
+    while i < count {
+        let at = i * 4;
+        let r_raw = if is_bgra { raw[at + 2] } else { raw[at] };
+        let g_raw = raw[at + 1];
+        let b_raw = if is_bgra { raw[at] } else { raw[at + 2] };
+        if already_srgb {
+            out.push(r_raw);
+            out.push(g_raw);
+            out.push(b_raw);
+        } else {
+            out.push(linear_unorm8_to_srgb8_channel(r_raw));
+            out.push(linear_unorm8_to_srgb8_channel(g_raw));
+            out.push(linear_unorm8_to_srgb8_channel(b_raw));
+        }
+        i += 1;
+    }
+    return out;
+}
+
+pub fn encode_display_srgb_ppm(
+    rgba: [u8]^,
+    width: u32,
+    height: u32,
+    encoding: TargetColorEncoding
+) -> Vec<u8> {
+    return encode_display_srgb_ppm_with_order(
+        rgba,
+        width,
+        height,
+        encoding,
+        TargetChannelOrder.Rgba
+    );
+}
+
+pub fn write_display_ppm(
+    raw: [u8]^,
+    width: u32,
+    height: u32,
+    encoding: TargetColorEncoding,
+    channel_order: TargetChannelOrder,
+    path: [u8]^
+) -> bool {
+    let ppm = encode_display_srgb_ppm_with_order(raw, width, height, encoding, channel_order);
+    if ppm.len() == 0 { return false; }
+    return fs.write_bytes(path, ppm.as_slice()) match {
         .ok(_) => { true }
         .err(_) => { false }
     };
+}
+
+pub fn write_result_ppm(res: GpuRenderResult^, path: [u8]^) -> bool {
+    if !res.ok || res.width == 0u32 || res.height == 0u32 { return false; }
+    return write_display_ppm(
+        res.raw_pixels.as_slice(),
+        res.width,
+        res.height,
+        res.target_encoding,
+        res.channel_order,
+        path
+    );
 }
