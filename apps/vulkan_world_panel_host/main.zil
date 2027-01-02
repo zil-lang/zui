@@ -7,7 +7,7 @@
 //   3D foreground copper occluder pillar.
 //
 // CLI:
-//   --out-dir <dir>       Export Frame 1..4 real GPU readback P6 PPMs into <dir>
+//   --out-dir <dir>       Export Frame 1..5 real GPU readback P6 PPMs into <dir>
 //   --shader-dir <path>   Override directory containing compiled *.spv binaries
 
 import std.env as env;
@@ -144,6 +144,74 @@ fn count_diff_pixels(a: [u8]^, b: [u8]^, w: u32, h: u32, thresh: i64) -> i64 {
 }
 
 // ============================================================================
+// Visible-Frame Picking Snapshot (`VisibleFramePickSnapshot`)
+//   Immutable geometry + camera snapshot captured ONLY when a 3D frame finishes
+//   rendering and presenting on the GPU. Pointer raycasts MUST pick strictly
+//   against this snapshot — NEVER against unrendered pending camera/panel state.
+// ============================================================================
+
+pub struct VisibleFramePickSnapshot {
+    pub valid: bool,
+    pub frame_seq: u64,
+    pub scene_width: u32,
+    pub scene_height: u32,
+    pub camera_eye: zui_gfx.Vec3,
+    pub camera_target: zui_gfx.Vec3,
+    pub view_proj: zui_gfx.Mat4,
+    pub inv_view_proj: zui_gfx.Mat4,
+    pub panel: zui_gfx.WorldPanel3D,
+    pub occluders: Vec<zui_gfx.Aabb3>,
+}
+
+impl VisibleFramePickSnapshot {
+    pub fn empty() -> VisibleFramePickSnapshot {
+        return VisibleFramePickSnapshot {
+            valid: false,
+            frame_seq: 0u64,
+            scene_width: 0u32,
+            scene_height: 0u32,
+            camera_eye: zui_gfx.Vec3.zero(),
+            camera_target: zui_gfx.Vec3.zero(),
+            view_proj: zui_gfx.Mat4.identity(),
+            inv_view_proj: zui_gfx.Mat4.identity(),
+            panel: zui_gfx.WorldPanel3D.from_yaw(zui_gfx.Vec3.zero(), 0.0, 0.0, 0.0, 0.0, 0.0, false),
+            occluders: Vec.new(),
+        };
+    }
+
+    pub fn project_panel_logical_to_screen(self^, lx: f64, ly: f64) -> zui_gfx.ScreenProjectResult {
+        if !self.valid || self.scene_width == 0u32 || self.scene_height == 0u32 {
+            return zui_gfx.ScreenProjectResult { visible: false, px: 0.0, py: 0.0, ndc_z: -1.0 };
+        }
+        let wp = self.panel.logical_to_world(lx, ly);
+        return zui_gfx.project_world_point_to_screen(
+            wp,
+            self.view_proj,
+            f64(self.scene_width),
+            f64(self.scene_height)
+        );
+    }
+
+    pub fn pick_screen_pixel(self^, px: f64, py: f64) -> zui_gfx.WorldPickResult {
+        if !self.valid || self.scene_width == 0u32 || self.scene_height == 0u32 {
+            return zui_gfx.WorldPickResult.miss();
+        }
+        let ray = zui_gfx.screen_pixel_to_world_ray(
+            px,
+            py,
+            f64(self.scene_width),
+            f64(self.scene_height),
+            self.inv_view_proj
+        );
+        return zui_gfx.pick_world_panel_with_occluders(
+            ray,
+            self.panel,
+            self.occluders.as_slice()
+        );
+    }
+}
+
+// ============================================================================
 // World-Space 3D UI Session (`WorldPanel3DSession`)
 // ============================================================================
 
@@ -151,6 +219,7 @@ pub struct WorldClickOutcome {
     pub pick: zui_gfx.WorldPickResult,
     pub dispatched_to_panel: bool,
     pub action: sp.SettingsActionResult,
+    pub snapshot_frame_seq: u64,
 }
 
 pub struct WorldFrameReport {
@@ -207,6 +276,7 @@ pub struct WorldPanel3DSession {
     pub fov_y_rad: f64,
     pub near_z: f64,
     pub far_z: f64,
+    pub last_visible_pick: VisibleFramePickSnapshot,
 
     pub env_rev: u64,
     pub frames_rendered: u64,
@@ -282,6 +352,7 @@ impl WorldPanel3DSession {
             fov_y_rad: 0.7853981633974483, // 45 deg
             near_z: 0.1,
             far_z: 50.0,
+            last_visible_pick: VisibleFramePickSnapshot.empty(),
             env_rev: 1u64,
             frames_rendered: 0u64,
             next_pointer_seq: 1u64,
@@ -308,12 +379,22 @@ impl WorldPanel3DSession {
         return proj.mul(view);
     }
 
+    // Mutates pending camera parameters for the NEXT `render_frame()`.
+    // Intentionally does NOT update `self.last_visible_pick` until that frame finishes rendering.
     pub fn set_camera(self~, eye: zui_gfx.Vec3, target: zui_gfx.Vec3) {
         self.cam_eye = eye;
         self.cam_target = target;
     }
 
+    // Projects a panel logical coordinate onto screen space using ONLY the last actually
+    // rendered & presented visible frame snapshot (`self.last_visible_pick`).
     pub fn project_panel_logical_to_screen(self^, lx: f64, ly: f64) -> zui_gfx.ScreenProjectResult {
+        return self.last_visible_pick.project_panel_logical_to_screen(lx, ly);
+    }
+
+    // Projects a panel logical coordinate using the pending (potentially unrendered) camera/panel.
+    // Useful for diagnostics and testing stale-camera rejection before `render_frame()`.
+    pub fn project_pending_panel_logical_to_screen(self^, lx: f64, ly: f64) -> zui_gfx.ScreenProjectResult {
         let wp = self.panel.logical_to_world(lx, ly);
         return zui_gfx.project_world_point_to_screen(
             wp,
@@ -321,6 +402,36 @@ impl WorldPanel3DSession {
             f64(self.host.scene_width),
             f64(self.host.scene_height)
         );
+    }
+
+    fn capture_visible_frame_pick_snapshot(self~, rendered_vp: zui_gfx.Mat4) {
+        rendered_vp.invert() match {
+            Option.Some(inv_vp) => {
+                var occs_copy: Vec<zui_gfx.Aabb3> = Vec.new();
+                let occs = self.occluders.as_slice();
+                let _ = occs_copy.reserve(occs.len());
+                var i: i64 = 0;
+                while i < occs.len() {
+                    occs_copy.push(occs[i]);
+                    i += 1;
+                }
+                self.last_visible_pick = VisibleFramePickSnapshot {
+                    valid: true,
+                    frame_seq: self.frames_rendered,
+                    scene_width: self.host.scene_width,
+                    scene_height: self.host.scene_height,
+                    camera_eye: self.cam_eye,
+                    camera_target: self.cam_target,
+                    view_proj: rendered_vp,
+                    inv_view_proj: inv_vp,
+                    panel: self.panel,
+                    occluders: occs_copy,
+                };
+            }
+            Option.None() => {
+                self.last_visible_pick = VisibleFramePickSnapshot.empty();
+            }
+        };
     }
 
     pub fn node_rect(self~, node_id: u64) -> zui_abi.RectF {
@@ -335,33 +446,31 @@ impl WorldPanel3DSession {
         return self.workbench.tree.nodes.as_slice()[idx].rect;
     }
 
-    // Shoots a genuine 3D world ray from screen pixel `(px, py)` against the angled 3D panel
-    // AND all 3D scene AABB occluders (`pick_world_panel_with_occluders`):
+    // Shoots a genuine 3D world ray from screen pixel `(px, py)` STRICTLY against
+    // `self.last_visible_pick` (the last actually rendered & presented frame's camera,
+    // panel transform, and 3D AABB occluders — NEVER pending unrendered camera state!):
+    //   - If no visible frame has been presented yet (`!self.last_visible_pick.valid`): REJECTS cleanly
     //   - If occluded (`occluder_t < panel_t`): REJECTS click cleanly (0 state mutation on SettingsWorkbench!)
     //   - If unoccluded hit: converts `(u, v) -> (logical_x, logical_y)` and dispatches real pointer
     //     press + release into `self.workbench`!
     pub fn dispatch_screen_click(self~, px: f64, py: f64) -> WorldClickOutcome {
-        let vp = self.view_proj();
-        let inv_vp = vp.invert() match {
-            Option.Some(m) => m,
-            Option.None() => {
-                return WorldClickOutcome {
-                    pick: zui_gfx.WorldPickResult.miss(),
-                    dispatched_to_panel: false,
-                    action: sp.SettingsActionResult.none(),
-                };
-            }
-        };
-        let ray = zui_gfx.screen_pixel_to_world_ray(
-            px, py, f64(self.host.scene_width), f64(self.host.scene_height), inv_vp
-        );
-        let pick = zui_gfx.pick_world_panel_with_occluders(ray, self.panel, self.occluders.as_slice());
+        if !self.last_visible_pick.valid {
+            return WorldClickOutcome {
+                pick: zui_gfx.WorldPickResult.miss(),
+                dispatched_to_panel: false,
+                action: sp.SettingsActionResult.none(),
+                snapshot_frame_seq: 0u64,
+            };
+        }
+        let snap_seq = self.last_visible_pick.frame_seq;
+        let pick = self.last_visible_pick.pick_screen_pixel(px, py);
         if pick.occluded {
             self.occluded_clicks_rejected += 1u64;
             return WorldClickOutcome {
                 pick: pick,
                 dispatched_to_panel: false,
                 action: sp.SettingsActionResult.none(),
+                snapshot_frame_seq: snap_seq,
             };
         }
         if !pick.hit_panel {
@@ -369,10 +478,16 @@ impl WorldPanel3DSession {
                 pick: pick,
                 dispatched_to_panel: false,
                 action: sp.SettingsActionResult.none(),
+                snapshot_frame_seq: snap_seq,
             };
         }
 
-        let env = self.ui_layout_env();
+        let env = zui_abi.LayoutEnv.desktop(
+            self.last_visible_pick.panel.logical_width,
+            self.last_visible_pick.panel.logical_height,
+            1.0,
+            self.env_rev
+        );
         let pt = zui_abi.PointF.new(pick.logical_x, pick.logical_y);
         let seq = self.next_pointer_seq;
         self.next_pointer_seq += 1u64;
@@ -392,6 +507,7 @@ impl WorldPanel3DSession {
             pick: pick,
             dispatched_to_panel: true,
             action: act,
+            snapshot_frame_seq: snap_seq,
         };
     }
 
@@ -453,7 +569,8 @@ impl WorldPanel3DSession {
 
         // 5. Pass 2: Render 3D perspective world scene (768x480 R8G8B8A8_SRGB + D32_SFLOAT depth):
         //    Draws floor & foreground copper occluder pillar FIRST, then angled textured 3D UI panel SECOND!
-        self.host.render_3d_world_pass(self.view_proj());
+        let rendered_vp = self.view_proj();
+        self.host.render_3d_world_pass(rendered_vp);
 
         // 6. Copy 3D scene color target -> readback buffer, submit ONCE, wait fence, reclaim slot & ticket!
         if !self.dev_state.submit_ticket(ticket_id) {
@@ -465,6 +582,9 @@ impl WorldPanel3DSession {
         }
         let _ = self.dev_state.complete_ticket(ticket_id);
         self.frames_rendered += 1u64;
+
+        // 7. Capture immutable visible-frame picking snapshot ONLY AFTER GPU submission & presentation finish!
+        self.capture_visible_frame_pick_snapshot(rendered_vp);
 
         let rgba = self.host.readback_scene_rgba();
         let t1 = zui_vk.monotonic_now_ns();
@@ -486,6 +606,7 @@ impl WorldPanel3DSession {
     }
 
     pub fn shutdown(self~) -> zui_vk.RendererDestroyStatus {
+        self.last_visible_pick = VisibleFramePickSnapshot.empty();
         let st = self.zui.try_destroy();
         let _ = self.host.destroy();
         self.initialized = false;
@@ -494,7 +615,9 @@ impl WorldPanel3DSession {
 }
 
 // ============================================================================
-// 4-Frame Interactive World-Space 3D UI Panel Scenario & Verification
+// 5-Frame Interactive World-Space 3D UI Panel Scenario & Verification
+//   (Frame 4 renders the orbited camera FIRST so `last_visible_pick` reflects
+//    the presented perspective before dispatching the Frame 4->5 theme click!)
 // ============================================================================
 
 pub struct WorldSessionSummary {
@@ -532,7 +655,12 @@ pub struct WorldSessionSummary {
     pub f3_occluded_pillar_px: zui_vk.RgbaPixel,
     pub f3_degraded_glyphs: u64,
 
-    // Frame 4 orbited camera + second unoccluded raycast click -> light theme
+    // Frame 4->5 orbited camera rendered FIRST, then unoccluded raycast click -> light theme
+    pub f4_pre_render_snapshot_seq: u64,
+    pub f4_post_render_snapshot_seq: u64,
+    pub f4_click_snapshot_seq: u64,
+    pub f4_orbited_view_degraded_glyphs: u64,
+    pub f4_dark_theme_before_click: bool,
     pub f4_click_hit_panel: bool,
     pub f4_click_occluded: bool,
     pub f4_roundtrip_err_px: f64,
@@ -592,6 +720,11 @@ impl WorldSessionSummary {
             f3_diff_vs_f1: 0,
             f3_occluded_pillar_px: z,
             f3_degraded_glyphs: 0u64,
+            f4_pre_render_snapshot_seq: 0u64,
+            f4_post_render_snapshot_seq: 0u64,
+            f4_click_snapshot_seq: 0u64,
+            f4_orbited_view_degraded_glyphs: 0u64,
+            f4_dark_theme_before_click: false,
             f4_click_hit_panel: false,
             f4_click_occluded: false,
             f4_roundtrip_err_px: 0.0,
@@ -711,26 +844,40 @@ pub fn run_world_space_3d_panel_session(shader_dir: [u8]^, out_dir: [u8]^) -> Wo
     let f3_occ_px = sample_rgba(f3.rgba_pixels.as_slice(), sw, sh, u32(zui_abi.f64_floor(sp_occ.px)), u32(zui_abi.f64_floor(sp_occ.py)));
 
     // ------------------------------------------------------------------------
-    // Frame 4: Camera Orbit + Second Unoccluded Raycast Click (`theme_btn`) + Clean Teardown!
+    // Frame 4: Camera Orbit -> RENDER the new perspective FIRST so `last_visible_pick`
+    //          updates to the presented orbited frame BEFORE any click!
     // ------------------------------------------------------------------------
     sess.set_camera(zui_gfx.Vec3.new(1.15, 0.42, 2.95), zui_gfx.Vec3.new(0.0, 0.12, 0.0));
+    let f4_pre_snap_seq = sess.last_visible_pick.frame_seq;
+    let f4_view = sess.render_frame();
+    if !f4_view.ok { let _ = sess.shutdown(); return WorldSessionSummary.failed(60 + f4_view.error_stage); }
+    if !export_ppm_if_requested(out_dir, "world_frame4_orbited_view.ppm", f4_view.rgba_pixels.as_slice(), sw, sh) {
+        let _ = sess.shutdown();
+        return WorldSessionSummary.failed(69);
+    }
+    let f4_post_snap_seq = sess.last_visible_pick.frame_seq;
+    let dark_before_click = sess.workbench.is_dark_theme();
+
+    // ------------------------------------------------------------------------
+    // Frame 5: Click `theme_btn` on the visible orbited Frame 4 -> Light Theme + Clean Teardown!
+    // ------------------------------------------------------------------------
     let th_cx = theme_rect.x + theme_rect.w * 0.5;
     let th_cy = theme_rect.y + theme_rect.h * 0.5;
     let sp_th = sess.project_panel_logical_to_screen(th_cx, th_cy);
-    if !sp_th.visible { let _ = sess.shutdown(); return WorldSessionSummary.failed(60); }
+    if !sp_th.visible { let _ = sess.shutdown(); return WorldSessionSummary.failed(70); }
     let click4 = sess.dispatch_screen_click(sp_th.px, sp_th.py);
     let f4_err = zui_abi.f64_abs(click4.pick.logical_x - th_cx) + zui_abi.f64_abs(click4.pick.logical_y - th_cy);
     let dark_after_f4 = sess.workbench.is_dark_theme();
     let hr_still_on = sess.workbench.is_high_refresh_enabled();
 
-    let f4 = sess.render_frame();
-    if !f4.ok { let _ = sess.shutdown(); return WorldSessionSummary.failed(70 + f4.error_stage); }
-    if !export_ppm_if_requested(out_dir, "world_frame4_orbited_light.ppm", f4.rgba_pixels.as_slice(), sw, sh) {
+    let f5 = sess.render_frame();
+    if !f5.ok { let _ = sess.shutdown(); return WorldSessionSummary.failed(80 + f5.error_stage); }
+    if !export_ppm_if_requested(out_dir, "world_frame5_orbited_light.ppm", f5.rgba_pixels.as_slice(), sw, sh) {
         let _ = sess.shutdown();
-        return WorldSessionSummary.failed(79);
+        return WorldSessionSummary.failed(89);
     }
     let sp_bg4 = sess.project_panel_logical_to_screen(470.0, 290.0);
-    let f4_bg_px = sample_rgba(f4.rgba_pixels.as_slice(), sw, sh, u32(zui_abi.f64_floor(sp_bg4.px)), u32(zui_abi.f64_floor(sp_bg4.py)));
+    let f4_bg_px = sample_rgba(f5.rgba_pixels.as_slice(), sw, sh, u32(zui_abi.f64_floor(sp_bg4.px)), u32(zui_abi.f64_floor(sp_bg4.py)));
 
     // Capture lifecycle telemetry right before & after clean shutdown
     let in_flight_pre = sess.zui.in_flight_slot_count();
@@ -779,13 +926,18 @@ pub fn run_world_space_3d_panel_session(shader_dir: [u8]^, out_dir: [u8]^) -> Wo
         f3_diff_vs_f1: f3_diff_vs_f1,
         f3_occluded_pillar_px: f3_occ_px,
         f3_degraded_glyphs: f3.degraded_missing_glyphs,
+        f4_pre_render_snapshot_seq: f4_pre_snap_seq,
+        f4_post_render_snapshot_seq: f4_post_snap_seq,
+        f4_click_snapshot_seq: click4.snapshot_frame_seq,
+        f4_orbited_view_degraded_glyphs: f4_view.degraded_missing_glyphs,
+        f4_dark_theme_before_click: dark_before_click,
         f4_click_hit_panel: click4.pick.hit_panel,
         f4_click_occluded: click4.pick.occluded,
         f4_roundtrip_err_px: f4_err,
         f4_dark_theme_after: dark_after_f4,
         f4_high_refresh_still_on: hr_still_on,
         f4_unoccluded_panel_px: f4_bg_px,
-        f4_degraded_glyphs: f4.degraded_missing_glyphs,
+        f4_degraded_glyphs: f5.degraded_missing_glyphs,
         occluded_clicks_rejected: occ_rej,
         panel_clicks_dispatched: pan_disp,
         submitted_frames: submitted,
@@ -808,14 +960,14 @@ pub fn run_world_space_3d_panel_session(shader_dir: [u8]^, out_dir: [u8]^) -> Wo
 
 pub fn verify_world_session_summary(s: WorldSessionSummary^) -> i32 {
     if !s.ok { return 1; }
-    // 1. Strict GPU lifecycle & zero authority violations
+    // 1. Strict GPU lifecycle & zero authority violations (5 frames: initial, occluded, 120Hz, orbited view, orbited light)
     if s.zui_devices_created != 0u64 || s.zui_queues_submitted != 0u64 || s.zui_render_passes_ended != 0u64 {
         return 2;
     }
     if s.in_pass_uploads_total != 0u64 { return 3; }
-    if s.submitted_frames != 4u64 || s.completed_frames != 4u64 || s.reclaimed_slots != 4u64 { return 4; }
-    if s.host_queue_submits != 4u64 || s.in_flight_at_shutdown != 0 { return 5; }
-    if s.gfx_completed_tickets != 4u64 || s.gfx_active_slots != 0 { return 6; }
+    if s.submitted_frames != 5u64 || s.completed_frames != 5u64 || s.reclaimed_slots != 5u64 { return 4; }
+    if s.host_queue_submits != 5u64 || s.in_flight_at_shutdown != 0 { return 5; }
+    if s.gfx_completed_tickets != 5u64 || s.gfx_active_slots != 0 { return 6; }
     if !s.destroy_status_destroyed || !s.destroyed_gpu_resources || !s.host_handles_destroyed { return 7; }
     if s.workbench_tree_rebuilds != 1u64 { return 8; } // Single persistent SettingsWorkbench mounted once!
 
@@ -843,7 +995,11 @@ pub fn verify_world_session_summary(s: WorldSessionSummary^) -> i32 {
     if !pixel_near(s.f3_occluded_pillar_px, 235u8, 118u8, 42u8, 12) { return 34; }
     if s.f3_degraded_glyphs != 0u64 { return 35; }
 
-    // 5. Frame 4: Orbited camera raycast click flips to light theme & keeps 120Hz!
+    // 5. Frame 4->5: Orbited camera rendered FIRST (snapshot seq 3 -> 4), then click flips to light theme & keeps 120Hz!
+    if s.f4_pre_render_snapshot_seq != 3u64 || s.f4_post_render_snapshot_seq != 4u64 || s.f4_click_snapshot_seq != 4u64 {
+        return 39;
+    }
+    if s.f4_orbited_view_degraded_glyphs != 0u64 || !s.f4_dark_theme_before_click { return 38; }
     if !s.f4_click_hit_panel || s.f4_click_occluded { return 40; }
     if s.f4_roundtrip_err_px > 0.5 { return 41; }
     if s.f4_dark_theme_after || !s.f4_high_refresh_still_on { return 42; }
@@ -892,7 +1048,10 @@ fn print_summary(s: WorldSessionSummary^) {
     let _ = io.println(l4.as_slice());
 
     var l5: Vec<u8> = Vec.new();
-    push_bytes(l5~, "  frame4_orbited_click: theme="); push_bytes(l5~, if s.f4_dark_theme_after { "dark" } else { "light" });
+    push_bytes(l5~, "  frame4_5_orbited_click: snap_seq="); push_u64(l5~, s.f4_pre_render_snapshot_seq);
+    push_bytes(l5~, "->"); push_u64(l5~, s.f4_post_render_snapshot_seq);
+    push_bytes(l5~, " click_snap="); push_u64(l5~, s.f4_click_snapshot_seq);
+    push_bytes(l5~, " theme="); push_bytes(l5~, if s.f4_dark_theme_after { "dark" } else { "light" });
     push_bytes(l5~, " panel_bg="); push_rgb(l5~, s.f4_unoccluded_panel_px);
     push_bytes(l5~, " panel_clicks="); push_u64(l5~, s.panel_clicks_dispatched);
     let _ = io.println(l5.as_slice());
