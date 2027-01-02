@@ -597,6 +597,12 @@ impl SettingsWorkbench {
         self.last_sync_used_incremental = rep.used_incremental_dirty_path;
     }
 
+    fn ensure_layout_ready(self~, env: zui_abi.LayoutEnv^) {
+        if self.pending_layout || self.tree.layout_dirty {
+            let _ = self.sync_state(env, true);
+        }
+    }
+
     // Lightweight post-action incremental sync (runs IMMEDIATELY after any state-mutating action,
     // BEFORE the next event in the same input batch, WITHOUT forcing a full paint or tree rebuild!).
     fn sync_bindings_after_action(self~) {
@@ -617,12 +623,13 @@ impl SettingsWorkbench {
         let tc = rep.text_changed_node_ids.as_slice();
         var ti: i64 = 0;
         while ti < tc.len() {
-            self.pending_text_relayout_ids.push(tc[ti]);
+            self.tree.queue_text_relayout(tc[ti]);
             ti += 1;
         }
         if rep.layout_updates > 0 || rep.needs_layout {
-            self.pending_layout = true;
+            self.tree.mark_layout_dirty();
         }
+        self.pending_layout = self.tree.layout_dirty;
         if rep.needs_paint || rep.paint_only_updates > 0 {
             self.dirty_paint = true;
         }
@@ -649,8 +656,9 @@ impl SettingsWorkbench {
         self.action_invocations += 1u64;
         let rep = self.sync_state(env, false);
         if rep.layout_updates > 0 || rep.needs_layout || zui_abi.f64_abs(clamped - prev_w) > 1.0e-6 {
-            self.pending_layout = true;
+            self.tree.mark_layout_dirty();
         }
+        self.pending_layout = self.tree.layout_dirty;
         return rep;
     }
 
@@ -756,7 +764,7 @@ impl SettingsWorkbench {
             let _ = self.tree.set_node_text(old_nid, string.as_bytes(committed^));
             let clen = string.byte_len(committed^);
             self.tree.set_node_selection(old_nid, clen, clen);
-            self.pending_text_relayout_ids.push(old_nid);
+            self.tree.queue_text_relayout(old_nid);
         }
         self.text_session.revoke();
         self.text_session.preedit = string.empty();
@@ -825,9 +833,7 @@ impl SettingsWorkbench {
         if !self.mounted || self.unmounted {
             return zui_abi.SessionId.invalid();
         }
-        if self.pending_layout {
-            let _ = self.sync_state(env, true);
-        }
+        self.ensure_layout_ready(env);
         let ok = self.focus.focus_node(self.tree~, node_id);
         self.reconcile_focus_and_text_session_with_env(env);
         let _ = zui_controls.sync_semantics_live(self.tree^, self.a11y_tree~);
@@ -850,9 +856,7 @@ impl SettingsWorkbench {
         {
             return zui_abi.RectF.zero();
         }
-        if self.pending_layout {
-            let _ = self.sync_state(env, true);
-        }
+        self.ensure_layout_ready(env);
         let nid = self.ime_focused_node_id;
         let _ = zui_controls.relayout_node_paragraph(self.tree~, nid, env, self.fonts~, self.unicode^);
         let idx = self.tree.find_index_by_node_id(nid);
@@ -1183,7 +1187,7 @@ impl SettingsWorkbench {
             let _ = self.graph.set_bool(self.sig_group_expanded, next_exp);
             let _ = self.tree.set_node_expanded(self.group_toggle_node_id, next_exp);
             let _ = self.tree.set_node_hidden(self.group_body_node_id, !next_exp);
-            self.pending_layout = true;
+            self.pending_layout = self.tree.layout_dirty;
         } else if act.action_id == act_settings_save() {
             let _ = self.commit_save_tx(timestamp_ns);
         } else if act.action_id == act_settings_undo() {
@@ -1209,9 +1213,7 @@ impl SettingsWorkbench {
     pub fn handle_pointer_event(self~, pe: zui_abi.PointerEvent, env: zui_abi.LayoutEnv^) -> SettingsActionResult {
         self.last_env = clone_layout_env(env);
         if !self.mounted || self.unmounted { return SettingsActionResult.none(); }
-        if self.pending_layout {
-            let _ = self.sync_state(env, true);
-        }
+        self.ensure_layout_ready(env);
 
         // Genuine PointerPhase.Down -> Move -> Up drag handling on the slider track/bar!
         let pkey = zui_controls.PointerKey.from_event(pe);
@@ -1307,9 +1309,7 @@ impl SettingsWorkbench {
 
     pub fn sync_semantics_tree(self~, env: zui_abi.LayoutEnv^) -> zui_host.SemanticsUpdateSummary {
         self.last_env = clone_layout_env(env);
-        if self.pending_layout {
-            let _ = self.sync_state(env, true);
-        }
+        self.ensure_layout_ready(env);
         return zui_controls.sync_semantics_live(self.tree^, self.a11y_tree~);
     }
 
@@ -1324,9 +1324,7 @@ impl SettingsWorkbench {
         if !self.mounted || self.unmounted {
             return SettingsActionResult.none();
         }
-        if self.pending_layout {
-            let _ = self.sync_state(env, true);
-        }
+        self.ensure_layout_ready(env);
         let act = self.router.dispatch_semantics_action(self.tree~, self.focus~, self.a11y_tree^, req);
         if !zui_controls.action_status_is_ok(act.status) {
             self.reconcile_focus_and_text_session_with_env(env);
@@ -1371,9 +1369,7 @@ impl SettingsWorkbench {
         if !self.mounted || self.unmounted {
             return SettingsActionResult.none();
         }
-        if self.pending_layout {
-            let _ = self.sync_state(env, true);
-        }
+        self.ensure_layout_ready(env);
         let s_nodes = self.a11y_tree.nodes.as_slice();
         var i: i64 = 0;
         while i < s_nodes.len() {
@@ -1410,9 +1406,7 @@ impl SettingsWorkbench {
         if !self.mounted || self.unmounted {
             return SettingsActionResult.none();
         }
-        if self.pending_layout {
-            let _ = self.sync_state(env, true);
-        }
+        self.ensure_layout_ready(env);
         if !self.is_editable_field_active(node_id) {
             self.reconcile_focus_and_text_session_with_env(env);
             return SettingsActionResult.none();
@@ -1437,8 +1431,8 @@ impl SettingsWorkbench {
         return SettingsActionResult.none();
     }
 
-    // Sync declarative bindings, styles, persistent `pending_layout` flush, and live semantics
-    // with ZERO ZSS re-parse on cached rules!
+    // Sync declarative bindings, fine-grained ZSS styles, persistent `layout_dirty` flush, and live semantics
+    // with O(1) zero-scan static repaint and ZERO ZSS re-parse on cached rules!
     pub fn sync_state(self~, env: zui_abi.LayoutEnv^, allow_full_layout: bool) -> zui_controls.BindingSyncReport {
         self.last_env = clone_layout_env(env);
         let want_tid: u64 = if self.is_dark_theme() { 1u64 } else { 2u64 };
@@ -1453,9 +1447,11 @@ impl SettingsWorkbench {
             active_theme^,
         );
         self.record_sync_report(rep^);
-        if rep.layout_updates > 0 || rep.needs_layout {
-            self.pending_layout = true;
+        if self.pending_layout || rep.layout_updates > 0 || rep.needs_layout {
+            self.tree.mark_layout_dirty();
         }
+        self.pending_layout = self.tree.layout_dirty;
+
         // Revoke any active IME session if an external mutation hid/disabled the focused field!
         if (self.ime_focused_node_id != 0u64 || self.text_session.active)
             && !self.is_editable_field_active(self.ime_focused_node_id)
@@ -1469,32 +1465,25 @@ impl SettingsWorkbench {
             }
         }
 
-        if self.pending_layout && allow_full_layout {
+        if self.tree.layout_dirty && allow_full_layout {
             zui_controls.layout_controls(self.tree~, env, self.styles~, active_theme^, self.fonts~, self.unicode^);
             let _ = zui_controls.sync_semantics(self.tree^, self.a11y_tree~);
             self.pending_text_relayout_ids.clear();
             self.layout_runs += 1u64;
-            self.pending_layout = false;
+            self.pending_layout = self.tree.layout_dirty;
             self.dirty_paint = true;
             if self.ime_focused_node_id != 0u64 && self.is_editable_field_active(self.ime_focused_node_id) {
                 let _ = self.sync_caret_rect(env);
             }
         } else {
             zui_controls.update_styles_for_paint(self.tree~, env, self.styles~, active_theme^);
-            let ptc = self.pending_text_relayout_ids.as_slice();
-            var pti: i64 = 0;
-            while pti < ptc.len() {
-                let _ = zui_controls.relayout_node_paragraph(self.tree~, ptc[pti], env, self.fonts~, self.unicode^);
-                pti += 1;
-            }
+            let _ = self.tree.flush_pending_text_relayouts(
+                rep.text_changed_node_ids.as_slice(),
+                env,
+                self.fonts~,
+                self.unicode^,
+            );
             self.pending_text_relayout_ids.clear();
-
-            let tc = rep.text_changed_node_ids.as_slice();
-            var ti: i64 = 0;
-            while ti < tc.len() {
-                let _ = zui_controls.relayout_node_paragraph(self.tree~, tc[ti], env, self.fonts~, self.unicode^);
-                ti += 1;
-            }
             if rep.semantics_updates > 0 || rep.needs_layout {
                 let _ = zui_controls.sync_semantics_live(self.tree^, self.a11y_tree~);
             }
