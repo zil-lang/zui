@@ -245,8 +245,10 @@ pub fn vk_format_b8g8r8a8_srgb() -> u32 { return 50u32; }
 pub fn vk_format_r16g16b16a16_sfloat() -> u32 { return 97u32; }
 pub fn vk_format_r32_uint() -> u32 { return 98u32; }
 pub fn vk_format_r32_sfloat() -> u32 { return 100u32; }
+pub fn vk_format_r32g32_sfloat() -> u32 { return 103u32; }
 pub fn vk_format_r32g32b32_sfloat() -> u32 { return 106u32; }
 pub fn vk_format_r32g32b32a32_sfloat() -> u32 { return 109u32; }
+pub fn vk_format_d32_sfloat() -> u32 { return 126u32; }
 
 // Explicit render-target color encoding ownership (v0.6.2 §5.4):
 //   - `Srgb8` (e.g. VK_FORMAT_R8G8B8A8_SRGB = 43, VK_FORMAT_B8G8R8A8_SRGB = 50): GPU decodes dst
@@ -299,6 +301,13 @@ pub struct OffscreenColorFormatInfo {
     pub channel_order: TargetChannelOrder,
 }
 
+pub struct VkFormatQueryResult {
+    pub valid: bool,
+    pub bytes_per_pixel: u32,
+    pub encoding: TargetColorEncoding,
+    pub channel_order: TargetChannelOrder,
+}
+
 // Authoritative offscreen color format metadata & validation table.
 // Strictly accepts the 4 supported 4-byte formats (37/43/44/50) and rejects all other formats
 // (including 8B/px R16G16B16A16_SFLOAT = 97 or unknown IDs) BEFORE any Vulkan resources are allocated.
@@ -343,6 +352,24 @@ pub fn inspect_offscreen_color_format(vk_format: u32) -> OffscreenColorFormatInf
     };
 }
 
+pub fn query_offscreen_color_format(fmt: u32) -> VkFormatQueryResult {
+    let info = inspect_offscreen_color_format(fmt);
+    return VkFormatQueryResult {
+        valid: info.supported,
+        bytes_per_pixel: info.bytes_per_pixel,
+        encoding: info.encoding,
+        channel_order: info.channel_order,
+    };
+}
+
+pub fn try_inspect_offscreen_color_format(fmt: u32) -> Option<OffscreenColorFormatInfo> {
+    let info = inspect_offscreen_color_format(fmt);
+    if !info.supported {
+        return Option.<OffscreenColorFormatInfo>.None();
+    }
+    return Option.<OffscreenColorFormatInfo>.Some(info);
+}
+
 pub fn try_encoding_from_vk_format(fmt: u32) -> Option<TargetColorEncoding> {
     let info = inspect_offscreen_color_format(fmt);
     if !info.supported {
@@ -351,12 +378,28 @@ pub fn try_encoding_from_vk_format(fmt: u32) -> Option<TargetColorEncoding> {
     return Option.<TargetColorEncoding>.Some(info.encoding);
 }
 
+pub fn try_channel_order_from_vk_format(fmt: u32) -> Option<TargetChannelOrder> {
+    let info = inspect_offscreen_color_format(fmt);
+    if !info.supported {
+        return Option.<TargetChannelOrder>.None();
+    }
+    return Option.<TargetChannelOrder>.Some(info.channel_order);
+}
+
+// Legacy convenience getters (callers handling untrusted/external VkFormats MUST prefer
+// `try_encoding_from_vk_format` / `try_channel_order_from_vk_format` / `query_offscreen_color_format`).
 pub fn encoding_from_vk_format(fmt: u32) -> TargetColorEncoding {
-    return inspect_offscreen_color_format(fmt).encoding;
+    return try_encoding_from_vk_format(fmt) match {
+        Option.Some(enc) => enc,
+        Option.None() => TargetColorEncoding.LinearUnorm8,
+    };
 }
 
 pub fn channel_order_from_vk_format(fmt: u32) -> TargetChannelOrder {
-    return inspect_offscreen_color_format(fmt).channel_order;
+    return try_channel_order_from_vk_format(fmt) match {
+        Option.Some(ord) => ord,
+        Option.None() => TargetChannelOrder.Rgba,
+    };
 }
 
 pub fn vk_format_label(fmt: u32) -> [u8]^ {
@@ -940,6 +983,67 @@ pub struct Host3DVertex {
     pub g: f32,
     pub b: f32,
     pub a: f32,
+}
+
+// Verified Linux x86_64 C11 layout (28B, align 4) matching <vulkan/vulkan_core.h>
+pub struct VkStencilOpState {
+    pub fail_op: u32,
+    pub pass_op: u32,
+    pub depth_fail_op: u32,
+    pub compare_op: u32,
+    pub compare_mask: u32,
+    pub write_mask: u32,
+    pub reference: u32,
+}
+
+impl VkStencilOpState {
+    pub fn zero() -> VkStencilOpState {
+        return VkStencilOpState {
+            fail_op: 0u32,
+            pass_op: 0u32,
+            depth_fail_op: 0u32,
+            compare_op: 0u32,
+            compare_mask: 0u32,
+            write_mask: 0u32,
+            reference: 0u32,
+        };
+    }
+}
+
+// Verified Linux x86_64 C11 layout (104B, align 8) matching <vulkan/vulkan_core.h>
+pub struct VkPipelineDepthStencilStateCreateInfo {
+    pub s_type: u32,
+    pub p_next: c_handle,
+    pub flags: u32,
+    pub depth_test_enable: u32,
+    pub depth_write_enable: u32,
+    pub depth_compare_op: u32,
+    pub depth_bounds_test_enable: u32,
+    pub stencil_test_enable: u32,
+    pub front: VkStencilOpState,
+    pub back: VkStencilOpState,
+    pub min_depth_bounds: f32,
+    pub max_depth_bounds: f32,
+}
+
+// 48B #[align(16)] vertex matching `shaders/world_panel_3d.vert`:
+//   location 0 (offset  0): vec3 in_pos   (+ 4B _pad0)
+//   location 1 (offset 16): vec4 in_color (linear-light RGBA)
+//   location 2 (offset 32): vec2 in_uv    (+ 8B _pad1/_pad2)
+#[align(16)]
+pub struct WorldPanel3DVertex {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub _pad0: f32,
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
+    pub u: f32,
+    pub v: f32,
+    pub _pad1: f32,
+    pub _pad2: f32,
 }
 
 // ============================================================================
@@ -2279,6 +2383,14 @@ fn mix_renderer_id(seed0: u64, seed1: u64, seed2: u64, seed3: u64, seed4: u64) -
 }
 
 impl ZuiVulkanRenderer {
+    pub fn try_target_encoding(self^) -> Option<TargetColorEncoding> {
+        return try_encoding_from_vk_format(self.color_format);
+    }
+
+    pub fn try_target_channel_order(self^) -> Option<TargetChannelOrder> {
+        return try_channel_order_from_vk_format(self.color_format);
+    }
+
     pub fn target_encoding(self^) -> TargetColorEncoding {
         return encoding_from_vk_format(self.color_format);
     }
@@ -2317,6 +2429,7 @@ impl ZuiVulkanRenderer {
         shader_dir: [u8]^,
         explicit_renderer_id: u64
     ) -> ZuiVulkanRenderer {
+        let fmt_info = inspect_offscreen_color_format(color_format);
         let dt_opt = VkZuiDeviceTable.load(p_get_dev_proc, borrowed_device);
         let dev_id_raw = c_handle_to_u64(borrowed_device);
         let dev_id = if dev_id_raw != 0u64 { dev_id_raw } else { 1u64 };
@@ -2371,8 +2484,9 @@ impl ZuiVulkanRenderer {
             cancelled_frames: 0u64,
             submit_failed_frames: 0u64,
         };
-        // Explicit runtime endianness + 64B stride + 16B alignment guard (never silently assume!)
-        if !zui_gfx.verify_gpu_instance_abi_layout()
+        // Explicit runtime endianness + 64B stride + 16B alignment + supported format guard!
+        if !fmt_info.supported
+            || !zui_gfx.verify_gpu_instance_abi_layout()
             || borrowed_device == c_null()
             || borrowed_render_pass == 0u64
         {
@@ -3566,6 +3680,324 @@ impl VkHostDeviceTable {
     }
 }
 
+// ============================================================================
+// Offscreen Sampleable UI Texture Target (`VkSampleableUiTarget`)
+//   Creates a host-owned color target (`COLOR_ATTACHMENT | SAMPLED | TRANSFER_SRC`)
+//   with `VkImageView`, linear `CLAMP_TO_EDGE` `VkSampler`, `VkFramebuffer`, and a
+//   `VkRenderPass` whose `finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL (5)`
+//   so the host's subsequent 3D render pass can sample the live rendered ZUI texture
+//   directly in-place with ZERO extra GPU copy!
+// ============================================================================
+
+pub struct VkSampleableUiTarget {
+    pub ready: bool,
+    pub width: u32,
+    pub height: u32,
+    pub format: u32,
+    pub encoding: TargetColorEncoding,
+    pub channel_order: TargetChannelOrder,
+    pub image: u64,
+    pub mem: u64,
+    pub view: u64,
+    pub sampler: u64,
+    pub render_pass: u64,
+    pub framebuffer: u64,
+}
+
+impl VkSampleableUiTarget {
+    pub fn empty() -> VkSampleableUiTarget {
+        return VkSampleableUiTarget {
+            ready: false,
+            width: 0u32,
+            height: 0u32,
+            format: vk_format_r8g8b8a8_srgb(),
+            encoding: TargetColorEncoding.Srgb8,
+            channel_order: TargetChannelOrder.Rgba,
+            image: 0u64,
+            mem: 0u64,
+            view: 0u64,
+            sampler: 0u64,
+            render_pass: 0u64,
+            framebuffer: 0u64,
+        };
+    }
+
+    pub fn has_any_handles(self^) -> bool {
+        return self.image != 0u64
+            || self.mem != 0u64
+            || self.view != 0u64
+            || self.sampler != 0u64
+            || self.render_pass != 0u64
+            || self.framebuffer != 0u64;
+    }
+
+    pub fn descriptor_image_info(self^) -> VkDescriptorImageInfo {
+        return VkDescriptorImageInfo {
+            sampler: self.sampler,
+            image_view: self.view,
+            image_layout: 5u32, // VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+        };
+    }
+
+    pub fn create(
+        dt: VkZuiDeviceTable^,
+        hdt: VkHostDeviceTable^,
+        dev: c_handle,
+        mem_props: VkMemoryPropsRaw^,
+        width: u32,
+        height: u32,
+        color_format: u32
+    ) -> VkSampleableUiTarget {
+        var out = VkSampleableUiTarget.empty();
+        let fmt_q = query_offscreen_color_format(color_format);
+        if !fmt_q.valid || fmt_q.bytes_per_pixel != 4u32 || width == 0u32 || height == 0u32 || dev == c_null() {
+            return out;
+        }
+        out.width = width;
+        out.height = height;
+        out.format = color_format;
+        out.encoding = fmt_q.encoding;
+        out.channel_order = fmt_q.channel_order;
+
+        // 1. VkImage with COLOR_ATTACHMENT (16) | SAMPLED (4) | TRANSFER_SRC (1) = 21
+        var ici = VkImageCreateInfo {
+            s_type: 14u32,
+            p_next: c_null(),
+            flags: 0u32,
+            image_type: 1u32, // VK_IMAGE_TYPE_2D
+            format: color_format,
+            extent: VkExtent3D { width: width, height: height, depth: 1u32 },
+            mip_levels: 1u32,
+            array_layers: 1u32,
+            samples: 1u32,
+            tiling: 0u32, // OPTIMAL
+            usage: 21u32, // COLOR_ATTACHMENT | SAMPLED | TRANSFER_SRC
+            sharing_mode: 0u32,
+            queue_family_index_count: 0u32,
+            p_queue_family_indices: c_null(),
+            initial_layout: 0u32, // UNDEFINED
+        };
+        var rc: i32 = -1;
+        trust { rc = (dt.create_image)(dev, ici.^&, c_null(), out.image.~&); }
+        if rc != 0 {
+            out.destroy(dt, hdt, dev);
+            return out;
+        }
+
+        // 2. Allocate & bind memory
+        var reqs = VkMemoryRequirements { size: 0u64, alignment: 0u64, memory_type_bits: 0u32 };
+        trust { (dt.get_img_mem_reqs)(dev, out.image, reqs.~&); }
+        var mem_idx = mem_props.find_memory_type(reqs.memory_type_bits, 1u32);
+        if mem_idx < 0 { mem_idx = mem_props.find_memory_type(reqs.memory_type_bits, 0u32); }
+        if mem_idx < 0 {
+            out.destroy(dt, hdt, dev);
+            return out;
+        }
+        var mai = VkMemoryAllocateInfo {
+            s_type: 5u32,
+            p_next: c_null(),
+            allocation_size: reqs.size,
+            memory_type_index: u32(mem_idx),
+        };
+        trust { rc = (dt.alloc_memory)(dev, mai.^&, c_null(), out.mem.~&); }
+        if rc != 0 {
+            out.destroy(dt, hdt, dev);
+            return out;
+        }
+        trust { rc = (dt.bind_img_mem)(dev, out.image, out.mem, 0u64); }
+        if rc != 0 {
+            out.destroy(dt, hdt, dev);
+            return out;
+        }
+
+        // 3. VkImageView
+        var ivci = VkImageViewCreateInfo {
+            s_type: 15u32,
+            p_next: c_null(),
+            flags: 0u32,
+            image: out.image,
+            view_type: 1u32, // 2D
+            format: color_format,
+            components: VkComponentMapping { r: 0u32, g: 0u32, b: 0u32, a: 0u32 },
+            subresource_range: VkImageSubresourceRange {
+                aspect_mask: 1u32, // COLOR_BIT
+                base_mip_level: 0u32,
+                level_count: 1u32,
+                base_array_layer: 0u32,
+                layer_count: 1u32,
+            },
+        };
+        trust { rc = (dt.create_image_view)(dev, ivci.^&, c_null(), out.view.~&); }
+        if rc != 0 {
+            out.destroy(dt, hdt, dev);
+            return out;
+        }
+
+        // 4. VkSampler (LINEAR filtering + CLAMP_TO_EDGE for clean 3D quad sampling)
+        var sci = VkSamplerCreateInfo {
+            s_type: 31u32, // VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO
+            p_next: c_null(),
+            flags: 0u32,
+            mag_filter: 1u32, // LINEAR
+            min_filter: 1u32, // LINEAR
+            mipmap_mode: 0u32, // NEAREST
+            address_mode_u: 2u32, // CLAMP_TO_EDGE
+            address_mode_v: 2u32, // CLAMP_TO_EDGE
+            address_mode_w: 2u32, // CLAMP_TO_EDGE
+            mip_lod_bias: 0.0f32,
+            anisotropy_enable: 0u32,
+            max_anisotropy: 1.0f32,
+            compare_enable: 0u32,
+            compare_op: 0u32,
+            min_lod: 0.0f32,
+            max_lod: 0.0f32,
+            border_color: 0u32,
+            unnormalized_coordinates: 0u32,
+        };
+        trust { rc = (dt.create_sampler)(dev, sci.^&, c_null(), out.sampler.~&); }
+        if rc != 0 {
+            out.destroy(dt, hdt, dev);
+            return out;
+        }
+
+        // 5. VkRenderPass finishing directly in VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL (5)
+        //    with full FRAGMENT_SHADER <-> COLOR_ATTACHMENT_OUTPUT subpass dependencies.
+        var att = VkAttachmentDescription {
+            flags: 0u32,
+            format: color_format,
+            samples: 1u32,
+            load_op: 1u32, // CLEAR
+            store_op: 0u32, // STORE
+            stencil_load_op: 2u32, // DONT_CARE
+            stencil_store_op: 1u32, // DONT_CARE
+            initial_layout: 0u32, // UNDEFINED
+            final_layout: 5u32, // VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+        };
+        var aref = VkAttachmentReference {
+            attachment: 0u32,
+            layout: 2u32, // VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+        };
+        var subpass = VkSubpassDescription {
+            flags: 0u32,
+            pipeline_bind_point: 0u32, // GRAPHICS
+            input_attachment_count: 0u32,
+            p_input_attachments: c_null(),
+            color_attachment_count: 1u32,
+            p_color_attachments: aref.^&,
+            p_resolve_attachments: c_null(),
+            p_depth_stencil_attachment: c_null(),
+            preserve_attachment_count: 0u32,
+            p_preserve_attachments: c_null(),
+        };
+        var deps: [VkSubpassDependency; 2] = [
+            VkSubpassDependency {
+                src_subpass: 4294967295u32, // EXTERNAL
+                dst_subpass: 0u32,
+                src_stage_mask: 128u32,  // FRAGMENT_SHADER
+                dst_stage_mask: 1024u32, // COLOR_ATTACHMENT_OUTPUT
+                src_access_mask: 32u32,  // SHADER_READ
+                dst_access_mask: 256u32, // COLOR_ATTACHMENT_WRITE
+                dependency_flags: 0u32,
+            },
+            VkSubpassDependency {
+                src_subpass: 0u32,
+                dst_subpass: 4294967295u32, // EXTERNAL
+                src_stage_mask: 1024u32, // COLOR_ATTACHMENT_OUTPUT
+                dst_stage_mask: 128u32,  // FRAGMENT_SHADER
+                src_access_mask: 256u32, // COLOR_ATTACHMENT_WRITE
+                dst_access_mask: 32u32,  // SHADER_READ
+                dependency_flags: 0u32,
+            },
+        ];
+        var rpci = VkRenderPassCreateInfo {
+            s_type: 38u32,
+            p_next: c_null(),
+            flags: 0u32,
+            attachment_count: 1u32,
+            p_attachments: att.^&,
+            subpass_count: 1u32,
+            p_subpasses: subpass.^&,
+            dependency_count: 2u32,
+            p_dependencies: deps[0].^&,
+        };
+        trust { rc = (hdt.create_render_pass)(dev, rpci.^&, c_null(), out.render_pass.~&); }
+        if rc != 0 {
+            out.destroy(dt, hdt, dev);
+            return out;
+        }
+
+        // 6. VkFramebuffer
+        var att_views: [u64; 1] = [out.view];
+        var fbci = VkFramebufferCreateInfo {
+            s_type: 37u32,
+            p_next: c_null(),
+            flags: 0u32,
+            render_pass: out.render_pass,
+            attachment_count: 1u32,
+            p_attachments: att_views[0].^&,
+            width: width,
+            height: height,
+            layers: 1u32,
+        };
+        trust { rc = (hdt.create_framebuffer)(dev, fbci.^&, c_null(), out.framebuffer.~&); }
+        if rc != 0 {
+            out.destroy(dt, hdt, dev);
+            return out;
+        }
+
+        out.ready = true;
+        return out;
+    }
+
+    pub fn begin_render_pass(
+        self^,
+        hdt: VkHostDeviceTable^,
+        cmd_buf: c_handle,
+        clear_r: f32,
+        clear_g: f32,
+        clear_b: f32,
+        clear_a: f32
+    ) {
+        if !self.ready || cmd_buf == c_null() {
+            return;
+        }
+        var clear_val: [f32; 4] = [clear_r, clear_g, clear_b, clear_a];
+        var rpbi = VkRenderPassBeginInfo {
+            s_type: 43u32,
+            p_next: c_null(),
+            render_pass: self.render_pass,
+            framebuffer: self.framebuffer,
+            render_area: VkRect2D {
+                offset: VkOffset2D { x: 0, y: 0 },
+                extent: VkExtent2D { width: self.width, height: self.height },
+            },
+            clear_value_count: 1u32,
+            p_clear_values: clear_val[0].^&,
+        };
+        trust { (hdt.cmd_begin_render_pass)(cmd_buf, rpbi.^&, 0u32); }
+    }
+
+    pub fn destroy(self~, dt: VkZuiDeviceTable^, hdt: VkHostDeviceTable^, dev: c_handle) {
+        if dev != c_null() {
+            trust {
+                if self.framebuffer != 0u64 { (hdt.destroy_framebuffer)(dev, self.framebuffer, c_null()); }
+                if self.render_pass != 0u64 { (hdt.destroy_render_pass)(dev, self.render_pass, c_null()); }
+                if self.sampler != 0u64 { (dt.destroy_sampler)(dev, self.sampler, c_null()); }
+                if self.view != 0u64 { (dt.destroy_image_view)(dev, self.view, c_null()); }
+                if self.image != 0u64 { (dt.destroy_image)(dev, self.image, c_null()); }
+                if self.mem != 0u64 { (dt.free_memory)(dev, self.mem, c_null()); }
+            }
+        }
+        self.framebuffer = 0u64;
+        self.render_pass = 0u64;
+        self.sampler = 0u64;
+        self.view = 0u64;
+        self.image = 0u64;
+        self.mem = 0u64;
+        self.ready = false;
+    }
+}
+
 pub struct VulkanHostHarness {
     pub ready: bool,
     pub width: u32,
@@ -4134,6 +4566,15 @@ impl VulkanHostHarness {
     }
 
     pub fn create_borrowed_zui_renderer(self~, shader_dir: [u8]^) -> ZuiVulkanRenderer {
+        return self.create_borrowed_zui_renderer_for_pass(self.render_pass, self.color_format, shader_dir);
+    }
+
+    pub fn create_borrowed_zui_renderer_for_pass(
+        self~,
+        borrowed_render_pass: u64,
+        color_format: u32,
+        shader_dir: [u8]^
+    ) -> ZuiVulkanRenderer {
         let rid = self.next_renderer_id;
         self.next_renderer_id = self.next_renderer_id +% 1u64;
         if self.next_renderer_id == 0u64 {
@@ -4143,11 +4584,46 @@ impl VulkanHostHarness {
             self.p_get_dev_proc,
             self.device,
             self.mem_props,
-            self.render_pass,
-            self.color_format,
+            borrowed_render_pass,
+            color_format,
             shader_dir,
             rid
         );
+    }
+
+    pub fn create_sampleable_ui_target(
+        self^,
+        width: u32,
+        height: u32,
+        color_format: u32
+    ) -> VkSampleableUiTarget {
+        if !self.ready || self.device == c_null() {
+            return VkSampleableUiTarget.empty();
+        }
+        let dt = self.dt match {
+            Option.Some(t) => t,
+            Option.None() => { return VkSampleableUiTarget.empty(); }
+        };
+        let hdt = self.hdt match {
+            Option.Some(t) => t,
+            Option.None() => { return VkSampleableUiTarget.empty(); }
+        };
+        return VkSampleableUiTarget.create(dt^, hdt^, self.device, self.mem_props^, width, height, color_format);
+    }
+
+    pub fn destroy_sampleable_ui_target(self^, target: VkSampleableUiTarget~) {
+        if self.device == c_null() {
+            return;
+        }
+        let dt = self.dt match {
+            Option.Some(t) => t,
+            Option.None() => { return; }
+        };
+        let hdt = self.hdt match {
+            Option.Some(t) => t,
+            Option.None() => { return; }
+        };
+        target.destroy(dt^, hdt^, self.device);
     }
 
     pub fn begin_prepass_cmd_buf(self~) -> c_handle {

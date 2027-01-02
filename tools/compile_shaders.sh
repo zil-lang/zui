@@ -30,6 +30,8 @@ SHADERS=(
   "zui_glyph_quad.frag"
   "host_3d_scene.vert"
   "host_3d_scene.frag"
+  "world_panel_3d.vert"
+  "world_panel_3d.frag"
 )
 
 mkdir -p "$OUT_DIR"

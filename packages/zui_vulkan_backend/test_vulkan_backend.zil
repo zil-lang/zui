@@ -1973,6 +1973,160 @@ pub fn test_r21_bgra_srgb_unorm_channel_order_and_unsupported_format_rejection()
     return 0;
 }
 
+// Round-22 Format Query Cleanup & Sampleable Offscreen UI Texture Target Test:
+//   1. Verifies `try_encoding_from_vk_format`, `try_channel_order_from_vk_format`,
+//      `try_inspect_offscreen_color_format`, and `query_offscreen_color_format` return explicit
+//      Some/valid for 37/43/44/50 and None/invalid for 0/97/999 (never silently looking valid!).
+//   2. Verifies `ZuiVulkanRenderer.init_borrowed` and `VkSampleableUiTarget.create` reject
+//      unsupported formats upfront with 0 GPU handles allocated.
+//   3. Creates a live `VkSampleableUiTarget` (560x420 R8G8B8A8_SRGB, `COLOR_ATTACHMENT | SAMPLED | TRANSFER_SRC`,
+//      `finalLayout = SHADER_READ_ONLY_OPTIMAL`, `VkSampler`), borrows a `ZuiVulkanRenderer` on its
+//      render pass, verifies descriptor info + 0 ZUI devices/submits + clean `Destroyed` teardown!
+pub fn test_r22_explicit_format_queries_and_sampleable_ui_target() -> i32 {
+    // 1. Explicit Option / valid-tagged format queries
+    let q43 = zui_vk.query_offscreen_color_format(zui_vk.vk_format_r8g8b8a8_srgb());
+    if !q43.valid || q43.bytes_per_pixel != 4u32
+        || !zui_vk.target_color_encoding_eq(q43.encoding, zui_vk.TargetColorEncoding.Srgb8)
+        || !zui_vk.target_channel_order_eq(q43.channel_order, zui_vk.TargetChannelOrder.Rgba)
+    {
+        return 1;
+    }
+    let q50 = zui_vk.query_offscreen_color_format(zui_vk.vk_format_b8g8r8a8_srgb());
+    if !q50.valid
+        || !zui_vk.target_color_encoding_eq(q50.encoding, zui_vk.TargetColorEncoding.Srgb8)
+        || !zui_vk.target_channel_order_eq(q50.channel_order, zui_vk.TargetChannelOrder.Bgra)
+    {
+        return 2;
+    }
+    let q97 = zui_vk.query_offscreen_color_format(zui_vk.vk_format_r16g16b16a16_sfloat());
+    let q0 = zui_vk.query_offscreen_color_format(0u32);
+    let q999 = zui_vk.query_offscreen_color_format(999u32);
+    if q97.valid || q0.valid || q999.valid {
+        return 3;
+    }
+
+    zui_vk.try_encoding_from_vk_format(43u32) match {
+        Option.Some(e) => {
+            if !zui_vk.target_color_encoding_eq(e, zui_vk.TargetColorEncoding.Srgb8) { return 4; }
+        }
+        Option.None() => { return 5; }
+    };
+    zui_vk.try_encoding_from_vk_format(37u32) match {
+        Option.Some(e) => {
+            if !zui_vk.target_color_encoding_eq(e, zui_vk.TargetColorEncoding.LinearUnorm8) { return 6; }
+        }
+        Option.None() => { return 7; }
+    };
+    zui_vk.try_encoding_from_vk_format(97u32) match {
+        Option.None() => {}
+        Option.Some(_) => { return 8; }
+    };
+    zui_vk.try_encoding_from_vk_format(999u32) match {
+        Option.None() => {}
+        Option.Some(_) => { return 9; }
+    };
+    zui_vk.try_channel_order_from_vk_format(50u32) match {
+        Option.Some(o) => {
+            if !zui_vk.target_channel_order_eq(o, zui_vk.TargetChannelOrder.Bgra) { return 10; }
+        }
+        Option.None() => { return 11; }
+    };
+    zui_vk.try_channel_order_from_vk_format(0u32) match {
+        Option.None() => {}
+        Option.Some(_) => { return 12; }
+    };
+    zui_vk.try_inspect_offscreen_color_format(97u32) match {
+        Option.None() => {}
+        Option.Some(_) => { return 13; }
+    };
+
+    // 2. Host harness + VkSampleableUiTarget creation & unsupported format rejection
+    var host = zui_vk.VulkanHostHarness.create(256u32, 256u32, "shaders/compiled");
+    if !host.ready { host.destroy(); return 20; }
+
+    var bad_tgt = host.create_sampleable_ui_target(560u32, 420u32, 97u32);
+    if bad_tgt.ready || bad_tgt.has_any_handles() {
+        host.destroy_sampleable_ui_target(bad_tgt~);
+        host.destroy();
+        return 21;
+    }
+
+    var ui_tgt = host.create_sampleable_ui_target(560u32, 420u32, zui_vk.vk_format_r8g8b8a8_srgb());
+    if !ui_tgt.ready
+        || ui_tgt.image == 0u64
+        || ui_tgt.view == 0u64
+        || ui_tgt.sampler == 0u64
+        || ui_tgt.render_pass == 0u64
+        || ui_tgt.framebuffer == 0u64
+    {
+        host.destroy_sampleable_ui_target(ui_tgt~);
+        host.destroy();
+        return 22;
+    }
+    let desc_info = ui_tgt.descriptor_image_info();
+    if desc_info.sampler != ui_tgt.sampler
+        || desc_info.image_view != ui_tgt.view
+        || desc_info.image_layout != 5u32
+    {
+        host.destroy_sampleable_ui_target(ui_tgt~);
+        host.destroy();
+        return 23;
+    }
+
+    // Reject unsupported format in ZuiVulkanRenderer.init_borrowed upfront
+    var bad_zui = host.create_borrowed_zui_renderer_for_pass(ui_tgt.render_pass, 97u32, "shaders/compiled");
+    if bad_zui.initialized {
+        bad_zui.destroy();
+        host.destroy_sampleable_ui_target(ui_tgt~);
+        host.destroy();
+        return 24;
+    }
+
+    // Borrow ZuiVulkanRenderer on the sampleable UI target render pass!
+    var zui = host.create_borrowed_zui_renderer_for_pass(
+        ui_tgt.render_pass, zui_vk.vk_format_r8g8b8a8_srgb(), "shaders/compiled"
+    );
+    if !zui.initialized {
+        zui.destroy();
+        host.destroy_sampleable_ui_target(ui_tgt~);
+        host.destroy();
+        return 25;
+    }
+    if zui.zui_devices_created != 0u64 || zui.zui_queues_submitted != 0u64 || zui.zui_render_passes_ended != 0u64 {
+        zui.destroy();
+        host.destroy_sampleable_ui_target(ui_tgt~);
+        host.destroy();
+        return 26;
+    }
+    zui.try_target_encoding() match {
+        Option.Some(e) => {
+            if !zui_vk.target_color_encoding_eq(e, zui_vk.TargetColorEncoding.Srgb8) {
+                zui.destroy(); host.destroy_sampleable_ui_target(ui_tgt~); host.destroy(); return 27;
+            }
+        }
+        Option.None() => {
+            zui.destroy(); host.destroy_sampleable_ui_target(ui_tgt~); host.destroy(); return 28;
+        }
+    };
+
+    let dst_st = zui.try_destroy();
+    if !zui_vk.renderer_destroy_status_eq(dst_st, zui_vk.RendererDestroyStatus.Destroyed)
+        || zui.in_flight_slot_count() != 0
+    {
+        host.destroy_sampleable_ui_target(ui_tgt~);
+        host.destroy();
+        return 29;
+    }
+
+    host.destroy_sampleable_ui_target(ui_tgt~);
+    if ui_tgt.ready || ui_tgt.has_any_handles() {
+        host.destroy();
+        return 30;
+    }
+    host.destroy();
+    return 0;
+}
+
 
 
 
