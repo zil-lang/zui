@@ -5530,7 +5530,7 @@ impl InspectorCore {
         // 9. Popup visibility
         let pidx = self.tree.find_index_by_node_id(self.popup_el.node_id);
         if pidx >= 0 {
-            self.tree.nodes.as_mut_slice()[pidx].hidden = !self.popup_open;
+            let _ = self.tree.set_node_hidden_at(pidx, !self.popup_open);
             self.tree.active_popup_idx = if self.popup_open { pidx } else { -1 };
         }
 
@@ -5630,6 +5630,7 @@ impl InspectorCore {
             || bind_rep.needs_paint
             || bind_rep.semantics_updates > 0
             || self.pending_text_relayout_ids.len() > 0
+            || self.tree.dirty_style_count() > 0
         {
             self.focus.reconcile_after_rebuild(self.tree~);
             let parses_before = self.styles.zss_parse_count();
