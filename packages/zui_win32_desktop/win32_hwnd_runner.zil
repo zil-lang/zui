@@ -859,7 +859,9 @@ pub fn run_win32_desktop_app<App>(
                 || m == desktop.wm_rbuttondown()
                 || m == desktop.wm_keydown()
                 || m == desktop.wm_char()
-                || m == desktop.wm_app_focus())
+                || m == desktop.wm_app_focus()
+                || m == desktop.wm_close()
+                || m == desktop.wm_app_close())
         {
             let pending_ime = ime_bridge.queue.drain_all();
             var qi: i64 = 0;
@@ -1027,8 +1029,9 @@ pub fn run_win32_desktop_app<App>(
             if out.needs_redraw { needs_redraw = true; }
             if out.should_close { should_close = true; }
         } else if m == desktop.wm_close() || m == desktop.wm_app_close() {
-            let _ = on_event(app, desktop.DesktopInputEvent.CloseRequested);
-            should_close = true;
+            let out = on_event(app, desktop.DesktopInputEvent.CloseRequested);
+            if out.needs_redraw { needs_redraw = true; }
+            if out.should_close { should_close = true; }
         } else if m == desktop.wm_timer() {
             if config.smoke_hwnd {
                 smoke_ticks += 1;

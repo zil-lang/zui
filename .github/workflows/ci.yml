@@ -791,6 +791,53 @@ jobs:
           Copy-Item "win_starter_app.exe" (Join-Path $kitDir "win_starter_app.exe")
           Copy-Item "inspector_win32_live.exe" (Join-Path $kitDir "inspector_win32_live.exe")
 
+          $launchers = @("01-Start-Disk.cmd", "02-Start-Memory-Demo.cmd", "03-Build-Run.cmd")
+          foreach ($l in $launchers) {
+            $srcLauncher = Join-Path "tools\win_kit" $l
+            if (-not (Test-Path $srcLauncher)) {
+              throw "Expected launcher script $srcLauncher to exist"
+            }
+            $lText = [System.IO.File]::ReadAllText((Resolve-Path $srcLauncher).Path, [System.Text.Encoding]::UTF8)
+            if (-not $lText.Contains('set "KIT_DIR=%~dp0"')) {
+              throw "Expected $srcLauncher to quote %~dp0 via set `"KIT_DIR=%~dp0`""
+            }
+            Copy-Item $srcLauncher (Join-Path $kitDir $l)
+          }
+
+          # Sanity-check 01-Start-Disk.cmd & 02-Start-Memory-Demo.cmd in a directory containing spaces & Chinese characters!
+          $launcherSmokeDir = Join-Path $env:RUNNER_TEMP ("zui kit 路径测试 " + [guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $launcherSmokeDir -Force | Out-Null
+          try {
+            Copy-Item "win_starter_app.exe" (Join-Path $launcherSmokeDir "win_starter_app.exe")
+            Copy-Item "tools\win_kit\01-Start-Disk.cmd" (Join-Path $launcherSmokeDir "01-Start-Disk.cmd")
+            Copy-Item "tools\win_kit\02-Start-Memory-Demo.cmd" (Join-Path $launcherSmokeDir "02-Start-Memory-Demo.cmd")
+
+            $PSNativeCommandUseErrorActionPreference = $false
+            $diskCmd = Join-Path $launcherSmokeDir "01-Start-Disk.cmd"
+            $diskOut = (& cmd.exe /d /c "`"$diskCmd`" --smoke-hwnd" 2>&1 | Out-String)
+            $diskRc = $LASTEXITCODE
+            Write-Host "[01-Start-Disk.cmd space+CJK smoke] exit=$diskRc output=$($diskOut.Trim())"
+            if ($diskRc -ne 0 -or $diskOut -notmatch "ZUI_WIN_STARTER_HWND_SMOKE_PASS" -or -not $diskOut.Contains("disk_mode=1")) {
+              throw "FAIL: 01-Start-Disk.cmd --smoke-hwnd failed in space+CJK path! rc=$diskRc out=$diskOut"
+            }
+            $diskDataFile = Join-Path $launcherSmokeDir "data\tasks.zdata"
+            if (-not (Test-Path $diskDataFile) -or (Get-Item $diskDataFile).Length -le 0) {
+              throw "FAIL: 01-Start-Disk.cmd did not create $diskDataFile"
+            }
+
+            $memCmd = Join-Path $launcherSmokeDir "02-Start-Memory-Demo.cmd"
+            $memOut = (& cmd.exe /d /c "`"$memCmd`" --smoke-hwnd" 2>&1 | Out-String)
+            $memRc = $LASTEXITCODE
+            Write-Host "[02-Start-Memory-Demo.cmd space+CJK smoke] exit=$memRc output=$($memOut.Trim())"
+            if ($memRc -ne 0 -or $memOut -notmatch "ZUI_WIN_STARTER_HWND_SMOKE_PASS" -or -not $memOut.Contains("disk_mode=0")) {
+              throw "FAIL: 02-Start-Memory-Demo.cmd --smoke-hwnd failed in space+CJK path! rc=$memRc out=$memOut"
+            }
+            $PSNativeCommandUseErrorActionPreference = $true
+            Write-Host "PASS: 01-Start-Disk.cmd & 02-Start-Memory-Demo.cmd verified in space+CJK directory."
+          } finally {
+            Remove-Item -Recurse -Force $launcherSmokeDir -ErrorAction SilentlyContinue
+          }
+
           $samplesDst = Join-Path $kitDir "samples"
           if (Test-Path "examples\recordings") {
             $zrecs = @(Get-ChildItem -Path "examples\recordings" -Filter "*.zrec" -File)
@@ -808,18 +855,24 @@ jobs:
             "========================================================================",
             "",
             "1. QUICK START (NO DEV TOOLS REQUIRED)",
-            "   Unzip this folder anywhere on a Windows 10/11 x64 PC and double-click:",
+            "   Unzip this folder anywhere on a Windows 10/11 x64 PC (spaces & Chinese paths supported) and double-click:",
+            "     - 01-Start-Disk.cmd        : Recommended! Starts win_starter_app.exe in atomic disk persistence mode",
+            "                                  (--data-file data\tasks.zdata, survives restarts cleanly).",
+            "     - 02-Start-Memory-Demo.cmd : Explicit memory-only demo mode (no disk writes).",
+            "     - 03-Build-Run.cmd         : Builds from source (if source repo/tools are present) and runs with",
+            "                                  isolated data\dev-tasks.zdata (checks zil/clang/MSVC dependencies).",
             "     - win_starter_app.exe      : Independent ZUI 2D desktop starter app",
             "                                  (Native Windows GDI32 Segoe UI / Microsoft YaHei UI",
             "                                   Chinese & English fonts, Toolbar, live filter list,",
             "                                   detail form with isolated Ctrl+Z & Save/Undo,",
             "                                   Win32 IMM32 ordered FIFO Chinese IME composition,",
+            "                                   unsaved-changes close-window protection modal,",
             "                                   opt-in atomic --data-file persistence with corrupt-file",
             "                                   overwrite guard & 4096-task cap, and Esc modal popup).",
             "     - inspector_win32_live.exe : ZUI Replay Diff Inspector desktop app.",
             "",
             "   Optional CLI commands (PowerShell / cmd):",
-            "     .\win_starter_app.exe --data-file .\tasks.zdata",
+            "     .\win_starter_app.exe --data-file .\data\tasks.zdata",
             "     .\win_starter_app.exe --smoke-hwnd --out-ppm starter_frame.ppm",
             "     .\inspector_win32_live.exe --a samples\baseline_a.zrec --b samples\candidate_b_diff42.zrec",
             "",
@@ -828,11 +881,13 @@ jobs:
             "     system fonts (Segoe UI / Microsoft YaHei UI / SimSun / Consolas) with",
             "     zero third-party DLLs and zero dlopen. (inspector_win32_live.exe font",
             "     upgrade is tracked in the follow-up integration PR.)",
-            "   - Save behavior (win_starter_app.exe): Without --data-file, clicking",
-            "     '保存修改（内存）' commits transactional snapshots in memory with Undo",
-            "     support and does NOT write to disk. Pass --data-file <path> to enable",
-            "     atomic disk persistence with restart recovery (up to 4096 tasks; if the",
-            "     target file fails to load or is damaged, overwrite is strictly refused).",
+            "   - Save & close protection (win_starter_app.exe): Use 01-Start-Disk.cmd for",
+            "     atomic disk persistence (--data-file data\tasks.zdata, up to 4096 tasks;",
+            "     if the target file fails to load or is damaged, overwrite is strictly",
+            "     refused) or 02-Start-Memory-Demo.cmd for explicit in-memory demo mode.",
+            "     Closing the window with unsaved drafts, IME preedit, or unsaved new tasks",
+            "     opens an explicit confirmation dialog (Save & Close / Discard & Close /",
+            "     Cancel & Return to Edit with focus & caret preserved).",
             "   - Rendering backend: Linear-light software 2D rasterizer presented via",
             "     top-down BGRA32 StretchDIBits + idle WaitMessage() 0% CPU loop.",
             "",
@@ -842,7 +897,7 @@ jobs:
             "",
             "4. INTEGRITY",
             "   See MANIFEST.json in this folder for Git SHA, ZIL compiler SHA,",
-            "   file sizes, and SHA-256 checksums for every executable and sample."
+            "   file sizes, and SHA-256 checksums for every executable, launcher, and sample."
           )
           $readmePath = Join-Path $kitDir "README-WINDOWS.txt"
           [System.IO.File]::WriteAllText($readmePath, ($readmeLines -join "`r`n") + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
@@ -873,6 +928,8 @@ jobs:
             capability_boundaries = [ordered]@{
               font_backend = "win32_gdi32_system_fonts_segoe_ui_msyh_simsun_consolas"
               starter_app_persistence = "in_memory_default_or_opt_in_atomic_disk_via_data_file_corrupt_guarded_4096_cap"
+              close_window_guard = "unsaved_drafts_ime_new_tasks_modal_save_discard_cancel_focus_restore"
+              kit_launchers = @("01-Start-Disk.cmd", "02-Start-Memory-Demo.cmd", "03-Build-Run.cmd")
               ime_support = "win32_synchronous_wm_ime_composition_fifo_queue_dynamic_buffer_cfs_point_imm32"
               presentation = "win32_hwnd_topdown_bgra32_stretchdibits_waitmessage_idle"
               external_dll_dependencies = @("user32.dll", "gdi32.dll", "kernel32.dll")
