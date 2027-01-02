@@ -1,0 +1,228 @@
+name: ZUI Native Gallery Windows x64 CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'packages/zui_components/**'
+      - 'packages/zui_settings_panel/**'
+      - 'apps/gallery/**'
+      - 'tools/build_win_gallery.ps1'
+      - '.github/workflows/gallery-win-ci.yml'
+  pull_request:
+    paths:
+      - 'packages/zui_components/**'
+      - 'packages/zui_settings_panel/**'
+      - 'apps/gallery/**'
+      - 'tools/build_win_gallery.ps1'
+      - '.github/workflows/gallery-win-ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zui-gallery-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ZIL_REPO: zil-lang/zil
+  ZIL_COMMIT: ec3727197c4422e3c93e40998a63caefb2ac2cd0
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  gallery-windows-x64:
+    name: Windows x64 (zui_components + zui_settings_panel + native Gallery O2 & GDI32 HWND smoke)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout ZUI repository
+        uses: actions/checkout@v4
+        with:
+          path: zui
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout pinned ZIL compiler (zil-lang/zil)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.ZIL_REPO }}
+          ref: ${{ env.ZIL_COMMIT }}
+          path: zil
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Configure MSVC SDK and verify Clang / lld-link toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) {
+            $vsPath = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath).Trim()
+            if ($vsPath) {
+              $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+              if (Test-Path $vcvars) {
+                $envDump = cmd /c "`"$vcvars`" >nul && set"
+                foreach ($line in $envDump) {
+                  if ($line -match '^([^=]+)=(.*)$') {
+                    $k = $matches[1]
+                    $v = $matches[2]
+                    if ($k -in @('LIB', 'LIBPATH', 'INCLUDE', 'WindowsSdkDir', 'WindowsSDKVersion', 'VCToolsInstallDir', 'UniversalCRTSdkDir')) {
+                      "$k=$v" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+                    }
+                  }
+                }
+              }
+              $vsLlvmBin = Join-Path $vsPath "VC\Tools\Llvm\x64\bin"
+              if ((-not (Get-Command clang -ErrorAction SilentlyContinue)) -and (Test-Path (Join-Path $vsLlvmBin "clang.exe"))) {
+                $vsLlvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+                $env:PATH = "$vsLlvmBin;$env:PATH"
+              }
+            }
+          }
+
+          $stdLlvmBin = "C:\Program Files\LLVM\bin"
+          if (Test-Path (Join-Path $stdLlvmBin "clang.exe")) {
+            $stdLlvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            $env:PATH = "$stdLlvmBin;$env:PATH"
+          }
+
+          $clangCmd = Get-Command clang -ErrorAction Stop
+          $lldCmd = Get-Command lld-link -ErrorAction Stop
+          "ZIL_CLANG=$($clangCmd.Source)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          & $clangCmd.Source --version
+          & $lldCmd.Source --version
+
+      - name: Cache Cargo registry and ZIL Windows build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            zil/target
+          key: zil-windows-x64-v1-${{ env.ZIL_COMMIT }}-${{ hashFiles('zil/rust-toolchain.toml', 'zil/Cargo.lock') }}
+          restore-keys: |
+            zil-windows-x64-v1-${{ env.ZIL_COMMIT }}-
+            zil-windows-x64-v1-
+
+      - name: Build pinned ZIL compiler (Windows x64)
+        shell: pwsh
+        working-directory: zil
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustc -vV
+          cargo build --release --bin zil --no-default-features --features formal
+          .\target\release\zil.exe version
+
+      - name: Run zui_components, zui_settings_panel, and apps/gallery unit tests (Windows x64)
+        shell: pwsh
+        working-directory: zui
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          $zil = Join-Path $env:GITHUB_WORKSPACE "zil\target\release\zil.exe"
+          python tools/verify_ci_tests.py --zil $zil --test-timeout-ms 30000 packages/zui_components packages/zui_settings_panel apps/gallery
+
+      - name: Build zui_gallery.exe (O2) via tools/build_win_gallery.ps1 and run live 100%/125%/150% DPI GDI32 HWND smoke
+        shell: pwsh
+        working-directory: zui
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          $zil = Join-Path $env:GITHUB_WORKSPACE "zil\target\release\zil.exe"
+          pwsh -File tools/build_win_gallery.ps1 -ZilPath $zil -OutExe zui_gallery.exe -Opt O2 -Smoke
+
+          $shotDir = Join-Path (Get-Location).Path "dist\gallery-dpi-screenshots"
+          Remove-Item -Recurse -Force $shotDir -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path $shotDir -Force | Out-Null
+
+          $PSNativeCommandUseErrorActionPreference = $false
+          $scales = @(
+            @{ arg = "1.0";  expect = "dpi_scale=1.00"; name = "zui_gallery_gdi32_100pct.ppm" },
+            @{ arg = "1.25"; expect = "dpi_scale=1.25"; name = "zui_gallery_gdi32_125pct.ppm" },
+            @{ arg = "1.5";  expect = "dpi_scale=1.50"; name = "zui_gallery_gdi32_150pct.ppm" }
+          )
+          foreach ($sc in $scales) {
+            $ppm = Join-Path $shotDir $sc.name
+            $out = (& .\zui_gallery.exe --smoke-hwnd --dpi-test-scale $sc.arg --out-ppm $ppm 2>&1 | Out-String)
+            $rc = $LASTEXITCODE
+            Write-Host $out.Trim()
+            if ($rc -ne 0) {
+              throw "zui_gallery.exe --smoke-hwnd ($($sc.arg)) failed with exit code $rc"
+            }
+            if ($out -notmatch "ZUI_GALLERY_HWND_SMOKE_PASS") {
+              throw "Expected ZUI_GALLERY_HWND_SMOKE_PASS ($($sc.arg)), got: $out"
+            }
+            if (-not $out.Contains("gdi32_fonts=1") -or -not $out.Contains($sc.expect)) {
+              throw "Expected gdi32_fonts=1 and $($sc.expect), got: $out"
+            }
+            if (-not (Test-Path $ppm) -or (Get-Item $ppm).Length -le 0) {
+              throw "Expected non-empty PPM screenshot at $ppm"
+            }
+          }
+          $global:LASTEXITCODE = 0
+          Write-Host "PASS: zui_gallery.exe live Windows x64 GDI32 HWND smoke verified across 100% / 125% / 150% DPI."
+
+      - name: Upload live Windows x64 GDI32 Gallery DPI screenshots
+        uses: actions/upload-artifact@v4
+        with:
+          name: win-gallery-gdi32-dpi-screenshots
+          path: zui/dist/gallery-dpi-screenshots/*.ppm
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Package portable Windows x64 Gallery bundle (.zip) with SHA-256 MANIFEST.json
+        shell: pwsh
+        working-directory: zui
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+
+          $kitDir = Join-Path (Get-Location).Path "dist\zui-windows-x64-gallery"
+          $zipPath = Join-Path (Get-Location).Path "dist\zui-windows-x64-gallery.zip"
+          Remove-Item -Recurse -Force $kitDir -ErrorAction SilentlyContinue
+          Remove-Item -Force $zipPath -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path $kitDir -Force | Out-Null
+
+          Copy-Item "zui_gallery.exe" (Join-Path $kitDir "zui_gallery.exe")
+          $zuiSha = (git rev-parse HEAD).Trim()
+          $exeInfo = Get-Item (Join-Path $kitDir "zui_gallery.exe")
+          $exeHash = (Get-FileHash -Algorithm SHA256 $exeInfo.FullName).Hash.ToLowerInvariant()
+          $manifest = [ordered]@{
+            kit_name = "zui-windows-x64-gallery"
+            platform = "windows-x64"
+            git_sha = $zuiSha
+            zil_compiler_sha = $env:ZIL_COMMIT
+            built_at_utc = [DateTime]::UtcNow.ToString("o")
+            font_backend = "win32_gdi32_system_fonts_segoe_ui_msyh_simsun_consolas"
+            files = @(
+              [ordered]@{
+                path = "zui_gallery.exe"
+                size_bytes = [int64]$exeInfo.Length
+                sha256 = $exeHash
+              }
+            )
+          }
+          $manifestPath = Join-Path $kitDir "MANIFEST.json"
+          [System.IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 5) + "`n", (New-Object System.Text.UTF8Encoding($false)))
+          Compress-Archive -Path (Join-Path $kitDir "*") -DestinationPath $zipPath -Force
+          $zipInfo = Get-Item $zipPath
+          $zipHash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLowerInvariant()
+          Write-Host "PASS: Packaged $zipPath (size_bytes=$($zipInfo.Length), sha256=$zipHash)"
+          Get-Content $manifestPath
+
+      - name: Upload portable Windows x64 Gallery bundle (.zip)
+        uses: actions/upload-artifact@v4
+        with:
+          name: zui-windows-x64-gallery
+          path: zui/dist/zui-windows-x64-gallery.zip
+          retention-days: 30
+          if-no-files-found: error

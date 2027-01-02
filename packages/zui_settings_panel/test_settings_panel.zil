@@ -1160,20 +1160,44 @@ pub fn test_settings_workbench_hidpi_100_125_200() -> i32 {
     return 0;
 }
 
+fn count_visible_nodes(tree: zui_controls.ControlTree^) -> i64 {
+    var count: i64 = 0;
+    let n = tree.node_count();
+    var i: i64 = 0;
+    while i < n {
+        if !tree.is_effectively_hidden(i) {
+            count += 1;
+        }
+        i += 1;
+    }
+    return count;
+}
+
+fn cancel_key_event(ts: u64) -> zui_abi.KeyEvent {
+    return zui_abi.KeyEvent {
+        intent: zui_abi.KeyIntent.Cancel,
+        physical_key: 9u32,
+        pressed: true,
+        repeat: false,
+        modifiers: zui_abi.Modifiers.none(),
+        timestamp_ns: ts,
+    };
+}
+
 // Test 12 (W1 Fine-Grained ZSS Style Dirty-Tracking & Zero-Scan Static Repaint):
 //   - Second `build_draw_list(env)` with 0 input:
 //       * `bindings_scanned == 0`, `layout_runs` delta == 0, `zss_reparses == 0`
-//       * `styles.cache_hits()` delta == 0 (down from 17 -> 0!)
+//       * `styles.cache_hits()` delta == 0
 //       * `tree.last_style_evals == 0`, `tree.last_style_token_copies == 0`
 //   - Single control interactions (`drag_scale_to` and single switch toggle):
-//       * `styles.cache_hits()` delta strictly > 0 and << 17 (ONLY dirty control(s) re-evaluated!)
+//       * `styles.cache_hits()` delta strictly > 0 and << total_nodes (ONLY dirty control(s) re-evaluated!)
 //       * `tree.last_style_token_copies == 0`, rendered style & state update accurately
 //   - Focus on `display_name_input_node_id`:
-//       * Only focused node re-evaluated (`<< 17`), `foc:bd-main` border updates & focus ring renders
+//       * Only focused node re-evaluated (`<< total_nodes`), `foc:bd-main` border updates & focus ring renders
 //   - Disabled lock toggle:
-//       * Only disabled-bound nodes re-evaluated (`< 17`), `dis:bg-dis` / `dis:tx-dis` apply cleanly
+//       * Only disabled-bound nodes re-evaluated (`< total_nodes`), `dis:bg-dis` / `dis:tx-dis` apply cleanly
 //   - Theme switch (dark -> light):
-//       * Global stamp invalidates and refreshes all visible nodes (`== 17`), `zss_reparses == 0`,
+//       * Global stamp invalidates and refreshes all visible nodes (`== visible_nodes`), `zss_reparses == 0`,
 //         and subsequent static repaint drops right back to 0 cache hits!
 pub fn test_w1_static_repaint_zero_style_cache_hits_and_dirty_node_incremental_eval() -> i32 {
     let root_id = zui_abi.RootId.new(61u64, 1u64);
@@ -1184,7 +1208,8 @@ pub fn test_w1_static_repaint_zero_style_cache_hits_and_dirty_node_incremental_e
     let dl1 = wb.build_draw_list(env^);
     if dl1.op_count() < 5 { return 1; }
     let total_nodes = wb.tree.node_count();
-    if total_nodes < 17 { return 2; }
+    let visible_nodes = count_visible_nodes(wb.tree^);
+    if total_nodes < 17 || visible_nodes < 17 { return 2; }
 
     let hits_after_f1 = wb.styles.cache_hits();
     let parses_after_f1 = wb.styles.zss_parse_count();
@@ -1201,7 +1226,7 @@ pub fn test_w1_static_repaint_zero_style_cache_hits_and_dirty_node_incremental_e
     if wb.tree.last_style_evals != 0 || wb.tree.last_style_token_copies != 0 { return 8; }
 
     // 2. Single control interaction A: slider drag `drag_scale_to(260.0)`
-    //    MUST evaluate ONLY the 1 dirty slider bar node (`cache_hits` delta == 1 << 17)!
+    //    MUST evaluate ONLY the 1 dirty slider bar node (`cache_hits` delta == 1 << total_nodes)!
     let hits_before_drag = wb.styles.cache_hits();
     let rep_drag = wb.drag_scale_to(260.0, env^);
     if rep_drag.bindings_evaluated != 1 || rep_drag.zss_reparses != 0 { return 9; }
@@ -1211,7 +1236,7 @@ pub fn test_w1_static_repaint_zero_style_cache_hits_and_dirty_node_incremental_e
     let sidx = wb.tree.find_index_by_node_id(wb.slider_bar_node_id);
     if zui_abi.f64_abs(wb.tree.nodes.as_slice()[sidx].resolved_style.width - 260.0) > 0.01 { return 12; }
 
-    // Flushing layout via `build_draw_list` after `drag_scale_to` reuses all 17 already-clean styles (0 redundant cache hits!)
+    // Flushing layout via `build_draw_list` after `drag_scale_to` reuses all already-clean styles (0 redundant cache hits!)
     let hits_before_drag_flush = wb.styles.cache_hits();
     let _ = wb.build_draw_list(env^);
     if wb.styles.cache_hits() - hits_before_drag_flush != 0u64 { return 13; }
@@ -1266,7 +1291,7 @@ pub fn test_w1_static_repaint_zero_style_cache_hits_and_dirty_node_incremental_e
     let _ = wb.graph.set_bool(wb.sig_dark_theme, false);
     let _ = wb.build_draw_list(env^);
     let theme_hits_delta = wb.styles.cache_hits() - hits_before_theme;
-    if theme_hits_delta != u64(total_nodes) || wb.tree.last_style_evals != total_nodes { return 26; }
+    if theme_hits_delta != u64(visible_nodes) || wb.tree.last_style_evals != visible_nodes { return 26; }
     if wb.styles.zss_parse_count() != parses_after_f1 || wb.zss_reparses != 0u64 { return 27; }
     if wb.tree.last_style_token_copies != 0 { return 28; }
     let bg_undo_light = wb.tree.nodes.as_slice()[undo_idx].resolved_style.bg_color;
@@ -1298,9 +1323,10 @@ pub fn test_w1_rule_driven_relayout_settings_workbench_act_min_w_and_hit_test() 
     let env = zui_abi.LayoutEnv.desktop(560.0, 420.0, 1.0, 1u64);
     var wb = sp.SettingsWorkbench.new_with_fonts(root_id, zui_text.FontRegistry.with_default_linux_fonts());
     let total_nodes = wb.tree.node_count();
+    let visible_nodes = count_visible_nodes(wb.tree^);
     let save_idx = wb.tree.find_index_by_node_id(wb.save_btn_node_id);
     let undo_idx = wb.tree.find_index_by_node_id(wb.undo_btn_node_id);
-    if total_nodes < 17 || save_idx < 0 || undo_idx < 0 { return 1; }
+    if total_nodes < 17 || visible_nodes < 17 || save_idx < 0 || undo_idx < 0 { return 1; }
 
     var reg_a = zui_style.StyleRegistry.new();
     var reg_b = zui_style.StyleRegistry.new();
@@ -1320,8 +1346,8 @@ pub fn test_w1_rule_driven_relayout_settings_workbench_act_min_w_and_hit_test() 
     let save_rect_1 = wb.tree.nodes.as_slice()[save_idx].rect;
     if zui_abi.f64_abs(save_rect_1.w - 96.0) > 0.5 { return 8; }
     if wb.layout_runs != 1u64 { return 9; }
-    if wb.tree.last_style_evals != total_nodes { return 10; }
-    if (wb.styles.cache_hits() + wb.styles.cache_misses()) != u64(total_nodes) { return 11; }
+    if wb.tree.last_style_evals != visible_nodes { return 10; }
+    if (wb.styles.cache_hits() + wb.styles.cache_misses()) != u64(visible_nodes) { return 11; }
     if wb.pending_layout || wb.tree.layout_dirty { return 12; }
 
     // Frame 2: Switch to same-`rules_rev()` Registry B (`Act = min-w-160 bg-ok`) WITHOUT setting `pending_layout = true`!
@@ -1334,9 +1360,9 @@ pub fn test_w1_rule_driven_relayout_settings_workbench_act_min_w_and_hit_test() 
     if zui_abi.f64_abs(save_rect_2.w - 160.0) > 0.5 { return 15; }
     if wb.layout_runs != 2u64 { return 16; }
     if !wb.tree.last_style_triggered_relayout { return 17; }
-    if wb.tree.last_style_evals != total_nodes { return 18; }
+    if wb.tree.last_style_evals != visible_nodes { return 18; }
     // Prove ZERO double-evaluation of styles between `update_styles_for_paint` and `layout_controls`!
-    if (wb.styles.cache_hits() + wb.styles.cache_misses()) != u64(total_nodes) { return 19; }
+    if (wb.styles.cache_hits() + wb.styles.cache_misses()) != u64(visible_nodes) { return 19; }
     if wb.tree.last_style_token_copies != 0 { return 20; }
     if wb.pending_layout || wb.tree.layout_dirty { return 21; }
 
@@ -1368,7 +1394,7 @@ pub fn test_w1_rule_driven_relayout_settings_workbench_act_min_w_and_hit_test() 
     // Pure PaintOnly change MUST trigger ZERO extra layout (`layout_runs` stays 2)!
     if wb.layout_runs != 2u64 { return 28; }
     if wb.tree.last_style_triggered_relayout || wb.tree.layout_dirty || wb.pending_layout { return 29; }
-    if (wb.styles.cache_hits() + wb.styles.cache_misses()) != u64(total_nodes) { return 30; }
+    if (wb.styles.cache_hits() + wb.styles.cache_misses()) != u64(visible_nodes) { return 30; }
 
     // Frame 4: Static repeat with Registry C -> 0 evals, 0 cache hits, 0 misses, 0 token clones, 0 layout runs!
     let hits_before_f4 = wb.styles.cache_hits();
@@ -1384,6 +1410,195 @@ pub fn test_w1_rule_driven_relayout_settings_workbench_act_min_w_and_hit_test() 
     return 0;
 }
 
+// Test 14 (W1/Gallery Reuse Verification):
+// Verifies `SettingsWorkbench` consumes shared `zui_components.SwitchField` AND `zui_components.SearchField`:
+//   1. `high_refresh_switch: zui_components.SwitchField`:
+//      - Accept toggle (mouse + Space) increments `request_count` & `accept_count`
+//      - Reject under `power_saver_lock` increments `request_count` & `reject_count` and rolls back visual + a11y
+//      - External Undo/Redo updates via `set_external_checked` keep `request_count` strictly unchanged (0 loopback!)
+//      - Disabled lock (`sig_disabled_lock`) blocks toggle with 0 new requests
+//   2. `settings_search: zui_components.SearchField`:
+//      - Chinese/English input filters settings items accurately (`5 -> 1 -> 1 -> 5`)
+//      - IME preedit updates display WITHOUT early commit or bumping `change_count`
+//      - `Esc` and Clear button `×` perform single-fire clear (0 duplicate events when empty)
+//      - Disabled lock cancels active preedit and blocks typing, IME commit, `Esc`, and Clear button `×`
+//   3. Static repaint after component interactions preserves 0 binding scans, 0 ZSS reparses, 0 layout runs, 0 style evals!
+//   4. Unmount (`unmount_panel`) revokes both `SwitchField` and `SearchField` cleanly!
+pub fn test_r28_zui_components_switch_field_search_field_reuse_and_static_repaint() -> i32 {
+    let root_id = zui_abi.RootId.new(63u64, 1u64);
+    let env = zui_abi.LayoutEnv.desktop(560.0, 420.0, 1.0, 1u64);
+    var wb = sp.SettingsWorkbench.new_with_fonts(root_id, zui_text.FontRegistry.with_default_linux_fonts());
+    let _ = wb.build_draw_list(env^);
 
+    // Verify shared SwitchField identity parity with backward-compatible node_id field
+    if wb.high_refresh_switch.node_id == 0u64
+        || wb.high_refresh_switch.node_id != wb.high_refresh_switch_node_id
+        || !wb.high_refresh_switch.controlled
+    {
+        return 1;
+    }
+    if wb.settings_search.input_node_id == 0u64 || wb.settings_search.clear_btn_node_id == 0u64 {
+        return 2;
+    }
 
+    // --- Part 1: Controlled SwitchField (Accept, Reject under power_saver_lock, External Undo/Redo, Disabled) ---
+    // 1a. Reject under power_saver_lock
+    wb.set_power_saver_lock(true);
+    let _ = wb.build_draw_list(env^);
+    let r_rej = click_node_center(wb~, env^, wb.high_refresh_switch_node_id, 1u64, 100u64);
+    if !r_rej.handled || !r_rej.rejected_by_policy { return 3; }
+    if wb.high_refresh_switch.request_count != 1u64
+        || wb.high_refresh_switch.accept_count != 0u64
+        || wb.high_refresh_switch.reject_count != 1u64
+        || wb.is_high_refresh_enabled()
+    {
+        return 4;
+    }
+    let sw_idx = wb.tree.find_index_by_node_id(wb.high_refresh_switch_node_id);
+    let sem_sw0 = find_a11y_idx(wb.a11y_tree^, wb.high_refresh_switch_node_id);
+    if sw_idx < 0 || wb.tree.nodes.as_slice()[sw_idx].checked || sem_sw0 < 0 || wb.a11y_tree.nodes.as_slice()[sem_sw0].flags.checked {
+        return 5;
+    }
 
+    // 1b. Unlock power_saver_lock -> Accept ON -> Save #1 -> Accept OFF -> Save #2
+    wb.set_power_saver_lock(false);
+    let r_on = click_node_center(wb~, env^, wb.high_refresh_switch_node_id, 2u64, 150u64);
+    if !r_on.handled || r_on.rejected_by_policy || !wb.is_high_refresh_enabled() { return 6; }
+    if wb.high_refresh_switch.request_count != 2u64 || wb.high_refresh_switch.accept_count != 1u64 { return 7; }
+    let _ = click_node_center(wb~, env^, wb.save_btn_node_id, 3u64, 180u64);
+
+    let r_off = click_node_center(wb~, env^, wb.high_refresh_switch_node_id, 4u64, 210u64);
+    if !r_off.handled || wb.is_high_refresh_enabled() { return 8; }
+    if wb.high_refresh_switch.request_count != 3u64 || wb.high_refresh_switch.accept_count != 2u64 { return 9; }
+    let _ = click_node_center(wb~, env^, wb.save_btn_node_id, 5u64, 240u64);
+
+    // 1c. External Undo/Redo updates via `set_external_checked` -> ZERO outbound `request_count` bump!
+    let req_before_hist = wb.high_refresh_switch.request_count;
+    let acc_before_hist = wb.high_refresh_switch.accept_count;
+    if !wb.perform_undo() || !wb.is_high_refresh_enabled() { return 10; }
+    if wb.high_refresh_switch.request_count != req_before_hist || wb.high_refresh_switch.accept_count != acc_before_hist {
+        return 11;
+    }
+    if !wb.tree.nodes.as_slice()[sw_idx].checked { return 12; }
+    if !wb.perform_redo() || wb.is_high_refresh_enabled() { return 13; }
+    if wb.high_refresh_switch.request_count != req_before_hist || wb.high_refresh_switch.accept_count != acc_before_hist {
+        return 14;
+    }
+    if wb.tree.nodes.as_slice()[sw_idx].checked { return 15; }
+
+    // --- Part 2: Reusable SearchField (Chinese/English filter, IME preedit, Esc & × single-fire clear) ---
+    let search_input_nid = wb.settings_search.input_node_id;
+    let search_clear_nid = wb.settings_search.clear_btn_node_id;
+    let clear_idx = wb.tree.find_index_by_node_id(search_clear_nid);
+    if clear_idx < 0 || !wb.tree.nodes.as_slice()[clear_idx].hidden { return 16; }
+    if wb.filtered_match_count() != 5 { return 17; }
+
+    // 2a. Focus SearchField via click -> Chinese input "高刷" filters to 1 item and reveals `×` clear button
+    let r_sf_click = click_node_center(wb~, env^, search_input_nid, 6u64, 300u64);
+    if !r_sf_click.handled || r_sf_click.action_id != sp.act_settings_search_focus() { return 18; }
+    if !wb.settings_search.is_focused(wb.focus^) { return 19; }
+
+    let c_zh = wb.handle_search_text_input("高刷", 310u64);
+    if !c_zh.handled || !c_zh.value_changed || c_zh.cleared { return 20; }
+    if !bytes_eq(wb.search_query_bytes(), "高刷") || wb.filtered_match_count() != 1 { return 21; }
+    if wb.tree.nodes.as_slice()[clear_idx].hidden { return 22; }
+
+    // 2b. IME preedit updates display WITHOUT early commit or bumping `change_count`!
+    let cc_before_ime = wb.settings_search.change_count;
+    let pre = wb.handle_search_ime_preedit("zhenlv", 6);
+    if !pre.handled || pre.value_changed || !wb.settings_search.has_preedit() { return 23; }
+    if wb.settings_search.change_count != cc_before_ime { return 24; }
+    if !bytes_eq(wb.search_query_bytes(), "高刷") { return 25; }
+    let disp_pre = wb.settings_search.display_text_bytes();
+    if !bytes_eq(disp_pre.as_slice(), "高刷zhenlv") { return 26; }
+
+    // Esc once cancels active IME preedit WITHOUT clearing committed text!
+    let r_esc_pre = wb.handle_key_event(cancel_key_event(320u64));
+    if !r_esc_pre.handled || wb.settings_search.has_preedit() { return 27; }
+    if !bytes_eq(wb.search_query_bytes(), "高刷") || wb.settings_search.clear_count != 0u64 { return 28; }
+
+    // IME preedit -> IME commit appends "帧限" cleanly (1 change_count bump)
+    let _ = wb.handle_search_ime_preedit("zhenxian", 8);
+    let com = wb.handle_search_ime_commit("帧限", 330u64);
+    if !com.handled || !com.value_changed || wb.settings_search.has_preedit() { return 29; }
+    if wb.settings_search.change_count != cc_before_ime + 1u64 { return 30; }
+    if !bytes_eq(wb.search_query_bytes(), "高刷帧限") { return 31; }
+
+    // 2c. Keyboard `Esc` clears non-empty search ONCE (`clear_count == 1`), second `Esc` is 0-event no-op!
+    let r_esc1 = wb.handle_key_event(cancel_key_event(340u64));
+    if !r_esc1.handled || r_esc1.action_id != sp.act_settings_search_clear() { return 32; }
+    if wb.search_query_bytes().len() != 0 || wb.settings_search.clear_count != 1u64 { return 33; }
+    if !wb.tree.nodes.as_slice()[clear_idx].hidden || wb.filtered_match_count() != 5 { return 34; }
+
+    let cc_after_esc = wb.settings_search.change_count;
+    let r_esc2 = wb.handle_key_event(cancel_key_event(350u64));
+    if r_esc2.handled || wb.settings_search.clear_count != 1u64 || wb.settings_search.change_count != cc_after_esc {
+        return 35;
+    }
+
+    // 2d. English case-insensitive filter "theme" -> matches 1 item -> click `×` clear button -> single-fire clear!
+    let c_en = wb.handle_search_text_input("theme", 360u64);
+    if !c_en.handled || !c_en.value_changed || wb.filtered_match_count() != 1 { return 36; }
+    let _ = wb.build_draw_list(env^);
+    if wb.tree.nodes.as_slice()[clear_idx].hidden { return 37; }
+    let r_btn_clr = click_node_center(wb~, env^, search_clear_nid, 7u64, 380u64);
+    if !r_btn_clr.handled || r_btn_clr.action_id != sp.act_settings_search_clear() { return 38; }
+    if wb.search_query_bytes().len() != 0 || wb.settings_search.clear_count != 2u64 || wb.filtered_match_count() != 5 {
+        return 39;
+    }
+
+    // --- Part 3: Disabled Lock blocks BOTH SwitchField & SearchField (and cancels active preedit!) ---
+    let _ = wb.handle_search_text_input("Scale", 390u64);
+    let _ = wb.handle_search_ime_preedit("suofang", 7);
+    if !wb.settings_search.has_preedit() { return 40; }
+
+    let r_lock = click_node_center(wb~, env^, wb.disabled_lock_btn_node_id, 8u64, 400u64);
+    if !r_lock.handled || !wb.is_disabled_locked() { return 41; }
+    if wb.settings_search.has_preedit() { return 42; }
+
+    // SwitchField blocks toggle while disabled (0 new requests!)
+    let req_before_dis = wb.high_refresh_switch.request_count;
+    let sw_dis_res = wb.high_refresh_switch.request_toggle(wb.tree~, wb.graph~, true);
+    let r_sw_dis_click = click_node_center(wb~, env^, wb.high_refresh_switch_node_id, 9u64, 420u64);
+    if sw_dis_res.requested || r_sw_dis_click.handled || wb.high_refresh_switch.request_count != req_before_dis {
+        return 43;
+    }
+
+    // SearchField blocks typing, IME commit, clear(), and `×` click while disabled!
+    let cc_dis = wb.settings_search.change_count;
+    let clr_dis = wb.settings_search.clear_count;
+    let t_dis = wb.handle_search_text_input("blocked", 430u64);
+    let im_dis = wb.handle_search_ime_commit("禁用", 440u64);
+    let c_dis = wb.clear_search(450u64);
+    let r_btn_dis = click_node_center(wb~, env^, search_clear_nid, 10u64, 460u64);
+    if t_dis.handled || im_dis.handled || c_dis.handled || r_btn_dis.handled { return 44; }
+    if wb.settings_search.change_count != cc_dis || wb.settings_search.clear_count != clr_dis { return 45; }
+    if !bytes_eq(wb.search_query_bytes(), "Scale") { return 46; }
+
+    // Unlock disabled lock before static repaint check
+    let _ = click_node_center(wb~, env^, wb.disabled_lock_btn_node_id, 11u64, 480u64);
+    let _ = wb.build_draw_list(env^);
+
+    // --- Part 4: Static repaint invariant: 0 binding scans, 0 ZSS reparses, 0 layout runs, 0 style evals! ---
+    let parses_steady = wb.styles.zss_parse_count();
+    let reparses_steady = wb.zss_reparses;
+    let layouts_steady = wb.layout_runs;
+    let hits_steady = wb.styles.cache_hits();
+    let dl_a = wb.build_draw_list(env^);
+    let dl_b = wb.build_draw_list(env^);
+    if dl_a.op_count() != dl_b.op_count() { return 47; }
+    if wb.last_sync_bindings_scanned != 0 { return 48; }
+    if wb.styles.zss_parse_count() != parses_steady || wb.zss_reparses != reparses_steady { return 49; }
+    if wb.layout_runs != layouts_steady { return 50; }
+    if wb.styles.cache_hits() != hits_steady || wb.tree.last_style_evals != 0 { return 51; }
+
+    // --- Part 5: Unmount revokes BOTH SwitchField & SearchField cleanly! ---
+    let revoked = wb.unmount_panel();
+    if revoked <= 0 || !wb.high_refresh_switch.unmounted || !wb.settings_search.unmounted { return 52; }
+    let sw_dead = wb.high_refresh_switch.request_toggle(wb.tree~, wb.graph~, true);
+    let sf_dead = wb.handle_search_text_input("after_unmount", 600u64);
+    if sw_dead.requested || sf_dead.handled { return 53; }
+    if wb.tree.active_binding_count() != 0 || wb.tree.binding_subscriptions() != 0 { return 54; }
+
+    return 0;
+}

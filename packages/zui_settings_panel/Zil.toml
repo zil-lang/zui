@@ -7,6 +7,7 @@ zui_abi = { path = "../zui_abi" }
 zui_core = { path = "../zui_core" }
 zui_style = { path = "../zui_style" }
 zui_controls = { path = "../zui_controls" }
+zui_components = { path = "../zui_components" }
 zui_host = { path = "../zui_host" }
 zui_2d = { path = "../zui_2d" }
 zui_text = { path = "../zui_text" }
