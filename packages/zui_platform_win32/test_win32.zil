@@ -1321,6 +1321,332 @@ pub fn test_w3_tsf_composition_utf16_acp_and_uia_patterns_liveness() -> i32 {
     return 0;
 }
 
+pub fn test_r22_w3_win32_utf16_cjk_ext_b_surrogate_and_lone_surrogates() -> i32 {
+    // 1. BMP CJK + supplementary emoji + CJK Extension B (U+20000 '𠀀' = UTF-8 F0 A0 80 80, UTF-16LE D840 DC00)
+    let sample = "高刷新渲染剪贴板😀𠀀";
+    let wide = win32.encode_utf16_le_nul(sample);
+    let ws = wide.as_slice();
+    // 8 BMP CJK (8 units) + 😀 (2 units) + 𠀀 (2 units) + NUL (1 unit) = 13 units = 26 bytes!
+    if ws.len() != 26 { return 1; }
+    // Verify NUL terminator
+    if ws[24] != 0u8 || ws[25] != 0u8 { return 2; }
+    // Verify U+20000 surrogate pair at unit indices 10..12 (byte offsets 20..24): 0xD840 (0x40, 0xD8), 0xDC00 (0x00, 0xDC)
+    if ws[20] != 64u8 || ws[21] != 216u8 || ws[22] != 0u8 || ws[23] != 220u8 { return 3; }
+
+    let rt = win32.decode_utf16_le_nul(ws);
+    if !bytes_eq_local(rt.as_slice(), sample) { return 4; }
+
+    // 2. Malformed lone high surrogate (0xD83D) followed by 'A' (0x0041) -> U+FFFD + "A"
+    var bad_hi: Vec<u8> = Vec.new();
+    bad_hi.push(61u8); bad_hi.push(216u8); // 0xD83D (lone high surrogate)
+    bad_hi.push(65u8); bad_hi.push(0u8);   // 'A'
+    bad_hi.push(0u8);  bad_hi.push(0u8);   // NUL
+    let dec_hi = win32.decode_utf16_le_nul(bad_hi.as_slice());
+    // U+FFFD = EF BF BD + 'A' (41)
+    let dh = dec_hi.as_slice();
+    if dh.len() != 4 || dh[0] != 239u8 || dh[1] != 191u8 || dh[2] != 189u8 || dh[3] != 65u8 { return 5; }
+
+    // 3. Malformed lone low surrogate (0xDE00) + trailing lone high surrogate (0xD800) -> U+FFFD + U+FFFD
+    var bad_both: Vec<u8> = Vec.new();
+    bad_both.push(0u8); bad_both.push(222u8); // 0xDE00
+    bad_both.push(0u8); bad_both.push(216u8); // 0xD800
+    bad_both.push(0u8); bad_both.push(0u8);   // NUL
+    let dec_both = win32.decode_utf16_le_nul(bad_both.as_slice());
+    let db = dec_both.as_slice();
+    if db.len() != 6 || db[0] != 239u8 || db[1] != 191u8 || db[2] != 189u8 || db[3] != 239u8 || db[4] != 191u8 || db[5] != 189u8 {
+        return 6;
+    }
+
+    // 4. CF_UNICODETEXT stops strictly at first NUL even if trailing junk follows in HGLOBAL buffer!
+    var with_tail: Vec<u8> = Vec.new();
+    with_tail.push(45u8); with_tail.push(78u8); // '中' (U+4E2D)
+    with_tail.push(0u8);  with_tail.push(0u8);  // NUL
+    with_tail.push(88u8); with_tail.push(0u8);  // trailing 'X' after NUL
+    let dec_nul = win32.win32_clipboard_decode_cf_unicodetext(with_tail.as_slice());
+    if !bytes_eq_local(dec_nul.as_slice(), "中") { return 7; }
+    return 0;
+}
+
+pub fn test_r22_w3_win32_wm_char_surrogate_pair_and_vk_shortcuts() -> i32 {
+    var acc = win32.Win32CharSurrogateAccumulator.new();
+    let none_mod = zui_abi.Modifiers.none();
+    let ctrl_mod = zui_abi.Modifiers.new(false, true, false, false);
+    let shift_mod = zui_abi.Modifiers.new(true, false, false, false);
+
+    // 1. WM_CHAR high surrogate 0xD83D (55357) stashes and emits None; low surrogate 0xDE00 (56832) emits "😀"!
+    win32.translate_win32_key_msg_stateful(acc~, win32.wm_char(), 55357, 0, none_mod, 100u64) match {
+        Option.None() => {}
+        Option.Some(_) => { return 1; }
+    };
+    if acc.pending_high_surrogate != 55357u32 { return 2; }
+
+    let emoji_ki = win32.translate_win32_key_msg_stateful(acc~, win32.wm_char(), 56832, 0, none_mod, 101u64) match {
+        Option.Some(k) => k,
+        Option.None() => { return 3; }
+    };
+    if !bytes_eq_local(emoji_ki.text_utf8.as_slice(), "😀")
+        || emoji_ki.keysym != 128512u64
+        || acc.pending_high_surrogate != 0u32
+        || acc.assembled_pairs_count != 1u64
+    {
+        return 4;
+    }
+
+    // 2. CJK Extension B (U+20000 '𠀀'): 0xD840 (55360) + 0xDC00 (56320) -> "𠀀"
+    win32.translate_win32_key_msg_stateful(acc~, win32.wm_char(), 55360, 0, none_mod, 102u64) match {
+        Option.None() => {}
+        Option.Some(_) => { return 5; }
+    };
+    let extb_ki = win32.translate_win32_key_msg_stateful(acc~, win32.wm_char(), 56320, 0, none_mod, 103u64) match {
+        Option.Some(k) => k,
+        Option.None() => { return 6; }
+    };
+    if !bytes_eq_local(extb_ki.text_utf8.as_slice(), "𠀀") || acc.assembled_pairs_count != 2u64 { return 7; }
+
+    // 3. Orphan low surrogate (0xDC00) -> emits U+FFFD & counts malformed
+    let orph_ki = win32.translate_win32_key_msg_stateful(acc~, win32.wm_char(), 56320, 0, none_mod, 104u64) match {
+        Option.Some(k) => k,
+        Option.None() => { return 8; }
+    };
+    let os = orph_ki.text_utf8.as_slice();
+    if os.len() != 3 || os[0] != 239u8 || os[1] != 191u8 || os[2] != 189u8 || acc.malformed_surrogates_count != 1u64 {
+        return 9;
+    }
+
+    // 4. Unpaired high surrogate followed by BMP '中' (0x4E2D = 20013) -> clears stale high & emits "中"
+    let _ = win32.translate_win32_key_msg_stateful(acc~, win32.wm_char(), 55357, 0, none_mod, 105u64);
+    let zh_ki = win32.translate_win32_key_msg_stateful(acc~, win32.wm_char(), 20013, 0, none_mod, 106u64) match {
+        Option.Some(k) => k,
+        Option.None() => { return 10; }
+    };
+    if !bytes_eq_local(zh_ki.text_utf8.as_slice(), "中") || acc.malformed_surrogates_count != 2u64 { return 11; }
+
+    // 5. Verify virtual keys (HOME, END, DELETE, Shift+Tab) & Ctrl+C/V/X/A/Z/Y
+    let k_home = win32.translate_win32_key_msg_stateful(acc~, win32.wm_keydown(), 36, 0, none_mod, 107u64) match {
+        Option.Some(k) => k, Option.None() => { return 12; }
+    };
+    if !(k_home.key.intent match { zui_abi.KeyIntent.Home => true, _ => false }) { return 13; }
+    let k_end = win32.translate_win32_key_msg_stateful(acc~, win32.wm_keydown(), 35, 0, none_mod, 108u64) match {
+        Option.Some(k) => k, Option.None() => { return 14; }
+    };
+    if !(k_end.key.intent match { zui_abi.KeyIntent.End => true, _ => false }) { return 15; }
+    let k_del = win32.translate_win32_key_msg_stateful(acc~, win32.wm_keydown(), 46, 0, none_mod, 109u64) match {
+        Option.Some(k) => k, Option.None() => { return 16; }
+    };
+    if !(k_del.key.intent match { zui_abi.KeyIntent.Delete => true, _ => false }) { return 17; }
+    let k_stab = win32.translate_win32_key_msg_stateful(acc~, win32.wm_keydown(), 9, 0, shift_mod, 110u64) match {
+        Option.Some(k) => k, Option.None() => { return 18; }
+    };
+    if !(k_stab.key.intent match { zui_abi.KeyIntent.TabPrev => true, _ => false }) { return 19; }
+
+    let k_cc = win32.translate_win32_key_msg_stateful(acc~, win32.wm_keydown(), 67, 0, ctrl_mod, 111u64) match {
+        Option.Some(k) => k, Option.None() => { return 20; }
+    };
+    if !(k_cc.key.intent match { zui_abi.KeyIntent.Copy => true, _ => false }) { return 21; }
+    let k_cv = win32.translate_win32_key_msg_stateful(acc~, win32.wm_keydown(), 86, 0, ctrl_mod, 112u64) match {
+        Option.Some(k) => k, Option.None() => { return 22; }
+    };
+    if !(k_cv.key.intent match { zui_abi.KeyIntent.Paste => true, _ => false }) { return 23; }
+    let k_cx = win32.translate_win32_key_msg_stateful(acc~, win32.wm_keydown(), 88, 0, ctrl_mod, 113u64) match {
+        Option.Some(k) => k, Option.None() => { return 24; }
+    };
+    if !(k_cx.key.intent match { zui_abi.KeyIntent.Cut => true, _ => false }) { return 25; }
+    let k_ca = win32.translate_win32_key_msg_stateful(acc~, win32.wm_keydown(), 65, 0, ctrl_mod, 114u64) match {
+        Option.Some(k) => k, Option.None() => { return 26; }
+    };
+    if !(k_ca.key.intent match { zui_abi.KeyIntent.SelectAll => true, _ => false }) { return 27; }
+    let k_cz = win32.translate_win32_key_msg_stateful(acc~, win32.wm_keydown(), 90, 0, ctrl_mod, 115u64) match {
+        Option.Some(k) => k, Option.None() => { return 28; }
+    };
+    if !(k_cz.key.intent match { zui_abi.KeyIntent.Undo => true, _ => false }) { return 29; }
+    return 0;
+}
+
+pub fn test_r22_w3_win32_wm_ime_composition_preedit_commit_cancel() -> i32 {
+    var host = win32.Win32Host.new(1u64, 960.0, 540.0, 96u32);
+    let binding = zui_abi.BindingId.new(host.driver.root, 7u32, 1u64, 1u64);
+    let sid = host.driver.mint_text_session_id(7u32);
+    var ts = zui_host.TextSession.open(sid, binding, "前", 1u64, false);
+    var ime = win32.Win32ImeCompositionState.new();
+    var req_seq: u64 = 1u64;
+
+    // 1. WM_IME_STARTCOMPOSITION
+    let ev_start = ime.on_start_composition();
+    if !ev_start.kind.eq(win32.Win32ImeEventKind.StartComposition) || !ime.composing { return 1; }
+
+    // 2. WM_IME_COMPOSITION(GCS_COMPSTR | GCS_CURSORPOS) with UTF-16LE "拼音" (2 UTF-16 units) -> UpdatePreedit
+    let w_pre1 = win32.encode_utf16_le_nul("拼音");
+    let ev_pre1 = ime.on_composition_utf16(
+        win32.gcs_compstr() | win32.gcs_cursorpos(),
+        w_pre1.as_slice(),
+        2,
+        2,
+        "",
+        0,
+    );
+    if !ev_pre1.kind.eq(win32.Win32ImeEventKind.UpdatePreedit)
+        || !bytes_eq_local(ev_pre1.preedit_utf8.as_slice(), "拼音")
+        || ev_pre1.preedit_cursor_utf8_byte != 6
+    {
+        return 2;
+    }
+    let st_pre1 = ime.apply_to_text_session(ts~, sid, req_seq~, ev_pre1^);
+    if !(st_pre1 match { zui_host.EditStatus.Accepted => true, _ => false })
+        || !ts.preedit_active
+        || !bytes_eq_local(ts.preedit_bytes(), "拼音")
+        || ts.doc_rev != 1u64
+    {
+        return 3;
+    }
+
+    // 3. Simultaneous GCS_RESULTSTR | GCS_COMPSTR -> CommitAndPreedit ("中文" committed + "输入" preedit!)
+    let w_res1 = win32.encode_utf16_le_nul("中文");
+    let w_pre2 = win32.encode_utf16_le_nul("输入");
+    let ev_both = ime.on_composition_utf16(
+        win32.gcs_resultstr() | win32.gcs_compstr() | win32.gcs_cursorpos(),
+        w_pre2.as_slice(),
+        2,
+        1,
+        w_res1.as_slice(),
+        2,
+    );
+    if !ev_both.kind.eq(win32.Win32ImeEventKind.CommitAndPreedit)
+        || !bytes_eq_local(ev_both.result_utf8.as_slice(), "中文")
+        || !bytes_eq_local(ev_both.preedit_utf8.as_slice(), "输入")
+        || ev_both.preedit_cursor_utf8_byte != 3
+    {
+        return 4;
+    }
+    let st_both = ime.apply_to_text_session(ts~, sid, req_seq~, ev_both^);
+    if !(st_both match { zui_host.EditStatus.Accepted => true, _ => false })
+        || !bytes_eq_local(ts.committed_bytes(), "前中文")
+        || !ts.preedit_active
+        || !bytes_eq_local(ts.preedit_bytes(), "输入")
+        || ts.doc_rev != 2u64
+    {
+        return 5;
+    }
+
+    // 4. Final GCS_RESULTSTR commit ("法") -> committed text becomes "前中文法", preedit cleared!
+    let w_res2 = win32.encode_utf16_le_nul("法");
+    let ev_commit = ime.on_composition_utf16(win32.gcs_resultstr(), "", 0, 0, w_res2.as_slice(), 1);
+    if !ev_commit.kind.eq(win32.Win32ImeEventKind.CommitResult) { return 6; }
+    let _ = ime.apply_to_text_session(ts~, sid, req_seq~, ev_commit^);
+    if ts.preedit_active || !bytes_eq_local(ts.committed_bytes(), "前中文法") || ts.doc_rev != 3u64 { return 7; }
+
+    let ev_end_ok = ime.on_end_composition();
+    if !ev_end_ok.kind.eq(win32.Win32ImeEventKind.EndComposition) || ime.composing { return 8; }
+
+    // 5. Cancel sequence: preedit "取消中" -> WM_IME_COMPOSITION(lParam=0) cancels cleanly without bumping doc_rev!
+    let _ = ime.on_start_composition();
+    let w_pre3 = win32.encode_utf16_le_nul("取消中");
+    let ev_pre3 = ime.on_composition_utf16(win32.gcs_compstr(), w_pre3.as_slice(), 3, 3, "", 0);
+    let _ = ime.apply_to_text_session(ts~, sid, req_seq~, ev_pre3^);
+    if !ts.preedit_active { return 9; }
+
+    let ev_cancel1 = ime.on_composition_utf16(0u32, "", 0, 0, "", 0);
+    if !ev_cancel1.kind.eq(win32.Win32ImeEventKind.CancelComposition) { return 10; }
+    let _ = ime.apply_to_text_session(ts~, sid, req_seq~, ev_cancel1^);
+    if ts.preedit_active || !bytes_eq_local(ts.committed_bytes(), "前中文法") || ts.doc_rev != 3u64 { return 11; }
+
+    // 6. Uncommitted preedit ended by WM_IME_ENDCOMPOSITION -> CancelComposition without auto-committing!
+    let ev_pre4 = ime.on_composition_utf16(win32.gcs_compstr(), w_pre3.as_slice(), 3, 3, "", 0);
+    let _ = ime.apply_to_text_session(ts~, sid, req_seq~, ev_pre4^);
+    let ev_cancel2 = ime.on_end_composition();
+    if !ev_cancel2.kind.eq(win32.Win32ImeEventKind.CancelComposition) { return 12; }
+    let _ = ime.apply_to_text_session(ts~, sid, req_seq~, ev_cancel2^);
+    if ts.preedit_active || !bytes_eq_local(ts.committed_bytes(), "前中文法") || ts.doc_rev != 3u64 { return 13; }
+    if ime.commits_count != 2u64 || ime.cancels_count != 2u64 { return 14; }
+    return 0;
+}
+
+pub fn test_r22_w3_win32_wm_dpichanged_and_token_guarded_cf_unicodetext_clipboard() -> i32 {
+    // 1. WM_DPICHANGED at 125% (120 DPI), 150% (144 DPI), and 200% (192 DPI)
+    var host = win32.Win32Host.new(1u64, 800.0, 600.0, 96u32);
+    let rev0 = host.driver.env.rev;
+
+    // 125% (120 DPI): wParam = (120 << 16) | 120, suggested rect = 1000x750 px -> 800x600 logical
+    let ev125 = win32.translate_win32_dpi_changed((120 << 16) | 120, 100, 80, 1100, 830);
+    if ev125.dpi_x != 120u32 || ev125.dpi_y != 120u32 || zui_abi.f64_abs(ev125.scale - 1.25) > 0.0001 { return 1; }
+    if zui_abi.f64_abs(ev125.logical_w - 800.0) > 0.01 || zui_abi.f64_abs(ev125.logical_h - 600.0) > 0.01 { return 2; }
+    host.apply_dpi_change_event(ev125);
+    if host.dpi.dpi_x != 120u32 || zui_abi.f64_abs(host.driver.env.scale - 1.25) > 0.0001 || host.driver.env.rev <= rev0 {
+        return 3;
+    }
+
+    // 150% (144 DPI): suggested rect = 1200x900 px -> 800x600 logical
+    let ev150 = win32.translate_win32_dpi_changed((144 << 16) | 144, 0, 0, 1200, 900);
+    if zui_abi.f64_abs(ev150.scale - 1.5) > 0.0001 || zui_abi.f64_abs(ev150.logical_w - 800.0) > 0.01 { return 4; }
+    host.apply_dpi_change_event(ev150);
+    if host.dpi.dpi_x != 144u32 || zui_abi.f64_abs(host.driver.env.scale - 1.5) > 0.0001 { return 5; }
+
+    // 200% (192 DPI): suggested rect = 1600x1200 px -> 800x600 logical
+    let ev200 = win32.translate_win32_dpi_changed((192 << 16) | 192, 50, 50, 1650, 1250);
+    if zui_abi.f64_abs(ev200.scale - 2.0) > 0.0001 || ev200.suggested_rect_px.w != 1600 || ev200.suggested_rect_px.h != 1200 {
+        return 6;
+    }
+    host.apply_dpi_change_event(ev200);
+    if host.dpi.dpi_x != 192u32 || zui_abi.f64_abs(host.driver.env.scale - 2.0) > 0.0001 { return 7; }
+
+    // 2. Token-guarded CF_UNICODETEXT clipboard write -> read roundtrip (CJK + emoji surrogate pair)
+    let gesture = host.driver.mint_gesture_token(5000u64);
+    let w_rcpt = host.request_clipboard_write(gesture, 10u64, 1u32, 1u64, "高刷新渲染剪贴板🚀");
+    let w_pend = w_rcpt.status match { zui_host.ServiceStatus.Pending => true, _ => false };
+    if !w_pend { return 8; }
+
+    let (w_tkt, wide_bytes) = host.peek_pending_clipboard_write_utf16le() match {
+        Option.Some(p) => p,
+        Option.None() => { return 9; }
+    };
+    if !w_tkt.eq(w_rcpt.ticket) || wide_bytes.len() < 20 { return 10; }
+    if !host.driver.services.fulfill(w_tkt, "", true) { return 11; }
+
+    // Read with valid gesture -> fulfill from CF_UNICODETEXT UTF-16LE bytes -> exact UTF-8 payload!
+    let r_rcpt = host.request_clipboard_read(gesture, 11u64, 2u32, 1u64);
+    let r_tkt = host.peek_pending_clipboard_read_ticket() match {
+        Option.Some(t) => t,
+        Option.None() => { return 12; }
+    };
+    if !r_tkt.eq(r_rcpt.ticket) { return 13; }
+    if !host.fulfill_clipboard_read_utf16le(r_tkt, wide_bytes.as_slice(), true) { return 14; }
+    let got = host.driver.services.read_fulfilled_bytes(r_tkt) match {
+        Option.Some(s) => s,
+        Option.None() => { return 15; }
+    };
+    if !bytes_eq_local(string.as_bytes(got^), "高刷新渲染剪贴板🚀") { return 16; }
+
+    // 3. No gesture -> DeniedNoGesture!
+    let bad_rcpt = host.request_clipboard_read(zui_abi.GestureToken.none(), 12u64, 3u32, 1u64);
+    let denied_no_g = bad_rcpt.status match { zui_host.ServiceStatus.DeniedNoGesture => true, _ => false };
+    if !denied_no_g { return 17; }
+
+    // 4. Dead-scope revocation: revoke owner_gen=55 BEFORE CF_UNICODETEXT completion -> ZERO delivery!
+    let dead_rcpt = host.request_clipboard_read(gesture, 55u64, 4u32, 1u64);
+    host.revoke_clipboard_owner(55u64);
+    if host.fulfill_clipboard_read_utf16le(dead_rcpt.ticket, wide_bytes.as_slice(), true) { return 18; }
+    let dead_st = host.driver.services.poll_status(dead_rcpt.ticket) match {
+        zui_host.ServiceStatus.Revoked => true,
+        _ => false,
+    };
+    if !dead_st || host.driver.services.discarded_stale_completions < 1 { return 19; }
+    host.driver.services.read_fulfilled_bytes(dead_rcpt.ticket) match {
+        Option.None() => {}
+        Option.Some(_) => { return 20; }
+    };
+
+    // 5. RootId revocation: revoke_clipboard_root BEFORE completion -> ZERO delivery!
+    let root_rcpt = host.request_clipboard_read(gesture, 66u64, 5u32, 1u64);
+    let root_id = host.driver.root;
+    host.revoke_clipboard_root(root_id);
+    if host.fulfill_clipboard_read_utf16le(root_rcpt.ticket, wide_bytes.as_slice(), true) { return 21; }
+    let root_st = host.driver.services.poll_status(root_rcpt.ticket) match {
+        zui_host.ServiceStatus.Revoked => true,
+        _ => false,
+    };
+    if !root_st { return 22; }
+    return 0;
+}
+
 
 
 

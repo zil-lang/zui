@@ -3962,4 +3962,509 @@ pub fn test_r17_wayland_text_input_v3_atomic_utf8_boundary_rejection() -> i32 {
     return 0;
 }
 
+pub fn test_r22_w3_wayland_data_device_scm_rights_clipboard_roundtrip_cap_and_revocation() -> i32 {
+    let (client_fd, server_fd) = zlinux.wl_create_unix_socketpair();
+    if client_fd < 0 || server_fd < 0 { return 1; }
+    var win = zlinux.WaylandLiveWindow.attach_connected_socket_for_registry_test(client_fd, 800, 600);
+    if !win.send_get_registry() {
+        win.close(); zlinux.wl_close_fd(server_fd); return 2;
+    }
+    var srv_rx: Vec<u8> = Vec.new();
+    var srv_fds: Vec<i32> = Vec.new();
+    if zlinux.wl_recv_wire_bytes_poll(server_fd, srv_rx~, 100) <= 0 {
+        win.close(); zlinux.wl_close_fd(server_fd); return 3;
+    }
+
+    // 1. Server advertises wl_compositor, wl_seat, wl_data_device_manager v3
+    var globals_pkt: Vec<u8> = Vec.new();
+    zlinux.wl_encode_event_registry_global(globals_pkt~, 1u32, "wl_compositor", 4u32);
+    zlinux.wl_encode_event_registry_global(globals_pkt~, 5u32, "wl_seat", 5u32);
+    zlinux.wl_encode_event_registry_global(globals_pkt~, 9u32, "wl_data_device_manager", 3u32);
+    if !zlinux.wl_send_wire_packet(server_fd, globals_pkt.as_slice()) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 4;
+    }
+    let _ = win.wait_for_event(50);
+    if !win.has_data_device() || win.data_device_manager_id == 0u32 || win.data_device_id == 0u32 {
+        win.close(); zlinux.wl_close_fd(server_fd); return 5;
+    }
+    let cap = win.probe_data_device_capability();
+    if !cap.connected || !cap.manager_advertised || !cap.manager_bound || !cap.data_device_created || cap.protocol_errors != 0u64 {
+        win.close(); zlinux.wl_close_fd(server_fd); return 6;
+    }
+    srv_rx.clear();
+    let _ = zlinux.wl_recv_wire_bytes_poll(server_fd, srv_rx~, 50);
+
+    // 2. Serial gate: serial == 0 MUST be rejected!
+    if win.clipboard_set_selection("高刷新渲染剪贴板", 0u32) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 7;
+    }
+
+    // 3. Real wl_data_source.send(mime, fd [SCM_RIGHTS]) -> writes "高刷新渲染剪贴板" to pipe and closes fd!
+    var driver = zui_host.HostDriver.new_with_caps(
+        1u64, 800.0, 600.0, 1.0, zui_abi.HostCapabilities.desktop_wayland()
+    );
+    let gesture = driver.mint_gesture_token(1000u64);
+    let w_rcpt = win.clipboard_write_async(driver~, gesture, 10u64, 1u32, 1u64, "高刷新渲染剪贴板", 77u32);
+    let w_ok = w_rcpt.status match { zui_host.ServiceStatus.Fulfilled => true, _ => false };
+    if !w_ok || win.data_source_id == 0u32 {
+        win.close(); zlinux.wl_close_fd(server_fd); return 8;
+    }
+    let src_id = win.data_source_id;
+    let dev_id = win.data_device_id;
+    let mgr_id = win.data_device_manager_id;
+
+    // Verify server received create_data_source + offer("text/plain;charset=utf-8") + set_selection(src_id, 77)
+    srv_rx.clear();
+    if zlinux.wl_recv_wire_bytes_poll(server_fd, srv_rx~, 100) <= 0 {
+        win.close(); zlinux.wl_close_fd(server_fd); return 9;
+    }
+    var saw_create_src = false;
+    var saw_offer_utf8 = false;
+    var saw_set_sel = false;
+    {
+        let buf = srv_rx.as_slice();
+        var off: i64 = 0;
+        while off + 8 <= buf.len() {
+            let oid = zlinux.wl_read_wire_u32_le(buf, off);
+            let w1 = zlinux.wl_read_wire_u32_le(buf, off + 4);
+            let sz = i64(w1 >> 16u32);
+            let op = w1 & 65535u32;
+            if sz < 8 || off + sz > buf.len() { break; }
+            if oid == mgr_id && op == 0u32 && sz == 12 {
+                if zlinux.wl_read_wire_u32_le(buf, off + 8) == src_id { saw_create_src = true; }
+            } else if oid == src_id && op == 0u32 && sz >= 12 {
+                var is_null = false;
+                var m = string.empty();
+                let _ = zlinux.wl_decode_wire_str(buf, off + 8, off + sz, is_null~, m~);
+                if !is_null && bytes_eq(string.as_bytes(m^), "text/plain;charset=utf-8") {
+                    saw_offer_utf8 = true;
+                }
+            } else if oid == dev_id && op == 1u32 && sz == 16 {
+                let sid = zlinux.wl_read_wire_u32_le(buf, off + 8);
+                let ser = zlinux.wl_read_wire_u32_le(buf, off + 12);
+                if sid == src_id && ser == 77u32 { saw_set_sel = true; }
+            }
+            off += sz;
+        }
+    }
+    if !saw_create_src || !saw_offer_utf8 || !saw_set_sel {
+        win.close(); zlinux.wl_close_fd(server_fd); return 10;
+    }
+
+    // Server creates a real kernel pipe and sends wl_data_source.send("text/plain;charset=utf-8", write_fd) via SCM_RIGHTS!
+    let (srv_pipe_r, srv_pipe_w) = zlinux.wl_pipe2_nonblock();
+    if srv_pipe_r < 0 || srv_pipe_w < 0 {
+        win.close(); zlinux.wl_close_fd(server_fd); return 11;
+    }
+    var send_ev: Vec<u8> = Vec.new();
+    zlinux.wl_dd_encode_event_source_send(send_ev~, src_id, "text/plain;charset=utf-8");
+    let sent_ev = zlinux.wl_send_wire_packet_with_fd(server_fd, send_ev.as_slice(), srv_pipe_w);
+    zlinux.wl_close_fd(srv_pipe_w); // Close server's write end so client close triggers EOF!
+    if !sent_ev {
+        zlinux.wl_close_fd(srv_pipe_r); win.close(); zlinux.wl_close_fd(server_fd); return 12;
+    }
+    let _ = win.wait_for_event(50);
+    let (rd_st, rd_bytes) = zlinux.wl_read_fd_all_bounded(srv_pipe_r, 4096, 200);
+    zlinux.wl_close_fd(srv_pipe_r);
+    if rd_st != 0 || !bytes_eq(rd_bytes.as_slice(), "高刷新渲染剪贴板") || win.clipboard_sends_completed_count != 1u64 {
+        win.close(); zlinux.wl_close_fd(server_fd); return 13;
+    }
+
+    // Server sends wl_data_source.cancelled() -> client destroys source cleanly!
+    var cancel_ev: Vec<u8> = Vec.new();
+    zlinux.wl_dd_encode_event_source_cancelled(cancel_ev~, src_id);
+    if !zlinux.wl_send_wire_packet(server_fd, cancel_ev.as_slice()) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 14;
+    }
+    let _ = win.wait_for_event(50);
+    if win.data_source_id != 0u32 || win.clipboard_source_cancelled_count != 1u64 {
+        win.close(); zlinux.wl_close_fd(server_fd); return 15;
+    }
+    srv_rx.clear();
+    let _ = zlinux.wl_recv_wire_bytes_poll(server_fd, srv_rx~, 50);
+
+    // 4. Real wl_data_offer.receive(mime, write_fd [SCM_RIGHTS]) roundtrip of "高刷新渲染剪贴板"!
+    let offer_id: u32 = 4278190081u32; // 0xFF000001 server-allocated offer id
+    var offer_ev: Vec<u8> = Vec.new();
+    zlinux.wl_dd_encode_event_data_offer(offer_ev~, dev_id, offer_id);
+    zlinux.wl_dd_encode_event_offer_mime(offer_ev~, offer_id, "text/plain;charset=utf-8");
+    zlinux.wl_dd_encode_event_selection(offer_ev~, dev_id, offer_id);
+    if !zlinux.wl_send_wire_packet(server_fd, offer_ev.as_slice()) {
+        win.close(); zlinux.wl_close_fd(server_fd); return 16;
+    }
+    let _ = win.wait_for_event(50);
+    if win.selection_offer_id != offer_id || !win.selection_offers_utf8_charset {
+        win.close(); zlinux.wl_close_fd(server_fd); return 17;
+    }
+
+    let (r_rcpt, r_tok) = win.clipboard_request_read_async(driver~, gesture, 20u64, 2u32, 1u64, 4096);
+    let r_pend = r_rcpt.status match { zui_host.ServiceStatus.Pending => true, _ => false };
+    if !r_pend || r_tok == 0u64 {
+        win.close(); zlinux.wl_close_fd(server_fd); return 18;
+    }
+    srv_rx.clear();
+    srv_fds.clear();
+    if zlinux.wl_recv_wire_bytes_with_fds_poll(server_fd, srv_rx~, srv_fds~, 100) <= 0 || srv_fds.len() != 1 {
+        var fi: i64 = 0;
+        while fi < srv_fds.len() { zlinux.wl_close_fd(srv_fds.as_slice()[fi]); fi += 1; }
+        win.close(); zlinux.wl_close_fd(server_fd); return 19;
+    }
+    let recv_write_fd = srv_fds.as_slice()[0];
+    if !zlinux.wl_write_fd_bounded(recv_write_fd, "高刷新渲染剪贴板", 200) {
+        zlinux.wl_close_fd(recv_write_fd); win.close(); zlinux.wl_close_fd(server_fd); return 20;
+    }
+    zlinux.wl_close_fd(recv_write_fd);
+
+    let pumped1 = win.clipboard_pump_reads(driver~, 100);
+    if pumped1 != 1 || win.clipboard_reads_fulfilled_count != 1u64 {
+        win.close(); zlinux.wl_close_fd(server_fd); return 21;
+    }
+    let got_clip = driver.services.read_fulfilled_bytes(r_rcpt.ticket) match {
+        Option.Some(s) => s,
+        Option.None() => { win.close(); zlinux.wl_close_fd(server_fd); return 22; }
+    };
+    if !bytes_eq(string.as_bytes(got_clip^), "高刷新渲染剪贴板") {
+        win.close(); zlinux.wl_close_fd(server_fd); return 23;
+    }
+
+    // 5. Oversized payload cap (max_bytes = 16, sender writes 48 bytes -> rejected cleanly!)
+    let (over_rcpt, over_tok) = win.clipboard_request_read_async(driver~, gesture, 21u64, 3u32, 1u64, 16);
+    if over_tok == 0u64 {
+        win.close(); zlinux.wl_close_fd(server_fd); return 24;
+    }
+    srv_rx.clear();
+    srv_fds.clear();
+    if zlinux.wl_recv_wire_bytes_with_fds_poll(server_fd, srv_rx~, srv_fds~, 100) <= 0 || srv_fds.len() != 1 {
+        var fi: i64 = 0;
+        while fi < srv_fds.len() { zlinux.wl_close_fd(srv_fds.as_slice()[fi]); fi += 1; }
+        win.close(); zlinux.wl_close_fd(server_fd); return 25;
+    }
+    let over_wfd = srv_fds.as_slice()[0];
+    let _ = zlinux.wl_write_fd_bounded(over_wfd, "高刷新渲染剪贴板高刷新渲染剪贴板", 200);
+    zlinux.wl_close_fd(over_wfd);
+    let pumped_over = win.clipboard_pump_reads(driver~, 100);
+    let over_denied = driver.services.poll_status(over_rcpt.ticket) match {
+        zui_host.ServiceStatus.DeniedPermission => true,
+        _ => false,
+    };
+    if pumped_over != 0 || !over_denied || win.clipboard_oversized_rejected_count != 1u64 {
+        win.close(); zlinux.wl_close_fd(server_fd); return 26;
+    }
+
+    // 6. Dead-scope token cancellation: revoke owner_gen=42 BEFORE late pipe payload arrives -> discarded!
+    let (dead_rcpt, dead_tok) = win.clipboard_request_read_async(driver~, gesture, 42u64, 4u32, 1u64, 4096);
+    if dead_tok == 0u64 {
+        win.close(); zlinux.wl_close_fd(server_fd); return 27;
+    }
+    srv_rx.clear();
+    srv_fds.clear();
+    if zlinux.wl_recv_wire_bytes_with_fds_poll(server_fd, srv_rx~, srv_fds~, 100) <= 0 || srv_fds.len() != 1 {
+        var fi: i64 = 0;
+        while fi < srv_fds.len() { zlinux.wl_close_fd(srv_fds.as_slice()[fi]); fi += 1; }
+        win.close(); zlinux.wl_close_fd(server_fd); return 28;
+    }
+    let dead_wfd = srv_fds.as_slice()[0];
+    // Revoke scope while pipe is still open and empty!
+    win.clipboard_revoke_scope(driver~, 42u64);
+    // Late compositor payload arrives after scope died!
+    let _ = zlinux.wl_write_fd_bounded(dead_wfd, "已撤销作用域迟到数据", 200);
+    zlinux.wl_close_fd(dead_wfd);
+    let pumped_dead = win.clipboard_pump_reads(driver~, 100);
+    let dead_revoked = driver.services.poll_status(dead_rcpt.ticket) match {
+        zui_host.ServiceStatus.Revoked => true,
+        _ => false,
+    };
+    if pumped_dead != 0 || !dead_revoked || win.clipboard_discarded_revoked_count != 1u64 {
+        win.close(); zlinux.wl_close_fd(server_fd); return 29;
+    }
+    driver.services.read_fulfilled_bytes(dead_rcpt.ticket) match {
+        Option.None() => {}
+        Option.Some(_) => { win.close(); zlinux.wl_close_fd(server_fd); return 30; }
+    };
+
+    // 7. RootId revocation discarding late pipe payload cleanly!
+    let (root_rcpt, root_tok) = win.clipboard_request_read_async(driver~, gesture, 99u64, 5u32, 1u64, 4096);
+    if root_tok == 0u64 {
+        win.close(); zlinux.wl_close_fd(server_fd); return 31;
+    }
+    srv_rx.clear();
+    srv_fds.clear();
+    if zlinux.wl_recv_wire_bytes_with_fds_poll(server_fd, srv_rx~, srv_fds~, 100) <= 0 || srv_fds.len() != 1 {
+        var fi: i64 = 0;
+        while fi < srv_fds.len() { zlinux.wl_close_fd(srv_fds.as_slice()[fi]); fi += 1; }
+        win.close(); zlinux.wl_close_fd(server_fd); return 32;
+    }
+    let root_wfd = srv_fds.as_slice()[0];
+    let root_id = driver.root;
+    win.clipboard_revoke_root(driver~, root_id);
+    let _ = zlinux.wl_write_fd_bounded(root_wfd, "根节点销毁后迟到数据", 200);
+    zlinux.wl_close_fd(root_wfd);
+    let pumped_root = win.clipboard_pump_reads(driver~, 100);
+    let root_revoked = driver.services.poll_status(root_rcpt.ticket) match {
+        zui_host.ServiceStatus.Revoked => true,
+        _ => false,
+    };
+    win.close();
+    zlinux.wl_close_fd(server_fd);
+    if pumped_root != 0 || !root_revoked || win.clipboard_discarded_revoked_count != 2u64 || win.protocol_errors_count != 0u64 {
+        return 33;
+    }
+    return 0;
+}
+
+pub fn test_r22_w3_wayland_live_weston_data_device_probe() -> i32 {
+    let rt_probe = zlinux.probe_linux_runtime();
+    if !rt_probe.wayland_display_env_set {
+        return 0;
+    }
+    var win = zlinux.WaylandLiveWindow.open("ZUI W3 DataDevice Live Probe", 640, 480) match {
+        Option.Some(w) => w,
+        Option.None() => { return 1; }
+    };
+    let dd_probe = win.probe_data_device_capability();
+    if !dd_probe.connected
+        || !dd_probe.manager_advertised
+        || !dd_probe.manager_bound
+        || dd_probe.manager_global_version < 1u32
+        || dd_probe.protocol_errors != 0u64
+    {
+        win.close();
+        return 2;
+    }
+    if dd_probe.seat_bound && !dd_probe.data_device_created {
+        win.close();
+        return 3;
+    }
+    if !win.roundtrip() || win.protocol_errors_count != 0u64 {
+        win.close();
+        return 4;
+    }
+    win.close();
+    if win.protocol_errors_count != 0u64 {
+        return 5;
+    }
+    return 0;
+}
+
+pub fn test_r22_w3_atspi_live_af_unix_sasl_hello_and_signals() -> i32 {
+    // 1. Unique mkdtemp directory for local AF_UNIX listening socket
+    let tmp_dir_s = zlinux.dbus_create_temp_dir("/tmp/zui-atspi-r22-") match {
+        Option.Some(d) => d,
+        Option.None() => { return 1; }
+    };
+    let tmp_dir = string.as_bytes(tmp_dir_s^);
+
+    // Build "<tmp_dir>/missing.sock" and "<tmp_dir>/bus.sock"
+    var missing_addr = string.empty();
+    string.append(missing_addr~, "unix:path=", 256) match { .ok(_) => {} .err(_) => {} };
+    string.append(missing_addr~, tmp_dir, 256) match { .ok(_) => {} .err(_) => {} };
+    string.append(missing_addr~, "/missing.sock", 256) match { .ok(_) => {} .err(_) => {} };
+
+    // 2. Graceful non-blocking fallback when socket path does not exist!
+    let miss_tr = zlinux.AtSpiLiveTransport.connect_unix(string.as_bytes(missing_addr^), 50);
+    if miss_tr.connected || miss_tr.is_ready() || miss_tr.last_errno == 0 {
+        zlinux.dbus_remove_dir(tmp_dir);
+        return 2;
+    }
+
+    // 3. Real local AF_UNIX listening socket -> connect -> SASL EXTERNAL -> BEGIN -> Hello -> 3 AT-SPI2 signals!
+    var sock_path = string.empty();
+    string.append(sock_path~, tmp_dir, 256) match { .ok(_) => {} .err(_) => {} };
+    string.append(sock_path~, "/bus.sock", 256) match { .ok(_) => {} .err(_) => {} };
+    let sp = string.as_bytes(sock_path^);
+
+    var bus_addr = string.empty();
+    string.append(bus_addr~, "unix:path=", 256) match { .ok(_) => {} .err(_) => {} };
+    string.append(bus_addr~, sp, 256) match { .ok(_) => {} .err(_) => {} };
+    string.append(bus_addr~, ",guid=0123456789abcdef0123456789abcdef", 256) match { .ok(_) => {} .err(_) => {} };
+
+    let listen_fd = zlinux.dbus_create_test_unix_listener(false, sp);
+    if listen_fd < 0 {
+        zlinux.dbus_remove_dir(tmp_dir);
+        return 3;
+    }
+
+    var client = zlinux.AtSpiLiveTransport.connect_socket(string.as_bytes(bus_addr^), 200);
+    if !client.connected || client.is_abstract {
+        zlinux.wl_close_fd(listen_fd);
+        zlinux.dbus_unlink_path(sp);
+        zlinux.dbus_remove_dir(tmp_dir);
+        return 4;
+    }
+    let srv_fd = zlinux.dbus_accept_nonblocking(listen_fd, 200);
+    zlinux.wl_close_fd(listen_fd);
+    if srv_fd < 0 {
+        client.close();
+        zlinux.dbus_unlink_path(sp);
+        zlinux.dbus_remove_dir(tmp_dir);
+        return 5;
+    }
+
+    // SASL EXTERNAL auth: client sends `\0AUTH EXTERNAL <hexuid>\r\n`
+    if !client.send_sasl_external_auth() {
+        client.close(); zlinux.wl_close_fd(srv_fd); zlinux.dbus_unlink_path(sp); zlinux.dbus_remove_dir(tmp_dir);
+        return 6;
+    }
+    var auth_line: Vec<u8> = Vec.new();
+    if !zlinux.dbus_recv_line_crlf(srv_fd, auth_line~, 256, 200) {
+        client.close(); zlinux.wl_close_fd(srv_fd); zlinux.dbus_unlink_path(sp); zlinux.dbus_remove_dir(tmp_dir);
+        return 7;
+    }
+    // Verify leading NUL byte + "AUTH EXTERNAL " prefix
+    let al = auth_line.as_slice();
+    if al.len() < 18 || al[0] != 0u8 || al[1] != 65u8 || al[2] != 85u8 || al[3] != 84u8 || al[4] != 72u8 {
+        client.close(); zlinux.wl_close_fd(srv_fd); zlinux.dbus_unlink_path(sp); zlinux.dbus_remove_dir(tmp_dir);
+        return 8;
+    }
+
+    // Server replies OK <guid>\r\n -> client completes recv_sasl_ok_and_begin -> server receives BEGIN\r\n
+    if !zlinux.wl_send_wire_packet(srv_fd, "OK 0123456789abcdef0123456789abcdef\r\n") {
+        client.close(); zlinux.wl_close_fd(srv_fd); zlinux.dbus_unlink_path(sp); zlinux.dbus_remove_dir(tmp_dir);
+        return 9;
+    }
+    if !client.recv_sasl_ok_and_begin(200) || !client.authenticated {
+        client.close(); zlinux.wl_close_fd(srv_fd); zlinux.dbus_unlink_path(sp); zlinux.dbus_remove_dir(tmp_dir);
+        return 10;
+    }
+    if !bytes_eq(string.as_bytes(client.server_guid^), "0123456789abcdef0123456789abcdef") {
+        client.close(); zlinux.wl_close_fd(srv_fd); zlinux.dbus_unlink_path(sp); zlinux.dbus_remove_dir(tmp_dir);
+        return 11;
+    }
+    var begin_line: Vec<u8> = Vec.new();
+    if !zlinux.dbus_recv_line_crlf(srv_fd, begin_line~, 64, 200) || !bytes_eq(begin_line.as_slice(), "BEGIN\r\n") {
+        client.close(); zlinux.wl_close_fd(srv_fd); zlinux.dbus_unlink_path(sp); zlinux.dbus_remove_dir(tmp_dir);
+        return 12;
+    }
+
+    // D-Bus org.freedesktop.DBus.Hello handshake
+    let hello_ser = client.send_hello();
+    if hello_ser == 0u32 {
+        client.close(); zlinux.wl_close_fd(srv_fd); zlinux.dbus_unlink_path(sp); zlinux.dbus_remove_dir(tmp_dir);
+        return 13;
+    }
+    let hello_msg = zlinux.dbus_recv_message(srv_fd, 200) match {
+        Option.Some(m) => m,
+        Option.None() => {
+            client.close(); zlinux.wl_close_fd(srv_fd); zlinux.dbus_unlink_path(sp); zlinux.dbus_remove_dir(tmp_dir);
+            return 14;
+        }
+    };
+    if hello_msg.msg_type != zlinux.dbus_msg_type_method_call()
+        || !bytes_eq(string.as_bytes(hello_msg.member^), "Hello")
+        || !bytes_eq(string.as_bytes(hello_msg.destination^), "org.freedesktop.DBus")
+    {
+        client.close(); zlinux.wl_close_fd(srv_fd); zlinux.dbus_unlink_path(sp); zlinux.dbus_remove_dir(tmp_dir);
+        return 15;
+    }
+    var hrep_body: Vec<u8> = Vec.new();
+    zlinux.dbus_append_str(hrep_body~, ":1.77");
+    let hrep = zlinux.DbusMessage.method_return(100u32, hello_msg.serial, "s", hrep_body);
+    if !zlinux.dbus_send_message(srv_fd, hrep^) {
+        client.close(); zlinux.wl_close_fd(srv_fd); zlinux.dbus_unlink_path(sp); zlinux.dbus_remove_dir(tmp_dir);
+        return 16;
+    }
+    if !client.recv_hello_reply(hello_ser, 200) || !client.is_ready() || !bytes_eq(string.as_bytes(client.unique_name^), ":1.77") {
+        client.close(); zlinux.wl_close_fd(srv_fd); zlinux.dbus_unlink_path(sp); zlinux.dbus_remove_dir(tmp_dir);
+        return 17;
+    }
+
+    // Emit StateChanged, TextCaretMoved, and FocusChanged signals over the real kernel AF_UNIX socket!
+    if !client.emit_state_changed(3u64, "focused", true)
+        || !client.emit_text_caret_moved(6u64, 12)
+        || !client.emit_focus_changed(6u64, true, "中文搜索框")
+    {
+        client.close(); zlinux.wl_close_fd(srv_fd); zlinux.dbus_unlink_path(sp); zlinux.dbus_remove_dir(tmp_dir);
+        return 18;
+    }
+    if client.signals_sent != 3u64 {
+        client.close(); zlinux.wl_close_fd(srv_fd); zlinux.dbus_unlink_path(sp); zlinux.dbus_remove_dir(tmp_dir);
+        return 19;
+    }
+
+    // Verify signal #1: StateChanged
+    let sig1 = zlinux.dbus_recv_message(srv_fd, 200) match {
+        Option.Some(m) => m,
+        Option.None() => {
+            client.close(); zlinux.wl_close_fd(srv_fd); zlinux.dbus_unlink_path(sp); zlinux.dbus_remove_dir(tmp_dir);
+            return 20;
+        }
+    };
+    var s1_det = string.empty();
+    var s1_d1: i32 = 0;
+    var s1_d2: i32 = 0;
+    var s1_val = string.empty();
+    let b1 = sig1.body.as_slice();
+    let o1a = zlinux.dbus_read_str(b1, 0, b1.len(), s1_det~);
+    let o1b = zlinux.dbus_read_i32(b1, o1a, b1.len(), s1_d1~);
+    let o1c = zlinux.dbus_read_i32(b1, o1b, b1.len(), s1_d2~);
+    let o1d = zlinux.dbus_read_variant_str(b1, o1c, b1.len(), s1_val~);
+    if sig1.msg_type != zlinux.dbus_msg_type_signal()
+        || !bytes_eq(string.as_bytes(sig1.path^), "/org/a11y/atspi/accessible/3")
+        || !bytes_eq(string.as_bytes(sig1.member^), "StateChanged")
+        || !bytes_eq(string.as_bytes(sig1.signature^), "siiv")
+        || o1d < 0
+        || !bytes_eq(string.as_bytes(s1_det^), "focused")
+        || s1_d1 != 1
+        || !bytes_eq(string.as_bytes(s1_val^), "true")
+    {
+        client.close(); zlinux.wl_close_fd(srv_fd); zlinux.dbus_unlink_path(sp); zlinux.dbus_remove_dir(tmp_dir);
+        return 21;
+    }
+
+    // Verify signal #2: TextCaretMoved
+    let sig2 = zlinux.dbus_recv_message(srv_fd, 200) match {
+        Option.Some(m) => m,
+        Option.None() => {
+            client.close(); zlinux.wl_close_fd(srv_fd); zlinux.dbus_unlink_path(sp); zlinux.dbus_remove_dir(tmp_dir);
+            return 22;
+        }
+    };
+    var s2_det = string.empty();
+    var s2_caret: i32 = 0;
+    let b2 = sig2.body.as_slice();
+    let o2a = zlinux.dbus_read_str(b2, 0, b2.len(), s2_det~);
+    let o2b = zlinux.dbus_read_i32(b2, o2a, b2.len(), s2_caret~);
+    if sig2.msg_type != zlinux.dbus_msg_type_signal()
+        || !bytes_eq(string.as_bytes(sig2.path^), "/org/a11y/atspi/accessible/6")
+        || !bytes_eq(string.as_bytes(sig2.member^), "TextCaretMoved")
+        || o2b < 0
+        || s2_caret != 12
+    {
+        client.close(); zlinux.wl_close_fd(srv_fd); zlinux.dbus_unlink_path(sp); zlinux.dbus_remove_dir(tmp_dir);
+        return 23;
+    }
+
+    // Verify signal #3: FocusChanged with UTF-8 CJK node name
+    let sig3 = zlinux.dbus_recv_message(srv_fd, 200) match {
+        Option.Some(m) => m,
+        Option.None() => {
+            client.close(); zlinux.wl_close_fd(srv_fd); zlinux.dbus_unlink_path(sp); zlinux.dbus_remove_dir(tmp_dir);
+            return 24;
+        }
+    };
+    var s3_det = string.empty();
+    var s3_d1: i32 = 0;
+    var s3_d2: i32 = 0;
+    var s3_name = string.empty();
+    let b3 = sig3.body.as_slice();
+    let o3a = zlinux.dbus_read_str(b3, 0, b3.len(), s3_det~);
+    let o3b = zlinux.dbus_read_i32(b3, o3a, b3.len(), s3_d1~);
+    let o3c = zlinux.dbus_read_i32(b3, o3b, b3.len(), s3_d2~);
+    let o3d = zlinux.dbus_read_variant_str(b3, o3c, b3.len(), s3_name~);
+    client.close();
+    zlinux.wl_close_fd(srv_fd);
+    zlinux.dbus_unlink_path(sp);
+    zlinux.dbus_remove_dir(tmp_dir);
+    if sig3.msg_type != zlinux.dbus_msg_type_signal()
+        || !bytes_eq(string.as_bytes(sig3.path^), "/org/a11y/atspi/accessible/6")
+        || !bytes_eq(string.as_bytes(sig3.member^), "FocusChanged")
+        || o3d < 0
+        || s3_d1 != 1
+        || !bytes_eq(string.as_bytes(s3_name^), "中文搜索框")
+    {
+        return 25;
+    }
+    return 0;
+}
+
 

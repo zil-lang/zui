@@ -37,6 +37,13 @@ extern "C" fn unlink(pathname: u8^&) -> i32;
 extern "C" fn close(fd: i32) -> i32;
 extern "C" fn sendmsg(sockfd: i32, msg: u64^&, flags: i32) -> i64;
 extern "C" fn recvmsg(sockfd: i32, msg: u64~&, flags: i32) -> i64;
+extern "C" fn pipe2(fds: i32~&, flags: i32) -> i32;
+extern "C" fn read(fd: i32, buf: u8~&, count: usize) -> i64;
+extern "C" fn write(fd: i32, buf: u8^&, count: usize) -> i64;
+extern "C" fn accept4(sockfd: i32, addr: c_handle, addrlen: c_handle, flags: i32) -> i32;
+extern "C" fn geteuid() -> u32;
+extern "C" fn mkdtemp(template: u8~&) -> c_handle;
+extern "C" fn rmdir(pathname: u8^&) -> i32;
 extern "C" fn memfd_create(name: u8^&, flags: u32) -> i32;
 extern "C" fn ftruncate(fd: i32, length: i64) -> i32;
 extern "C" fn mmap(addr: c_handle, length: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> u64;
@@ -2627,6 +2634,53 @@ impl DbusMessage {
             body: body,
         };
     }
+
+    pub fn method_call_dest(
+        serial: u32,
+        dest: [u8]^,
+        path: [u8]^,
+        iface: [u8]^,
+        member: [u8]^,
+        signature: [u8]^,
+        body: Vec<u8>
+    ) -> DbusMessage {
+        var msg = DbusMessage.method_call(serial, path, iface, member, signature, body);
+        string.append(msg.destination~, dest, 1024) match { .ok(_) => {} .err(_) => {} };
+        return msg;
+    }
+
+    pub fn signal(
+        serial: u32,
+        path: [u8]^,
+        iface: [u8]^,
+        member: [u8]^,
+        signature: [u8]^,
+        body: Vec<u8>
+    ) -> DbusMessage {
+        var s_path = string.empty();
+        string.append(s_path~, path, 1024) match { .ok(_) => {} .err(_) => {} };
+        var s_iface = string.empty();
+        string.append(s_iface~, iface, 1024) match { .ok(_) => {} .err(_) => {} };
+        var s_member = string.empty();
+        string.append(s_member~, member, 1024) match { .ok(_) => {} .err(_) => {} };
+        var s_sig = string.empty();
+        string.append(s_sig~, signature, 256) match { .ok(_) => {} .err(_) => {} };
+        return DbusMessage {
+            msg_type: dbus_msg_type_signal(),
+            flags: 1u8, // NO_REPLY_EXPECTED
+            protocol_version: 1u8,
+            serial: serial,
+            reply_serial: 0u32,
+            path: s_path,
+            interface_name: s_iface,
+            member: s_member,
+            error_name: string.empty(),
+            destination: string.empty(),
+            sender: string.empty(),
+            signature: s_sig,
+            body: body,
+        };
+    }
 }
 
 fn dbus_push_header_field_str(buf: Vec<u8>~, code: u8, sig_char: u8, val: [u8]^) {
@@ -2948,6 +3002,501 @@ pub fn dbus_recv_message(fd: i32, timeout_ms: i32) -> Option<DbusMessage> {
         }
     }
     return dbus_decode_message(frame.as_slice());
+}
+
+// D-Bus variant `v` containing a string `'s'`: u8(1), 's', NUL, then 4-byte aligned D-Bus string.
+pub fn dbus_append_variant_str(buf: Vec<u8>~, s: [u8]^) {
+    buf.push(1u8);
+    buf.push(115u8); // 's'
+    buf.push(0u8);
+    dbus_append_str(buf, s);
+}
+
+pub fn dbus_read_variant_str(buf: [u8]^, off: i64, limit: i64, out_s: string.String~) -> i64 {
+    if off < 0 || off + 3 > limit || off + 3 > buf.len() {
+        return -1;
+    }
+    if buf[off] != 1u8 || buf[off + 1] != 115u8 || buf[off + 2] != 0u8 {
+        return -1;
+    }
+    return dbus_read_str(buf, off + 3, limit, out_s);
+}
+
+pub fn dbus_accept_nonblocking(listen_fd: i32, timeout_ms: i32) -> i32 {
+    if listen_fd < 0 {
+        return -1;
+    }
+    var poll_buf: Vec<u8> = Vec.new();
+    var k: i64 = 0;
+    while k < 8 { poll_buf.push(0u8); k += 1; }
+    let rc = wl_poll_fd(listen_fd, 1u16, timeout_ms, poll_buf.as_mut_slice());
+    if rc <= 0 {
+        return -1;
+    }
+    var client_fd: i32 = -1;
+    // SOCK_CLOEXEC = 524288
+    trust { client_fd = accept4(listen_fd, c_null(), c_null(), 524288); }
+    return client_fd;
+}
+
+// Create a real unique temporary directory via libc mkdtemp("<prefix>XXXXXX") for AF_UNIX sockets.
+pub fn dbus_create_temp_dir(prefix: [u8]^) -> Option<string.String> {
+    if prefix.len() == 0 || prefix.len() > 80 {
+        return Option.<string.String>.None();
+    }
+    var tmpl: Vec<u8> = Vec.new();
+    let _ = tmpl.reserve(prefix.len() + 7);
+    var i: i64 = 0;
+    while i < prefix.len() {
+        tmpl.push(prefix[i]);
+        i += 1;
+    }
+    var x: i32 = 0;
+    while x < 6 {
+        tmpl.push(88u8); // 'X'
+        x += 1;
+    }
+    tmpl.push(0u8);
+    var res = c_null();
+    {
+        let m = tmpl.as_mut_slice();
+        trust { res = mkdtemp(m[0].~&); }
+    }
+    if res == c_null() {
+        return Option.<string.String>.None();
+    }
+    let sl = tmpl.as_slice();
+    var out = string.empty();
+    let dir_len = sl.len() - 1;
+    var tmp_dir: Vec<u8> = Vec.new();
+    i = 0;
+    while i < dir_len {
+        tmp_dir.push(sl[i]);
+        i += 1;
+    }
+    string.append(out~, tmp_dir.as_slice(), 256) match { .ok(_) => {} .err(_) => {} };
+    return Option.<string.String>.Some(out);
+}
+
+pub fn dbus_remove_dir(path_utf8: [u8]^) {
+    if path_utf8.len() > 0 {
+        let cs = linux_make_cstr(path_utf8);
+        let sl = cs.as_slice();
+        trust { let _ = rmdir(sl[0].^&); }
+    }
+}
+
+fn dbus_hex_char_lower(nib: u8) -> u8 {
+    let v = nib & 15u8;
+    return if v < 10u8 { 48u8 + v } else { 87u8 + v };
+}
+
+// Format UID as D-Bus SASL EXTERNAL hex-encoded ASCII decimal string (e.g. uid 1000 -> "31303030").
+pub fn dbus_format_uid_hex(uid: u32) -> Vec<u8> {
+    var dec_rev: Vec<u8> = Vec.new();
+    if uid == 0u32 {
+        dec_rev.push(48u8);
+    } else {
+        var n = uid;
+        while n > 0u32 {
+            dec_rev.push(48u8 + u8(n % 10u32));
+            n = n / 10u32;
+        }
+    }
+    var hex: Vec<u8> = Vec.new();
+    var i = dec_rev.len() - 1;
+    let dsl = dec_rev.as_slice();
+    while i >= 0 {
+        let b = dsl[i];
+        hex.push(dbus_hex_char_lower((b >> 4u8) & 15u8));
+        hex.push(dbus_hex_char_lower(b & 15u8));
+        i -= 1;
+    }
+    return hex;
+}
+
+// Read one CRLF-terminated ASCII SASL line (byte-by-byte so binary D-Bus bytes following
+// BEGIN\r\n are never over-read!). Bounded by `max_len` and `timeout_ms`.
+pub fn dbus_recv_line_crlf(fd: i32, out_line: Vec<u8>~, max_len: i64, timeout_ms: i32) -> bool {
+    out_line.clear();
+    if fd < 0 || max_len < 2 {
+        return false;
+    }
+    let sym_errno = wl_resolve_errno_sym();
+    var poll_buf: Vec<u8> = Vec.new();
+    var k: i64 = 0;
+    while k < 8 { poll_buf.push(0u8); k += 1; }
+    var one: Vec<u8> = Vec.new();
+    one.push(0u8);
+
+    let start_ns = monotonic_now_ns();
+    let budget_ns = if timeout_ms <= 0 { 0u64 } else { u64(timeout_ms) *% 1000000u64 };
+    let deadline_ns = start_ns +% budget_ns;
+
+    while out_line.len() < max_len {
+        let n = wl_recv_nonblocking(fd, one.as_mut_slice(), sym_errno);
+        if n == 1 {
+            out_line.push(one.as_slice()[0]);
+            let l = out_line.len();
+            if l >= 2 && out_line.as_slice()[l - 2] == 13u8 && out_line.as_slice()[l - 1] == 10u8 {
+                return true;
+            }
+        } else if n < 0 {
+            return false;
+        } else {
+            let now_ns = monotonic_now_ns();
+            if now_ns >= deadline_ns {
+                return false;
+            }
+            let rem_ms = i32(((deadline_ns - now_ns) + 999999u64) / 1000000u64);
+            let wms = if rem_ms > 50 { 50 } else if rem_ms < 1 { 1 } else { rem_ms };
+            let rc = wl_poll_fd(fd, 1u16, wms, poll_buf.as_mut_slice());
+            if rc < 0 {
+                let err = wl_last_errno_from_sym(sym_errno);
+                if err != 4 {
+                    return false;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+// Real Linux AF_UNIX D-Bus / AT-SPI2 Live Transport:
+// - Supports `unix:path=...` and `unix:abstract=...` addresses
+// - Performs D-Bus SASL EXTERNAL authentication (`\0AUTH EXTERNAL <hexuid>\r\n` -> `OK <guid>\r\n` -> `BEGIN\r\n`)
+// - Performs `org.freedesktop.DBus.Hello` method call and stores assigned unique bus name
+// - Emits real marshaled D-Bus v1 `StateChanged`, `TextCaretMoved`, and `FocusChanged` signals over the kernel socket
+// - Degrades cleanly without blocking or crashing when no bus is running.
+pub struct AtSpiLiveTransport {
+    pub sock_fd: i32,
+    pub connected: bool,
+    pub authenticated: bool,
+    pub hello_completed: bool,
+    pub is_abstract: bool,
+    pub bus_address: string.String,
+    pub unique_name: string.String,
+    pub server_guid: string.String,
+    pub next_serial: u32,
+    pub signals_sent: u64,
+    pub last_errno: i32,
+}
+
+impl AtSpiLiveTransport {
+    pub fn disconnected(addr_utf8: [u8]^, err: i32) -> AtSpiLiveTransport {
+        var addr_s = string.empty();
+        string.append(addr_s~, addr_utf8, 1024) match { .ok(_) => {} .err(_) => {} };
+        return AtSpiLiveTransport {
+            sock_fd: -1,
+            connected: false,
+            authenticated: false,
+            hello_completed: false,
+            is_abstract: false,
+            bus_address: addr_s,
+            unique_name: string.empty(),
+            server_guid: string.empty(),
+            next_serial: 1u32,
+            signals_sent: 0u64,
+            last_errno: err,
+        };
+    }
+
+    pub fn is_ready(self^) -> bool {
+        return self.sock_fd >= 0 && self.connected && self.authenticated && self.hello_completed;
+    }
+
+    // Step 1: Non-blocking kernel AF_UNIX socket connect to `unix:path=...` or `unix:abstract=...`.
+    pub fn connect_socket(addr_utf8: [u8]^, timeout_ms: i32) -> AtSpiLiveTransport {
+        var is_abs = false;
+        var sock_path = string.empty();
+        if !dbus_parse_unix_address(addr_utf8, is_abs~, sock_path~) {
+            return AtSpiLiveTransport.disconnected(addr_utf8, 22); // EINVAL
+        }
+        let sym_errno = wl_resolve_errno_sym();
+        var fd: i32 = -1;
+        // AF_UNIX = 1, SOCK_STREAM(1) | SOCK_NONBLOCK(2048) | SOCK_CLOEXEC(524288) = 526337
+        trust { fd = socket(1, 526337, 0); }
+        if fd < 0 {
+            return AtSpiLiveTransport.disconnected(addr_utf8, wl_last_errno_from_sym(sym_errno));
+        }
+
+        var addr_buf: Vec<u8> = Vec.new();
+        let addrlen = dbus_build_sockaddr_un(is_abs, string.as_bytes(sock_path^), addr_buf~);
+        let asl = addr_buf.as_slice();
+        var rc: i32 = -1;
+        trust { rc = connect(fd, asl[0].^&, addrlen); }
+        if rc != 0 {
+            let err = wl_last_errno_from_sym(sym_errno);
+            // EINPROGRESS = 115
+            if err == 115 && timeout_ms > 0 {
+                var poll_buf: Vec<u8> = Vec.new();
+                var k: i64 = 0;
+                while k < 8 { poll_buf.push(0u8); k += 1; }
+                let prc = wl_poll_fd(fd, 4u16, timeout_ms, poll_buf.as_mut_slice());
+                let revents = u16(poll_buf.as_slice()[6]) | (u16(poll_buf.as_slice()[7]) << 8u16);
+                if prc <= 0 || (revents & 24u16) != 0u16 {
+                    trust { let _ = close(fd); }
+                    return AtSpiLiveTransport.disconnected(addr_utf8, err);
+                }
+            } else {
+                trust { let _ = close(fd); }
+                return AtSpiLiveTransport.disconnected(addr_utf8, err);
+            }
+        }
+
+        var addr_s = string.empty();
+        string.append(addr_s~, addr_utf8, 1024) match { .ok(_) => {} .err(_) => {} };
+        return AtSpiLiveTransport {
+            sock_fd: fd,
+            connected: true,
+            authenticated: false,
+            hello_completed: false,
+            is_abstract: is_abs,
+            bus_address: addr_s,
+            unique_name: string.empty(),
+            server_guid: string.empty(),
+            next_serial: 1u32,
+            signals_sent: 0u64,
+            last_errno: 0,
+        };
+    }
+
+    // Step 2: Send D-Bus SASL EXTERNAL initial NUL byte + `AUTH EXTERNAL <hex-uid>\r\n`.
+    pub fn send_sasl_external_auth(self~) -> bool {
+        if !self.connected || self.sock_fd < 0 {
+            return false;
+        }
+        var uid: u32 = 0u32;
+        trust { uid = geteuid(); }
+        let uid_hex = dbus_format_uid_hex(uid);
+        let hsl = uid_hex.as_slice();
+        var pkt: Vec<u8> = Vec.new();
+        let _ = pkt.reserve(18 + hsl.len());
+        pkt.push(0u8); // Leading NUL byte required by D-Bus auth protocol
+        let prefix = "AUTH EXTERNAL ";
+        var i: i64 = 0;
+        while i < prefix.len() {
+            pkt.push(prefix[i]);
+            i += 1;
+        }
+        i = 0;
+        while i < hsl.len() {
+            pkt.push(hsl[i]);
+            i += 1;
+        }
+        pkt.push(13u8); // '\r'
+        pkt.push(10u8); // '\n'
+        return wl_send_wire_packet(self.sock_fd, pkt.as_slice());
+    }
+
+    // Step 3: Receive `OK <guid>\r\n` and send `BEGIN\r\n`.
+    pub fn recv_sasl_ok_and_begin(self~, timeout_ms: i32) -> bool {
+        if !self.connected || self.sock_fd < 0 {
+            return false;
+        }
+        var line: Vec<u8> = Vec.new();
+        if !dbus_recv_line_crlf(self.sock_fd, line~, 512, timeout_ms) {
+            return false;
+        }
+        let lsl = line.as_slice();
+        // Must begin with "OK " (3 bytes) and end with "\r\n" (2 bytes)
+        if lsl.len() < 5 || lsl[0] != 79u8 || lsl[1] != 75u8 || lsl[2] != 32u8 {
+            return false;
+        }
+        var guid_bytes: Vec<u8> = Vec.new();
+        var i: i64 = 3;
+        while i < lsl.len() - 2 {
+            guid_bytes.push(lsl[i]);
+            i += 1;
+        }
+        string.clear(self.server_guid~);
+        string.append(self.server_guid~, guid_bytes.as_slice(), 256) match { .ok(_) => {} .err(_) => {} };
+
+        let begin_cmd = "BEGIN\r\n";
+        if !wl_send_wire_packet(self.sock_fd, begin_cmd) {
+            return false;
+        }
+        self.authenticated = true;
+        return true;
+    }
+
+    // Step 4: Send `org.freedesktop.DBus.Hello()` method call and return its D-Bus serial (0 on failure).
+    pub fn send_hello(self~) -> u32 {
+        if !self.connected || !self.authenticated || self.sock_fd < 0 {
+            return 0u32;
+        }
+        let ser = self.next_serial;
+        self.next_serial += 1u32;
+        let msg = DbusMessage.method_call_dest(
+            ser,
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "Hello",
+            "",
+            Vec.new()
+        );
+        if !dbus_send_message(self.sock_fd, msg^) {
+            return 0u32;
+        }
+        return ser;
+    }
+
+    // Step 5: Receive `Hello` METHOD_RETURN and store assigned unique bus name (e.g. `:1.42`).
+    pub fn recv_hello_reply(self~, expected_serial: u32, timeout_ms: i32) -> bool {
+        if !self.connected || !self.authenticated || self.sock_fd < 0 || expected_serial == 0u32 {
+            return false;
+        }
+        let rep = dbus_recv_message(self.sock_fd, timeout_ms) match {
+            Option.Some(m) => m,
+            Option.None() => { return false; }
+        };
+        if rep.msg_type != dbus_msg_type_method_return() || rep.reply_serial != expected_serial {
+            return false;
+        }
+        var uname = string.empty();
+        if dbus_read_str(rep.body.as_slice(), 0, rep.body.len(), uname~) < 0 {
+            return false;
+        }
+        if string.byte_len(uname^) == 0 {
+            return false;
+        }
+        self.unique_name = uname;
+        self.hello_completed = true;
+        return true;
+    }
+
+    // One-shot live connect + SASL EXTERNAL + D-Bus Hello against a running bus daemon.
+    // Never blocks past `timeout_ms` and degrades cleanly when unreachable.
+    pub fn connect_unix(addr_utf8: [u8]^, timeout_ms: i32) -> AtSpiLiveTransport {
+        var tr = AtSpiLiveTransport.connect_socket(addr_utf8, timeout_ms);
+        if !tr.connected {
+            return tr;
+        }
+        if !tr.send_sasl_external_auth() {
+            tr.close();
+            return tr;
+        }
+        if !tr.recv_sasl_ok_and_begin(timeout_ms) {
+            tr.close();
+            return tr;
+        }
+        let hello_ser = tr.send_hello();
+        if hello_ser == 0u32 || !tr.recv_hello_reply(hello_ser, timeout_ms) {
+            tr.close();
+            return tr;
+        }
+        return tr;
+    }
+
+    // Connect to `AT_SPI_BUS_ADDRESS` (fallback `DBUS_SESSION_BUS_ADDRESS`) cleanly.
+    pub fn connect_default(timeout_ms: i32) -> AtSpiLiveTransport {
+        let probe = probe_atspi_bus();
+        if !probe.socket_reachable || string.byte_len(probe.selected_address^) == 0 {
+            return AtSpiLiveTransport.disconnected(string.as_bytes(probe.selected_address^), probe.last_errno);
+        }
+        return AtSpiLiveTransport.connect_unix(string.as_bytes(probe.selected_address^), timeout_ms);
+    }
+
+    pub fn emit_signal(self~, msg: DbusMessage^) -> bool {
+        if !self.is_ready() {
+            return false;
+        }
+        if !dbus_send_message(self.sock_fd, msg) {
+            return false;
+        }
+        self.signals_sent += 1u64;
+        return true;
+    }
+
+    // Emit AT-SPI2 `org.a11y.atspi.Event.Object.StateChanged` signal with D-Bus signature `siiv`.
+    pub fn emit_state_changed(self~, node_id: u64, state_name: [u8]^, enabled: bool) -> bool {
+        if !self.is_ready() {
+            return false;
+        }
+        let path = build_atspi_object_path(node_id);
+        var body: Vec<u8> = Vec.new();
+        dbus_append_str(body~, state_name);
+        dbus_append_i32(body~, if enabled { 1 } else { 0 });
+        dbus_append_i32(body~, 0);
+        dbus_append_variant_str(body~, if enabled { "true" } else { "false" });
+        let ser = self.next_serial;
+        self.next_serial += 1u32;
+        let msg = DbusMessage.signal(
+            ser,
+            string.as_bytes(path^),
+            "org.a11y.atspi.Event.Object",
+            "StateChanged",
+            "siiv",
+            body
+        );
+        return self.emit_signal(msg^);
+    }
+
+    // Emit AT-SPI2 `org.a11y.atspi.Event.Object.TextCaretMoved` signal with D-Bus signature `siiv`.
+    pub fn emit_text_caret_moved(self~, node_id: u64, caret_offset: i32) -> bool {
+        if !self.is_ready() {
+            return false;
+        }
+        let path = build_atspi_object_path(node_id);
+        var body: Vec<u8> = Vec.new();
+        dbus_append_str(body~, "");
+        dbus_append_i32(body~, caret_offset);
+        dbus_append_i32(body~, 0);
+        dbus_append_variant_str(body~, "");
+        let ser = self.next_serial;
+        self.next_serial += 1u32;
+        let msg = DbusMessage.signal(
+            ser,
+            string.as_bytes(path^),
+            "org.a11y.atspi.Event.Object",
+            "TextCaretMoved",
+            "siiv",
+            body
+        );
+        return self.emit_signal(msg^);
+    }
+
+    // Emit AT-SPI2 `org.a11y.atspi.Event.Object.FocusChanged` signal with D-Bus signature `siiv`.
+    pub fn emit_focus_changed(self~, node_id: u64, focused: bool, node_name: [u8]^) -> bool {
+        if !self.is_ready() {
+            return false;
+        }
+        let path = build_atspi_object_path(node_id);
+        var body: Vec<u8> = Vec.new();
+        dbus_append_str(body~, "focused");
+        dbus_append_i32(body~, if focused { 1 } else { 0 });
+        dbus_append_i32(body~, 0);
+        dbus_append_variant_str(body~, node_name);
+        let ser = self.next_serial;
+        self.next_serial += 1u32;
+        let msg = DbusMessage.signal(
+            ser,
+            string.as_bytes(path^),
+            "org.a11y.atspi.Event.Object",
+            "FocusChanged",
+            "siiv",
+            body
+        );
+        return self.emit_signal(msg^);
+    }
+
+    pub fn close(self~) {
+        if self.sock_fd >= 0 {
+            let fd = self.sock_fd;
+            self.sock_fd = -1;
+            trust { let _ = close(fd); }
+        }
+        self.connected = false;
+        self.authenticated = false;
+        self.hello_completed = false;
+    }
+}
+
+impl Drop for AtSpiLiveTransport {
+    fn drop(self: Self~) {
+        self.close();
+    }
 }
 
 pub enum AtSpiActionKind {
@@ -5273,6 +5822,344 @@ pub fn wl_close_fd(fd: i32) {
     }
 }
 
+// Create a real Linux kernel pipe with O_NONBLOCK | O_CLOEXEC (526336).
+pub fn wl_pipe2_nonblock() -> (i32, i32) {
+    var fds: [i32; 2] = [-1, -1];
+    var rc: i32 = -1;
+    trust { rc = pipe2(fds[0].~&, 526336); }
+    if rc != 0 {
+        return (-1, -1);
+    }
+    return (fds[0], fds[1]);
+}
+
+// Send Wayland wire packet over AF_UNIX attaching an fd via SCM_RIGHTS on the first chunk.
+pub fn wl_send_wire_packet_with_fd(fd: i32, packet: [u8]^, attach_fd: i32) -> bool {
+    if fd < 0 || packet.len() <= 0 {
+        return false;
+    }
+    var sent_total: i64 = 0;
+    var cur_fd = attach_fd;
+    while sent_total < packet.len() {
+        let n = wl_send_raw(fd, packet, sent_total, packet.len() - sent_total, cur_fd);
+        if n <= 0 {
+            return false;
+        }
+        cur_fd = -1;
+        sent_total += n;
+    }
+    return true;
+}
+
+// Read available Wayland wire bytes AND collect received SCM_RIGHTS fds into `out_fds`.
+pub fn wl_recv_wire_bytes_with_fds_poll(
+    fd: i32,
+    out: Vec<u8>~,
+    out_fds: Vec<i32>~,
+    timeout_ms: i32
+) -> i64 {
+    if fd < 0 {
+        return -1;
+    }
+    let sym_errno = wl_resolve_errno_sym();
+    var poll_buf: Vec<u8> = Vec.new();
+    var k: i64 = 0;
+    while k < 8 { poll_buf.push(0u8); k += 1; }
+    var tmp: Vec<u8> = Vec.new();
+    k = 0;
+    while k < 4096 { tmp.push(0u8); k += 1; }
+
+    var total: i64 = 0;
+    let first_n = wl_recv_nonblocking_with_fds(fd, tmp.as_mut_slice(), out_fds, sym_errno);
+    if first_n > 0 {
+        let tsl = tmp.as_slice();
+        var i: i64 = 0;
+        while i < first_n { out.push(tsl[i]); i += 1; }
+        total += first_n;
+    } else if first_n < 0 {
+        return -1;
+    } else if timeout_ms > 0 {
+        let rc = wl_poll_fd(fd, 1u16, timeout_ms, poll_buf.as_mut_slice());
+        if rc > 0 {
+            let n2 = wl_recv_nonblocking_with_fds(fd, tmp.as_mut_slice(), out_fds, sym_errno);
+            if n2 > 0 {
+                let tsl = tmp.as_slice();
+                var i: i64 = 0;
+                while i < n2 { out.push(tsl[i]); i += 1; }
+                total += n2;
+            } else if n2 < 0 {
+                return -1;
+            }
+        }
+    }
+    var drains: i32 = 0;
+    while drains < 16 {
+        let n = wl_recv_nonblocking_with_fds(fd, tmp.as_mut_slice(), out_fds, sym_errno);
+        if n > 0 {
+            let tsl = tmp.as_slice();
+            var i: i64 = 0;
+            while i < n { out.push(tsl[i]); i += 1; }
+            total += n;
+            drains += 1;
+        } else {
+            break;
+        }
+    }
+    return total;
+}
+
+// Bounded, SIGPIPE-safe write to a pipe fd (checks POLLERR|POLLHUP|POLLNVAL via poll before write).
+pub fn wl_write_fd_bounded(fd: i32, data: [u8]^, timeout_ms: i32) -> bool {
+    if fd < 0 {
+        return false;
+    }
+    if data.len() == 0 {
+        return true;
+    }
+    let sym_errno = wl_resolve_errno_sym();
+    var poll_buf: Vec<u8> = Vec.new();
+    var k: i64 = 0;
+    while k < 8 { poll_buf.push(0u8); k += 1; }
+
+    let start_ns = monotonic_now_ns();
+    let budget_ns = if timeout_ms <= 0 { 0u64 } else { u64(timeout_ms) *% 1000000u64 };
+    let deadline_ns = start_ns +% budget_ns;
+
+    var written: i64 = 0;
+    while written < data.len() {
+        let now_ns = monotonic_now_ns();
+        let rem_ms = if now_ns >= deadline_ns {
+            0
+        } else {
+            let r = i32(((deadline_ns - now_ns) + 999999u64) / 1000000u64);
+            if r > 50 { 50 } else if r < 1 { 1 } else { r }
+        };
+        // POLLOUT = 4
+        let prc = wl_poll_fd(fd, 4u16, rem_ms, poll_buf.as_mut_slice());
+        if prc < 0 {
+            let err = wl_last_errno_from_sym(sym_errno);
+            if err == 4 {
+                continue;
+            }
+            return false;
+        }
+        if prc == 0 {
+            if monotonic_now_ns() >= deadline_ns {
+                return false;
+            }
+            continue;
+        }
+        let revents = u16(poll_buf.as_slice()[6]) | (u16(poll_buf.as_slice()[7]) << 8u16);
+        // POLLERR(8) | POLLHUP(16) | POLLNVAL(32) = 56 -> reader closed! Abort cleanly without SIGPIPE.
+        if (revents & 56u16) != 0u16 {
+            return false;
+        }
+        let rem = data.len() - written;
+        let chunk = if rem > 65536 { 65536 } else { rem };
+        var n: i64 = -1;
+        trust { n = write(fd, data[written].^&, usize(chunk)); }
+        if n > 0 {
+            written += n;
+        } else if n < 0 {
+            let err = wl_last_errno_from_sym(sym_errno);
+            if err == 11 || err == 4 {
+                if monotonic_now_ns() >= deadline_ns {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Non-blocking read from a pipe fd:
+//   > 0 : bytes read
+//     0 : EAGAIN / EINTR (no bytes ready right now)
+//    -1 : EOF (writer closed pipe cleanly)
+//    -2 : hard read error
+pub fn wl_read_fd_nonblock(fd: i32, out_chunk: [u8]~, sym_errno: c_handle) -> i64 {
+    if fd < 0 || out_chunk.len() <= 0 {
+        return -2;
+    }
+    var n: i64 = -1;
+    trust { n = read(fd, out_chunk[0].~&, usize(out_chunk.len())); }
+    if n > 0 {
+        return n;
+    }
+    if n == 0 {
+        return -1; // EOF
+    }
+    let err = wl_last_errno_from_sym(sym_errno);
+    if err == 11 || err == 4 {
+        return 0;
+    }
+    return -2;
+}
+
+// Bounded read of an entire pipe fd up to `max_bytes` within `timeout_ms`.
+// Returns `(status, bytes)`: status 0 = EOF ok, 1 = exceeded max_bytes, -1 = timeout/error.
+pub fn wl_read_fd_all_bounded(fd: i32, max_bytes: i64, timeout_ms: i32) -> (i32, Vec<u8>) {
+    var out: Vec<u8> = Vec.new();
+    if fd < 0 || max_bytes < 0 {
+        return (-1, out);
+    }
+    let sym_errno = wl_resolve_errno_sym();
+    var poll_buf: Vec<u8> = Vec.new();
+    var k: i64 = 0;
+    while k < 8 { poll_buf.push(0u8); k += 1; }
+    var tmp: Vec<u8> = Vec.new();
+    k = 0;
+    while k < 4096 { tmp.push(0u8); k += 1; }
+
+    let start_ns = monotonic_now_ns();
+    let budget_ns = if timeout_ms <= 0 { 0u64 } else { u64(timeout_ms) *% 1000000u64 };
+    let deadline_ns = start_ns +% budget_ns;
+
+    loop {
+        let n = wl_read_fd_nonblock(fd, tmp.as_mut_slice(), sym_errno);
+        if n > 0 {
+            if out.len() + n > max_bytes {
+                return (1, out);
+            }
+            let tsl = tmp.as_slice();
+            var i: i64 = 0;
+            while i < n {
+                out.push(tsl[i]);
+                i += 1;
+            }
+        } else if n == -1 {
+            return (0, out);
+        } else if n == -2 {
+            return (-1, out);
+        } else {
+            let now_ns = monotonic_now_ns();
+            if now_ns >= deadline_ns {
+                return (-1, out);
+            }
+            let rem_ms = i32(((deadline_ns - now_ns) + 999999u64) / 1000000u64);
+            let wms = if rem_ms > 50 { 50 } else if rem_ms < 1 { 1 } else { rem_ms };
+            let prc = wl_poll_fd(fd, 1u16, wms, poll_buf.as_mut_slice());
+            if prc < 0 {
+                let err = wl_last_errno_from_sym(sym_errno);
+                if err != 4 {
+                    return (-1, out);
+                }
+            }
+        }
+    }
+}
+
+// --- Wayland `wl_data_device_manager`, `wl_data_source`, `wl_data_device`, `wl_data_offer` Wire Encoders ---
+
+pub fn wl_dd_encode_create_data_source(buf: Vec<u8>~, mgr_id: u32, new_source_id: u32) {
+    // wl_data_device_manager.create_data_source(id: new_id) -> opcode 0, size 12
+    wl_push_header(buf, mgr_id, 12u32, 0u32);
+    wl_push_u32_le(buf, new_source_id);
+}
+
+pub fn wl_dd_encode_get_data_device(buf: Vec<u8>~, mgr_id: u32, new_dev_id: u32, seat_id: u32) {
+    // wl_data_device_manager.get_data_device(id: new_id, seat: object) -> opcode 1, size 16
+    wl_push_header(buf, mgr_id, 16u32, 1u32);
+    wl_push_u32_le(buf, new_dev_id);
+    wl_push_u32_le(buf, seat_id);
+}
+
+pub fn wl_dd_encode_source_offer(buf: Vec<u8>~, source_id: u32, mime_type: [u8]^) {
+    // wl_data_source.offer(mime_type: string) -> opcode 0
+    let sz = u32(8 + wl_str_wire_len(mime_type));
+    wl_push_header(buf, source_id, sz, 0u32);
+    wl_push_str(buf, mime_type);
+}
+
+pub fn wl_dd_encode_source_destroy(buf: Vec<u8>~, source_id: u32) {
+    // wl_data_source.destroy() -> opcode 1, size 8
+    wl_push_header(buf, source_id, 8u32, 1u32);
+}
+
+pub fn wl_dd_encode_set_selection(buf: Vec<u8>~, dev_id: u32, source_id: u32, serial: u32) {
+    // wl_data_device.set_selection(source: object?, serial: uint) -> opcode 1, size 16
+    wl_push_header(buf, dev_id, 16u32, 1u32);
+    wl_push_u32_le(buf, source_id);
+    wl_push_u32_le(buf, serial);
+}
+
+pub fn wl_dd_encode_offer_receive(buf: Vec<u8>~, offer_id: u32, mime_type: [u8]^) {
+    // wl_data_offer.receive(mime_type: string, fd: fd [SCM_RIGHTS]) -> opcode 1
+    let sz = u32(8 + wl_str_wire_len(mime_type));
+    wl_push_header(buf, offer_id, sz, 1u32);
+    wl_push_str(buf, mime_type);
+}
+
+pub fn wl_dd_encode_offer_destroy(buf: Vec<u8>~, offer_id: u32) {
+    // wl_data_offer.destroy() -> opcode 2, size 8
+    wl_push_header(buf, offer_id, 8u32, 2u32);
+}
+
+// Server-side event encoders for deterministic socketpair + SCM_RIGHTS clipboard tests:
+pub fn wl_dd_encode_event_data_offer(buf: Vec<u8>~, dev_id: u32, new_offer_id: u32) {
+    // wl_data_device.data_offer(id: new_id) -> opcode 0, size 12
+    wl_push_header(buf, dev_id, 12u32, 0u32);
+    wl_push_u32_le(buf, new_offer_id);
+}
+
+pub fn wl_dd_encode_event_offer_mime(buf: Vec<u8>~, offer_id: u32, mime_type: [u8]^) {
+    // wl_data_offer.offer(mime_type: string) -> opcode 0
+    let sz = u32(8 + wl_str_wire_len(mime_type));
+    wl_push_header(buf, offer_id, sz, 0u32);
+    wl_push_str(buf, mime_type);
+}
+
+pub fn wl_dd_encode_event_selection(buf: Vec<u8>~, dev_id: u32, offer_id: u32) {
+    // wl_data_device.selection(id: object?) -> opcode 5, size 12
+    wl_push_header(buf, dev_id, 12u32, 5u32);
+    wl_push_u32_le(buf, offer_id);
+}
+
+pub fn wl_dd_encode_event_source_send(buf: Vec<u8>~, source_id: u32, mime_type: [u8]^) {
+    // wl_data_source.send(mime_type: string, fd: fd [SCM_RIGHTS]) -> opcode 1
+    let sz = u32(8 + wl_str_wire_len(mime_type));
+    wl_push_header(buf, source_id, sz, 1u32);
+    wl_push_str(buf, mime_type);
+}
+
+pub fn wl_dd_encode_event_source_cancelled(buf: Vec<u8>~, source_id: u32) {
+    // wl_data_source.cancelled() -> opcode 2, size 8
+    wl_push_header(buf, source_id, 8u32, 2u32);
+}
+
+pub struct WaylandDataDeviceProbeResult {
+    pub connected: bool,
+    pub manager_advertised: bool,
+    pub manager_global_name: u32,
+    pub manager_global_version: u32,
+    pub manager_bound: bool,
+    pub seat_bound: bool,
+    pub data_device_created: bool,
+    pub protocol_errors: u64,
+}
+
+pub struct WaylandWireOfferInfo {
+    pub offer_id: u32,
+    pub offers_utf8_charset: bool,
+    pub offers_utf8_string: bool,
+    pub offers_text_plain: bool,
+}
+
+pub struct WaylandAsyncClipboardRead {
+    pub request_token: u64,
+    pub ticket: zui_abi.AsyncReqTicket,
+    pub read_fd: i32,
+    pub max_bytes: i64,
+    pub buf: Vec<u8>,
+    pub oversized: bool,
+    pub revoked: bool,
+    pub done: bool,
+}
+
 fn wl_str_wire_len(s: [u8]^) -> i64 {
     let n = s.len() + 1;
     let rem = n % 4;
@@ -6112,6 +6999,87 @@ fn wl_recv_nonblocking(fd: i32, out_chunk: [u8]~, sym_errno: c_handle) -> i64 {
     return -1;
 }
 
+// Non-blocking recvmsg draining socket bytes AND appending received SCM_RIGHTS fds into `out_fds`
+// (caller owns the fds and MUST close them once dispatched or on teardown).
+fn wl_recv_nonblocking_with_fds(
+    fd: i32,
+    out_chunk: [u8]~,
+    out_fds: Vec<i32>~,
+    sym_errno: c_handle
+) -> i64 {
+    if fd < 0 || out_chunk.len() <= 0 {
+        return -1;
+    }
+    var iov: [u64; 2] = [0u64, 0u64];
+    var cmsg: [u64; 16] = [
+        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64
+    ];
+    var msg: [u64; 7] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    var n: i64 = -1;
+    trust {
+        iov[0] = wl_ptr_u8_rw_to_u64(out_chunk[0].~&);
+        iov[1] = u64(out_chunk.len());
+        msg[2] = wl_ptr_u64_rw_to_u64(iov[0].~&);
+        msg[3] = 1u64;
+        msg[4] = wl_ptr_u64_rw_to_u64(cmsg[0].~&);
+        msg[5] = 128u64;
+        // MSG_DONTWAIT(64) | MSG_CMSG_CLOEXEC(1073741824) = 1073741888
+        n = recvmsg(fd, msg[0].~&, 1073741888);
+    }
+    if n > 0 {
+        let ctrl_len = msg[5];
+        var off: u64 = 0u64;
+        while off + 16u64 <= ctrl_len && off < 128u64 {
+            let word_idx = i64(off / 8u64);
+            let clen = cmsg[word_idx];
+            if clen < 16u64 || off + clen > ctrl_len {
+                off = ctrl_len;
+            } else {
+                let lvl_type = cmsg[word_idx + 1];
+                let lvl = u32(lvl_type & 4294967295u64);
+                let ctype = u32((lvl_type >> 32u64) & 4294967295u64);
+                if lvl == 1u32 && ctype == 1u32 {
+                    let data_bytes = clen - 16u64;
+                    let fd_count = data_bytes / 4u64;
+                    var k: u64 = 0u64;
+                    while k < fd_count {
+                        let byte_pos = off + 16u64 + k * 4u64;
+                        if byte_pos + 4u64 <= 128u64 {
+                            let w = cmsg[i64(byte_pos / 8u64)];
+                            let rfd_u32 = if (byte_pos % 8u64) == 0u64 {
+                                u32(w & 4294967295u64)
+                            } else {
+                                u32((w >> 32u64) & 4294967295u64)
+                            };
+                            let rfd = i32(rfd_u32);
+                            if rfd >= 0 {
+                                out_fds.push(rfd);
+                            }
+                        }
+                        k += 1u64;
+                    }
+                }
+                let step = ((clen + 7u64) / 8u64) * 8u64;
+                if step == 0u64 {
+                    off = ctrl_len;
+                } else {
+                    off += step;
+                }
+            }
+        }
+        return n;
+    }
+    if n == 0 {
+        return -1;
+    }
+    let err = wl_last_errno_from_sym(sym_errno);
+    if err == 11 || err == 4 {
+        return 0;
+    }
+    return -1;
+}
+
 // Resolve Wayland Unix socket path strictly from environment:
 // Returns empty Vec if WAYLAND_DISPLAY is unset/empty (NEVER guesses!).
 fn wl_resolve_socket_path(explicit_display: [u8]^, use_env: bool) -> Vec<u8> {
@@ -6274,6 +7242,20 @@ pub enum WaylandOsEvent {
     CloseRequested,
 }
 
+fn bytes_eq_local_wl(a: [u8]^, b: [u8]^) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    var i: i64 = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
 pub struct WaylandLiveWindow {
     sock_fd: i32,
     sym_errno: c_handle,
@@ -6373,9 +7355,31 @@ pub struct WaylandLiveWindow {
     recv_buf: Vec<u8>,
     recv_pos: i64,
     recv_tmp: Vec<u8>,
+    recv_fds: Vec<i32>,
+    recv_fd_pos: i64,
     poll_buf: Vec<u8>,
     in_events: Vec<WaylandOsEvent>,
     out_events: Vec<WaylandOsEvent>,
+    pub last_input_serial: u32,
+    pub data_device_manager_global_name: u32,
+    pub data_device_manager_global_version: u32,
+    pub data_device_manager_id: u32,
+    pub data_device_manager_version: u32,
+    pub data_device_id: u32,
+    pub data_source_id: u32,
+    pub selection_offer_id: u32,
+    pub selection_offers_utf8_charset: bool,
+    pub selection_offers_utf8_string: bool,
+    pub selection_offers_text_plain: bool,
+    pub clipboard_source_utf8: string.String,
+    pub clipboard_sends_completed_count: u64,
+    pub clipboard_source_cancelled_count: u64,
+    pub clipboard_reads_fulfilled_count: u64,
+    pub clipboard_oversized_rejected_count: u64,
+    pub clipboard_discarded_revoked_count: u64,
+    next_clip_req_token: u64,
+    pending_data_offers: Vec<WaylandWireOfferInfo>,
+    async_clipboard_reads: Vec<WaylandAsyncClipboardRead>,
 }
 
 impl WaylandLiveWindow {
@@ -6383,6 +7387,60 @@ impl WaylandLiveWindow {
         let id = self.next_obj_id;
         self.next_obj_id += 1u32;
         return id;
+    }
+
+    fn pop_recv_fd(self~) -> i32 {
+        if self.recv_fd_pos >= self.recv_fds.len() {
+            return -1;
+        }
+        let fd = self.recv_fds.as_slice()[self.recv_fd_pos];
+        self.recv_fd_pos += 1;
+        if self.recv_fd_pos >= self.recv_fds.len() {
+            self.recv_fds.clear();
+            self.recv_fd_pos = 0;
+        }
+        return fd;
+    }
+
+    fn dd_try_create_device(self~) -> bool {
+        if self.data_device_manager_id != 0u32 && self.seat_id != 0u32 && self.data_device_id == 0u32 {
+            let dev_id = self.alloc_id();
+            self.data_device_id = dev_id;
+            wl_dd_encode_get_data_device(self.send_buf~, self.data_device_manager_id, dev_id, self.seat_id);
+            return true;
+        }
+        return false;
+    }
+
+    fn dd_find_pending_offer_idx(self^, offer_id: u32) -> i64 {
+        let os = self.pending_data_offers.as_slice();
+        var i: i64 = 0;
+        while i < os.len() {
+            if os[i].offer_id == offer_id {
+                return i;
+            }
+            i += 1;
+        }
+        return -1;
+    }
+
+    fn dd_is_supported_text_mime(mime: [u8]^) -> bool {
+        return bytes_eq_local_wl(mime, "text/plain;charset=utf-8")
+            || bytes_eq_local_wl(mime, "UTF8_STRING")
+            || bytes_eq_local_wl(mime, "text/plain");
+    }
+
+    fn dd_preferred_selection_mime(self^) -> [u8]^ {
+        if self.selection_offers_utf8_charset {
+            return "text/plain;charset=utf-8";
+        }
+        if self.selection_offers_utf8_string {
+            return "UTF8_STRING";
+        }
+        if self.selection_offers_text_plain {
+            return "text/plain";
+        }
+        return "";
     }
 
     fn ti_clear_pending(self~) {
@@ -6685,6 +7743,8 @@ impl WaylandLiveWindow {
                                         bind_kind = 5;
                                     } else if wl_wire_str_eq(rb, s_off, slen, "zwp_text_input_manager_v1") {
                                         bind_kind = 6;
+                                    } else if wl_wire_str_eq(rb, s_off, slen, "wl_data_device_manager") {
+                                        bind_kind = 7;
                                     }
                                 }
                             }
@@ -6712,6 +7772,7 @@ impl WaylandLiveWindow {
                                 self.seat_version = v;
                                 self.send_registry_bind(g_name, "wl_seat", v, nid);
                                 let _ = self.ti_try_create_object();
+                                let _ = self.dd_try_create_device();
                                 did_reply = true;
                             } else if bind_kind == 5 {
                                 self.text_input_manager_v3_global_name = g_name;
@@ -6728,6 +7789,19 @@ impl WaylandLiveWindow {
                                 self.text_input_v1_advertised = true;
                                 self.text_input_v1_global_name = g_name;
                                 self.text_input_v1_global_version = g_ver;
+                            } else if bind_kind == 7 {
+                                self.data_device_manager_global_name = g_name;
+                                self.data_device_manager_global_version = g_ver;
+                                if self.data_device_manager_id == 0u32 {
+                                    let v = if g_ver < 3u32 { g_ver } else { 3u32 };
+                                    let eff_v = if v < 1u32 { 1u32 } else { v };
+                                    let nid = self.alloc_id();
+                                    self.data_device_manager_id = nid;
+                                    self.data_device_manager_version = eff_v;
+                                    self.send_registry_bind(g_name, "wl_data_device_manager", eff_v, nid);
+                                    let _ = self.dd_try_create_device();
+                                    did_reply = true;
+                                }
                             }
                         }
                     }
@@ -6815,6 +7889,8 @@ impl WaylandLiveWindow {
                         if opcode == 0u32 && payload_len >= 16 {
                             // enter(serial, surface, surface_x, surface_y)
                             let rb = self.recv_buf.as_slice();
+                            let ser = wl_read_u32_le(rb, payload_off);
+                            if ser != 0u32 { self.last_input_serial = ser; }
                             self.pointer_x = f64(wl_read_i32_le(rb, payload_off + 8)) / 256.0;
                             self.pointer_y = f64(wl_read_i32_le(rb, payload_off + 12)) / 256.0;
                         } else if opcode == 1u32 {
@@ -6850,15 +7926,18 @@ impl WaylandLiveWindow {
                             self.enqueue_event(WaylandOsEvent.Pointer(pe));
                         } else if opcode == 3u32 && payload_len >= 16 {
                             // button(serial, time, button, state)
+                            var ser: u32 = 0u32;
                             var t_ms: u64 = 0u64;
                             var btn: u32 = 0u32;
                             var st: u32 = 0u32;
                             {
                                 let rb = self.recv_buf.as_slice();
+                                ser = wl_read_u32_le(rb, payload_off);
                                 t_ms = u64(wl_read_u32_le(rb, payload_off + 4));
                                 btn = wl_read_u32_le(rb, payload_off + 8);
                                 st = wl_read_u32_le(rb, payload_off + 12);
                             }
+                            if ser != 0u32 { self.last_input_serial = ser; }
                             // Linux evdev: BTN_LEFT=272(0x110), BTN_RIGHT=273(0x111), BTN_MIDDLE=274(0x112)
                             let bit: u32 = if btn == 272u32 {
                                 1u32
@@ -6913,20 +7992,31 @@ impl WaylandLiveWindow {
                     }
                     // 10. wl_keyboard events
                     else if self.keyboard_id != 0u32 && obj_id == self.keyboard_id {
-                        if opcode == 2u32 {
+                        if opcode == 0u32 {
+                            // keymap(format, fd [SCM_RIGHTS], size) -> consume & close 1 fd cleanly
+                            let kfd = self.pop_recv_fd();
+                            wl_close_fd(kfd);
+                        } else if opcode == 1u32 && payload_len >= 4 {
+                            // enter(serial, surface, keys)
+                            let ser = wl_read_u32_le(self.recv_buf.as_slice(), payload_off);
+                            if ser != 0u32 { self.last_input_serial = ser; }
+                        } else if opcode == 2u32 {
                             // leave -> reset depressed modifiers
                             self.modifiers = zui_abi.Modifiers.none();
                         } else if opcode == 3u32 && payload_len >= 16 {
                             // key(serial, time, key, state)
+                            var ser: u32 = 0u32;
                             var t_ms: u64 = 0u64;
                             var keycode: u32 = 0u32;
                             var st: u32 = 0u32;
                             {
                                 let rb = self.recv_buf.as_slice();
+                                ser = wl_read_u32_le(rb, payload_off);
                                 t_ms = u64(wl_read_u32_le(rb, payload_off + 4));
                                 keycode = wl_read_u32_le(rb, payload_off + 8);
                                 st = wl_read_u32_le(rb, payload_off + 12);
                             }
+                            if ser != 0u32 { self.last_input_serial = ser; }
                             let pressed = st == 1u32 || st == 2u32;
                             let is_repeat = st == 2u32;
                             // Track modifier keys directly as well as via wl_keyboard.modifiers
@@ -6959,7 +8049,10 @@ impl WaylandLiveWindow {
                             }));
                         } else if opcode == 4u32 && payload_len >= 16 {
                             // modifiers(serial, mods_depressed, mods_latched, mods_locked, group)
-                            let depressed = wl_read_u32_le(self.recv_buf.as_slice(), payload_off + 4);
+                            let rb = self.recv_buf.as_slice();
+                            let ser = wl_read_u32_le(rb, payload_off);
+                            if ser != 0u32 { self.last_input_serial = ser; }
+                            let depressed = wl_read_u32_le(rb, payload_off + 4);
                             self.modifiers = zui_abi.Modifiers {
                                 shift: (depressed & 1u32) != 0u32,
                                 ctrl: (depressed & 4u32) != 0u32,
@@ -7131,6 +8224,111 @@ impl WaylandLiveWindow {
                             self.ti_clear_pending();
                         }
                     }
+                    // 12. wl_data_device events: opcode 0 = data_offer(new_id), opcode 5 = selection(offer_id?)
+                    else if self.data_device_id != 0u32 && obj_id == self.data_device_id {
+                        if opcode == 0u32 && payload_len >= 4 {
+                            let new_offer_id = wl_read_u32_le(self.recv_buf.as_slice(), payload_off);
+                            if new_offer_id != 0u32 && self.dd_find_pending_offer_idx(new_offer_id) < 0 {
+                                // Bound table size defensively against rogue compositors
+                                if self.pending_data_offers.len() >= 32 {
+                                    self.pending_data_offers.clear();
+                                }
+                                self.pending_data_offers.push(WaylandWireOfferInfo {
+                                    offer_id: new_offer_id,
+                                    offers_utf8_charset: false,
+                                    offers_utf8_string: false,
+                                    offers_text_plain: false,
+                                });
+                            }
+                        } else if opcode == 5u32 && payload_len >= 4 {
+                            let offer_id = wl_read_u32_le(self.recv_buf.as_slice(), payload_off);
+                            if self.selection_offer_id != 0u32 && self.selection_offer_id != offer_id {
+                                wl_dd_encode_offer_destroy(self.send_buf~, self.selection_offer_id);
+                                did_reply = true;
+                            }
+                            self.selection_offer_id = offer_id;
+                            self.selection_offers_utf8_charset = false;
+                            self.selection_offers_utf8_string = false;
+                            self.selection_offers_text_plain = false;
+                            if offer_id != 0u32 {
+                                let idx = self.dd_find_pending_offer_idx(offer_id);
+                                if idx >= 0 {
+                                    let info = self.pending_data_offers.as_slice()[idx];
+                                    self.selection_offers_utf8_charset = info.offers_utf8_charset;
+                                    self.selection_offers_utf8_string = info.offers_utf8_string;
+                                    self.selection_offers_text_plain = info.offers_text_plain;
+                                }
+                            }
+                        }
+                    }
+                    // 13. wl_data_source events: opcode 1 = send(mime, fd [SCM_RIGHTS]), opcode 2 = cancelled()
+                    else if self.data_source_id != 0u32 && obj_id == self.data_source_id {
+                        let msg_end = payload_off + payload_len;
+                        if opcode == 1u32 && payload_len >= 4 {
+                            let send_fd = self.pop_recv_fd();
+                            var is_null = false;
+                            var mime_s = string.empty();
+                            var ok_mime = false;
+                            {
+                                let rb = self.recv_buf.as_slice();
+                                let next_off = wl_decode_wire_str(rb, payload_off, msg_end, is_null~, mime_s~);
+                                ok_mime = next_off >= 0 && !is_null;
+                            }
+                            if send_fd >= 0 {
+                                if ok_mime && WaylandLiveWindow.dd_is_supported_text_mime(string.as_bytes(mime_s^)) {
+                                    let wrote = wl_write_fd_bounded(
+                                        send_fd,
+                                        string.as_bytes(self.clipboard_source_utf8^),
+                                        500
+                                    );
+                                    if wrote {
+                                        self.clipboard_sends_completed_count += 1u64;
+                                    }
+                                }
+                                wl_close_fd(send_fd);
+                            }
+                        } else if opcode == 2u32 {
+                            // cancelled(): compositor replaced our selection -> destroy source cleanly
+                            wl_dd_encode_source_destroy(self.send_buf~, self.data_source_id);
+                            self.data_source_id = 0u32;
+                            self.clipboard_source_cancelled_count += 1u64;
+                            did_reply = true;
+                        }
+                    }
+                    // 14. wl_data_offer events: opcode 0 = offer(mime_type: string)
+                    else if obj_id != 0u32
+                        && (obj_id == self.selection_offer_id || self.dd_find_pending_offer_idx(obj_id) >= 0)
+                    {
+                        let msg_end = payload_off + payload_len;
+                        if opcode == 0u32 && payload_len >= 4 {
+                            var is_null = false;
+                            var mime_s = string.empty();
+                            var ok_mime = false;
+                            {
+                                let rb = self.recv_buf.as_slice();
+                                let next_off = wl_decode_wire_str(rb, payload_off, msg_end, is_null~, mime_s~);
+                                ok_mime = next_off >= 0 && !is_null;
+                            }
+                            if ok_mime {
+                                let mb = string.as_bytes(mime_s^);
+                                let is_utf8_cs = bytes_eq_local_wl(mb, "text/plain;charset=utf-8");
+                                let is_utf8_st = bytes_eq_local_wl(mb, "UTF8_STRING");
+                                let is_plain = bytes_eq_local_wl(mb, "text/plain");
+                                let idx = self.dd_find_pending_offer_idx(obj_id);
+                                if idx >= 0 {
+                                    let om = self.pending_data_offers.as_mut_slice();
+                                    if is_utf8_cs { om[idx].offers_utf8_charset = true; }
+                                    if is_utf8_st { om[idx].offers_utf8_string = true; }
+                                    if is_plain { om[idx].offers_text_plain = true; }
+                                }
+                                if obj_id == self.selection_offer_id {
+                                    if is_utf8_cs { self.selection_offers_utf8_charset = true; }
+                                    if is_utf8_st { self.selection_offers_utf8_string = true; }
+                                    if is_plain { self.selection_offers_text_plain = true; }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -7168,7 +8366,12 @@ impl WaylandLiveWindow {
         var keep_reading = true;
         var saw_eof = false;
         while keep_reading && reads < 64 {
-            let n = wl_recv_nonblocking(self.sock_fd, self.recv_tmp.as_mut_slice(), self.sym_errno);
+            let n = wl_recv_nonblocking_with_fds(
+                self.sock_fd,
+                self.recv_tmp.as_mut_slice(),
+                self.recv_fds~,
+                self.sym_errno
+            );
             if n > 0 {
                 let tmp_sl = self.recv_tmp.as_slice();
                 var i: i64 = 0;
@@ -7518,9 +8721,31 @@ impl WaylandLiveWindow {
             recv_buf: Vec.new(),
             recv_pos: 0,
             recv_tmp: recv_tmp,
+            recv_fds: Vec.new(),
+            recv_fd_pos: 0,
             poll_buf: poll_buf,
             in_events: Vec.new(),
             out_events: Vec.new(),
+            last_input_serial: 0u32,
+            data_device_manager_global_name: 0u32,
+            data_device_manager_global_version: 0u32,
+            data_device_manager_id: 0u32,
+            data_device_manager_version: 0u32,
+            data_device_id: 0u32,
+            data_source_id: 0u32,
+            selection_offer_id: 0u32,
+            selection_offers_utf8_charset: false,
+            selection_offers_utf8_string: false,
+            selection_offers_text_plain: false,
+            clipboard_source_utf8: string.empty(),
+            clipboard_sends_completed_count: 0u64,
+            clipboard_source_cancelled_count: 0u64,
+            clipboard_reads_fulfilled_count: 0u64,
+            clipboard_oversized_rejected_count: 0u64,
+            clipboard_discarded_revoked_count: 0u64,
+            next_clip_req_token: 1u64,
+            pending_data_offers: Vec.new(),
+            async_clipboard_reads: Vec.new(),
         };
 
         // Step 1: wl_display(1).get_registry(new_id=2) (opcode 1, size 12) + roundtrip to bind globals.
@@ -7758,9 +8983,31 @@ impl WaylandLiveWindow {
             recv_buf: Vec.new(),
             recv_pos: 0,
             recv_tmp: recv_tmp,
+            recv_fds: Vec.new(),
+            recv_fd_pos: 0,
             poll_buf: poll_buf,
             in_events: Vec.new(),
             out_events: Vec.new(),
+            last_input_serial: 0u32,
+            data_device_manager_global_name: 0u32,
+            data_device_manager_global_version: 0u32,
+            data_device_manager_id: 0u32,
+            data_device_manager_version: 0u32,
+            data_device_id: 0u32,
+            data_source_id: 0u32,
+            selection_offer_id: 0u32,
+            selection_offers_utf8_charset: false,
+            selection_offers_utf8_string: false,
+            selection_offers_text_plain: false,
+            clipboard_source_utf8: string.empty(),
+            clipboard_sends_completed_count: 0u64,
+            clipboard_source_cancelled_count: 0u64,
+            clipboard_reads_fulfilled_count: 0u64,
+            clipboard_oversized_rejected_count: 0u64,
+            clipboard_discarded_revoked_count: 0u64,
+            next_clip_req_token: 1u64,
+            pending_data_offers: Vec.new(),
+            async_clipboard_reads: Vec.new(),
         };
     }
 
@@ -8360,15 +9607,369 @@ impl WaylandLiveWindow {
         return self.buffers_released_count >= min_releases && self.protocol_errors_count == 0u64;
     }
 
+    // --- Real Wayland `wl_data_device` Async Clipboard + Token-Guarded Liveness ---
+
+    pub fn has_data_device(self^) -> bool {
+        return self.data_device_manager_id != 0u32 && self.data_device_id != 0u32;
+    }
+
+    pub fn probe_data_device_capability(self^) -> WaylandDataDeviceProbeResult {
+        return WaylandDataDeviceProbeResult {
+            connected: self.is_connected(),
+            manager_advertised: self.data_device_manager_global_name != 0u32,
+            manager_global_name: self.data_device_manager_global_name,
+            manager_global_version: self.data_device_manager_global_version,
+            manager_bound: self.data_device_manager_id != 0u32,
+            seat_bound: self.seat_id != 0u32,
+            data_device_created: self.data_device_id != 0u32,
+            protocol_errors: self.protocol_errors_count,
+        };
+    }
+
+    pub fn set_last_input_serial(self~, serial: u32) {
+        self.last_input_serial = serial;
+    }
+
+    // Create a wl_data_source, advertise UTF-8 MIME types, and set selection gated on real input serial.
+    pub fn clipboard_set_selection(self~, text_utf8: [u8]^, serial: u32) -> bool {
+        if !self.is_connected() || !self.has_data_device() || serial == 0u32 {
+            return false;
+        }
+        if self.data_source_id != 0u32 {
+            wl_dd_encode_source_destroy(self.send_buf~, self.data_source_id);
+            self.data_source_id = 0u32;
+        }
+        let src_id = self.alloc_id();
+        self.data_source_id = src_id;
+        string.clear(self.clipboard_source_utf8~);
+        string.append(self.clipboard_source_utf8~, text_utf8, 1048576) match {
+            .ok(_) => {}
+            .err(_) => { return false; }
+        };
+        wl_dd_encode_create_data_source(self.send_buf~, self.data_device_manager_id, src_id);
+        wl_dd_encode_source_offer(self.send_buf~, src_id, "text/plain;charset=utf-8");
+        wl_dd_encode_source_offer(self.send_buf~, src_id, "UTF8_STRING");
+        wl_dd_encode_source_offer(self.send_buf~, src_id, "text/plain");
+        wl_dd_encode_set_selection(self.send_buf~, self.data_device_id, src_id, serial);
+        return self.flush_send_buf();
+    }
+
+    // Token-guarded async clipboard write: validates GestureToken + RootId via AsyncServiceHub
+    // AND gates wl_data_device.set_selection on a non-zero Wayland input serial.
+    pub fn clipboard_write_async(
+        self~,
+        driver: zui_host.HostDriver~,
+        gesture: zui_abi.GestureToken,
+        owner_gen: u64,
+        slot: u32,
+        slot_gen: u64,
+        text_utf8: [u8]^,
+        serial: u32
+    ) -> zui_host.ServiceReceipt {
+        let receipt = driver.services.submit_request(
+            zui_host.ServiceKind.ClipboardWriteText,
+            gesture,
+            owner_gen,
+            slot,
+            slot_gen,
+            text_utf8
+        );
+        let is_pending = receipt.status match {
+            zui_host.ServiceStatus.Pending => true,
+            _ => false,
+        };
+        if !is_pending {
+            return receipt;
+        }
+        let eff_serial = if serial != 0u32 { serial } else { self.last_input_serial };
+        let ok = self.clipboard_set_selection(text_utf8, eff_serial);
+        let _ = driver.services.fulfill(receipt.ticket, "", ok);
+        return zui_host.ServiceReceipt {
+            ticket: receipt.ticket,
+            kind: receipt.kind,
+            status: driver.services.poll_status(receipt.ticket),
+            payload: string.empty(),
+        };
+    }
+
+    // Token-guarded real Wayland async clipboard read:
+    // 1. Submits ClipboardReadText to HostDriver.services (enforcing GestureToken + RootId).
+    // 2. Creates a real kernel pipe via pipe2(O_NONBLOCK | O_CLOEXEC).
+    // 3. Sends wl_data_offer.receive(mime, write_fd) over AF_UNIX via SCM_RIGHTS and closes write_fd.
+    // 4. Returns (ServiceReceipt, request_token) to be pumped non-blockingly via `clipboard_pump_reads`.
+    pub fn clipboard_request_read_async(
+        self~,
+        driver: zui_host.HostDriver~,
+        gesture: zui_abi.GestureToken,
+        owner_gen: u64,
+        slot: u32,
+        slot_gen: u64,
+        max_bytes: i64
+    ) -> (zui_host.ServiceReceipt, u64) {
+        let receipt = driver.services.submit_request(
+            zui_host.ServiceKind.ClipboardReadText,
+            gesture,
+            owner_gen,
+            slot,
+            slot_gen,
+            ""
+        );
+        let is_pending = receipt.status match {
+            zui_host.ServiceStatus.Pending => true,
+            _ => false,
+        };
+        if !is_pending {
+            return (receipt, 0u64);
+        }
+        let mime = self.dd_preferred_selection_mime();
+        if !self.is_connected() || self.selection_offer_id == 0u32 || mime.len() == 0 {
+            let _ = driver.services.fulfill(receipt.ticket, "", false);
+            return (
+                zui_host.ServiceReceipt {
+                    ticket: receipt.ticket,
+                    kind: receipt.kind,
+                    status: driver.services.poll_status(receipt.ticket),
+                    payload: string.empty(),
+                },
+                0u64
+            );
+        }
+
+        let (read_fd, write_fd) = wl_pipe2_nonblock();
+        if read_fd < 0 || write_fd < 0 {
+            wl_close_fd(read_fd);
+            wl_close_fd(write_fd);
+            let _ = driver.services.fulfill(receipt.ticket, "", false);
+            return (receipt, 0u64);
+        }
+
+        var msg: Vec<u8> = Vec.new();
+        wl_dd_encode_offer_receive(msg~, self.selection_offer_id, mime);
+        let sent = self.send_with_fd(msg.as_slice(), write_fd);
+        // Always close our copy of write_fd immediately so reader observes EOF once peer finishes!
+        wl_close_fd(write_fd);
+        if !sent {
+            wl_close_fd(read_fd);
+            let _ = driver.services.fulfill(receipt.ticket, "", false);
+            return (receipt, 0u64);
+        }
+
+        let eff_max = if max_bytes <= 0 { 1048576 } else { max_bytes };
+        let tok = self.next_clip_req_token;
+        self.next_clip_req_token += 1u64;
+        self.async_clipboard_reads.push(WaylandAsyncClipboardRead {
+            request_token: tok,
+            ticket: receipt.ticket,
+            read_fd: read_fd,
+            max_bytes: eff_max,
+            buf: Vec.new(),
+            oversized: false,
+            revoked: false,
+            done: false,
+        });
+        return (receipt, tok);
+    }
+
+    // Revoke all pending async clipboard reads belonging to `owner_gen` (e.g. ScopeHandle teardown).
+    pub fn clipboard_revoke_scope(self~, driver: zui_host.HostDriver~, owner_gen: u64) {
+        driver.services.revoke_owner(owner_gen);
+        let n = self.async_clipboard_reads.len();
+        let ms = self.async_clipboard_reads.as_mut_slice();
+        var i: i64 = 0;
+        while i < n {
+            if !ms[i].done && ms[i].ticket.owner_gen == owner_gen {
+                ms[i].revoked = true;
+            }
+            i += 1;
+        }
+    }
+
+    // Revoke all pending async clipboard reads belonging to `root` (e.g. RootId teardown).
+    pub fn clipboard_revoke_root(self~, driver: zui_host.HostDriver~, root: zui_abi.RootId) {
+        if driver.root.eq(root) {
+            driver.services.revoke_all();
+        }
+        let n = self.async_clipboard_reads.len();
+        let ms = self.async_clipboard_reads.as_mut_slice();
+        var i: i64 = 0;
+        while i < n {
+            if !ms[i].done && ms[i].ticket.root.eq(root) {
+                ms[i].revoked = true;
+            }
+            i += 1;
+        }
+    }
+
+    // Non-blocking pump of active Wayland pipe fds:
+    // - Drains & closes revoked/dead-scope pipes cleanly (ZERO delivery to dead scope!).
+    // - Enforces `max_bytes` payload cap (closing pipe and denying oversized payloads).
+    // - On EOF of live pipe, validates UTF-8 and fulfills `driver.services`.
+    // Returns number of live clipboard reads newly fulfilled.
+    pub fn clipboard_pump_reads(self~, driver: zui_host.HostDriver~, timeout_ms: i32) -> i64 {
+        if self.is_connected() {
+            let _ = self.read_and_dispatch_nonblocking();
+        }
+        var fulfilled_now: i64 = 0;
+        var tmp: Vec<u8> = Vec.new();
+        var k: i64 = 0;
+        while k < 4096 { tmp.push(0u8); k += 1; }
+
+        let total = self.async_clipboard_reads.len();
+        var i: i64 = 0;
+        while i < total {
+            var is_done = false;
+            var rfd: i32 = -1;
+            var is_revoked = false;
+            var ticket = zui_abi.AsyncReqTicket.invalid();
+            var max_b: i64 = 1048576;
+            {
+                let sl = self.async_clipboard_reads.as_slice();
+                is_done = sl[i].done;
+                rfd = sl[i].read_fd;
+                is_revoked = sl[i].revoked;
+                ticket = sl[i].ticket;
+                max_b = sl[i].max_bytes;
+            }
+            if !is_done {
+                let svc_pending = driver.services.poll_status(ticket) match {
+                    zui_host.ServiceStatus.Pending => true,
+                    _ => false,
+                };
+                let is_live = !is_revoked && ticket.root.eq(driver.root) && svc_pending;
+                if !is_live {
+                    // Dead scope / revoked root: drain any buffered bytes, close fd, discard!
+                    if rfd >= 0 {
+                        var dr: i32 = 0;
+                        while dr < 8 {
+                            let dn = wl_read_fd_nonblock(rfd, tmp.as_mut_slice(), self.sym_errno);
+                            if dn <= 0 {
+                                break;
+                            }
+                            dr += 1;
+                        }
+                        wl_close_fd(rfd);
+                    }
+                    self.async_clipboard_reads.as_mut_slice()[i].read_fd = -1;
+                    self.async_clipboard_reads.as_mut_slice()[i].buf.clear();
+                    self.async_clipboard_reads.as_mut_slice()[i].revoked = true;
+                    self.async_clipboard_reads.as_mut_slice()[i].done = true;
+                    self.clipboard_discarded_revoked_count += 1u64;
+                } else if rfd >= 0 {
+                    if timeout_ms > 0 {
+                        let _ = wl_poll_fd(rfd, 1u16, timeout_ms, self.poll_buf.as_mut_slice());
+                    }
+                    var reads: i32 = 0;
+                    var hit_eof = false;
+                    var hit_err = false;
+                    var hit_over = false;
+                    while reads < 64 {
+                        let n = wl_read_fd_nonblock(rfd, tmp.as_mut_slice(), self.sym_errno);
+                        if n > 0 {
+                            let cur_len = self.async_clipboard_reads.as_slice()[i].buf.len();
+                            if cur_len + n > max_b {
+                                hit_over = true;
+                                break;
+                            }
+                            let tsl = tmp.as_slice();
+                            var j: i64 = 0;
+                            while j < n {
+                                self.async_clipboard_reads.as_mut_slice()[i].buf.push(tsl[j]);
+                                j += 1;
+                            }
+                            reads += 1;
+                        } else if n == 0 {
+                            break;
+                        } else if n == -1 {
+                            hit_eof = true;
+                            break;
+                        } else {
+                            hit_err = true;
+                            break;
+                        }
+                    }
+
+                    if hit_over {
+                        wl_close_fd(rfd);
+                        self.async_clipboard_reads.as_mut_slice()[i].read_fd = -1;
+                        self.async_clipboard_reads.as_mut_slice()[i].buf.clear();
+                        self.async_clipboard_reads.as_mut_slice()[i].oversized = true;
+                        self.async_clipboard_reads.as_mut_slice()[i].done = true;
+                        self.clipboard_oversized_rejected_count += 1u64;
+                        let _ = driver.services.fulfill(ticket, "", false);
+                    } else if hit_err {
+                        wl_close_fd(rfd);
+                        self.async_clipboard_reads.as_mut_slice()[i].read_fd = -1;
+                        self.async_clipboard_reads.as_mut_slice()[i].buf.clear();
+                        self.async_clipboard_reads.as_mut_slice()[i].done = true;
+                        let _ = driver.services.fulfill(ticket, "", false);
+                    } else if hit_eof {
+                        wl_close_fd(rfd);
+                        var payload: Vec<u8> = Vec.new();
+                        {
+                            let sl = self.async_clipboard_reads.as_slice();
+                            let bsl = sl[i].buf.as_slice();
+                            let _ = payload.reserve(bsl.len());
+                            var bi: i64 = 0;
+                            while bi < bsl.len() {
+                                payload.push(bsl[bi]);
+                                bi += 1;
+                            }
+                        }
+                        self.async_clipboard_reads.as_mut_slice()[i].read_fd = -1;
+                        self.async_clipboard_reads.as_mut_slice()[i].done = true;
+                        self.async_clipboard_reads.as_mut_slice()[i].buf.clear();
+                        let psl = payload.as_slice();
+                        let valid_utf8 = utf8.locate(psl, 0, 0).error < 0;
+                        if valid_utf8 {
+                            if driver.services.fulfill(ticket, psl, true) {
+                                self.clipboard_reads_fulfilled_count += 1u64;
+                                fulfilled_now += 1;
+                            } else {
+                                self.clipboard_discarded_revoked_count += 1u64;
+                            }
+                        } else {
+                            let _ = driver.services.fulfill(ticket, "", false);
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        return fulfilled_now;
+    }
+
     pub fn request_close(self~) {
         self.close_requested = true;
         self.enqueue_event(WaylandOsEvent.CloseRequested);
     }
 
     // Idempotent cleanup: destroy Wayland objects in spec-compliant reverse dependency order,
-    // unmap shm pool, close memfd, and close AF_UNIX socket fd.
+    // close any pending clipboard pipe fds and unconsumed SCM_RIGHTS fds, unmap shm pool,
+    // close memfd, and close AF_UNIX socket fd.
     pub fn close(self~) {
         self.destroy_shm_pool();
+        // Close any open async clipboard pipe read fds cleanly.
+        {
+            let ms = self.async_clipboard_reads.as_mut_slice();
+            var ci: i64 = 0;
+            while ci < ms.len() {
+                if ms[ci].read_fd >= 0 {
+                    wl_close_fd(ms[ci].read_fd);
+                    ms[ci].read_fd = -1;
+                }
+                ms[ci].done = true;
+                ci += 1;
+            }
+            self.async_clipboard_reads.clear();
+        }
+        // Close any unconsumed received SCM_RIGHTS fds.
+        while self.recv_fd_pos < self.recv_fds.len() {
+            let rfd = self.pop_recv_fd();
+            wl_close_fd(rfd);
+        }
+        self.recv_fds.clear();
+        self.recv_fd_pos = 0;
+
         if self.sock_fd >= 0 {
             // Destroy xdg_toplevel -> xdg_surface -> wl_surface BEFORE xdg_wm_base!
             if self.xdg_toplevel_id != 0u32 {
@@ -8383,6 +9984,25 @@ impl WaylandLiveWindow {
                 self.queue_destroy_obj(self.surface_id, 0u32);
                 self.surface_id = 0u32;
             }
+            // Destroy wl_data_offer -> wl_data_source -> wl_data_device BEFORE wl_seat!
+            if self.selection_offer_id != 0u32 {
+                wl_dd_encode_offer_destroy(self.send_buf~, self.selection_offer_id);
+                self.selection_offer_id = 0u32;
+            }
+            if self.data_source_id != 0u32 {
+                wl_dd_encode_source_destroy(self.send_buf~, self.data_source_id);
+                self.data_source_id = 0u32;
+            }
+            if self.data_device_id != 0u32 {
+                if self.data_device_manager_version >= 2u32 {
+                    // wl_data_device.release() is opcode 2 (valid since v2)
+                    self.queue_destroy_obj(self.data_device_id, 2u32);
+                }
+                self.data_device_id = 0u32;
+            }
+            self.data_device_manager_id = 0u32;
+            self.pending_data_offers.clear();
+
             // Destroy zwp_text_input_v3 -> zwp_text_input_manager_v3 BEFORE wl_seat!
             if self.text_input_v3_id != 0u32 {
                 self.queue_destroy_obj(self.text_input_v3_id, 0u32);

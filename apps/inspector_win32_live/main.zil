@@ -145,8 +145,22 @@ extern "C" fn StretchDIBits(
 extern "C" fn SetTimer(window: c_handle, id: usize, elapse_ms: u32, timer_func: c_handle) -> usize;
 extern "C" fn KillTimer(window: c_handle, id: usize) -> i32;
 extern "C" fn GetKeyState(vkey: i32) -> i16;
+extern "C" fn SetWindowPos(
+    window: c_handle,
+    insert_after: c_handle,
+    x: i32,
+    y: i32,
+    cx: i32,
+    cy: i32,
+    flags: u32,
+) -> i32;
+extern "C" fn OpenClipboard(window: c_handle) -> i32;
+extern "C" fn CloseClipboard() -> i32;
+extern "C" fn EmptyClipboard() -> i32;
+extern "C" fn GetClipboardData(format: u32) -> c_handle;
+extern "C" fn SetClipboardData(format: u32, mem: c_handle) -> c_handle;
 
-// kernel32.dll (kernel-atomic exclusive temp-file creation & OS file-identity resolution)
+// kernel32.dll (kernel-atomic exclusive temp-file creation, OS file-identity, clipboard global memory & dynamic imm32.dll lookup)
 struct WinByHandleFileInfo {
     file_attributes: u32,      // offset 0
     creation_low: u32,         // offset 4
@@ -162,6 +176,12 @@ struct WinByHandleFileInfo {
     file_index_high: u32,      // offset 44
     file_index_low: u32,       // offset 48
 } // exact 52 bytes, 4-byte aligned
+
+struct WinCompositionForm {
+    dw_style: u32,
+    pt_current_pos: WinPoint,
+    rc_area: WinRect,
+}
 
 extern "C" fn CreateFileW(
     file_name: u8^&,
@@ -207,6 +227,231 @@ extern "C" fn CompareStringOrdinal(
     b_ignore_case: i32,
 ) -> i32;
 extern "C" fn GetFileAttributesW(file_name: u8^&) -> u32;
+extern "C" fn GlobalAlloc(flags: u32, bytes: usize) -> c_handle;
+extern "C" fn GlobalLock(mem: c_handle) -> c_handle;
+extern "C" fn GlobalUnlock(mem: c_handle) -> i32;
+extern "C" fn GlobalSize(mem: c_handle) -> usize;
+extern "C" fn GlobalFree(mem: c_handle) -> c_handle;
+extern "C" fn LoadLibraryA(lib_name: u8^&) -> c_handle;
+extern "C" fn GetProcAddress(module: c_handle, proc_name: u8^&) -> c_handle;
+extern "C" fn FreeLibrary(module: c_handle) -> i32;
+extern "C" fn memcpy(dst: c_handle, src: u8^&, n: usize) -> c_handle;
+extern "C" fn memmove(dst: u8~&, src: c_handle, n: usize) -> c_handle;
+
+// Runtime Win32 imm32.dll loader via kernel32 LoadLibraryA + GetProcAddress:
+// Requires ZERO extra linker flags and ZERO Linux dlopen/dlsym/dlclose!
+struct Imm32Api {
+    lib: c_handle,
+    sym_get_context: c_handle,
+    sym_get_comp_str_w: c_handle,
+    sym_release_context: c_handle,
+    sym_set_comp_window: c_handle,
+}
+
+impl Imm32Api {
+    fn load() -> Imm32Api {
+        let dll_name = "imm32.dll\0";
+        let s_get_ctx = "ImmGetContext\0";
+        let s_get_str = "ImmGetCompositionStringW\0";
+        let s_rel_ctx = "ImmReleaseContext\0";
+        let s_set_win = "ImmSetCompositionWindow\0";
+        var lib = c_null();
+        var p_get_ctx = c_null();
+        var p_get_str = c_null();
+        var p_rel_ctx = c_null();
+        var p_set_win = c_null();
+        trust {
+            lib = LoadLibraryA(dll_name[0]^);
+            if lib != c_null() {
+                p_get_ctx = GetProcAddress(lib, s_get_ctx[0]^);
+                p_get_str = GetProcAddress(lib, s_get_str[0]^);
+                p_rel_ctx = GetProcAddress(lib, s_rel_ctx[0]^);
+                p_set_win = GetProcAddress(lib, s_set_win[0]^);
+            }
+        }
+        return Imm32Api {
+            lib: lib,
+            sym_get_context: p_get_ctx,
+            sym_get_comp_str_w: p_get_str,
+            sym_release_context: p_rel_ctx,
+            sym_set_comp_window: p_set_win,
+        };
+    }
+
+    fn is_available(self^) -> bool {
+        return self.lib != c_null()
+            && self.sym_get_context != c_null()
+            && self.sym_get_comp_str_w != c_null()
+            && self.sym_release_context != c_null();
+    }
+
+    fn get_context(self^, hwnd: c_handle) -> c_handle {
+        if self.sym_get_context == c_null() {
+            return c_null();
+        }
+        var h = self.sym_get_context;
+        trust {
+            let f = (h.^&.cast.<fn(c_handle) -> c_handle>()).*;
+            return f(hwnd);
+        }
+    }
+
+    fn release_context(self^, hwnd: c_handle, himc: c_handle) {
+        if self.sym_release_context == c_null() || himc == c_null() {
+            return;
+        }
+        var h = self.sym_release_context;
+        trust {
+            let f = (h.^&.cast.<fn(c_handle, c_handle) -> i32>()).*;
+            let _ = f(hwnd, himc);
+        }
+    }
+
+    fn query_comp_str_len(self^, himc: c_handle, gcs_flag: u32) -> i32 {
+        if self.sym_get_comp_str_w == c_null() || himc == c_null() {
+            return 0;
+        }
+        var h = self.sym_get_comp_str_w;
+        trust {
+            let f = (h.^&.cast.<fn(c_handle, u32, c_handle, u32) -> i32>()).*;
+            return f(himc, gcs_flag, c_null(), 0u32);
+        }
+    }
+
+    fn read_comp_str_utf16(self^, himc: c_handle, gcs_flag: u32) -> (Vec<u8>, i64) {
+        var out: Vec<u8> = Vec.new();
+        let byte_len = self.query_comp_str_len(himc, gcs_flag);
+        if byte_len <= 0 || byte_len > 65536 {
+            return (out, 0);
+        }
+        let n = i64(byte_len);
+        let _ = out.reserve(n);
+        var z: i64 = 0;
+        while z < n {
+            out.push(0u8);
+            z += 1;
+        }
+        var h = self.sym_get_comp_str_w;
+        var got: i32 = 0;
+        {
+            let m = out.as_mut_slice();
+            trust {
+                let f = (h.^&.cast.<fn(c_handle, u32, u8~&, u32) -> i32>()).*;
+                got = f(himc, gcs_flag, m[0]~, u32(n));
+            }
+        }
+        if got <= 0 {
+            out.clear();
+            return (out, 0);
+        }
+        let eff = if i64(got) > n { n } else { i64(got) };
+        return (out, eff / 2);
+    }
+
+    fn read_cursor_pos_utf16(self^, himc: c_handle) -> i64 {
+        let pos = self.query_comp_str_len(himc, win32.gcs_cursorpos());
+        return if pos >= 0 { i64(pos) } else { 0 };
+    }
+
+    fn set_caret_point(self^, hwnd: c_handle, x_px: i32, y_px: i32) {
+        if !self.is_available() || self.sym_set_comp_window == c_null() {
+            return;
+        }
+        let himc = self.get_context(hwnd);
+        if himc == c_null() {
+            return;
+        }
+        let cf = WinCompositionForm {
+            dw_style: win32.cfs_point(),
+            pt_current_pos: WinPoint { x: x_px, y: y_px },
+            rc_area: WinRect { left: 0, top: 0, right: 0, bottom: 0 },
+        };
+        var h = self.sym_set_comp_window;
+        trust {
+            let f = (h.^&.cast.<fn(c_handle, WinCompositionForm^&) -> i32>()).*;
+            let _ = f(himc, cf^);
+        }
+        self.release_context(hwnd, himc);
+    }
+}
+
+impl Drop for Imm32Api {
+    fn drop(self~) {
+        if self.lib != c_null() {
+            let l = self.lib;
+            self.lib = c_null();
+            trust {
+                let _ = FreeLibrary(l);
+            }
+        }
+    }
+}
+
+// Real Win32 CF_UNICODETEXT clipboard write (OpenClipboard -> EmptyClipboard -> GlobalAlloc -> SetClipboardData).
+fn win32_os_clipboard_write_utf16le(window: c_handle, wide_nul: [u8]^) -> bool {
+    if wide_nul.len() < 2 {
+        return false;
+    }
+    var ok = false;
+    trust {
+        if OpenClipboard(window) != 0 {
+            let _ = EmptyClipboard();
+            let hmem = GlobalAlloc(win32.gmem_moveable(), usize(wide_nul.len()));
+            if hmem != c_null() {
+                let dst = GlobalLock(hmem);
+                if dst != c_null() {
+                    let _ = memcpy(dst, wide_nul[0]^, usize(wide_nul.len()));
+                    let _ = GlobalUnlock(hmem);
+                    let placed = SetClipboardData(win32.cf_unicodetext(), hmem);
+                    if placed != c_null() {
+                        ok = true;
+                    } else {
+                        let _ = GlobalFree(hmem);
+                    }
+                } else {
+                    let _ = GlobalFree(hmem);
+                }
+            }
+            let _ = CloseClipboard();
+        }
+    }
+    return ok;
+}
+
+// Real Win32 CF_UNICODETEXT clipboard read (OpenClipboard -> GetClipboardData -> GlobalLock -> bounded copy).
+fn win32_os_clipboard_read_utf16le(window: c_handle) -> Option<Vec<u8>> {
+    var out: Vec<u8> = Vec.new();
+    var ok = false;
+    trust {
+        if OpenClipboard(window) != 0 {
+            let hmem = GetClipboardData(win32.cf_unicodetext());
+            if hmem != c_null() {
+                let sz = GlobalSize(hmem);
+                let cap_bytes: i64 = if i64(sz) > 2097152 { 2097152 } else { i64(sz) };
+                if cap_bytes >= 2 {
+                    let src = GlobalLock(hmem);
+                    if src != c_null() {
+                        let _ = out.reserve(cap_bytes);
+                        var z: i64 = 0;
+                        while z < cap_bytes {
+                            out.push(0u8);
+                            z += 1;
+                        }
+                        let m = out.as_mut_slice();
+                        let _ = memmove(m[0]~, src, usize(cap_bytes));
+                        let _ = GlobalUnlock(hmem);
+                        ok = true;
+                    }
+                }
+            }
+            let _ = CloseClipboard();
+        }
+    }
+    if !ok {
+        return Option.<Vec<u8>>.None();
+    }
+    return Option.<Vec<u8>>.Some(out);
+}
 
 // Real Win32 OS leaf-name equivalence comparator using kernel32 `CompareStringOrdinal`
 // (handles full NTFS/Unicode case-folding including Cyrillic, Greek, etc., while respecting
@@ -704,8 +949,13 @@ fn current_key_modifiers() -> zui_abi.Modifiers {
 }
 
 // Custom app-private messages forwarded from synchronous WndProc callbacks into GetMessageW loop.
-fn wm_app_resize() -> i32 { return 32769; } // WM_APP + 1
-fn wm_app_close() -> i32 { return 32770; }  // WM_APP + 2
+fn wm_app_resize() -> i32 { return 32769; }       // WM_APP + 1
+fn wm_app_close() -> i32 { return 32770; }        // WM_APP + 2
+fn wm_app_dpi_changed() -> i32 { return 32771; }  // WM_APP + 3
+fn wm_app_ime_start() -> i32 { return 32772; }    // WM_APP + 4
+fn wm_app_ime_comp() -> i32 { return 32773; }     // WM_APP + 5
+fn wm_app_ime_end() -> i32 { return 32774; }      // WM_APP + 6
+fn wm_app_killfocus() -> i32 { return 32775; }    // WM_APP + 7
 
 fn inspector_wnd_proc(window: c_handle, message: i32, wparam: i64, lparam: i64) -> i64 {
     trust {
@@ -715,6 +965,52 @@ fn inspector_wnd_proc(window: c_handle, message: i32, wparam: i64, lparam: i64) 
             let new_h = (lparam >> 16) & 65535;
             let _ = PostMessageW(window, 32769, new_w, new_h);
             return 0;
+        }
+        if message == 736 {
+            // WM_DPICHANGED: apply suggested window rect via SetWindowPos (SWP_NOZORDER|SWP_NOACTIVATE=20)
+            // and forward new DPI + suggested size into main loop.
+            var sw: i64 = 0;
+            var sh: i64 = 0;
+            if lparam != 0 {
+                var lp = lparam;
+                let rc_ptr = (lp.^&.cast.<WinRect^&>()).*;
+                let rc = rc_ptr.*;
+                let rx = rc.left;
+                let ry = rc.top;
+                let rw = rc.right - rc.left;
+                let rh = rc.bottom - rc.top;
+                if rw > 0 && rh > 0 {
+                    let _ = SetWindowPos(window, c_null(), rx, ry, rw, rh, 20u32);
+                    sw = i64(rw);
+                    sh = i64(rh);
+                }
+            }
+            let _ = PostMessageW(window, 32771, wparam, win32.win32_pack_lparam(sw, sh));
+            return 0;
+        }
+        if message == 269 {
+            // WM_IME_STARTCOMPOSITION
+            let _ = PostMessageW(window, 32772, 0, 0);
+            return DefWindowProcW(window, message, wparam, lparam);
+        }
+        if message == 271 {
+            // WM_IME_COMPOSITION: forward GCS_* flags (lparam) to main loop for IMM32 UTF-16 extraction.
+            let _ = PostMessageW(window, 32773, wparam, lparam);
+            if lparam == 0 || (lparam & 2056) != 0 {
+                // Suppress duplicate DefWindowProcW WM_CHAR synthesis for GCS_RESULTSTR/GCS_COMPSTR.
+                return 0;
+            }
+            return DefWindowProcW(window, message, wparam, lparam);
+        }
+        if message == 270 {
+            // WM_IME_ENDCOMPOSITION
+            let _ = PostMessageW(window, 32774, 0, 0);
+            return DefWindowProcW(window, message, wparam, lparam);
+        }
+        if message == 8 {
+            // WM_KILLFOCUS
+            let _ = PostMessageW(window, 32775, 0, 0);
+            return DefWindowProcW(window, message, wparam, lparam);
         }
         if message == 20 {
             // WM_ERASEBKGND: suppress GDI background erase flicker; StretchDIBits paints full client.
@@ -866,26 +1162,162 @@ fn post_click_node_center(
     return true;
 }
 
+fn pump_live_win32_clipboard(
+    window: c_handle,
+    host: win32.Win32Host~,
+    core: zui_inspector_core.InspectorCore~,
+    ts_ns: u64,
+) -> bool {
+    var changed = false;
+    var writes_done: i32 = 0;
+    while writes_done < 8 {
+        host.peek_pending_clipboard_write_utf16le() match {
+            Option.Some(pair) => {
+                let ticket = pair.0;
+                let wide = pair.1;
+                let ok_os = win32_os_clipboard_write_utf16le(window, wide.as_slice());
+                let _ = host.driver.services.fulfill(ticket, "", ok_os);
+                writes_done += 1;
+            }
+            Option.None() => { break; }
+        };
+    }
+
+    var reads_done: i32 = 0;
+    while reads_done < 8 {
+        host.peek_pending_clipboard_read_ticket() match {
+            Option.Some(ticket) => {
+                win32_os_clipboard_read_utf16le(window) match {
+                    Option.Some(wide) => {
+                        if host.fulfill_clipboard_read_utf16le(ticket, wide.as_slice(), true) {
+                            if core.swap_editor.apply_paste_completion(host.driver.services^, ticket, ts_ns) {
+                                core.mark_layout_dirty(host.driver~);
+                                changed = true;
+                            } else if core.search_editor.apply_paste_completion(host.driver.services^, ticket, ts_ns) {
+                                core.request_filter_update(host.driver~);
+                                changed = true;
+                            }
+                        }
+                    }
+                    Option.None() => {
+                        let _ = host.fulfill_clipboard_read_utf16le(ticket, "", false);
+                    }
+                };
+                reads_done += 1;
+            }
+            Option.None() => { break; }
+        };
+    }
+    return changed;
+}
+
+fn position_ime_candidate_window(
+    window: c_handle,
+    imm32: Imm32Api^,
+    host: win32.Win32Host^,
+    core: zui_inspector_core.InspectorCore^,
+) {
+    let sc = if host.driver.env.scale > 0.0 { host.driver.env.scale } else { 1.0 };
+    var target_id: u64 = 0u64;
+    if core.is_swap_input_focused() {
+        target_id = core.swap_input_el.node_id;
+    } else if core.is_search_focused() {
+        target_id = core.search_el.node_id;
+    }
+    if target_id == 0u64 {
+        return;
+    }
+    let idx = core.tree.find_index_by_node_id(target_id);
+    if idx < 0 {
+        return;
+    }
+    let r = core.tree.nodes.as_slice()[idx].rect;
+    let px = i32(zui_abi.f64_round((r.x + 8.0) * sc));
+    let py = i32(zui_abi.f64_round((r.y + r.h) * sc));
+    imm32.set_caret_point(window, px, py);
+}
+
+fn apply_ime_event_to_core(
+    host: win32.Win32Host~,
+    core: zui_inspector_core.InspectorCore~,
+    ev: win32.Win32ImeEvent^,
+    ts_ns: u64,
+) -> bool {
+    if core.is_swap_input_focused() {
+        return ev.kind match {
+            win32.Win32ImeEventKind.UpdatePreedit => {
+                let _ = core.swap_editor.set_ime_preedit(ev.preedit_utf8.as_slice(), ev.preedit_cursor_utf8_byte);
+                core.mark_layout_dirty(host.driver~);
+                true
+            }
+            win32.Win32ImeEventKind.CommitResult => {
+                let _ = core.swap_editor.commit_ime_preedit(ev.result_utf8.as_slice(), ts_ns);
+                core.mark_layout_dirty(host.driver~);
+                true
+            }
+            win32.Win32ImeEventKind.CommitAndPreedit => {
+                let _ = core.swap_editor.commit_ime_preedit(ev.result_utf8.as_slice(), ts_ns);
+                let _ = core.swap_editor.set_ime_preedit(ev.preedit_utf8.as_slice(), ev.preedit_cursor_utf8_byte);
+                core.mark_layout_dirty(host.driver~);
+                true
+            }
+            win32.Win32ImeEventKind.CancelComposition => {
+                let _ = core.swap_editor.cancel_ime_preedit();
+                core.mark_layout_dirty(host.driver~);
+                true
+            }
+            _ => false,
+        };
+    }
+    if core.is_search_focused() {
+        return ev.kind match {
+            win32.Win32ImeEventKind.UpdatePreedit => {
+                let _ = core.search_editor.set_ime_preedit(ev.preedit_utf8.as_slice(), ev.preedit_cursor_utf8_byte);
+                core.mark_layout_dirty(host.driver~);
+                true
+            }
+            win32.Win32ImeEventKind.CommitResult => {
+                let _ = core.search_editor.commit_ime_preedit(ev.result_utf8.as_slice(), ts_ns);
+                core.request_filter_update(host.driver~);
+                true
+            }
+            win32.Win32ImeEventKind.CommitAndPreedit => {
+                let _ = core.search_editor.commit_ime_preedit(ev.result_utf8.as_slice(), ts_ns);
+                let _ = core.search_editor.set_ime_preedit(ev.preedit_utf8.as_slice(), ev.preedit_cursor_utf8_byte);
+                core.request_filter_update(host.driver~);
+                true
+            }
+            win32.Win32ImeEventKind.CancelComposition => {
+                let _ = core.search_editor.cancel_ime_preedit();
+                core.mark_layout_dirty(host.driver~);
+                true
+            }
+            _ => false,
+        };
+    }
+    return false;
+}
+
 fn handle_core_side_effects(
+    window: c_handle,
     host: win32.Win32Host~,
     core: zui_inspector_core.InspectorCore~,
     res: zui_inspector_core.InputResult,
     ts_ns: u64,
-) {
+) -> bool {
     if res.wants_clipboard_copy {
         let loc = core.format_selected_location();
         core.last_copied_location = zui_data.clone_string_safe(loc^);
         let tok = host.driver.mint_gesture_token(ts_ns);
-        let _ = host.driver.services.submit_request(
-            zui_host.ServiceKind.ClipboardWriteText,
+        let _ = host.request_clipboard_write(
             tok,
             core.copy_loc_el.binding.node_gen,
             core.copy_loc_el.slot,
             core.copy_loc_el.binding.binding_gen,
             string.as_bytes(loc^),
         );
-        let _ = host.pump_clipboard_requests();
     }
+    return pump_live_win32_clipboard(window, host, core, ts_ns);
 }
 
 // ===== 5. CLI Parsing & Main Entrypoint =====
@@ -990,7 +1422,7 @@ pub fn main() -> i32 {
                         }
                         Option.None() => {}
                     };
-                } else if bytes_eq(s, "--smoke") {
+                } else if bytes_eq(s, "--smoke") || bytes_eq(s, "--smoke-hwnd") {
                     smoke_mode = true;
                 } else {
                     let _ = io.println("错误: 未知命令行参数（使用 --help 查看用法）");
@@ -1170,6 +1602,9 @@ pub fn main() -> i32 {
     var smoke_ticks: i32 = 0;
     var smoke_only_diff_verified = false;
     var smoke_locate_verified = false;
+    var imm32 = Imm32Api.load();
+    var ime_state = win32.Win32ImeCompositionState.new();
+    var char_surrogate_acc = win32.Win32CharSurrogateAccumulator.new();
     var message = zero_win_msg();
 
     loop {
@@ -1280,8 +1715,7 @@ pub fn main() -> i32 {
             ) match {
                 Option.Some(pe) => {
                     let r = core.handle_pointer_event(host.driver~, pe);
-                    handle_core_side_effects(host~, core~, r, ts);
-                    if r.needs_redraw {
+                    if handle_core_side_effects(window.raw, host~, core~, r, ts) || r.needs_redraw {
                         needs_redraw = true;
                     }
                 }
@@ -1316,7 +1750,14 @@ pub fn main() -> i32 {
                     let _ = TranslateMessage(message^);
                 }
             }
-            win32.translate_win32_key_msg(msg, message.wparam, message.lparam, mods, ts) match {
+            win32.translate_win32_key_msg_stateful(
+                char_surrogate_acc~,
+                msg,
+                message.wparam,
+                message.lparam,
+                mods,
+                ts,
+            ) match {
                 Option.Some(ki) => {
                     let r = core.handle_key_and_text(
                         host.driver~,
@@ -1324,13 +1765,77 @@ pub fn main() -> i32 {
                         ki.keysym,
                         ki.text_utf8.as_slice(),
                     );
-                    handle_core_side_effects(host~, core~, r, ts);
-                    if r.needs_redraw {
+                    if handle_core_side_effects(window.raw, host~, core~, r, ts) || r.needs_redraw {
                         needs_redraw = true;
                     }
                 }
                 Option.None() => {}
             };
+        } else if msg == wm_app_dpi_changed() || msg == win32.wm_dpichanged() {
+            let (nw, nh) = query_client_size(window.raw, client_w, client_h);
+            let dpi_ev = win32.translate_win32_dpi_changed(
+                message.wparam,
+                0,
+                0,
+                i32(nw),
+                i32(nh),
+            );
+            client_w = nw;
+            client_h = nh;
+            host.on_dpi_changed(dpi_ev.dpi_y, dpi_ev.logical_w, dpi_ev.logical_h);
+            core.on_viewport_resized(host.driver~, dpi_ev.logical_w, dpi_ev.logical_h);
+            needs_redraw = true;
+        } else if msg == wm_app_ime_start() || msg == win32.wm_ime_startcomposition() {
+            char_surrogate_acc.reset();
+            let _ = ime_state.on_start_composition();
+            position_ime_candidate_window(window.raw, imm32^, host^, core^);
+        } else if msg == wm_app_ime_comp() || msg == win32.wm_ime_composition() {
+            let ts = time.monotonic_ns();
+            let gcs_flags = u32(message.lparam & 4294967295);
+            var comp_buf: Vec<u8> = Vec.new();
+            var comp_units: i64 = 0;
+            var res_buf: Vec<u8> = Vec.new();
+            var res_units: i64 = 0;
+            var cur_u16: i64 = 0;
+            if gcs_flags != 0u32 && imm32.is_available() {
+                let himc = imm32.get_context(window.raw);
+                if himc != c_null() {
+                    if (gcs_flags & win32.gcs_compstr()) != 0u32 {
+                        let c_pair = imm32.read_comp_str_utf16(himc, win32.gcs_compstr());
+                        comp_buf = c_pair.0;
+                        comp_units = c_pair.1;
+                    }
+                    if (gcs_flags & win32.gcs_resultstr()) != 0u32 {
+                        let r_pair = imm32.read_comp_str_utf16(himc, win32.gcs_resultstr());
+                        res_buf = r_pair.0;
+                        res_units = r_pair.1;
+                    }
+                    if (gcs_flags & win32.gcs_cursorpos()) != 0u32 {
+                        cur_u16 = imm32.read_cursor_pos_utf16(himc);
+                    }
+                    imm32.release_context(window.raw, himc);
+                }
+            }
+            let ime_ev = ime_state.on_composition_utf16(
+                gcs_flags,
+                comp_buf.as_slice(),
+                comp_units,
+                cur_u16,
+                res_buf.as_slice(),
+                res_units,
+            );
+            if apply_ime_event_to_core(host~, core~, ime_ev^, ts) {
+                position_ime_candidate_window(window.raw, imm32^, host^, core^);
+                needs_redraw = true;
+            }
+        } else if msg == wm_app_ime_end() || msg == win32.wm_ime_endcomposition() {
+            let ts = time.monotonic_ns();
+            let ime_ev = ime_state.on_end_composition();
+            if apply_ime_event_to_core(host~, core~, ime_ev^, ts) {
+                needs_redraw = true;
+            }
+        } else if msg == wm_app_killfocus() || msg == win32.wm_killfocus() {
+            char_surrogate_acc.reset();
         } else if msg == win32.wm_size() || msg == wm_app_resize() {
             let (nw, nh) = if msg == win32.wm_size() {
                 win32.win32_size_from_lparam(message.lparam)
