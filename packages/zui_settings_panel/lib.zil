@@ -598,7 +598,7 @@ impl SettingsWorkbench {
     }
 
     fn ensure_layout_ready(self~, env: zui_abi.LayoutEnv^) {
-        if self.pending_layout || self.tree.layout_dirty {
+        if self.pending_layout || self.tree.layout_dirty || !self.tree.style_registry_stamp_matches(self.styles^) {
             let _ = self.sync_state(env, true);
         }
     }
@@ -1465,18 +1465,40 @@ impl SettingsWorkbench {
             }
         }
 
-        if self.tree.layout_dirty && allow_full_layout {
-            zui_controls.layout_controls(self.tree~, env, self.styles~, active_theme^, self.fonts~, self.unicode^);
-            let _ = zui_controls.sync_semantics(self.tree^, self.a11y_tree~);
-            self.pending_text_relayout_ids.clear();
-            self.layout_runs += 1u64;
-            self.pending_layout = self.tree.layout_dirty;
-            self.dirty_paint = true;
-            if self.ime_focused_node_id != 0u64 && self.is_editable_field_active(self.ime_focused_node_id) {
-                let _ = self.sync_caret_rect(env);
+        if allow_full_layout {
+            let prep = zui_controls.prepare_styles_and_layout_for_paint(
+                self.tree~,
+                env,
+                self.styles~,
+                active_theme^,
+                self.fonts~,
+                self.unicode^,
+            );
+            if prep.did_layout {
+                let _ = zui_controls.sync_semantics(self.tree^, self.a11y_tree~);
+                self.pending_text_relayout_ids.clear();
+                self.layout_runs += 1u64;
+                self.pending_layout = self.tree.layout_dirty;
+                self.dirty_paint = true;
+                if self.ime_focused_node_id != 0u64 && self.is_editable_field_active(self.ime_focused_node_id) {
+                    let _ = self.sync_caret_rect(env);
+                }
+            } else {
+                let _ = self.tree.flush_pending_text_relayouts(
+                    rep.text_changed_node_ids.as_slice(),
+                    env,
+                    self.fonts~,
+                    self.unicode^,
+                );
+                self.pending_text_relayout_ids.clear();
+                self.pending_layout = self.tree.layout_dirty;
+                if rep.semantics_updates > 0 || rep.needs_layout {
+                    let _ = zui_controls.sync_semantics_live(self.tree^, self.a11y_tree~);
+                }
             }
         } else {
             zui_controls.update_styles_for_paint(self.tree~, env, self.styles~, active_theme^);
+            self.pending_layout = self.tree.layout_dirty;
             let _ = self.tree.flush_pending_text_relayouts(
                 rep.text_changed_node_ids.as_slice(),
                 env,
