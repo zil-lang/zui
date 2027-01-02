@@ -6,6 +6,7 @@
 // components (Expander Filter, Controlled Search Input, Splitter) for the optional QuickJS-NG
 // desktop adapter.
 
+import std.string;
 import zui_abi;
 import zui_style;
 import zui_host;
@@ -53,6 +54,77 @@ fn copy_u64_vec(s: [u64]^) -> Vec<u64> {
 }
 
 // ============================================================================
+// UTF-8 Boundary & Selection Remapping Helpers (Defense-in-Depth Invariants)
+// ============================================================================
+
+// Returns true iff `off` is a valid UTF-8 character boundary in `s`
+// (i.e., `0`, `s.len()`, or pointing to a non-continuation byte `(b & 0xC0) != 0x80`).
+pub fn is_utf8_char_boundary(s: [u8]^, off: i64) -> bool {
+    if off < 0 || off > s.len() {
+        return false;
+    }
+    if off == 0 || off == s.len() {
+        return true;
+    }
+    return (s[off] & 0xC0u8) != 0x80u8;
+}
+
+// Clamps `off` to `[0, s.len()]` and snaps backward past any UTF-8 continuation bytes
+// (`0x80..0xBF`) so no selection offset can EVER land inside a multi-byte UTF-8 sequence.
+pub fn clamp_to_utf8_boundary(s: [u8]^, off: i64) -> i64 {
+    var pos = off;
+    if pos < 0 { pos = 0; }
+    if pos > s.len() { pos = s.len(); }
+    while pos > 0 && pos < s.len() && (s[pos] & 0xC0u8) == 0x80u8 {
+        pos -= 1;
+    }
+    return pos;
+}
+
+// Returns the Unicode scalar character index corresponding to `byte_off` (snapped to UTF-8 boundary).
+pub fn utf8_char_index_at_byte(s: [u8]^, byte_off: i64) -> i64 {
+    let limit = clamp_to_utf8_boundary(s, byte_off);
+    var chars: i64 = 0;
+    var i: i64 = 0;
+    while i < limit {
+        if (s[i] & 0xC0u8) != 0x80u8 {
+            chars += 1;
+        }
+        i += 1;
+    }
+    return chars;
+}
+
+// Maps Unicode scalar character index `char_idx` (clamped to `[0, char_len]`) to its exact UTF-8 byte offset.
+pub fn utf8_char_index_to_byte(s: [u8]^, char_idx: i64) -> i64 {
+    if char_idx <= 0 {
+        return 0;
+    }
+    var chars: i64 = 0;
+    var i: i64 = 0;
+    while i < s.len() {
+        if (s[i] & 0xC0u8) != 0x80u8 {
+            if chars == char_idx {
+                return i;
+            }
+            chars += 1;
+        }
+        i += 1;
+    }
+    return s.len();
+}
+
+// Explicit UTF-8-safe selection remapping policy on accepted controlled rewrites:
+// Preserves the Unicode scalar character offset (clamped to `new_text`'s character length),
+// matching browser `<input>` char-offset behavior on BMP/CJK text and guaranteeing a valid
+// UTF-8 character boundary (never landing on continuation bytes `0x80..0xBF`).
+pub fn remap_selection_on_controlled_rewrite(old_text: [u8]^, old_byte: i64, new_text: [u8]^) -> i64 {
+    let char_idx = utf8_char_index_at_byte(old_text, old_byte);
+    let mapped = utf8_char_index_to_byte(new_text, char_idx);
+    return clamp_to_utf8_boundary(new_text, mapped);
+}
+
+// ============================================================================
 // PART 1: Portable Component & Prop Schema, SupportLevel Audit & Diagnostics
 // ============================================================================
 
@@ -80,6 +152,7 @@ pub enum PortableTag {
     Div,
     Span,
     Button,
+    Switch,
     Input,
     Section,
     Splitter,
@@ -94,6 +167,7 @@ pub fn tag_support_level(tag: PortableTag) -> SupportLevel {
         PortableTag.Div => { return SupportLevel.AsIs; }
         PortableTag.Span => { return SupportLevel.AsIs; }
         PortableTag.Button => { return SupportLevel.AsIs; }
+        PortableTag.Switch => { return SupportLevel.AsIs; }
         PortableTag.Input => { return SupportLevel.AsIs; }
         PortableTag.Section => { return SupportLevel.AsIs; }
         PortableTag.Splitter => { return SupportLevel.Adapted; }
@@ -110,6 +184,7 @@ pub fn tag_semantics_role(tag: PortableTag) -> zui_host.SemanticsRole {
         PortableTag.Div => { return zui_host.SemanticsRole.Panel; }
         PortableTag.Span => { return zui_host.SemanticsRole.Status; }
         PortableTag.Button => { return zui_host.SemanticsRole.Button; }
+        PortableTag.Switch => { return zui_host.SemanticsRole.Checkbox; }
         PortableTag.Input => { return zui_host.SemanticsRole.TextInput; }
         PortableTag.Section => { return zui_host.SemanticsRole.Panel; }
         PortableTag.Splitter => { return zui_host.SemanticsRole.SplitPane; }
@@ -137,6 +212,10 @@ pub enum PropId {
     SplitAxisVertical,
     EditSeqAck,
     TabIndex,
+    Checked,
+    WidthPx,
+    HeightPx,
+    NodeKey,
     DomInnerHtml,
     DomStyleInlineRaw,
     DomGetBoundingClientRectSync,
@@ -160,6 +239,10 @@ pub fn prop_id_code(p: PropId) -> u16 {
         PropId.SplitAxisVertical => { return 14u16; }
         PropId.EditSeqAck => { return 15u16; }
         PropId.TabIndex => { return 16u16; }
+        PropId.Checked => { return 17u16; }
+        PropId.WidthPx => { return 18u16; }
+        PropId.HeightPx => { return 19u16; }
+        PropId.NodeKey => { return 20u16; }
         PropId.DomInnerHtml => { return 900u16; }
         PropId.DomStyleInlineRaw => { return 901u16; }
         PropId.DomGetBoundingClientRectSync => { return 902u16; }
@@ -334,6 +417,34 @@ pub fn lookup_prop_schema(prop: PropId) -> PropSchemaEntry {
                 prop: prop, code: 16u16, expected_kind: PropValueKind.I64,
                 support: SupportLevel.AsIs, default_bool: false, default_i64: -1, default_f64: 0.0,
                 invalidation: zui_style.InvalidationScope.PaintOnly, allows_clear: true, allows_explicit_none: false,
+            };
+        }
+        PropId.Checked => {
+            return PropSchemaEntry {
+                prop: prop, code: 17u16, expected_kind: PropValueKind.Bool,
+                support: SupportLevel.AsIs, default_bool: false, default_i64: 0, default_f64: 0.0,
+                invalidation: zui_style.InvalidationScope.PaintOnly, allows_clear: true, allows_explicit_none: false,
+            };
+        }
+        PropId.WidthPx => {
+            return PropSchemaEntry {
+                prop: prop, code: 18u16, expected_kind: PropValueKind.F64,
+                support: SupportLevel.Adapted, default_bool: false, default_i64: 0, default_f64: 0.0,
+                invalidation: zui_style.InvalidationScope.Layout, allows_clear: true, allows_explicit_none: false,
+            };
+        }
+        PropId.HeightPx => {
+            return PropSchemaEntry {
+                prop: prop, code: 19u16, expected_kind: PropValueKind.F64,
+                support: SupportLevel.Adapted, default_bool: false, default_i64: 0, default_f64: 0.0,
+                invalidation: zui_style.InvalidationScope.Layout, allows_clear: true, allows_explicit_none: false,
+            };
+        }
+        PropId.NodeKey => {
+            return PropSchemaEntry {
+                prop: prop, code: 20u16, expected_kind: PropValueKind.Utf8,
+                support: SupportLevel.AsIs, default_bool: false, default_i64: 0, default_f64: 0.0,
+                invalidation: zui_style.InvalidationScope.None, allows_clear: true, allows_explicit_none: false,
             };
         }
         PropId.DomInnerHtml => {
@@ -707,11 +818,15 @@ pub struct BridgeNode {
     pub value_text: Vec<u8>,
     pub placeholder_text: Vec<u8>,
     pub aria_label: Vec<u8>,
+    pub node_key: Vec<u8>,
     pub disabled: bool,
     pub hidden: bool,
+    pub checked: bool,
     pub aria_expanded: bool,
     pub read_only: bool,
     pub tab_index: i64,
+    pub width_px: f64,
+    pub height_px: f64,
     pub split_ratio: f64,
     pub split_min_first: f64,
     pub split_max_first: f64,
@@ -797,6 +912,18 @@ impl TsBridgeRoot {
         return -1;
     }
 
+    pub fn find_node_by_key(self^, key: [u8]^) -> u64 {
+        let s = self.nodes.as_slice();
+        var i: i64 = 0;
+        while i < s.len() {
+            if bytes_eq(s[i].node_key.as_slice(), key) {
+                return s[i].node_id;
+            }
+            i += 1;
+        }
+        return 0u64;
+    }
+
     pub fn has_node(self^, node_id: u64) -> bool {
         return self.find_node_index(node_id) >= 0;
     }
@@ -805,6 +932,12 @@ impl TsBridgeRoot {
         let idx = self.find_node_index(node_id);
         if idx < 0 { return 0u64; }
         return self.nodes.as_slice()[idx].click_handler_id;
+    }
+
+    pub fn input_handler_of(self^, node_id: u64) -> u64 {
+        let idx = self.find_node_index(node_id);
+        if idx < 0 { return 0u64; }
+        return self.nodes.as_slice()[idx].input_handler_id;
     }
 
     pub fn resolved_style_of(self^, node_id: u64) -> zui_style.ResolvedStyle {
@@ -817,6 +950,18 @@ impl TsBridgeRoot {
         let idx = self.find_node_index(node_id);
         if idx < 0 { return true; }
         return self.nodes.as_slice()[idx].hidden;
+    }
+
+    pub fn is_node_disabled(self^, node_id: u64) -> bool {
+        let idx = self.find_node_index(node_id);
+        if idx < 0 { return true; }
+        return self.nodes.as_slice()[idx].disabled;
+    }
+
+    pub fn is_node_checked(self^, node_id: u64) -> bool {
+        let idx = self.find_node_index(node_id);
+        if idx < 0 { return false; }
+        return self.nodes.as_slice()[idx].checked;
     }
 
     pub fn is_node_aria_expanded(self^, node_id: u64) -> bool {
@@ -883,10 +1028,12 @@ impl TsBridgeRoot {
             var flags = zui_host.SemanticsFlags.default_flags();
             flags.enabled = !nd.disabled;
             flags.hidden = nd.hidden;
+            flags.checked = nd.checked;
             flags.expanded = nd.aria_expanded;
             flags.read_only = nd.read_only;
             flags.focusable = nd.tab_index >= 0 || (nd.tag match {
                 PortableTag.Button => { true }
+                PortableTag.Switch => { true }
                 PortableTag.Input => { true }
                 PortableTag.Splitter => { true }
                 _ => { false }
@@ -898,6 +1045,9 @@ impl TsBridgeRoot {
             nd.tag match {
                 PortableTag.Button => {
                     act_mask = act_mask | zui_host.act_click() | zui_host.act_expand() | zui_host.act_collapse();
+                }
+                PortableTag.Switch => {
+                    act_mask = act_mask | zui_host.act_click() | zui_host.act_toggle();
                 }
                 PortableTag.Input => {
                     act_mask = act_mask | zui_host.act_set_value();
@@ -1145,11 +1295,15 @@ impl TsBridgeRoot {
                         value_text: Vec.new(),
                         placeholder_text: Vec.new(),
                         aria_label: Vec.new(),
+                        node_key: Vec.new(),
                         disabled: false,
                         hidden: false,
+                        checked: false,
                         aria_expanded: false,
                         read_only: false,
                         tab_index: -1,
+                        width_px: 0.0,
+                        height_px: 0.0,
                         split_ratio: 0.5,
                         split_min_first: 0.0,
                         split_max_first: 0.0,
@@ -1189,11 +1343,15 @@ impl TsBridgeRoot {
                                     value_text: copy_bytes(src.value_text.as_slice()),
                                     placeholder_text: copy_bytes(src.placeholder_text.as_slice()),
                                     aria_label: copy_bytes(src.aria_label.as_slice()),
+                                    node_key: copy_bytes(src.node_key.as_slice()),
                                     disabled: src.disabled,
                                     hidden: src.hidden,
+                                    checked: src.checked,
                                     aria_expanded: src.aria_expanded,
                                     read_only: src.read_only,
                                     tab_index: src.tab_index,
+                                    width_px: src.width_px,
+                                    height_px: src.height_px,
                                     split_ratio: src.split_ratio,
                                     split_min_first: src.split_min_first,
                                     split_max_first: src.split_max_first,
@@ -1320,6 +1478,22 @@ impl TsBridgeRoot {
                                 self.nodes.as_mut_slice()[idx].tab_index = op.value.i64_val;
                                 total_inval = zui_style.combine_invalidation(total_inval, schema.invalidation);
                             }
+                            PropId.Checked => {
+                                self.nodes.as_mut_slice()[idx].checked = op.value.bool_val;
+                                total_inval = zui_style.combine_invalidation(total_inval, schema.invalidation);
+                            }
+                            PropId.WidthPx => {
+                                self.nodes.as_mut_slice()[idx].width_px = zui_abi.f64_max(0.0, op.value.f64_val);
+                                total_inval = zui_style.combine_invalidation(total_inval, schema.invalidation);
+                            }
+                            PropId.HeightPx => {
+                                self.nodes.as_mut_slice()[idx].height_px = zui_abi.f64_max(0.0, op.value.f64_val);
+                                total_inval = zui_style.combine_invalidation(total_inval, schema.invalidation);
+                            }
+                            PropId.NodeKey => {
+                                self.nodes.as_mut_slice()[idx].node_key = copy_bytes(op.value.bytes_val.as_slice());
+                                total_inval = zui_style.combine_invalidation(total_inval, schema.invalidation);
+                            }
                             _ => {}
                         };
                     }
@@ -1347,6 +1521,10 @@ impl TsBridgeRoot {
                             PropId.SplitMinSecond => { self.nodes.as_mut_slice()[idx].split_min_second = 0.0; }
                             PropId.SplitAxisVertical => { self.nodes.as_mut_slice()[idx].split_vertical = false; }
                             PropId.TabIndex => { self.nodes.as_mut_slice()[idx].tab_index = -1; }
+                            PropId.Checked => { self.nodes.as_mut_slice()[idx].checked = false; }
+                            PropId.WidthPx => { self.nodes.as_mut_slice()[idx].width_px = 0.0; }
+                            PropId.HeightPx => { self.nodes.as_mut_slice()[idx].height_px = 0.0; }
+                            PropId.NodeKey => { self.nodes.as_mut_slice()[idx].node_key.truncate(0); }
                             _ => {}
                         };
                         total_inval = zui_style.combine_invalidation(total_inval, schema.invalidation);
@@ -1562,6 +1740,60 @@ impl ControlledSearchInput {
         return self.session.preedit_bytes();
     }
 
+    pub fn selection_start_byte(self^) -> i64 {
+        return clamp_to_utf8_boundary(self.session.committed_bytes(), self.session.sel_anchor_byte);
+    }
+
+    pub fn selection_end_byte(self^) -> i64 {
+        return clamp_to_utf8_boundary(self.session.committed_bytes(), self.session.sel_active_byte);
+    }
+
+    pub fn binding_id(self^) -> zui_abi.BindingId {
+        return self.session.binding;
+    }
+
+    pub fn has_unacked_local_edits(self^) -> bool {
+        return self.last_ts_ack_seq < self.session.edit_seq;
+    }
+
+    // Revoke this editing session and clear all retained text buffers and identity metadata
+    // so an unmounted/replaced input field can never leak old user text or be matched again.
+    pub fn revoke_and_clear(self~) {
+        self.session.revoke();
+        self.session.committed = string.empty();
+        self.session.preedit = string.empty();
+        self.session.sel_anchor_byte = 0;
+        self.session.sel_active_byte = 0;
+        self.session.preedit_replace_start = 0;
+        self.session.preedit_replace_end = 0;
+        self.session.preedit_cursor_byte = 0;
+        self.session.local_candidate_preserved = false;
+        self.session.binding = zui_abi.BindingId.invalid();
+        self.node_id = 0u64;
+        self.last_ts_ack_seq = 0u64;
+        self.ts_confirmed_value = Vec.new();
+    }
+
+    // Update canonical caret/selection in the editing session, strictly snapped to valid
+    // UTF-8 character boundaries, WITHOUT mutating document text or bumping `edit_seq`
+    // (so caret navigation does not cause in-flight controlled text acks to be misclassified as stale).
+    pub fn set_native_selection(
+        self~,
+        caller: zui_abi.SessionId,
+        start_byte: i64,
+        end_byte: i64,
+    ) -> bool {
+        if !self.session.active || !self.session.session.eq(caller) {
+            return false;
+        }
+        let bytes = self.session.committed_bytes();
+        let sb = clamp_to_utf8_boundary(bytes, start_byte);
+        let eb = clamp_to_utf8_boundary(bytes, end_byte);
+        self.session.sel_anchor_byte = sb;
+        self.session.sel_active_byte = eb;
+        return true;
+    }
+
     // Immediate native IME preedit feedback without waiting for TS round-trip (§6.4).
     pub fn on_native_preedit(
         self~,
@@ -1574,7 +1806,8 @@ impl ControlledSearchInput {
         return self.session.set_preedit(caller, rev, req_seq, preedit_utf8, cursor_byte);
     }
 
-    // Immediate native IME commit / typing -> advances `session.edit_seq` locally before TS ack!
+    // Immediate native IME commit / typing -> replaces `[sel_anchor..sel_active)` in the canonical
+    // editing session, advances caret to `sel_lo + committed_utf8.len()`, and increments `edit_seq`!
     pub fn on_native_commit(
         self~,
         caller: zui_abi.SessionId,
@@ -1588,6 +1821,9 @@ impl ControlledSearchInput {
     // Controlled acknowledgement back from TS carrying `ack_edit_seq` and TS's canonical value.
     // v0.6.2 §6.4 Invariant: A stale TS ack (`ack_edit_seq < self.session.edit_seq`) MUST NOT
     // overwrite newer user typing or active IME composition!
+    // On an accepted controlled rewrite, selection endpoints are remapped via
+    // `remap_selection_on_controlled_rewrite` (preserving Unicode char offset clamped to
+    // new length and guaranteeing valid UTF-8 boundaries — NEVER landing on continuation bytes).
     pub fn apply_ts_controlled_ack(
         self~,
         caller: zui_abi.SessionId,
@@ -1604,7 +1840,10 @@ impl ControlledSearchInput {
         self.last_ts_ack_seq = ack_edit_seq;
         self.ts_confirmed_value = copy_bytes(ts_value_utf8);
         if !self.session.preedit_active && !bytes_eq(self.session.committed_bytes(), ts_value_utf8) {
-            let cur_len = self.session.committed_bytes().len();
+            let old_bytes = self.session.committed_bytes();
+            let old_anchor_char = utf8_char_index_at_byte(old_bytes, self.session.sel_anchor_byte);
+            let old_active_char = utf8_char_index_at_byte(old_bytes, self.session.sel_active_byte);
+            let cur_len = old_bytes.len();
             let rev = self.session.doc_rev;
             let _ = self.session.replace_range(
                 caller,
@@ -1615,9 +1854,41 @@ impl ControlledSearchInput {
                 cur_len,
                 ts_value_utf8,
             );
+            let new_bytes = self.session.committed_bytes();
+            let remapped_anchor = clamp_to_utf8_boundary(
+                new_bytes,
+                utf8_char_index_to_byte(new_bytes, old_anchor_char),
+            );
+            let remapped_active = clamp_to_utf8_boundary(
+                new_bytes,
+                utf8_char_index_to_byte(new_bytes, old_active_char),
+            );
+            self.session.sel_anchor_byte = remapped_anchor;
+            self.session.sel_active_byte = remapped_active;
             self.last_ts_ack_seq = self.session.edit_seq;
         }
         return ControlledAckOutcome.AppliedConfirmed;
+    }
+
+    // Unified controlled-prop reconciliation when a TS commit batch sets `Value` and/or `EditSeqAck`:
+    // - Explicit `EditSeqAck > 0`: applies standard `apply_ts_controlled_ack` (`ack < edit_seq` => stale).
+    // - Programmatic external `Value` update without `EditSeqAck` (or `ack == 0`):
+    //   * Rejects as `IgnoredStaleAck` if unacked local edits are still in-flight (`last_ts_ack_seq < edit_seq`).
+    //   * Accepts as a controlled rewrite at `current_edit_seq()` when idle (remapping selection UTF-8-safely).
+    pub fn apply_ts_controlled_prop(
+        self~,
+        caller: zui_abi.SessionId,
+        has_ack_seq: bool,
+        ack_edit_seq: u64,
+        ts_value_utf8: [u8]^,
+    ) -> ControlledAckOutcome {
+        if has_ack_seq && ack_edit_seq > 0u64 {
+            return self.apply_ts_controlled_ack(caller, ack_edit_seq, ts_value_utf8);
+        }
+        if self.has_unacked_local_edits() {
+            return ControlledAckOutcome.IgnoredStaleAck;
+        }
+        return self.apply_ts_controlled_ack(caller, self.session.edit_seq, ts_value_utf8);
     }
 
     pub fn build_sync_batch(
