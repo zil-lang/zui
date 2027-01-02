@@ -244,7 +244,7 @@ jobs:
           echo "PASS: Headless Weston Wayland live window smoke verified (frames=$committed_frames, releases=$released_buffers, client_proto_errors=0, server_proto_errors=0, filtered=$filtered_events, internal_smoke=$smoke_events, external_pointer=$ext_pointer_events)."
 
   windows-x64:
-    name: Windows x64 (native inspector_win32_live O2 build + HWND smoke)
+    name: Windows x64 (inspector_win32_live + win_starter_app O2 + HWND smoke + desktop kit .zip)
     runs-on: windows-latest
     timeout-minutes: 35
     steps:
@@ -523,3 +523,210 @@ jobs:
             Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
           }
           Write-Host "PASS: All 11 Windows x64 UI-4 output path conflict protection tests verified."
+
+      - name: Run zui_win32_desktop and win_starter_app unit tests (Windows x64)
+        shell: pwsh
+        working-directory: zui
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          $zil = Join-Path $env:GITHUB_WORKSPACE "zil\target\release\zil.exe"
+          python tools/verify_ci_tests.py --zil $zil packages/zui_win32_desktop apps/win_starter_app
+
+      - name: Build win_starter_app (O2) and measure first-build vs 1-line UI edit rebuild time
+        shell: pwsh
+        working-directory: zui
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          $zil = Join-Path $env:GITHUB_WORKSPACE "zil\target\release\zil.exe"
+          if (-not (Test-Path "apps\win_starter_app\Zil.toml")) {
+            throw "Expected apps/win_starter_app/Zil.toml to exist"
+          }
+
+          & $zil lock apps/win_starter_app
+          $swFirst = [System.Diagnostics.Stopwatch]::StartNew()
+          & $zil build apps/win_starter_app --opt O2 -o win_starter_app.exe
+          $swFirst.Stop()
+          if (-not (Test-Path "win_starter_app.exe")) {
+            throw "Expected win_starter_app.exe to be created"
+          }
+          $firstMs = [int64]$swFirst.ElapsedMilliseconds
+          $starterSize = (Get-Item "win_starter_app.exe").Length
+          Write-Host "BUILD_TIMING win_starter_app first_build_ms=$firstMs size_bytes=$starterSize"
+
+          # Genuine 1-line UI label edit rebuild timing check (restored cleanly in finally).
+          $pagePath = (Resolve-Path "apps\win_starter_app\app_page.zil").Path
+          $origBytes = [System.IO.File]::ReadAllBytes($pagePath)
+          $origText = [System.Text.Encoding]::UTF8.GetString($origBytes)
+          $marker = "ZUI 任务工作台 · Starter"
+          if (-not $origText.Contains($marker)) {
+            throw "Expected UI marker '$marker' in $pagePath for incremental rebuild measurement"
+          }
+          $editedText = $origText.Replace($marker, "ZUI 任务工作台 · Starter [CI-1line-edit]")
+          $tmpEditExe = Join-Path $env:RUNNER_TEMP "win_starter_app_edit.exe"
+          $incrMs = 0
+          try {
+            [System.IO.File]::WriteAllText($pagePath, $editedText, (New-Object System.Text.UTF8Encoding($false)))
+            $swIncr = [System.Diagnostics.Stopwatch]::StartNew()
+            & $zil build apps/win_starter_app --opt O2 -o $tmpEditExe
+            $swIncr.Stop()
+            if (-not (Test-Path $tmpEditExe)) {
+              throw "Expected incremental rebuild binary $tmpEditExe to be created"
+            }
+            $incrMs = [int64]$swIncr.ElapsedMilliseconds
+          } finally {
+            [System.IO.File]::WriteAllBytes($pagePath, $origBytes)
+            Remove-Item -Force $tmpEditExe -ErrorAction SilentlyContinue
+          }
+
+          # Verify app_page.zil was restored with zero dirty diff.
+          git diff --quiet -- apps/win_starter_app/app_page.zil
+          Write-Host "BUILD_TIMING win_starter_app incremental_1line_rebuild_ms=$incrMs"
+          "ZUI_STARTER_FIRST_BUILD_MS=$firstMs" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "ZUI_STARTER_INCR_BUILD_MS=$incrMs" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Run live Windows x64 HWND smoke test on win_starter_app.exe
+        shell: pwsh
+        working-directory: zui
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          $smokePpm = Join-Path $env:RUNNER_TEMP "win_starter_smoke.ppm"
+          Remove-Item -Force $smokePpm -ErrorAction SilentlyContinue
+          $out = (& .\win_starter_app.exe --smoke-hwnd --out-ppm $smokePpm 2>&1 | Out-String)
+          $exitCode = $LASTEXITCODE
+          Write-Host $out
+          if ($exitCode -ne 0) {
+            throw "win_starter_app.exe --smoke-hwnd failed with exit code $exitCode"
+          }
+          if ($out -notmatch "ZUI_WIN_STARTER_HWND_SMOKE_PASS") {
+            throw "Expected ZUI_WIN_STARTER_HWND_SMOKE_PASS in smoke output, got: $out"
+          }
+          if (-not (Test-Path $smokePpm) -or (Get-Item $smokePpm).Length -le 0) {
+            throw "Expected non-empty PPM screenshot at $smokePpm"
+          }
+          $ppmBytes = (Get-Item $smokePpm).Length
+          Remove-Item -Force $smokePpm -ErrorAction SilentlyContinue
+          Write-Host "PASS: win_starter_app.exe live HWND smoke verified (exit=0, ppm_bytes=$ppmBytes, ZUI_WIN_STARTER_HWND_SMOKE_PASS)."
+
+      - name: Package downloadable Windows x64 desktop kit (.zip) with SHA-256 MANIFEST.json
+        shell: pwsh
+        working-directory: zui
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+
+          $kitDir = Join-Path (Get-Location).Path "dist\zui-windows-x64-desktop-kit"
+          $zipPath = Join-Path (Get-Location).Path "dist\zui-windows-x64-desktop-kit.zip"
+          Remove-Item -Recurse -Force $kitDir -ErrorAction SilentlyContinue
+          Remove-Item -Force $zipPath -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path $kitDir -Force | Out-Null
+
+          Copy-Item "win_starter_app.exe" (Join-Path $kitDir "win_starter_app.exe")
+          Copy-Item "inspector_win32_live.exe" (Join-Path $kitDir "inspector_win32_live.exe")
+
+          $samplesDst = Join-Path $kitDir "samples"
+          if (Test-Path "examples\recordings") {
+            $zrecs = @(Get-ChildItem -Path "examples\recordings" -Filter "*.zrec" -File)
+            if ($zrecs.Count -gt 0) {
+              New-Item -ItemType Directory -Path $samplesDst -Force | Out-Null
+              foreach ($f in $zrecs) {
+                Copy-Item $f.FullName (Join-Path $samplesDst $f.Name)
+              }
+            }
+          }
+
+          $readmeLines = @(
+            "========================================================================",
+            "ZUI Windows x64 2D Desktop Kit (Zero-Dependency Portable Bundle)",
+            "========================================================================",
+            "",
+            "1. QUICK START (NO DEV TOOLS REQUIRED)",
+            "   Unzip this folder anywhere on a Windows 10/11 x64 PC and double-click:",
+            "     - win_starter_app.exe      : Independent ZUI 2D desktop starter app",
+            "                                  (Toolbar, live Chinese/English filter list,",
+            "                                   detail form with in-memory Save/Undo, and",
+            "                                   Esc modal popup with focus restoration).",
+            "     - inspector_win32_live.exe : ZUI Replay Diff Inspector desktop app.",
+            "",
+            "   Optional CLI commands (PowerShell / cmd):",
+            "     .\win_starter_app.exe --smoke-hwnd --out-ppm starter_frame.ppm",
+            "     .\inspector_win32_live.exe --a samples\baseline_a.zrec --b samples\candidate_b_diff42.zrec",
+            "",
+            "2. HONEST CAPABILITY BOUNDARIES",
+            "   - Font rasterization: Currently renders with ZUI built-in procedural",
+            "     fallback glyphs on Windows x64 (zero dlopen, zero third-party DLLs)",
+            "     until the native Win32 GDI32/DirectWrite system font PR merges.",
+            "   - Save behavior (win_starter_app.exe): Clicking '保存修改（内存）'",
+            "     commits transactional snapshots in memory with Undo support and does",
+            "     NOT write to disk.",
+            "   - Rendering backend: Linear-light software 2D rasterizer presented via",
+            "     top-down BGRA32 StretchDIBits + idle WaitMessage() 0% CPU loop.",
+            "",
+            "3. BUILD FROM SOURCE (1 COMMAND ON WINDOWS)",
+            "   pwsh -File tools/build_win_starter.ps1 -Run",
+            "   See docs/guide/windows-quickstart.md in the ZUI repository for details.",
+            "",
+            "4. INTEGRITY",
+            "   See MANIFEST.json in this folder for Git SHA, ZIL compiler SHA,",
+            "   file sizes, and SHA-256 checksums for every executable and sample."
+          )
+          $readmePath = Join-Path $kitDir "README-WINDOWS.txt"
+          [System.IO.File]::WriteAllText($readmePath, ($readmeLines -join "`r`n") + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
+
+          $zuiSha = (git rev-parse HEAD).Trim()
+          $manifestFiles = @()
+          $allFiles = @(Get-ChildItem -Path $kitDir -Recurse -File | Sort-Object FullName)
+          foreach ($item in $allFiles) {
+            $rel = $item.FullName.Substring($kitDir.Length + 1).Replace('\', '/')
+            $hash = (Get-FileHash -Algorithm SHA256 $item.FullName).Hash.ToLowerInvariant()
+            $manifestFiles += [ordered]@{
+              path = $rel
+              size_bytes = [int64]$item.Length
+              sha256 = $hash
+            }
+          }
+
+          $manifest = [ordered]@{
+            kit_name = "zui-windows-x64-desktop-kit"
+            platform = "windows-x64"
+            git_sha = $zuiSha
+            zil_compiler_sha = $env:ZIL_COMMIT
+            built_at_utc = [DateTime]::UtcNow.ToString("o")
+            build_timings_ms = [ordered]@{
+              win_starter_app_first_build_ms = if ($env:ZUI_STARTER_FIRST_BUILD_MS) { [int64]$env:ZUI_STARTER_FIRST_BUILD_MS } else { 0 }
+              win_starter_app_incremental_1line_rebuild_ms = if ($env:ZUI_STARTER_INCR_BUILD_MS) { [int64]$env:ZUI_STARTER_INCR_BUILD_MS } else { 0 }
+            }
+            capability_boundaries = [ordered]@{
+              font_backend = "procedural_fallback_until_win2_gdi32_system_fonts"
+              starter_app_persistence = "in_memory_transactional_save_no_disk_write"
+              presentation = "win32_hwnd_topdown_bgra32_stretchdibits_waitmessage_idle"
+              external_dll_dependencies = @("user32.dll", "gdi32.dll", "kernel32.dll")
+            }
+            files = $manifestFiles
+          }
+          $manifestPath = Join-Path $kitDir "MANIFEST.json"
+          [System.IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 6) + "`n", (New-Object System.Text.UTF8Encoding($false)))
+
+          Compress-Archive -Path (Join-Path $kitDir "*") -DestinationPath $zipPath -Force
+          if (-not (Test-Path $zipPath) -or (Get-Item $zipPath).Length -le 0) {
+            throw "Expected non-empty desktop kit zip at $zipPath"
+          }
+          $zipSize = (Get-Item $zipPath).Length
+          $zipHash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLowerInvariant()
+          Write-Host "PASS: Packaged $zipPath (size_bytes=$zipSize, sha256=$zipHash)"
+          Get-Content $manifestPath
+
+      - name: Upload downloadable Windows x64 desktop kit (.zip)
+        uses: actions/upload-artifact@v4
+        with:
+          name: zui-windows-x64-desktop-kit
+          path: zui/dist/zui-windows-x64-desktop-kit.zip
+          retention-days: 30
+          if-no-files-found: error
+
