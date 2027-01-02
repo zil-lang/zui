@@ -1240,6 +1240,87 @@ pub fn test_r9_win32_utf16_le_encoder() -> i32 {
     return 0;
 }
 
+pub fn test_w3_tsf_composition_utf16_acp_and_uia_patterns_liveness() -> i32 {
+    // 1. TSF UTF-16 ACP GetSelection + Chinese IME composition (preedit -> commit -> cancel)
+    var host = win32.Win32Host.new(1u64, 800.0, 600.0, 144u32);
+    let binding = zui_abi.BindingId.new(host.driver.root, 3u32, 1u64, 1u64);
+    let sid = host.driver.mint_text_session_id(3u32);
+    var ts = zui_host.TextSession.open(sid, binding, "A😀中", 1u64, false);
+    var tsf = win32.TsfTextStoreAdapter.new(sid, zui_abi.PointF.new(10.0, 20.0), 1.5);
+
+    if tsf.request_lock(true, false) != win32.ts_s_ok() { return 1; }
+    // "A" (1 UTF-16) + "😀" (2 UTF-16) + "中" (1 UTF-16) = 4 UTF-16 code units at caret!
+    let sel0 = tsf.get_selection_acp(ts^);
+    if sel0.0 != win32.ts_s_ok() || sel0.1 != 4 || sel0.2 != 4 { return 2; }
+
+    // Composition preedit "拼音" with UTF-16 cursor 2 (6 UTF-8 bytes) -> doc_rev stays 1!
+    if tsf.update_composition(ts~, "拼音", 2) != win32.ts_s_ok() { return 3; }
+    if !ts.preedit_active || ts.preedit_cursor_byte != 6 || ts.doc_rev != 1u64 { return 4; }
+
+    // Reject splitting surrogate pair in preedit cursor!
+    if tsf.update_composition(ts~, "😀", 1) != win32.ts_e_invalidpos() { return 5; }
+
+    // Commit composition "汉字" -> single doc_rev bump (2), UTF-16 ACP caret becomes 6!
+    if tsf.end_composition_commit(ts~, "汉字") != win32.ts_s_ok() { return 6; }
+    if ts.preedit_active || ts.doc_rev != 2u64 { return 7; }
+    let sel1 = tsf.get_selection_acp(ts^);
+    if sel1.0 != win32.ts_s_ok() || sel1.1 != 6 || sel1.2 != 6 { return 8; }
+
+    // Cancel composition -> preedit cleared without bumping doc_rev!
+    if tsf.update_composition(ts~, "未提交", 3) != win32.ts_s_ok() { return 9; }
+    if tsf.cancel_composition(ts~) != win32.ts_s_ok() { return 10; }
+    if ts.preedit_active || ts.doc_rev != 2u64 { return 11; }
+    tsf.release_lock();
+
+    // 2. UIA Toggle / Value / Focus patterns + live property snapshot & stale tree rotation
+    let root = zui_abi.RootId.new(1u64, 1u64);
+    var tree = zui_host.SemanticsTree.new(root);
+    let b_chk = zui_abi.BindingId.new(root, 1u32, 1u64, 1u64);
+    var f_chk = zui_host.SemanticsFlags.default_flags();
+    f_chk.focusable = true;
+    f_chk.checked = true;
+    var n_chk = zui_host.SemanticsNode.new(
+        20u64, b_chk, zui_host.SemanticsRole.Checkbox, "启用加速", "", f_chk,
+        zui_host.act_toggle() | zui_host.act_focus(), 0u64
+    );
+    n_chk.has_bounds = true;
+    n_chk.bounds = zui_abi.RectF.new(10.0, 10.0, 100.0, 24.0);
+    tree.push_node(n_chk);
+
+    let b_edit = zui_abi.BindingId.new(root, 2u32, 1u64, 1u64);
+    var f_edit = zui_host.SemanticsFlags.default_flags();
+    f_edit.focusable = true;
+    f_edit.focused = true;
+    tree.push_node(zui_host.SemanticsNode.new(
+        21u64, b_edit, zui_host.SemanticsRole.TextInput, "输入", "abc", f_edit,
+        zui_host.act_set_value() | zui_host.act_focus(), 0u64
+    ));
+    let _ = tree.publish_snapshot();
+
+    var uia = win32.UiaBridge.new(root);
+    uia.sync_from_semantics(tree^);
+    let tog_ok = uia.toggle_node(tree^, 20u64, b_chk) match { zui_host.SemanticsActionOutcome.Accepted => true, _ => false };
+    let val_ok = uia.set_value_node(tree^, 21u64, b_edit) match { zui_host.SemanticsActionOutcome.Accepted => true, _ => false };
+    let foc_ok = uia.set_focus_node(tree^, 20u64, b_chk) match { zui_host.SemanticsActionOutcome.Accepted => true, _ => false };
+    if !tog_ok || !val_ok || !foc_ok { return 12; }
+
+    let p_chk = uia.query_node_properties(tree^, 20u64) match { Option.Some(p) => p, Option.None() => { return 13; } };
+    if !p_chk.is_live || !p_chk.is_enabled || p_chk.is_offscreen || !p_chk.is_checked || !p_chk.has_toggle_pattern {
+        return 14;
+    }
+
+    // Rotate tree_gen -> UIA properties flip to !is_live / is_offscreen and Toggle returns RejectedStaleTree!
+    tree.rotate_generation();
+    let p_stale = uia.query_node_properties(tree^, 20u64) match { Option.Some(p) => p, Option.None() => { return 15; } };
+    if p_stale.is_live || p_stale.is_enabled || !p_stale.is_offscreen { return 16; }
+    let rej_stale = uia.toggle_node(tree^, 20u64, b_chk) match {
+        zui_host.SemanticsActionOutcome.RejectedStaleTree => true,
+        _ => false,
+    };
+    if !rej_stale { return 17; }
+    return 0;
+}
+
 
 
 
