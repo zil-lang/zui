@@ -43,9 +43,22 @@ fn on_app_smoke(page: app_page.StarterAppPage~, stats: desktop.DesktopFrameStats
     return page.next_smoke_action(stats);
 }
 
+fn clone_bytes(src: [u8]^) -> Vec<u8> {
+    var out: Vec<u8> = Vec.new();
+    let _ = out.reserve(src.len());
+    var i: i64 = 0;
+    while i < src.len() {
+        out.push(src[i]);
+        i += 1;
+    }
+    return out;
+}
+
 pub fn main() -> i32 {
     var cfg = desktop.DesktopWindowConfig.default_desktop(app_page.app_title_text());
     cfg.set_class_name("ZUI.WinStarterApp.v1");
+    var data_file_path: Vec<u8> = Vec.new();
+    var verify_data_file = false;
 
     let argc = env.arg_count();
     var i: i64 = 1;
@@ -54,7 +67,7 @@ pub fn main() -> i32 {
             Option.Some(a) => {
                 let s = a.as_slice();
                 if bytes_eq(s, "--help") || bytes_eq(s, "-h") {
-                    let _ = io.println("Usage: win_starter_app [--smoke-hwnd] [--out-ppm PATH] [--dpi-test-scale 1.0|1.25|1.5]");
+                    let _ = io.println("Usage: win_starter_app [--smoke-hwnd] [--out-ppm PATH] [--dpi-test-scale 1.0|1.25|1.5] [--data-file PATH] [--verify-data-file PATH]");
                     return 0;
                 } else if bytes_eq(s, "--smoke-hwnd") {
                     cfg.set_smoke_hwnd(true);
@@ -75,6 +88,21 @@ pub fn main() -> i32 {
                         }
                         Option.None() => {}
                     };
+                } else if bytes_eq(s, "--data-file") && i + 1 < argc {
+                    i += 1;
+                    env.arg(i) match {
+                        Option.Some(p) => { data_file_path = clone_bytes(p.as_slice()); }
+                        Option.None() => {}
+                    };
+                } else if bytes_eq(s, "--verify-data-file") && i + 1 < argc {
+                    i += 1;
+                    env.arg(i) match {
+                        Option.Some(p) => {
+                            data_file_path = clone_bytes(p.as_slice());
+                            verify_data_file = true;
+                        }
+                        Option.None() => {}
+                    };
                 }
             }
             Option.None() => {}
@@ -82,7 +110,36 @@ pub fn main() -> i32 {
         i += 1;
     }
 
-    var page = app_page.StarterAppPage.new();
+    var page = if data_file_path.len() > 0 {
+        app_page.StarterAppPage.new_with_data_file(data_file_path.as_slice())
+    } else {
+        app_page.StarterAppPage.new()
+    };
+
+    if verify_data_file {
+        if !page.loaded_from_disk || page.persistence_load_error || page.tasks.len() == 0 {
+            let _ = io.println("ZUI_WIN_STARTER_DATA_FILE_VERIFY_FAIL");
+            return 82;
+        }
+        var t105_completed: i64 = -1;
+        var ti: i64 = 0;
+        let ts = page.tasks.as_slice();
+        while ti < ts.len() {
+            if ts[ti].id == 105 {
+                t105_completed = if ts[ti].completed { 1 } else { 0 };
+                break;
+            }
+            ti += 1;
+        }
+        let _ = io.print("ZUI_WIN_STARTER_DATA_FILE_VERIFY_PASS tasks=");
+        let _ = io.print_i64(page.tasks.len());
+        let _ = io.print(" loaded_from_disk=1 t105_completed=");
+        let _ = io.print_i64(t105_completed);
+        let _ = io.print(" first_title=");
+        let _ = io.println(ts[0].title.as_slice());
+        return 0;
+    }
+
     let (rc, stats) = win32_runner.run_win32_desktop_app(
         cfg^,
         page~,
@@ -109,6 +166,10 @@ pub fn main() -> i32 {
         let _ = io.print_i64(i64(stats.idle_waits));
         let _ = io.print(" dark_theme=");
         let _ = io.print_i64(if page.dark_theme { 1 } else { 0 });
+        let _ = io.print(" disk_mode=");
+        let _ = io.print_i64(if page.is_disk_persistence_enabled() { 1 } else { 0 });
+        let _ = io.print(" loaded_from_disk=");
+        let _ = io.print_i64(if page.loaded_from_disk { 1 } else { 0 });
         let _ = io.print(" phys_w=");
         let _ = io.print_i64(stats.width_px);
         let _ = io.print(" phys_h=");

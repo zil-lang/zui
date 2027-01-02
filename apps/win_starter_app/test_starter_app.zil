@@ -4,6 +4,11 @@
 // with exact focus restoration, dark/light theme switch, HiDPI resize, and full smoke replay.
 
 import app_page;
+import std.env as env;
+import std.fs as fs;
+import std.int as std_int;
+import std.time as time;
+import std.utf8 as utf8;
 import zui_abi;
 import zui_win32_desktop as desktop;
 
@@ -526,21 +531,271 @@ fn verify_layout_at_dpi(page: app_page.StarterAppPage~, dpi: u32, scale: f64) ->
     return 0;
 }
 
-// Test 9: Fixed physical 1024x680 layout at 100%, 125%, and 150% DPI has ZERO clipping & ZERO overlap!
+fn bytes_ends_with(hay: [u8]^, suffix: [u8]^) -> bool {
+    if hay.len() < suffix.len() { return false; }
+    let off = hay.len() - suffix.len();
+    var i: i64 = 0;
+    while i < suffix.len() {
+        if hay[off + i] != suffix[i] { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn append_bytes(dst: Vec<u8>~, src: [u8]^) {
+    var i: i64 = 0;
+    while i < src.len() {
+        dst.push(src[i]);
+        i += 1;
+    }
+}
+
+fn append_i64(dst: Vec<u8>~, v: i64) {
+    let dec = std_int.format_i64(v);
+    var i: i64 = 0;
+    while i < dec.len {
+        dst.push(dec.bytes[i]);
+        i += 1;
+    }
+}
+
+fn resolve_test_temp_dir() -> Vec<u8> {
+    env.get("RUNNER_TEMP") match {
+        Option.Some(v) => { if v.len() > 0 { return v; } }
+        Option.None() => {}
+    };
+    env.get("TEMP") match {
+        Option.Some(v) => { if v.len() > 0 { return v; } }
+        Option.None() => {}
+    };
+    env.get("TMPDIR") match {
+        Option.Some(v) => { if v.len() > 0 { return v; } }
+        Option.None() => {}
+    };
+    return clone_bytes("/tmp");
+}
+
+// Test 9: Fixed physical 1024x680 layout at 100%, 125%, and 150% DPI has ZERO clipping,
+// ZERO overlap, full titles at 100%/125%, and clean UTF-8 ellipsis truncation at 150% DPI!
 pub fn test_starter_dpi_100_125_150_zero_clipping_layout() -> i32 {
     var page = app_page.StarterAppPage.new();
 
     let rc100 = verify_layout_at_dpi(page~, 96u32, 1.0);
     if rc100 != 0 { return 100 + rc100; }
+    let slot0_100 = clone_bytes(page.list_slot_text_bytes(0));
+    if !utf8.is_valid(slot0_100.as_slice()) { return 191; }
+    if !bytes_contains(slot0_100.as_slice(), "渲染管线 DPI 自适应校验") { return 192; }
+    if bytes_ends_with(slot0_100.as_slice(), "...") { return 193; }
 
     let rc125 = verify_layout_at_dpi(page~, 120u32, 1.25);
     if rc125 != 0 { return 200 + rc125; }
+    let slot0_125 = clone_bytes(page.list_slot_text_bytes(0));
+    if !utf8.is_valid(slot0_125.as_slice()) { return 291; }
+    if !bytes_contains(slot0_125.as_slice(), "渲染管线 DPI 自适应校验") { return 292; }
+    if bytes_ends_with(slot0_125.as_slice(), "...") { return 293; }
 
     let rc150 = verify_layout_at_dpi(page~, 144u32, 1.5);
     if rc150 != 0 { return 300 + rc150; }
+    let slot0_150 = clone_bytes(page.list_slot_text_bytes(0));
+    if !utf8.is_valid(slot0_150.as_slice()) { return 391; }
+    if !bytes_ends_with(slot0_150.as_slice(), "...") { return 392; }
+    if slot0_150.len() >= slot0_100.len() { return 393; }
+    // Right detail panel ALWAYS preserves the full untruncated title even at 150% DPI!
+    if !bytes_eq(page.draft_title_bytes(), "渲染管线 DPI 自适应校验") { return 394; }
 
     // Verify toolbar interactive hit-test works cleanly at 150% DPI (682.67x453.33 logical)
     if !click_node(page~, page.theme_btn_node_id) { return 401; }
     if page.dark_theme { return 402; }
+    return 0;
+}
+
+// Test 10: Exact GPT-6 Cross-Row Undo Isolation + Draft-Protected Business Undo + IME Commit Undo.
+pub fn test_starter_editor_undo_isolation_and_business_undo_draft_protection() -> i32 {
+    var page = app_page.StarterAppPage.new();
+    page.ensure_layout();
+
+    let orig_t101 = clone_bytes(page.tasks.as_slice()[0].title.as_slice());
+    let orig_t102 = clone_bytes(page.tasks.as_slice()[1].title.as_slice());
+    let ctrl_mods = zui_abi.Modifiers.new(false, true, false, false);
+
+    // 1. Row 0 (T-101): append "SAVED" and click Save
+    if !click_node(page~, page.title_input_node_id) { return 1; }
+    let _ = page.handle_desktop_event(desktop.DesktopInputEvent.TextInput(clone_bytes("SAVED")));
+    if !page.draft_dirty || !bytes_contains(page.draft_title_bytes(), "SAVED") { return 2; }
+    if !click_node(page~, page.save_btn_node_id) { return 3; }
+    if page.save_count != 1u64 || page.draft_dirty || page.undo_stack.len() != 1 { return 4; }
+    let saved_t101 = clone_bytes(page.tasks.as_slice()[0].title.as_slice());
+
+    // 2. Row 0 (T-101): append "UNSAVED_A" (do NOT save -> dirty draft!)
+    if !click_node(page~, page.title_input_node_id) { return 5; }
+    let _ = page.handle_desktop_event(desktop.DesktopInputEvent.TextInput(clone_bytes("UNSAVED_A")));
+    if !page.draft_dirty || !bytes_contains(page.draft_title_bytes(), "UNSAVED_A") { return 6; }
+    let unsaved_a_title = clone_bytes(page.draft_title_bytes());
+
+    // 3. Switch to Row 1 (T-102): confirm T-101's UNSAVED_A draft is preserved in `drafts`
+    let slot1 = page.list_slot_node_ids.as_slice()[1];
+    if !click_node(page~, slot1) { return 7; }
+    if page.selected_task_idx != 1 || page.selected_task_id != 102u64 { return 8; }
+    if page.draft_dirty || !page.has_pending_draft(101u64) { return 9; }
+
+    // 4. Focus T-102 title input, type "B_TEST", then send Ctrl+Z (VK 90)!
+    if !click_node(page~, page.title_input_node_id) { return 10; }
+    let _ = page.handle_desktop_event(desktop.DesktopInputEvent.TextInput(clone_bytes("B_TEST")));
+    if !page.draft_dirty || !bytes_contains(page.draft_title_bytes(), "B_TEST") { return 11; }
+
+    let (ke_z1, ks_z1) = desktop.translate_vk_to_key_event(90, 1, true, ctrl_mods, 1000u64);
+    let _ = page.handle_desktop_event(desktop.DesktopInputEvent.KeyDown(ke_z1, ks_z1));
+
+    // MUST stay on T-102, undo "B_TEST" cleanly, NEVER touch global undo_stack or T-101 draft!
+    if page.selected_task_idx != 1 || page.selected_task_id != 102u64 { return 12; }
+    if !bytes_eq(page.draft_title_bytes(), orig_t102.as_slice()) { return 13; }
+    if page.draft_dirty { return 14; }
+    if page.undo_count != 0u64 || page.undo_stack.len() != 1 { return 15; }
+    if !page.has_pending_draft(101u64) { return 16; }
+
+    // 5. Pressing Ctrl+Z AGAIN while focused on T-102 (empty local edit history) MUST still stay isolated!
+    let (ke_z2, ks_z2) = desktop.translate_vk_to_key_event(90, 1, true, ctrl_mods, 1100u64);
+    let _ = page.handle_desktop_event(desktop.DesktopInputEvent.KeyDown(ke_z2, ks_z2));
+    if page.selected_task_idx != 1 || page.undo_count != 0u64 || page.undo_stack.len() != 1 { return 17; }
+    if !page.has_pending_draft(101u64) { return 18; }
+
+    // 6. Click explicit business "撤销" button while on T-102 -> MUST NOT clobber T-101's UNSAVED_A draft!
+    if !click_node(page~, page.undo_btn_node_id) { return 19; }
+    if page.undo_count != 0u64 || page.undo_stack.len() != 1 { return 20; }
+    if !page.has_pending_draft(101u64) { return 21; }
+    if !bytes_contains(page.status_banner.as_slice(), "存在未保存草稿，已保护草稿未覆盖") { return 22; }
+
+    // 7. Switch back to T-101 -> UNSAVED_A & dirty == true MUST be 100% PRESERVED!
+    let slot0 = page.list_slot_node_ids.as_slice()[0];
+    if !click_node(page~, slot0) { return 23; }
+    if page.selected_task_idx != 0 || !page.draft_dirty { return 24; }
+    if !bytes_eq(page.draft_title_bytes(), unsaved_a_title.as_slice()) { return 25; }
+
+    // 8. Click explicit business "撤销" button while on dirty T-101 -> STILL protects UNSAVED_A!
+    if !click_node(page~, page.undo_btn_node_id) { return 26; }
+    if page.undo_count != 0u64 || page.undo_stack.len() != 1 || !page.draft_dirty { return 27; }
+    if !bytes_eq(page.draft_title_bytes(), unsaved_a_title.as_slice()) { return 28; }
+    if !bytes_contains(page.status_banner.as_slice(), "存在未保存草稿，已保护草稿未覆盖") { return 29; }
+
+    // 9. IME preedit -> Chinese commit "中文输入" -> Ctrl+Z undoes "中文输入" cleanly!
+    if !click_node(page~, page.title_input_node_id) { return 30; }
+    let rout_caret = page.render_frame(1024, 680, 1.0);
+    if !rout_caret.ime_caret_active || rout_caret.ime_caret_x <= 0.0 || rout_caret.ime_caret_y <= 0.0 { return 31; }
+
+    let _ = page.handle_desktop_event(desktop.DesktopInputEvent.ImePreedit(clone_bytes("zhongwen"), 8));
+    if !page.title_editor.has_preedit() { return 32; }
+    let _ = page.handle_desktop_event(desktop.DesktopInputEvent.ImeCommit(clone_bytes("中文输入")));
+    if page.title_editor.has_preedit() { return 33; }
+    if !bytes_contains(page.draft_title_bytes(), "中文输入") { return 34; }
+
+    let (ke_z3, ks_z3) = desktop.translate_vk_to_key_event(90, 1, true, ctrl_mods, 1200u64);
+    let _ = page.handle_desktop_event(desktop.DesktopInputEvent.KeyDown(ke_z3, ks_z3));
+    if bytes_contains(page.draft_title_bytes(), "中文输入") { return 35; }
+    if !bytes_eq(page.draft_title_bytes(), unsaved_a_title.as_slice()) { return 36; }
+    if page.undo_count != 0u64 { return 37; }
+
+    // 10. Undo "UNSAVED_A" locally on T-101 -> returns to clean saved_t101 -> explicit business Undo NOW succeeds!
+    let (ke_z4, ks_z4) = desktop.translate_vk_to_key_event(90, 1, true, ctrl_mods, 1300u64);
+    let _ = page.handle_desktop_event(desktop.DesktopInputEvent.KeyDown(ke_z4, ks_z4));
+    if !bytes_eq(page.draft_title_bytes(), saved_t101.as_slice()) || page.draft_dirty { return 38; }
+
+    if !click_node(page~, page.undo_btn_node_id) { return 39; }
+    if page.undo_count != 1u64 || page.undo_stack.len() != 0 { return 40; }
+    if !bytes_eq(page.tasks.as_slice()[0].title.as_slice(), orig_t101.as_slice()) { return 41; }
+    return 0;
+}
+
+// Test 11: Opt-In Atomic Disk Persistence (--data-file): Chinese edit -> Save -> Restart Recovery
+// + Failure Safety (nonexistent parent dir & corrupt/truncated file preservation).
+pub fn test_starter_disk_persistence_save_reopen_and_failure_safety() -> i32 {
+    let tmp_dir = resolve_test_temp_dir();
+    let stamp = i64(time.monotonic_ns());
+
+    var data_path: Vec<u8> = Vec.new();
+    append_bytes(data_path~, tmp_dir.as_slice());
+    append_bytes(data_path~, "/zui_starter_persist_");
+    append_i64(data_path~, stamp);
+    append_bytes(data_path~, ".zdata");
+
+    var corrupt_path: Vec<u8> = Vec.new();
+    append_bytes(corrupt_path~, tmp_dir.as_slice());
+    append_bytes(corrupt_path~, "/zui_starter_corrupt_");
+    append_i64(corrupt_path~, stamp);
+    append_bytes(corrupt_path~, ".zdata");
+
+    var bad_path: Vec<u8> = Vec.new();
+    append_bytes(bad_path~, tmp_dir.as_slice());
+    append_bytes(bad_path~, "/zui_nonexistent_parent_");
+    append_i64(bad_path~, stamp);
+    append_bytes(bad_path~, "/tasks.zdata");
+
+    let _ = fs.remove_file(data_path.as_slice());
+    let _ = fs.remove_file(corrupt_path.as_slice());
+
+    // 1. Fresh page with --data-file (file doesn't exist yet -> starts with defaults)
+    var page1 = app_page.StarterAppPage.new_with_data_file(data_path.as_slice());
+    page1.ensure_layout();
+    if !page1.is_disk_persistence_enabled() || page1.loaded_from_disk || page1.persistence_load_error { return 1; }
+
+    // Edit T-101 with Chinese + pipe + quotes + backslash, note with Chinese, completed=true, priority=42
+    if !click_node(page1~, page1.title_input_node_id) { return 2; }
+    let _ = page1.handle_desktop_event(desktop.DesktopInputEvent.TextInput(clone_bytes(" | \"中文落盘\\测试\"")));
+    if !click_node(page1~, page1.note_input_node_id) { return 3; }
+    let _ = page1.handle_desktop_event(desktop.DesktopInputEvent.TextInput(clone_bytes(" · 重开后恢复")));
+    if !click_node(page1~, page1.status_switch_node_id) { return 4; }
+    page1.set_draft_priority(42);
+    let want_title = clone_bytes(page1.draft_title_bytes());
+    let want_note = clone_bytes(page1.draft_note_bytes());
+
+    if !click_node(page1~, page1.save_btn_node_id) { return 5; }
+    if page1.save_count != 1u64 || page1.draft_dirty { return 6; }
+    if !bytes_contains(page1.status_banner.as_slice(), "已原子保存到磁盘") { return 7; }
+    if !fs.exists(data_path.as_slice()) { return 8; }
+
+    let saved_bytes = fs.read_to_bytes(data_path.as_slice()) match {
+        .ok(b) => b,
+        .err(_) => { return 9; }
+    };
+    if !bytes_contains(saved_bytes.as_slice(), "ZUI_STARTER_DATA_V1") { return 10; }
+
+    // 2. Construct brand-new StarterAppPage simulating full process restart -> verify exact restoration!
+    var page2 = app_page.StarterAppPage.new_with_data_file(data_path.as_slice());
+    if !page2.loaded_from_disk || page2.persistence_load_error { return 11; }
+    if page2.tasks.len() != 7 { return 12; }
+    if !bytes_eq(page2.tasks.as_slice()[0].title.as_slice(), want_title.as_slice()) { return 13; }
+    if !bytes_eq(page2.tasks.as_slice()[0].note.as_slice(), want_note.as_slice()) { return 14; }
+    if !page2.tasks.as_slice()[0].completed || page2.tasks.as_slice()[0].priority != 42 { return 15; }
+    if !bytes_eq(page2.draft_title_bytes(), want_title.as_slice()) { return 16; }
+
+    // 3. Failure safety A: saving to invalid nonexistent parent directory fails cleanly and preserves draft!
+    var page_bad = app_page.StarterAppPage.new_with_data_file(bad_path.as_slice());
+    page_bad.ensure_layout();
+    if !click_node(page_bad~, page_bad.title_input_node_id) { return 17; }
+    let _ = page_bad.handle_desktop_event(desktop.DesktopInputEvent.TextInput(clone_bytes(" [FAIL]")));
+    if page_bad.save_draft_in_memory() { return 18; }
+    if !page_bad.draft_dirty || page_bad.save_count != 0u64 { return 19; }
+    if !bytes_contains(page_bad.status_banner.as_slice(), "原子保存失败") { return 20; }
+
+    // Also verify existing `data_path` bytes are STILL untouched byte-for-byte!
+    let after_bytes = fs.read_to_bytes(data_path.as_slice()) match {
+        .ok(b) => b,
+        .err(_) => { return 21; }
+    };
+    if !bytes_eq(saved_bytes.as_slice(), after_bytes.as_slice()) { return 22; }
+
+    // 4. Failure safety B: corrupt/truncated file is rejected with explicit error banner & safe defaults!
+    let trunc_len = if saved_bytes.len() > 24 { saved_bytes.len() - 12 } else { 10 };
+    let wrote_corrupt = fs.write_bytes(corrupt_path.as_slice(), saved_bytes.as_slice()[0..trunc_len]^) match {
+        .ok(_) => true,
+        .err(_) => false,
+    };
+    if !wrote_corrupt { return 23; }
+    var page_corrupt = app_page.StarterAppPage.new_with_data_file(corrupt_path.as_slice());
+    if page_corrupt.loaded_from_disk || !page_corrupt.persistence_load_error { return 24; }
+    if page_corrupt.tasks.len() != 7 { return 25; }
+    if !bytes_contains(page_corrupt.status_banner.as_slice(), "数据文件损坏") { return 26; }
+
+    let _ = fs.remove_file(data_path.as_slice());
+    let _ = fs.remove_file(corrupt_path.as_slice());
     return 0;
 }

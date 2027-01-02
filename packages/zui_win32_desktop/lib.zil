@@ -141,6 +141,9 @@ pub enum DesktopInputEvent {
     DpiChanged(u32, f64, i64, i64),
     CloseRequested,
     FocusChanged(bool),
+    ImePreedit(Vec<u8>, i64),
+    ImeCommit(Vec<u8>),
+    ImeCancel,
 }
 
 pub fn desktop_input_event_tag(ev: DesktopInputEvent^) -> i32 {
@@ -155,6 +158,9 @@ pub fn desktop_input_event_tag(ev: DesktopInputEvent^) -> i32 {
         DesktopInputEvent.DpiChanged(_, _, _, _) => { return 7; }
         DesktopInputEvent.CloseRequested => { return 8; }
         DesktopInputEvent.FocusChanged(_) => { return 9; }
+        DesktopInputEvent.ImePreedit(_, _) => { return 10; }
+        DesktopInputEvent.ImeCommit(_) => { return 11; }
+        DesktopInputEvent.ImeCancel => { return 12; }
     };
 }
 
@@ -182,6 +188,9 @@ pub struct DesktopRenderOutput {
     pub layout_runs: u64,
     pub style_evals: u64,
     pub title_override: Vec<u8>,
+    pub ime_caret_active: bool,
+    pub ime_caret_x: f64,
+    pub ime_caret_y: f64,
 }
 
 impl DesktopRenderOutput {
@@ -191,6 +200,9 @@ impl DesktopRenderOutput {
             layout_runs: layout_runs,
             style_evals: style_evals,
             title_override: Vec.new(),
+            ime_caret_active: false,
+            ime_caret_x: 0.0,
+            ime_caret_y: 0.0,
         };
     }
 
@@ -205,7 +217,16 @@ impl DesktopRenderOutput {
             layout_runs: layout_runs,
             style_evals: style_evals,
             title_override: clone_bytes(title),
+            ime_caret_active: false,
+            ime_caret_x: 0.0,
+            ime_caret_y: 0.0,
         };
+    }
+
+    pub fn set_ime_caret(self~, active: bool, logical_x: f64, logical_y: f64) {
+        self.ime_caret_active = active;
+        self.ime_caret_x = logical_x;
+        self.ime_caret_y = logical_y;
     }
 }
 
@@ -464,6 +485,85 @@ impl Utf16SurrogateDecoder {
     }
 }
 
+// Decodes a raw UTF-16LE byte buffer (such as from Win32 `ImmGetCompositionStringW`) into UTF-8.
+// Stops at embedded NUL (0x0000) if present and handles BMP, CJK, and UTF-16 surrogate pairs cleanly.
+pub fn decode_utf16_le_bytes(utf16_le: [u8]^) -> Vec<u8> {
+    var out: Vec<u8> = Vec.new();
+    let unit_count = utf16_le.len() / 2;
+    let _ = out.reserve(unit_count * 3);
+    var i: i64 = 0;
+    while i < unit_count {
+        let u = u32(utf16_le[i * 2]) | (u32(utf16_le[i * 2 + 1]) << 8u32);
+        if u == 0u32 {
+            break;
+        }
+        if u >= 55296u32 && u <= 56319u32 {
+            if i + 1 < unit_count {
+                let lo = u32(utf16_le[(i + 1) * 2]) | (u32(utf16_le[(i + 1) * 2 + 1]) << 8u32);
+                if lo >= 56320u32 && lo <= 57343u32 {
+                    let cp = 65536u32 + (((u - 55296u32) << 10u32) | (lo - 56320u32));
+                    let _ = push_utf8_scalar(out~, cp);
+                    i += 2;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if u >= 56320u32 && u <= 57343u32 {
+            i += 1;
+            continue;
+        }
+        let _ = push_utf8_scalar(out~, u);
+        i += 1;
+    }
+    return out;
+}
+
+// Converts a Win32 `GCS_CURSORPOS` UTF-16 code-unit index into the corresponding valid UTF-8 byte offset.
+pub fn utf16_units_to_utf8_byte_offset(utf16_le: [u8]^, utf16_cursor_units: i64) -> i64 {
+    if utf16_cursor_units <= 0 {
+        return 0;
+    }
+    let unit_count = utf16_le.len() / 2;
+    let limit = if utf16_cursor_units < unit_count { utf16_cursor_units } else { unit_count };
+    var utf8_bytes: i64 = 0;
+    var i: i64 = 0;
+    while i < limit {
+        let u = u32(utf16_le[i * 2]) | (u32(utf16_le[i * 2 + 1]) << 8u32);
+        if u == 0u32 {
+            break;
+        }
+        if u >= 55296u32 && u <= 56319u32 {
+            if i + 1 < unit_count {
+                let lo = u32(utf16_le[(i + 1) * 2]) | (u32(utf16_le[(i + 1) * 2 + 1]) << 8u32);
+                if lo >= 56320u32 && lo <= 57343u32 {
+                    if i + 2 <= limit {
+                        utf8_bytes += 4;
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if u >= 56320u32 && u <= 57343u32 {
+            i += 1;
+            continue;
+        }
+        if u <= 127u32 {
+            utf8_bytes += 1;
+        } else if u <= 2047u32 {
+            utf8_bytes += 2;
+        } else {
+            utf8_bytes += 3;
+        }
+        i += 1;
+    }
+    return utf8_bytes;
+}
+
 // ============================================================================
 // 5. Win32 Message Constants & Cross-Platform Translators
 // ============================================================================
@@ -479,6 +579,9 @@ pub fn wm_erasebkgnd() -> i32 { return 20; }
 pub fn wm_keydown() -> i32 { return 256; }
 pub fn wm_keyup() -> i32 { return 257; }
 pub fn wm_char() -> i32 { return 258; }
+pub fn wm_ime_startcomposition() -> i32 { return 269; } // 0x010D
+pub fn wm_ime_endcomposition() -> i32 { return 270; }   // 0x010E
+pub fn wm_ime_composition() -> i32 { return 271; }      // 0x010F
 pub fn wm_timer() -> i32 { return 275; }
 pub fn wm_mousemove() -> i32 { return 512; }
 pub fn wm_lbuttondown() -> i32 { return 513; }
@@ -488,11 +591,20 @@ pub fn wm_rbuttonup() -> i32 { return 517; }
 pub fn wm_mousewheel() -> i32 { return 522; }
 pub fn wm_dpichanged() -> i32 { return 736; } // 0x02E0
 
+// Win32 IME & Window-Long constants
+pub fn gcs_compstr() -> u32 { return 8u32; }        // 0x0008
+pub fn gcs_cursorpos() -> u32 { return 128u32; }    // 0x0080
+pub fn gcs_resultstr() -> u32 { return 2048u32; }   // 0x0800
+pub fn cfs_point() -> u32 { return 2u32; }          // 0x0002
+pub fn gwlp_userdata() -> i32 { return -21; }       // GWLP_USERDATA
+pub fn vk_processkey() -> i64 { return 229; }       // 0xE5
+
 // Private app messages forwarded from synchronous WndProc callbacks to the main loop.
-pub fn wm_app_resize() -> i32 { return 32769; } // WM_APP + 1
-pub fn wm_app_close() -> i32 { return 32770; }  // WM_APP + 2
-pub fn wm_app_dpi() -> i32 { return 32771; }    // WM_APP + 3
-pub fn wm_app_focus() -> i32 { return 32772; }  // WM_APP + 4
+pub fn wm_app_resize() -> i32 { return 32769; }     // WM_APP + 1
+pub fn wm_app_close() -> i32 { return 32770; }      // WM_APP + 2
+pub fn wm_app_dpi() -> i32 { return 32771; }        // WM_APP + 3
+pub fn wm_app_focus() -> i32 { return 32772; }      // WM_APP + 4
+pub fn wm_app_ime_event() -> i32 { return 32773; }  // WM_APP + 5
 
 pub fn dib_rgb_colors() -> u32 { return 0u32; }
 pub fn srccopy_rop() -> u32 { return 13369376u32; } // 0x00CC0020

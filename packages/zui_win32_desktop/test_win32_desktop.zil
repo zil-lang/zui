@@ -188,3 +188,48 @@ pub fn test_key_translation_stats_and_smoke_runner() -> i32 {
     if !runner.is_complete() || runner.dispatched_count != 3 { return 11; }
     return 0;
 }
+
+// Test 6: Win32 IME UTF-16LE buffer decoder, GCS_CURSORPOS mapping, event tags, and IME caret metadata.
+pub fn test_ime_utf16_decoding_cursor_mapping_and_events() -> i32 {
+    // Encode "中文A🚀" to UTF-16LE (with NUL) and decode back -> must round-trip losslessly!
+    let utf16 = desktop.encode_utf16_le_nul("中文A🚀");
+    let decoded = desktop.decode_utf16_le_bytes(utf16.as_slice());
+    if !bytes_eq(decoded.as_slice(), "中文A🚀") { return 1; }
+
+    // GCS_CURSORPOS mapping:
+    //   unit 0 -> byte 0
+    //   unit 1 ('中') -> byte 3
+    //   unit 2 ('文') -> byte 6
+    //   unit 3 ('A') -> byte 7
+    //   unit 5 ('🚀', 2 UTF-16 units) -> byte 11
+    if desktop.utf16_units_to_utf8_byte_offset(utf16.as_slice(), 0) != 0 { return 2; }
+    if desktop.utf16_units_to_utf8_byte_offset(utf16.as_slice(), 1) != 3 { return 3; }
+    if desktop.utf16_units_to_utf8_byte_offset(utf16.as_slice(), 2) != 6 { return 4; }
+    if desktop.utf16_units_to_utf8_byte_offset(utf16.as_slice(), 3) != 7 { return 5; }
+    if desktop.utf16_units_to_utf8_byte_offset(utf16.as_slice(), 5) != 11 { return 6; }
+
+    let ev_pre = desktop.DesktopInputEvent.ImePreedit(desktop.decode_utf16_le_bytes(utf16.as_slice()), 6);
+    let ev_com = desktop.DesktopInputEvent.ImeCommit(desktop.decode_utf16_le_bytes(utf16.as_slice()));
+    let ev_can = desktop.DesktopInputEvent.ImeCancel;
+    if desktop.desktop_input_event_tag(ev_pre^) != 10 { return 7; }
+    if desktop.desktop_input_event_tag(ev_com^) != 11 { return 8; }
+    if desktop.desktop_input_event_tag(ev_can^) != 12 { return 9; }
+
+    // Verify Win32 IME constants
+    if desktop.wm_ime_startcomposition() != 269 || desktop.wm_ime_endcomposition() != 270 || desktop.wm_ime_composition() != 271 {
+        return 10;
+    }
+    if desktop.gcs_compstr() != 8u32 || desktop.gcs_cursorpos() != 128u32 || desktop.gcs_resultstr() != 2048u32 {
+        return 11;
+    }
+    if desktop.cfs_point() != 2u32 || desktop.gwlp_userdata() != -21 {
+        return 12;
+    }
+
+    var surf = zui_2d.SoftwareSurface.new(8, 8, 1.0, zui_abi.SurfaceId.new(1u64, 1u64));
+    var rout = desktop.DesktopRenderOutput.new(surf, 1u64, 1u64);
+    if rout.ime_caret_active { return 13; }
+    rout.set_ime_caret(true, 142.5, 88.0);
+    if !rout.ime_caret_active || rout.ime_caret_x != 142.5 || rout.ime_caret_y != 88.0 { return 14; }
+    return 0;
+}

@@ -80,8 +80,18 @@ struct WinBitmapInfo {
     bmi_colors: u32,
 }
 
+// Win32 COMPOSITIONFORM (28 bytes on x64: DWORD + POINT + RECT)
+struct WinCompositionForm {
+    dw_style: u32,
+    pt_current_pos: WinPoint,
+    rc_area: WinRect,
+}
+
 // kernel32.dll
 extern "C" fn GetModuleHandleW(name: c_handle) -> c_handle;
+extern "C" fn LoadLibraryA(lib_name: u8^&) -> c_handle;
+extern "C" fn FreeLibrary(module: c_handle) -> i32;
+extern "C" fn GetProcAddress(module: c_handle, proc_name: u8^&) -> c_handle;
 
 // user32.dll
 extern "C" fn RegisterClassExW(value: WinWindowClass^&) -> u16;
@@ -117,6 +127,8 @@ extern "C" fn DestroyWindow(window: c_handle) -> i32;
 extern "C" fn PostQuitMessage(code: i32);
 extern "C" fn PostMessageW(window: c_handle, message: i32, wparam: i64, lparam: i64) -> i32;
 extern "C" fn SetWindowTextW(window: c_handle, text: u8^&) -> i32;
+extern "C" fn SetWindowLongPtrW(window: c_handle, index: i32, new_long: i64) -> i64;
+extern "C" fn GetWindowLongPtrW(window: c_handle, index: i32) -> i64;
 extern "C" fn GetClientRect(window: c_handle, rect: WinRect~&) -> i32;
 extern "C" fn AdjustWindowRectEx(rect: WinRect~&, style: i32, has_menu: i32, ex_style: i32) -> i32;
 extern "C" fn ScreenToClient(window: c_handle, point: WinPoint~&) -> i32;
@@ -157,8 +169,141 @@ extern "C" fn StretchDIBits(
 ) -> i32;
 
 // ============================================================================
-// 2. RAII Guards, WndProc & OS Helpers
+// 2. RAII Guards, Dynamic IMM32 Bridge, WndProc & OS Helpers
 // ============================================================================
+
+// Stack-resident POD bridge attached to HWND via GWLP_USERDATA while the window is alive.
+// Dynamically resolves imm32.dll via LoadLibraryA + GetProcAddress (ZERO imm32.lib linker flags,
+// ZERO dlopen/dlsym/dlclose) and uses fixed UTF-16LE buffers so synchronous WndProc callbacks
+// perform ZERO heap allocations!
+struct Win32ImeBridge {
+    imm32_mod: c_handle,
+    p_get_context: c_handle,
+    p_get_comp_str_w: c_handle,
+    p_set_comp_window: c_handle,
+    p_release_context: c_handle,
+    caret_active: i32,
+    caret_x_px: i32,
+    caret_y_px: i32,
+    has_commit: i32,
+    commit_len: i32,
+    commit_utf16: [u8; 1024],
+    has_preedit: i32,
+    preedit_len: i32,
+    preedit_cursor_u16: i32,
+    preedit_utf16: [u8; 1024],
+    has_cancel: i32,
+}
+
+fn c_str_bytes(src: [u8]^) -> Vec<u8> {
+    var out: Vec<u8> = Vec.new();
+    let _ = out.reserve(src.len() + 1);
+    var i: i64 = 0;
+    while i < src.len() {
+        out.push(src[i]);
+        i += 1;
+    }
+    out.push(0u8);
+    return out;
+}
+
+fn resolve_win32_proc(module: c_handle, proc_name: [u8]^) -> c_handle {
+    if module == c_null() {
+        return c_null();
+    }
+    let cname = c_str_bytes(proc_name);
+    let view = cname.as_slice();
+    var p = c_null();
+    trust {
+        p = GetProcAddress(module, view[0]^);
+    }
+    return p;
+}
+
+fn init_win32_ime_bridge() -> Win32ImeBridge {
+    let dll_name = c_str_bytes("imm32.dll");
+    let dll_view = dll_name.as_slice();
+    var mod_h = c_null();
+    trust {
+        mod_h = LoadLibraryA(dll_view[0]^);
+    }
+    return Win32ImeBridge {
+        imm32_mod: mod_h,
+        p_get_context: resolve_win32_proc(mod_h, "ImmGetContext"),
+        p_get_comp_str_w: resolve_win32_proc(mod_h, "ImmGetCompositionStringW"),
+        p_set_comp_window: resolve_win32_proc(mod_h, "ImmSetCompositionWindow"),
+        p_release_context: resolve_win32_proc(mod_h, "ImmReleaseContext"),
+        caret_active: 0,
+        caret_x_px: 0,
+        caret_y_px: 0,
+        has_commit: 0,
+        commit_len: 0,
+        commit_utf16: [0u8; 1024],
+        has_preedit: 0,
+        preedit_len: 0,
+        preedit_cursor_u16: 0,
+        preedit_utf16: [0u8; 1024],
+        has_cancel: 0,
+    };
+}
+
+fn ime_bridge_ready(b: Win32ImeBridge^) -> bool {
+    return b.p_get_context != c_null()
+        && b.p_get_comp_str_w != c_null()
+        && b.p_set_comp_window != c_null()
+        && b.p_release_context != c_null();
+}
+
+fn apply_ime_candidate_pos_with_himc(b: Win32ImeBridge^, himc: c_handle) {
+    if himc == c_null() || b.p_set_comp_window == c_null() || b.caret_active == 0 {
+        return;
+    }
+    let form = WinCompositionForm {
+        dw_style: desktop.cfs_point(),
+        pt_current_pos: WinPoint { x: b.caret_x_px, y: b.caret_y_px },
+        rc_area: WinRect { left: 0, top: 0, right: 0, bottom: 0 },
+    };
+    let p_set = b.p_set_comp_window;
+    trust {
+        let f_set = (p_set.^&.cast.<extern "C" fn(c_handle, WinCompositionForm^&) -> i32>()).*;
+        let _ = f_set(himc, form^);
+    }
+}
+
+fn apply_ime_candidate_pos(window: c_handle, b: Win32ImeBridge^) {
+    if !ime_bridge_ready(b) || b.caret_active == 0 {
+        return;
+    }
+    let p_get = b.p_get_context;
+    let p_rel = b.p_release_context;
+    trust {
+        let f_get = (p_get.^&.cast.<extern "C" fn(c_handle) -> c_handle>()).*;
+        let f_rel = (p_rel.^&.cast.<extern "C" fn(c_handle, c_handle) -> i32>()).*;
+        let himc = f_get(window);
+        if himc != c_null() {
+            apply_ime_candidate_pos_with_himc(b, himc);
+            let _ = f_rel(window, himc);
+        }
+    }
+}
+
+struct ImeBridgeGuard {
+    window: c_handle,
+    imm32_mod: c_handle,
+}
+
+impl Drop for ImeBridgeGuard {
+    fn drop(self~) {
+        trust {
+            if self.window != c_null() {
+                let _ = SetWindowLongPtrW(self.window, desktop.gwlp_userdata(), 0);
+            }
+            if self.imm32_mod != c_null() {
+                let _ = FreeLibrary(self.imm32_mod);
+            }
+        }
+    }
+}
 
 struct RegisteredClassGuard {
     instance: c_handle,
@@ -248,6 +393,73 @@ fn query_key_modifiers() -> zui_abi.Modifiers {
     return zui_abi.Modifiers.new(shift, ctrl, alt, false);
 }
 
+fn wndproc_on_ime_composition(window: c_handle, lparam: i64, bridge: Win32ImeBridge~) -> bool {
+    if !ime_bridge_ready(bridge) {
+        return false;
+    }
+    let p_get = bridge.p_get_context;
+    let p_str = bridge.p_get_comp_str_w;
+    let p_rel = bridge.p_release_context;
+    trust {
+        let f_get = (p_get.^&.cast.<extern "C" fn(c_handle) -> c_handle>()).*;
+        let f_len = (p_str.^&.cast.<extern "C" fn(c_handle, u32, c_handle, u32) -> i32>()).*;
+        let f_read = (p_str.^&.cast.<extern "C" fn(c_handle, u32, u8~&, u32) -> i32>()).*;
+        let f_rel = (p_rel.^&.cast.<extern "C" fn(c_handle, c_handle) -> i32>()).*;
+        let himc = f_get(window);
+        if himc == c_null() {
+            return false;
+        }
+        apply_ime_candidate_pos_with_himc(bridge, himc);
+        var posted = false;
+        // GCS_RESULTSTR (0x0800 = 2048): committed Chinese/IME text
+        if (lparam & 2048) != 0 {
+            let bytes_needed = f_len(himc, 2048u32, c_null(), 0u32);
+            if bytes_needed > 0 {
+                var cap_bytes = bytes_needed;
+                if cap_bytes > 1024 { cap_bytes = 1024; }
+                cap_bytes = (cap_bytes / 2) * 2;
+                if cap_bytes > 0 {
+                    let got = f_read(himc, 2048u32, bridge.commit_utf16[0]~, u32(cap_bytes));
+                    if got > 0 {
+                        bridge.commit_len = if got <= cap_bytes { got } else { cap_bytes };
+                        bridge.has_commit = 1;
+                        posted = true;
+                    }
+                }
+            }
+        }
+        // GCS_COMPSTR (0x0008 = 8): live IME preedit string + GCS_CURSORPOS (0x0080 = 128)
+        if (lparam & 8) != 0 {
+            let comp_bytes = f_len(himc, 8u32, c_null(), 0u32);
+            if comp_bytes > 0 {
+                var cap_c = comp_bytes;
+                if cap_c > 1024 { cap_c = 1024; }
+                cap_c = (cap_c / 2) * 2;
+                if cap_c > 0 {
+                    let got_c = f_read(himc, 8u32, bridge.preedit_utf16[0]~, u32(cap_c));
+                    if got_c > 0 {
+                        bridge.preedit_len = if got_c <= cap_c { got_c } else { cap_c };
+                        let cur_u16 = f_len(himc, 128u32, c_null(), 0u32);
+                        bridge.preedit_cursor_u16 = if cur_u16 >= 0 { cur_u16 } else { bridge.preedit_len / 2 };
+                        bridge.has_preedit = 1;
+                        posted = true;
+                    }
+                }
+            } else {
+                bridge.preedit_len = 0;
+                bridge.has_preedit = 0;
+                bridge.has_cancel = 1;
+                posted = true;
+            }
+        }
+        let _ = f_rel(window, himc);
+        if posted {
+            let _ = PostMessageW(window, 32773, 0, 0);
+        }
+        return true;
+    }
+}
+
 fn desktop_host_wnd_proc(window: c_handle, message: i32, wparam: i64, lparam: i64) -> i64 {
     trust {
         if message == 5 {
@@ -280,6 +492,39 @@ fn desktop_host_wnd_proc(window: c_handle, message: i32, wparam: i64, lparam: i6
                 }
             }
             let _ = PostMessageW(window, 32771, wparam, 0);
+            return 0;
+        }
+        if message == 269 {
+            // WM_IME_STARTCOMPOSITION (0x010D): synchronously position IME candidate window at caret.
+            let ud = GetWindowLongPtrW(window, -21);
+            if ud != 0 {
+                let ud_copy = ud;
+                let b_ptr = (ud_copy.^&.cast.<Win32ImeBridge~&>()).*;
+                apply_ime_candidate_pos(window, b_ptr.*^);
+            }
+            return 0;
+        }
+        if message == 271 {
+            // WM_IME_COMPOSITION (0x010F): synchronously query GCS_RESULTSTR & GCS_COMPSTR + CFS_POINT!
+            let ud = GetWindowLongPtrW(window, -21);
+            if ud != 0 {
+                let ud_copy = ud;
+                let b_ptr = (ud_copy.^&.cast.<Win32ImeBridge~&>()).*;
+                if wndproc_on_ime_composition(window, lparam, b_ptr.*~) {
+                    return 0;
+                }
+            }
+            return DefWindowProcW(window, message, wparam, lparam);
+        }
+        if message == 270 {
+            // WM_IME_ENDCOMPOSITION (0x010E): clear any remaining preedit cleanly.
+            let ud = GetWindowLongPtrW(window, -21);
+            if ud != 0 {
+                let ud_copy = ud;
+                let b_ptr = (ud_copy.^&.cast.<Win32ImeBridge~&>()).*;
+                b_ptr.*.has_cancel = 1;
+                let _ = PostMessageW(window, 32773, 1, 0);
+            }
             return 0;
         }
         if message == 7 {
@@ -528,6 +773,18 @@ pub fn run_win32_desktop_app<App>(
     let window = OwnedWindowGuard { raw: raw_window };
     set_window_title_utf8(window.raw, config.title.as_slice());
 
+    // Attach stack-resident IMM32 bridge via GWLP_USERDATA (RAII guard detaches BEFORE DestroyWindow).
+    var ime_bridge = init_win32_ime_bridge();
+    let ime_guard = ImeBridgeGuard {
+        window: window.raw,
+        imm32_mod: ime_bridge.imm32_mod,
+    };
+    trust {
+        let b_ref = ime_bridge.~&;
+        let b_addr = (b_ref.^&.cast.<i64>()).*;
+        let _ = SetWindowLongPtrW(window.raw, desktop.gwlp_userdata(), b_addr);
+    }
+
     let (init_cw, init_ch) = query_client_size(window.raw, config.initial_width, config.initial_height);
     var client_w: i64 = init_cw;
     var client_h: i64 = init_ch;
@@ -599,6 +856,15 @@ pub fn run_win32_desktop_app<App>(
             let rendered = on_render(app, client_w, client_h, dpi_scale);
             if rendered.title_override.len() > 0 {
                 set_window_title_utf8(window.raw, rendered.title_override.as_slice());
+            }
+            if rendered.ime_caret_active {
+                let (cx, cy) = desktop.logical_to_client_px(rendered.ime_caret_x, rendered.ime_caret_y, dpi_scale);
+                ime_bridge.caret_active = 1;
+                ime_bridge.caret_x_px = i32(cx);
+                ime_bridge.caret_y_px = i32(cy);
+                apply_ime_candidate_pos(window.raw, ime_bridge^);
+            } else {
+                ime_bridge.caret_active = 0;
             }
             let dib = desktop.pack_surface_to_win32_bgra32(rendered.surface^);
             if blit_dib_to_hwnd(window.raw, dib^) {
@@ -674,17 +940,24 @@ pub fn run_win32_desktop_app<App>(
             if out.needs_redraw { needs_redraw = true; }
             if out.should_close { should_close = true; }
         } else if m == desktop.wm_keydown() {
-            let ts = time.monotonic_ns();
-            let mods = query_key_modifiers();
-            if !mods.ctrl && !mods.alt {
+            if msg.wparam == desktop.vk_processkey() {
+                // Active IME composition key: forward to TranslateMessage for WM_IME_COMPOSITION.
                 trust {
                     let _ = TranslateMessage(msg^);
                 }
+            } else {
+                let ts = time.monotonic_ns();
+                let mods = query_key_modifiers();
+                if !mods.ctrl && !mods.alt {
+                    trust {
+                        let _ = TranslateMessage(msg^);
+                    }
+                }
+                let (ke, ks) = desktop.translate_vk_to_key_event(msg.wparam, msg.lparam, true, mods, ts);
+                let out = on_event(app, desktop.DesktopInputEvent.KeyDown(ke, ks));
+                if out.needs_redraw { needs_redraw = true; }
+                if out.should_close { should_close = true; }
             }
-            let (ke, ks) = desktop.translate_vk_to_key_event(msg.wparam, msg.lparam, true, mods, ts);
-            let out = on_event(app, desktop.DesktopInputEvent.KeyDown(ke, ks));
-            if out.needs_redraw { needs_redraw = true; }
-            if out.should_close { should_close = true; }
         } else if m == desktop.wm_char() {
             if msg.wparam >= 0 && msg.wparam <= 65535 {
                 surrogate_dec.feed_utf16_unit(u32(msg.wparam)) match {
@@ -695,6 +968,39 @@ pub fn run_win32_desktop_app<App>(
                     }
                     Option.None() => {}
                 };
+            }
+        } else if m == desktop.wm_app_ime_event() {
+            if ime_bridge.has_commit != 0 {
+                let clen = zui_abi.i64_clamp(i64(ime_bridge.commit_len), 0, 1024);
+                ime_bridge.has_commit = 0;
+                ime_bridge.commit_len = 0;
+                if clen >= 2 {
+                    let committed_utf8 = desktop.decode_utf16_le_bytes(ime_bridge.commit_utf16[0..clen]^);
+                    if committed_utf8.len() > 0 {
+                        let out = on_event(app, desktop.DesktopInputEvent.ImeCommit(committed_utf8));
+                        if out.needs_redraw { needs_redraw = true; }
+                        if out.should_close { should_close = true; }
+                    }
+                }
+            }
+            if ime_bridge.has_preedit != 0 {
+                let plen = zui_abi.i64_clamp(i64(ime_bridge.preedit_len), 0, 1024);
+                let cur_u16 = i64(ime_bridge.preedit_cursor_u16);
+                ime_bridge.has_preedit = 0;
+                ime_bridge.preedit_len = 0;
+                if plen >= 2 {
+                    let pre_slice = ime_bridge.preedit_utf16[0..plen]^;
+                    let pre_utf8 = desktop.decode_utf16_le_bytes(pre_slice);
+                    let cur_utf8 = desktop.utf16_units_to_utf8_byte_offset(pre_slice, cur_u16);
+                    let out = on_event(app, desktop.DesktopInputEvent.ImePreedit(pre_utf8, cur_utf8));
+                    if out.needs_redraw { needs_redraw = true; }
+                    if out.should_close { should_close = true; }
+                }
+            } else if ime_bridge.has_cancel != 0 {
+                ime_bridge.has_cancel = 0;
+                let out = on_event(app, desktop.DesktopInputEvent.ImeCancel);
+                if out.needs_redraw { needs_redraw = true; }
+                if out.should_close { should_close = true; }
             }
         } else if m == desktop.wm_size() || m == desktop.wm_app_resize() {
             let (nw, nh) = if m == desktop.wm_size() {
@@ -775,7 +1081,8 @@ pub fn run_win32_desktop_app<App>(
         stats.mark_clean_shutdown();
     }
 
-    // Explicit RAII cleanup: DestroyWindow + UnregisterClassW.
+    // Explicit RAII cleanup order: detach GWLP_USERDATA + FreeLibrary(imm32) -> DestroyWindow -> UnregisterClassW.
+    let _ = ime_guard;
     let _ = window;
     let _ = registered;
     return (exit_code, stats);

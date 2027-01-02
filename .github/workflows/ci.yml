@@ -645,6 +645,56 @@ jobs:
             Write-Host "PASS: win_starter_app.exe live HWND smoke verified (scale=$($sc.arg), exit=0, ppm_bytes=$ppmBytes)."
           }
 
+      - name: Verify win_starter_app.exe opt-in atomic disk persistence and restart recovery (--data-file)
+        shell: pwsh
+        working-directory: zui
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          $dataDir = Join-Path $env:RUNNER_TEMP ("zui-starter-persist-" + [guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
+          $dataFile = Join-Path $dataDir "tasks.zdata"
+          try {
+            # Run 1: live HWND smoke edits T-105 completed status (true -> false) and saves atomically to disk!
+            $out1 = (& .\win_starter_app.exe --smoke-hwnd --data-file $dataFile 2>&1 | Out-String)
+            $rc1 = $LASTEXITCODE
+            Write-Host $out1.Trim()
+            if ($rc1 -ne 0) {
+              throw "Run 1 (--smoke-hwnd --data-file) failed with exit code $rc1"
+            }
+            if ($out1 -notmatch "ZUI_WIN_STARTER_HWND_SMOKE_PASS") {
+              throw "Expected ZUI_WIN_STARTER_HWND_SMOKE_PASS in Run 1 output, got: $out1"
+            }
+            if (-not $out1.Contains("disk_mode=1") -or -not $out1.Contains("saves=1")) {
+              throw "Expected disk_mode=1 and saves=1 in Run 1 output, got: $out1"
+            }
+            if (-not (Test-Path $dataFile) -or (Get-Item $dataFile).Length -le 0) {
+              throw "Expected persisted data file to be created at $dataFile"
+            }
+            $rawData = [System.IO.File]::ReadAllText($dataFile, [System.Text.Encoding]::UTF8)
+            if (-not $rawData.Contains("ZUI_STARTER_DATA_V1")) {
+              throw "Expected ZUI_STARTER_DATA_V1 magic header in $dataFile"
+            }
+
+            # Run 2: fresh process restart verifies persisted save survived cleanly (t105_completed=0)!
+            $out2 = (& .\win_starter_app.exe --verify-data-file $dataFile 2>&1 | Out-String)
+            $rc2 = $LASTEXITCODE
+            Write-Host $out2.Trim()
+            if ($rc2 -ne 0) {
+              throw "Run 2 (--verify-data-file) failed with exit code $rc2"
+            }
+            if ($out2 -notmatch "ZUI_WIN_STARTER_DATA_FILE_VERIFY_PASS") {
+              throw "Expected ZUI_WIN_STARTER_DATA_FILE_VERIFY_PASS in Run 2 output, got: $out2"
+            }
+            if (-not $out2.Contains("loaded_from_disk=1") -or -not $out2.Contains("t105_completed=0")) {
+              throw "Expected loaded_from_disk=1 and t105_completed=0 after restart, got: $out2"
+            }
+            Write-Host "PASS: win_starter_app.exe atomic --data-file save & restart recovery verified on Windows x64."
+          } finally {
+            Remove-Item -Recurse -Force $dataDir -ErrorAction SilentlyContinue
+          }
+
       - name: Package downloadable Windows x64 desktop kit (.zip) with SHA-256 MANIFEST.json
         shell: pwsh
         working-directory: zui
@@ -682,11 +732,14 @@ jobs:
             "   Unzip this folder anywhere on a Windows 10/11 x64 PC and double-click:",
             "     - win_starter_app.exe      : Independent ZUI 2D desktop starter app",
             "                                  (Toolbar, live Chinese/English filter list,",
-            "                                   detail form with in-memory Save/Undo, and",
-            "                                   Esc modal popup with focus restoration).",
+            "                                   detail form with isolated Ctrl+Z & Save/Undo,",
+            "                                   Win32 IMM32 Chinese IME composition, optional",
+            "                                   atomic --data-file disk persistence, and Esc",
+            "                                   modal popup with focus restoration).",
             "     - inspector_win32_live.exe : ZUI Replay Diff Inspector desktop app.",
             "",
             "   Optional CLI commands (PowerShell / cmd):",
+            "     .\win_starter_app.exe --data-file .\tasks.zdata",
             "     .\win_starter_app.exe --smoke-hwnd --out-ppm starter_frame.ppm",
             "     .\inspector_win32_live.exe --a samples\baseline_a.zrec --b samples\candidate_b_diff42.zrec",
             "",
@@ -694,9 +747,10 @@ jobs:
             "   - Font rasterization: Currently renders with ZUI built-in procedural",
             "     fallback glyphs on Windows x64 (zero dlopen, zero third-party DLLs)",
             "     until the native Win32 GDI32/DirectWrite system font PR merges.",
-            "   - Save behavior (win_starter_app.exe): Clicking '保存修改（内存）'",
-            "     commits transactional snapshots in memory with Undo support and does",
-            "     NOT write to disk.",
+            "   - Save behavior (win_starter_app.exe): Without --data-file, clicking",
+            "     '保存修改（内存）' commits transactional snapshots in memory with Undo",
+            "     support and does NOT write to disk. Pass --data-file <path> to enable",
+            "     atomic disk persistence with restart recovery.",
             "   - Rendering backend: Linear-light software 2D rasterizer presented via",
             "     top-down BGRA32 StretchDIBits + idle WaitMessage() 0% CPU loop.",
             "",
@@ -736,7 +790,8 @@ jobs:
             }
             capability_boundaries = [ordered]@{
               font_backend = "procedural_fallback_until_win2_gdi32_system_fonts"
-              starter_app_persistence = "in_memory_transactional_save_no_disk_write"
+              starter_app_persistence = "in_memory_default_or_opt_in_atomic_disk_via_data_file"
+              ime_support = "win32_synchronous_wm_ime_composition_cfs_point_dynamic_imm32"
               presentation = "win32_hwnd_topdown_bgra32_stretchdibits_waitmessage_idle"
               external_dll_dependencies = @("user32.dll", "gdi32.dll", "kernel32.dll")
             }

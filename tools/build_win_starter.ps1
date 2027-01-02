@@ -89,6 +89,7 @@ try {
     if ($MeasureIncremental) {
         $pageFile = Join-Path $RepoRoot "apps\win_starter_app\app_page.zil"
         $origBytes = [System.IO.File]::ReadAllBytes($pageFile)
+        $origSha256 = (Get-FileHash -Algorithm SHA256 $pageFile).Hash
         $origText = [System.Text.Encoding]::UTF8.GetString($origBytes)
         $needle = 'ZUI 任务工作台 · Starter'
         if (-not $origText.Contains($needle)) {
@@ -124,8 +125,13 @@ try {
             [System.IO.File]::WriteAllBytes($pageFile, $origBytes)
             Remove-Item -Force $tmpExe -ErrorAction SilentlyContinue
         }
+        $restoredBytes = [System.IO.File]::ReadAllBytes($pageFile)
+        $restoredSha256 = (Get-FileHash -Algorithm SHA256 $pageFile).Hash
+        if ($restoredBytes.Length -ne $origBytes.Length -or $restoredSha256 -ne $origSha256) {
+            throw "Failed to restore $pageFile cleanly after incremental rebuild test (orig_sha256=$origSha256, restored_sha256=$restoredSha256)"
+        }
         $gitCmd = Get-Command git -ErrorAction SilentlyContinue
-        if ($gitCmd) {
+        if ($gitCmd -and (Test-Path ".git")) {
             & $gitCmd.Source diff --quiet -- apps/win_starter_app/app_page.zil
         }
     }

@@ -16,8 +16,11 @@
 //   4. Modal / Popup Overlay: "打开确认弹层" opens modal dialog with Confirm / Cancel buttons;
 //      Esc or Cancel closes the modal and restores focus back to the trigger button!
 
+import std.fs as fs;
 import std.int as std_int;
+import std.io as io;
 import std.string as string;
+import std.utf8 as utf8;
 import zui_abi;
 import zui_core;
 import zui_style;
@@ -54,7 +57,7 @@ pub fn app_title_text() -> [u8]^ {
 }
 
 // ============================================================================
-// 2. Byte / UTF-8 / Formatting Helpers
+// 2. Byte / UTF-8 / Truncation / Formatting Helpers
 // ============================================================================
 
 fn clone_bytes(src: [u8]^) -> Vec<u8> {
@@ -66,6 +69,20 @@ fn clone_bytes(src: [u8]^) -> Vec<u8> {
         i += 1;
     }
     return out;
+}
+
+fn bytes_eq(a: [u8]^, b: [u8]^) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    var i: i64 = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
 }
 
 fn append_bytes(dst: Vec<u8>~, src: [u8]^) {
@@ -83,6 +100,26 @@ fn append_i64(dst: Vec<u8>~, v: i64) {
         dst.push(dec.bytes[i]);
         i += 1;
     }
+}
+
+fn append_hex_u64(dst: Vec<u8>~, v: u64) {
+    let hex = "0123456789abcdef";
+    var shift: i64 = 60;
+    while shift >= 0 {
+        let nib = i64((v >> u64(shift)) & 15u64);
+        dst.push(hex[nib]);
+        shift -= 4;
+    }
+}
+
+fn fnv1a_u64_bytes(data: [u8]^) -> u64 {
+    var h: u64 = 14695981039346656037u64;
+    var i: i64 = 0;
+    while i < data.len() {
+        h = (h |^ u64(data[i])) *% 1099511628211u64;
+        i += 1;
+    }
+    return h;
 }
 
 fn ascii_lower(b: u8) -> u8 {
@@ -119,8 +156,55 @@ fn bytes_contains_ci(hay: [u8]^, needle: [u8]^) -> bool {
     return false;
 }
 
+// UTF-8-aware ellipsis truncation using CJK-wide=2 / ASCII=1 column budget so narrow 150% DPI
+// list items NEVER clip mid-glyph and NEVER split a multi-byte UTF-8 sequence.
+pub fn truncate_utf8_cols_with_ellipsis(src: [u8]^, max_cols: i64) -> Vec<u8> {
+    if max_cols <= 0 || src.len() == 0 {
+        return clone_bytes(src);
+    }
+    var total_cols: i64 = 0;
+    var at: i64 = 0;
+    while at < src.len() {
+        let sc = utf8.decode(src, at);
+        if sc.status == 1 && sc.next > at {
+            let cw: i64 = if zui_text.is_cjk_wide(u32(sc.value)) { 2 } else { 1 };
+            total_cols += cw;
+            at = sc.next;
+        } else {
+            total_cols += 1;
+            at += 1;
+        }
+    }
+    if total_cols <= max_cols {
+        return clone_bytes(src);
+    }
+
+    let keep_budget = zui_abi.i64_max(1, max_cols - 3);
+    var out: Vec<u8> = Vec.new();
+    let _ = out.reserve(src.len() + 3);
+    var used_cols: i64 = 0;
+    at = 0;
+    while at < src.len() {
+        let sc = utf8.decode(src, at);
+        let next_at = if sc.status == 1 && sc.next > at { sc.next } else { at + 1 };
+        let cw: i64 = if sc.status == 1 && zui_text.is_cjk_wide(u32(sc.value)) { 2 } else { 1 };
+        if used_cols + cw > keep_budget {
+            break;
+        }
+        var b = at;
+        while b < next_at {
+            out.push(src[b]);
+            b += 1;
+        }
+        used_cols += cw;
+        at = next_at;
+    }
+    append_bytes(out~, "...");
+    return out;
+}
+
 // ============================================================================
-// 3. Domain Model (Tasks & In-Memory Undo Snapshots)
+// 3. Domain Model (Tasks, Per-Field Edit Undo & Atomic Disk Persistence)
 // ============================================================================
 
 pub struct TaskItem {
@@ -205,6 +289,14 @@ impl TaskItem {
         }
         return out;
     }
+
+    pub fn format_list_label_for_cols(self^, is_selected: bool, max_cols: i64) -> Vec<u8> {
+        let full = self.format_list_label(is_selected);
+        if max_cols <= 0 {
+            return full;
+        }
+        return truncate_utf8_cols_with_ellipsis(full.as_slice(), max_cols);
+    }
 }
 
 pub struct SavedTaskSnapshot {
@@ -215,8 +307,54 @@ pub struct SavedTaskSnapshot {
     pub priority: i64,
 }
 
+// Per-field local edit undo snapshot (isolated per `(task_id, field)` and for `search_input`).
+pub struct FieldEditSnapshot {
+    pub text: Vec<u8>,
+    pub sel_anchor: i64,
+    pub caret_byte: i64,
+}
+
+fn clone_edit_history(src: [FieldEditSnapshot]^) -> Vec<FieldEditSnapshot> {
+    var out: Vec<FieldEditSnapshot> = Vec.new();
+    let _ = out.reserve(src.len());
+    var i: i64 = 0;
+    while i < src.len() {
+        let s = src[i]^;
+        out.push(FieldEditSnapshot {
+            text: clone_bytes(s.text.as_slice()),
+            sel_anchor: s.sel_anchor,
+            caret_byte: s.caret_byte,
+        });
+        i += 1;
+    }
+    return out;
+}
+
+fn push_edit_snapshot(stack: Vec<FieldEditSnapshot>~, snap: FieldEditSnapshot) {
+    if stack.len() >= 64 {
+        var trimmed: Vec<FieldEditSnapshot> = Vec.new();
+        let _ = trimmed.reserve(64);
+        let cur = stack.as_slice();
+        var i: i64 = 1;
+        while i < cur.len() {
+            let s = cur[i]^;
+            trimmed.push(FieldEditSnapshot {
+                text: clone_bytes(s.text.as_slice()),
+                sel_anchor: s.sel_anchor,
+                caret_byte: s.caret_byte,
+            });
+            i += 1;
+        }
+        trimmed.push(snap);
+        stack.* = trimmed;
+        return;
+    }
+    stack.push(snap);
+}
+
 // Per-task unsaved form draft keyed by stable `task_id` so switching tasks, filtering,
-// wheel scrolling, or clicking the already-selected row NEVER loses unsaved edits or cursor selection.
+// wheel scrolling, or clicking the already-selected row NEVER loses unsaved edits,
+// cursor selection, or per-field local undo history.
 pub struct TaskDraft {
     pub task_id: u64,
     pub dirty: bool,
@@ -228,6 +366,467 @@ pub struct TaskDraft {
     pub title_sel_end: i64,
     pub note_sel_start: i64,
     pub note_sel_end: i64,
+    pub title_undo: Vec<FieldEditSnapshot>,
+    pub note_undo: Vec<FieldEditSnapshot>,
+}
+
+// ============================================================================
+// 3b. Opt-In Atomic Disk Persistence (`ZUI_STARTER_DATA_V1`)
+// ============================================================================
+
+fn append_escaped_field(dst: Vec<u8>~, src: [u8]^) {
+    var i: i64 = 0;
+    while i < src.len() {
+        let b = src[i];
+        if b == 92u8 {
+            dst.push(92u8);
+            dst.push(92u8);
+        } else if b == 124u8 {
+            dst.push(92u8);
+            dst.push(124u8);
+        } else if b == 10u8 {
+            dst.push(92u8);
+            dst.push(110u8);
+        } else if b == 13u8 {
+            dst.push(92u8);
+            dst.push(114u8);
+        } else {
+            dst.push(b);
+        }
+        i += 1;
+    }
+}
+
+fn unescape_field(src: [u8]^) -> Option<Vec<u8>> {
+    var out: Vec<u8> = Vec.new();
+    let _ = out.reserve(src.len());
+    var i: i64 = 0;
+    while i < src.len() {
+        let b = src[i];
+        if b == 92u8 {
+            if i + 1 >= src.len() {
+                return Option.<Vec<u8>>.None();
+            }
+            let nxt = src[i + 1];
+            if nxt == 92u8 { out.push(92u8); }
+            else if nxt == 124u8 { out.push(124u8); }
+            else if nxt == 110u8 { out.push(10u8); }
+            else if nxt == 114u8 { out.push(13u8); }
+            else { return Option.<Vec<u8>>.None(); }
+            i += 2;
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    if !utf8.is_valid(out.as_slice()) {
+        return Option.<Vec<u8>>.None();
+    }
+    return Option.<Vec<u8>>.Some(out);
+}
+
+fn parse_ascii_i64(src: [u8]^) -> Option<i64> {
+    if src.len() == 0 {
+        return Option.<i64>.None();
+    }
+    var neg = false;
+    var i: i64 = 0;
+    if src[0] == 45u8 {
+        neg = true;
+        i = 1;
+        if i >= src.len() {
+            return Option.<i64>.None();
+        }
+    }
+    var acc: i64 = 0;
+    while i < src.len() {
+        let b = src[i];
+        if b < 48u8 || b > 57u8 {
+            return Option.<i64>.None();
+        }
+        let d = i64(b - 48u8);
+        if acc > 922337203685477580 {
+            return Option.<i64>.None();
+        }
+        acc = acc * 10 + d;
+        i += 1;
+    }
+    return Option.<i64>.Some(if neg { 0 - acc } else { acc });
+}
+
+fn parse_hex_u64(src: [u8]^) -> Option<u64> {
+    if src.len() != 16 {
+        return Option.<u64>.None();
+    }
+    var acc: u64 = 0u64;
+    var i: i64 = 0;
+    while i < 16 {
+        let b = src[i];
+        var d: u64 = 0u64;
+        if b >= 48u8 && b <= 57u8 {
+            d = u64(b - 48u8);
+        } else if b >= 97u8 && b <= 102u8 {
+            d = u64(b - 97u8) + 10u64;
+        } else if b >= 65u8 && b <= 70u8 {
+            d = u64(b - 65u8) + 10u64;
+        } else {
+            return Option.<u64>.None();
+        }
+        acc = (acc << 4u64) | d;
+        i += 1;
+    }
+    return Option.<u64>.Some(acc);
+}
+
+fn slice_starts_with(s: [u8]^, prefix: [u8]^) -> bool {
+    if s.len() < prefix.len() {
+        return false;
+    }
+    var i: i64 = 0;
+    while i < prefix.len() {
+        if s[i] != prefix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+pub fn serialize_starter_tasks_v1(tasks: [TaskItem]^, next_task_id: i64) -> Vec<u8> {
+    var body: Vec<u8> = Vec.new();
+    append_bytes(body~, "ZUI_STARTER_DATA_V1\n");
+    append_bytes(body~, "NEXT_ID ");
+    append_i64(body~, next_task_id);
+    append_bytes(body~, "\nCOUNT ");
+    append_i64(body~, tasks.len());
+    append_bytes(body~, "\n");
+
+    var i: i64 = 0;
+    while i < tasks.len() {
+        let t = tasks[i]^;
+        append_bytes(body~, "TASK ");
+        append_i64(body~, t.id);
+        append_bytes(body~, "|");
+        append_bytes(body~, if t.completed { "1" } else { "0" });
+        append_bytes(body~, "|");
+        append_i64(body~, t.priority);
+        append_bytes(body~, "|");
+        append_bytes(body~, if t.reviewed { "1" } else { "0" });
+        append_bytes(body~, "|");
+        append_escaped_field(body~, t.code.as_slice());
+        append_bytes(body~, "|");
+        append_escaped_field(body~, t.tag.as_slice());
+        append_bytes(body~, "|");
+        append_escaped_field(body~, t.title.as_slice());
+        append_bytes(body~, "|");
+        append_escaped_field(body~, t.note.as_slice());
+        append_bytes(body~, "\n");
+        i += 1;
+    }
+
+    let crc = fnv1a_u64_bytes(body.as_slice());
+    append_bytes(body~, "CRC ");
+    append_hex_u64(body~, crc);
+    append_bytes(body~, "\n");
+    return body;
+}
+
+fn find_unescaped_pipe(src: [u8]^, start: i64) -> i64 {
+    var i = start;
+    while i < src.len() {
+        let b = src[i];
+        if b == 92u8 {
+            i += 2;
+            continue;
+        }
+        if b == 124u8 {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn parse_task_line_v1(line: [u8]^) -> Option<TaskItem> {
+    if !slice_starts_with(line, "TASK ") {
+        return Option.<TaskItem>.None();
+    }
+    let rest = line[5..line.len()]^;
+    let p0 = find_unescaped_pipe(rest, 0);
+    if p0 < 0 { return Option.<TaskItem>.None(); }
+    let p1 = find_unescaped_pipe(rest, p0 + 1);
+    if p1 < 0 { return Option.<TaskItem>.None(); }
+    let p2 = find_unescaped_pipe(rest, p1 + 1);
+    if p2 < 0 { return Option.<TaskItem>.None(); }
+    let p3 = find_unescaped_pipe(rest, p2 + 1);
+    if p3 < 0 { return Option.<TaskItem>.None(); }
+    let p4 = find_unescaped_pipe(rest, p3 + 1);
+    if p4 < 0 { return Option.<TaskItem>.None(); }
+    let p5 = find_unescaped_pipe(rest, p4 + 1);
+    if p5 < 0 { return Option.<TaskItem>.None(); }
+    let p6 = find_unescaped_pipe(rest, p5 + 1);
+    if p6 < 0 { return Option.<TaskItem>.None(); }
+    // Ensure no extra unescaped pipe in note
+    if find_unescaped_pipe(rest, p6 + 1) >= 0 {
+        return Option.<TaskItem>.None();
+    }
+
+    let id = parse_ascii_i64(rest[0..p0]^) match {
+        Option.Some(v) => v,
+        Option.None() => { return Option.<TaskItem>.None(); }
+    };
+    let comp_i = parse_ascii_i64(rest[(p0 + 1)..p1]^) match {
+        Option.Some(v) => v,
+        Option.None() => { return Option.<TaskItem>.None(); }
+    };
+    let prio = parse_ascii_i64(rest[(p1 + 1)..p2]^) match {
+        Option.Some(v) => v,
+        Option.None() => { return Option.<TaskItem>.None(); }
+    };
+    let rev_i = parse_ascii_i64(rest[(p2 + 1)..p3]^) match {
+        Option.Some(v) => v,
+        Option.None() => { return Option.<TaskItem>.None(); }
+    };
+    if (comp_i != 0 && comp_i != 1) || (rev_i != 0 && rev_i != 1) || prio < 0 || prio > 100 || id <= 0 {
+        return Option.<TaskItem>.None();
+    }
+    let code = unescape_field(rest[(p3 + 1)..p4]^) match {
+        Option.Some(v) => v,
+        Option.None() => { return Option.<TaskItem>.None(); }
+    };
+    let tag = unescape_field(rest[(p4 + 1)..p5]^) match {
+        Option.Some(v) => v,
+        Option.None() => { return Option.<TaskItem>.None(); }
+    };
+    let title = unescape_field(rest[(p5 + 1)..p6]^) match {
+        Option.Some(v) => v,
+        Option.None() => { return Option.<TaskItem>.None(); }
+    };
+    let note = unescape_field(rest[(p6 + 1)..rest.len()]^) match {
+        Option.Some(v) => v,
+        Option.None() => { return Option.<TaskItem>.None(); }
+    };
+
+    var item = TaskItem.new(
+        id,
+        code.as_slice(),
+        title.as_slice(),
+        note.as_slice(),
+        tag.as_slice(),
+        comp_i == 1,
+        prio,
+    );
+    item.reviewed = (rev_i == 1);
+    return Option.<TaskItem>.Some(item);
+}
+
+pub fn parse_starter_tasks_v1(raw: [u8]^) -> Option<(Vec<TaskItem>, i64)> {
+    if raw.len() < 32 {
+        return Option.<(Vec<TaskItem>, i64)>.None();
+    }
+    // Split lines by '\n'; require trailing newline so truncated files always fail!
+    if raw[raw.len() - 1] != 10u8 {
+        return Option.<(Vec<TaskItem>, i64)>.None();
+    }
+
+    var line_starts: Vec<i64> = Vec.new();
+    var line_ends: Vec<i64> = Vec.new();
+    var pos: i64 = 0;
+    while pos < raw.len() {
+        let start = pos;
+        while pos < raw.len() && raw[pos] != 10u8 {
+            pos += 1;
+        }
+        var end = pos;
+        if end > start && raw[end - 1] == 13u8 {
+            end -= 1;
+        }
+        line_starts.push(start);
+        line_ends.push(end);
+        pos += 1;
+    }
+
+    let nlines = line_starts.len();
+    if nlines < 4 {
+        return Option.<(Vec<TaskItem>, i64)>.None();
+    }
+
+    let l0 = raw[line_starts.as_slice()[0]..line_ends.as_slice()[0]]^;
+    if !bytes_eq(l0, "ZUI_STARTER_DATA_V1") {
+        return Option.<(Vec<TaskItem>, i64)>.None();
+    }
+
+    let l1 = raw[line_starts.as_slice()[1]..line_ends.as_slice()[1]]^;
+    if !slice_starts_with(l1, "NEXT_ID ") {
+        return Option.<(Vec<TaskItem>, i64)>.None();
+    }
+    let next_id = parse_ascii_i64(l1[8..l1.len()]^) match {
+        Option.Some(v) => v,
+        Option.None() => { return Option.<(Vec<TaskItem>, i64)>.None(); }
+    };
+
+    let l2 = raw[line_starts.as_slice()[2]..line_ends.as_slice()[2]]^;
+    if !slice_starts_with(l2, "COUNT ") {
+        return Option.<(Vec<TaskItem>, i64)>.None();
+    }
+    let count = parse_ascii_i64(l2[6..l2.len()]^) match {
+        Option.Some(v) => v,
+        Option.None() => { return Option.<(Vec<TaskItem>, i64)>.None(); }
+    };
+    if count <= 0 || count > 4096 || nlines != count + 4 {
+        return Option.<(Vec<TaskItem>, i64)>.None();
+    }
+
+    // Verify FNV-1a 64-bit CRC over exact bytes preceding the final "CRC <hex>" line!
+    let crc_line_start = line_starts.as_slice()[nlines - 1];
+    let crc_line = raw[crc_line_start..line_ends.as_slice()[nlines - 1]]^;
+    if !slice_starts_with(crc_line, "CRC ") {
+        return Option.<(Vec<TaskItem>, i64)>.None();
+    }
+    let want_crc = parse_hex_u64(crc_line[4..crc_line.len()]^) match {
+        Option.Some(v) => v,
+        Option.None() => { return Option.<(Vec<TaskItem>, i64)>.None(); }
+    };
+    let got_crc = fnv1a_u64_bytes(raw[0..crc_line_start]^);
+    if got_crc != want_crc {
+        return Option.<(Vec<TaskItem>, i64)>.None();
+    }
+
+    var items: Vec<TaskItem> = Vec.new();
+    let _ = items.reserve(count);
+    var max_id: i64 = 100;
+    var li: i64 = 0;
+    while li < count {
+        let s = line_starts.as_slice()[3 + li];
+        let e = line_ends.as_slice()[3 + li];
+        parse_task_line_v1(raw[s..e]^) match {
+            Option.Some(item) => {
+                if item.id > max_id { max_id = item.id; }
+                items.push(item);
+            }
+            Option.None() => {
+                return Option.<(Vec<TaskItem>, i64)>.None();
+            }
+        };
+        li += 1;
+    }
+    let eff_next = if next_id > max_id { next_id } else { max_id + 1 };
+    return Option.<(Vec<TaskItem>, i64)>.Some((items, eff_next));
+}
+
+fn build_atomic_temp_path(target_path: [u8]^, salt: u64, attempt: i64) -> Vec<u8> {
+    var cand: Vec<u8> = Vec.new();
+    let _ = cand.reserve(target_path.len() + 36);
+    append_bytes(cand~, target_path);
+    append_bytes(cand~, ".zui_tmp_");
+    append_hex_u64(cand~, salt);
+    append_bytes(cand~, "_");
+    append_i64(cand~, attempt);
+    return cand;
+}
+
+// Writes `data` exclusively to a brand-new sibling temp file (never overwriting existing files)
+// and atomically replaces `target_path` via `std.fs.rename` (POSIX renameat / Win32 MoveFileExW).
+// On ANY failure (missing parent dir, target is dir, write error, rename error), `target_path`
+// remains 100% intact and any exclusively created temp file is cleaned up.
+pub fn atomic_write_starter_file(target_path: [u8]^, data: [u8]^, nonce: u64) -> bool {
+    if target_path.len() == 0 || fs.is_dir(target_path) {
+        return false;
+    }
+    let salt = fnv1a_u64_bytes(target_path)
+        |^ fnv1a_u64_bytes(data)
+        |^ ((nonce *% 16777619u64) +% 1315423911u64);
+
+    var owned_tmp: Vec<u8> = Vec.new();
+    var created = false;
+    var attempt: i64 = 0;
+    while attempt < 64 {
+        let cand = build_atomic_temp_path(target_path, salt, attempt);
+        let stage_res = fs.write_bytes_new(cand.as_slice(), data);
+        var need_retry = false;
+        var need_fallback = false;
+        var fatal_err = false;
+        stage_res match {
+            .ok(_) => {
+                owned_tmp = cand;
+                created = true;
+            }
+            .err(err) => {
+                err match {
+                    io.Error.AlreadyExists => { need_retry = true; }
+                    io.Error.Unsupported => { need_fallback = true; }
+                    _ => { fatal_err = true; }
+                };
+            }
+        };
+        if created {
+            break;
+        }
+        if need_retry {
+            attempt += 1;
+            continue;
+        }
+        if fatal_err {
+            return false;
+        }
+        if need_fallback {
+            // Compatibility path when O_TMPFILE is unavailable on container/overlayfs:
+            // still uses strict kernel-exclusive O_CREAT|O_EXCL / CREATE_NEW via `io.create_new`.
+            let c2 = build_atomic_temp_path(target_path, salt, attempt);
+            let f_res = io.create_new(c2.as_slice(), 420);
+            var fb_retry = false;
+            var fb_ok = false;
+            f_res match {
+                .ok(file) => {
+                    let w_ok = io.write_all(file^, data) match {
+                        .ok(_) => true,
+                        .err(_) => false,
+                    };
+                    let cl_ok = file.close() match {
+                        .ok(_) => true,
+                        .err(_) => false,
+                    };
+                    if w_ok && cl_ok {
+                        fb_ok = true;
+                    } else {
+                        let _ = fs.remove_file(c2.as_slice());
+                        return false;
+                    }
+                }
+                .err(ferr) => {
+                    ferr match {
+                        io.Error.AlreadyExists => { fb_retry = true; }
+                        _ => { return false; }
+                    };
+                }
+            };
+            if fb_ok {
+                owned_tmp = c2;
+                created = true;
+                break;
+            }
+            if fb_retry {
+                attempt += 1;
+                continue;
+            }
+            return false;
+        }
+        attempt += 1;
+    }
+
+    if !created {
+        return false;
+    }
+
+    let renamed = fs.rename(owned_tmp.as_slice(), target_path) match {
+        .ok(_) => true,
+        .err(_) => false,
+    };
+    if !renamed {
+        let _ = fs.remove_file(owned_tmp.as_slice());
+        return false;
+    }
+    return true;
 }
 
 // ============================================================================
@@ -303,10 +902,19 @@ pub struct StarterAppPage {
     pub modal_open: bool,
     pub status_banner: Vec<u8>,
 
-    // Real text editors for search box, title field, and note field
+    // Opt-in atomic disk persistence (--data-file <path>)
+    pub data_file_path: Vec<u8>,
+    pub loaded_from_disk: bool,
+    pub persistence_load_error: bool,
+    pub disk_write_nonce: u64,
+
+    // Real text editors & isolated per-field local edit undo stacks
     pub search_editor: zui_controls.SharedTextEditor,
     pub title_editor: zui_controls.SharedTextEditor,
     pub note_editor: zui_controls.SharedTextEditor,
+    pub search_undo: Vec<FieldEditSnapshot>,
+    pub title_undo: Vec<FieldEditSnapshot>,
+    pub note_undo: Vec<FieldEditSnapshot>,
 
     // Interactive slider drag capture
     pub slider_dragging: bool,
@@ -325,6 +933,7 @@ pub struct StarterAppPage {
     pub layout_compact: bool,
     pub last_responsive_lw: f64,
     pub last_responsive_lh: f64,
+    pub list_slot_inner_w: f64,
 
     // Telemetry counters
     pub layout_runs: u64,
@@ -446,12 +1055,65 @@ fn seed_default_tasks() -> Vec<TaskItem> {
 
 impl StarterAppPage {
     pub fn new() -> StarterAppPage {
-        return StarterAppPage.new_with_fonts(desktop.create_desktop_font_registry());
+        return StarterAppPage.new_with_fonts_and_data_file(desktop.create_desktop_font_registry(), "");
+    }
+
+    pub fn new_with_data_file(data_file: [u8]^) -> StarterAppPage {
+        return StarterAppPage.new_with_fonts_and_data_file(desktop.create_desktop_font_registry(), data_file);
     }
 
     pub fn new_with_fonts(fonts: zui_text.FontRegistry) -> StarterAppPage {
+        return StarterAppPage.new_with_fonts_and_data_file(fonts, "");
+    }
+
+    pub fn new_with_fonts_and_data_file(fonts: zui_text.FontRegistry, data_file: [u8]^) -> StarterAppPage {
         let root_id = zui_abi.RootId.new(1u64, 1u64);
-        let tasks = seed_default_tasks();
+        var tasks = seed_default_tasks();
+        var next_task_id: i64 = 108;
+        var loaded_from_disk = false;
+        var persistence_load_error = false;
+        var init_banner = clone_bytes("就绪 · 当前为内存事务保存，未写磁盘");
+
+        if data_file.len() > 0 {
+            if fs.exists(data_file) {
+                fs.read_to_bytes(data_file) match {
+                    .ok(raw_bytes) => {
+                        parse_starter_tasks_v1(raw_bytes.as_slice()) match {
+                            Option.Some((loaded_tasks, loaded_next_id)) => {
+                                tasks = loaded_tasks;
+                                next_task_id = loaded_next_id;
+                                loaded_from_disk = true;
+                                var msg: Vec<u8> = Vec.new();
+                                append_bytes(msg~, "已从磁盘加载数据：");
+                                append_bytes(msg~, data_file);
+                                init_banner = msg;
+                            }
+                            Option.None() => {
+                                persistence_load_error = true;
+                                var msg: Vec<u8> = Vec.new();
+                                append_bytes(msg~, "数据文件损坏或格式无效，已回退默认任务（原文件未修改）：");
+                                append_bytes(msg~, data_file);
+                                init_banner = msg;
+                            }
+                        };
+                    }
+                    .err(_) => {
+                        persistence_load_error = true;
+                        var msg: Vec<u8> = Vec.new();
+                        append_bytes(msg~, "无法读取数据文件，已回退默认任务：");
+                        append_bytes(msg~, data_file);
+                        init_banner = msg;
+                    }
+                };
+            } else {
+                var msg: Vec<u8> = Vec.new();
+                append_bytes(msg~, "就绪 · 磁盘持久化模式（保存后写入）：");
+                append_bytes(msg~, data_file);
+                init_banner = msg;
+            }
+        }
+
+        let save_btn_label = if data_file.len() > 0 { "保存修改（磁盘）" } else { "保存修改（内存）" };
 
         var u = zui_controls.UiBuilder.begin(root_id, 1u64);
 
@@ -510,7 +1172,7 @@ impl StarterAppPage {
         // --- 3. Right Pane: Detail Form ---
         let detail_header_raw = u.txt("tx-ink fs-15 lh-22 shrink-0", "任务详情编辑 · T-101");
         let detail_header_el = u.with_dynamic_style(detail_header_raw, zui_style.DynamicStyleParams.with_size(560.0, 26.0));
-        let title_label_raw = u.txt("tx-mut fs-12 lh-16 shrink-0", "任务标题（点击编辑 / 支持 Backspace 与中英文输入）");
+        let title_label_raw = u.txt("tx-mut fs-12 lh-16 shrink-0", "任务标题（点击编辑 / 支持中文输入法与 Ctrl+Z）");
         let title_label_el = u.with_dynamic_style(title_label_raw, zui_style.DynamicStyleParams.with_size(560.0, 18.0));
         let title_input_raw = u.inp("Ctl px-8 py-6 fs-13 lh-18 shrink-0", "", "输入任务标题...", act_title_input());
         let title_input_el = u.with_dynamic_style(title_input_raw, zui_style.DynamicStyleParams.with_size(560.0, 34.0));
@@ -528,7 +1190,7 @@ impl StarterAppPage {
         let slider_track_raw = u.row("bg-back bd-line bw-1 r-4 items-center shrink-0", slider_kids[0..1]^);
         let slider_track_el = u.with_dynamic_style(slider_track_raw, zui_style.DynamicStyleParams.with_size(420.0, 28.0));
 
-        let save_btn_raw = u.btn("Act px-10 py-6 fs-13 lh-18 shrink-0", "保存修改（内存）", act_save_memory());
+        let save_btn_raw = u.btn("Act px-10 py-6 fs-13 lh-18 shrink-0", save_btn_label, act_save_memory());
         let save_btn_el = u.with_dynamic_style(save_btn_raw, zui_style.DynamicStyleParams.with_size(156.0, 34.0));
         let undo_btn_raw = u.btn("Sec px-10 py-6 fs-13 lh-18 shrink-0", "撤销", act_undo_memory());
         let undo_btn_el = u.with_dynamic_style(undo_btn_raw, zui_style.DynamicStyleParams.with_size(84.0, 34.0));
@@ -537,7 +1199,7 @@ impl StarterAppPage {
         let form_actions_row_raw = u.row3("gap-10 items-center shrink-0", save_btn_el, undo_btn_el, clear_filter_btn_el);
         let form_actions_row = u.with_dynamic_style(form_actions_row_raw, zui_style.DynamicStyleParams.with_size(560.0, 34.0));
 
-        let status_banner_raw = u.txt("Panel p-8 tx-ink fs-12 lh-18 shrink-0", "就绪 · 当前为内存事务保存，未写磁盘");
+        let status_banner_raw = u.txt("Panel p-8 tx-ink fs-12 lh-18 shrink-0", init_banner.as_slice());
         let status_banner_el = u.with_dynamic_style(status_banner_raw, zui_style.DynamicStyleParams.with_size(560.0, 40.0));
 
         var right_kids: Vec<zui_controls.El> = Vec.new();
@@ -559,7 +1221,7 @@ impl StarterAppPage {
         let content_row = u.with_dynamic_style(content_row_raw, zui_style.DynamicStyleParams.with_size(1002.0, 598.0));
 
         // --- 4. Modal / Popup Overlay (initially hidden) ---
-        let modal_title_raw = u.txt("tx-ink fs-15 lh-22", "确认操作 · 内存复核弹层");
+        let modal_title_raw = u.txt("tx-ink fs-15 lh-22", "确认操作 · 任务复核弹层");
         let modal_title_el = u.with_dynamic_style(modal_title_raw, zui_style.DynamicStyleParams.with_size(420.0, 26.0));
         let modal_body_raw = u.txt(
             "tx-mut fs-13 lh-18",
@@ -627,7 +1289,7 @@ impl StarterAppPage {
             a11y_tree: zui_host.SemanticsTree.new(root_id),
             dark_theme: true,
             tasks: tasks,
-            next_task_id: 108,
+            next_task_id: next_task_id,
             filtered_indices: Vec.new(),
             scroll_offset: 0,
             selected_task_idx: 0,
@@ -638,10 +1300,17 @@ impl StarterAppPage {
             draft_dirty: false,
             undo_stack: Vec.new(),
             modal_open: false,
-            status_banner: clone_bytes("就绪 · 当前为内存事务保存，未写磁盘"),
+            status_banner: init_banner,
+            data_file_path: clone_bytes(data_file),
+            loaded_from_disk: loaded_from_disk,
+            persistence_load_error: persistence_load_error,
+            disk_write_nonce: 1u64,
             search_editor: search_editor,
             title_editor: title_editor,
             note_editor: note_editor,
+            search_undo: Vec.new(),
+            title_undo: Vec.new(),
+            note_undo: Vec.new(),
             slider_dragging: false,
             slider_origin_x: 0.0,
             slider_track_w: 420.0,
@@ -656,6 +1325,7 @@ impl StarterAppPage {
             layout_compact: false,
             last_responsive_lw: 0.0,
             last_responsive_lh: 0.0,
+            list_slot_inner_w: 360.0,
             layout_runs: 0u64,
             style_evals: 0u64,
             paint_runs: 0u64,
@@ -706,6 +1376,10 @@ impl StarterAppPage {
         return page;
     }
 
+    pub fn is_disk_persistence_enabled(self^) -> bool {
+        return self.data_file_path.len() > 0;
+    }
+
     pub fn current_layout_env(self^) -> zui_abi.LayoutEnv {
         let sz = desktop.client_size_to_logical(self.viewport_w_px, self.viewport_h_px, self.dpi_scale);
         let lw = if sz.w >= 320.0 { sz.w } else { 1024.0 };
@@ -742,7 +1416,20 @@ impl StarterAppPage {
     }
 
     pub fn has_pending_draft(self^, task_id: u64) -> bool {
-        return self.find_draft_index(task_id) >= 0;
+        let didx = self.find_draft_index(task_id);
+        return didx >= 0 && self.drafts.as_slice()[didx].dirty;
+    }
+
+    pub fn list_slot_text_bytes(self^, slot_index: i64) -> [u8]^ {
+        let slots = self.list_slot_node_ids.as_slice();
+        if slot_index < 0 || slot_index >= slots.len() {
+            return "";
+        }
+        let nidx = self.tree.find_index_by_node_id(slots[slot_index]);
+        if nidx < 0 {
+            return "";
+        }
+        return self.tree.nodes.as_slice()[nidx].text.as_slice();
     }
 
     pub fn node_center_logical(self^, node_id: u64) -> Option<zui_abi.PointF> {
@@ -779,6 +1466,26 @@ impl StarterAppPage {
         self.status_banner = clone_bytes(msg);
     }
 
+    fn recompute_draft_dirty(self^) -> bool {
+        if self.selected_task_idx < 0 || self.selected_task_idx >= self.tasks.len() {
+            return false;
+        }
+        let t = self.tasks.as_slice()[self.selected_task_idx]^;
+        if !bytes_eq(self.title_editor.committed_bytes(), t.title.as_slice()) {
+            return true;
+        }
+        if !bytes_eq(self.note_editor.committed_bytes(), t.note.as_slice()) {
+            return true;
+        }
+        if self.draft_completed != t.completed {
+            return true;
+        }
+        if self.draft_priority != t.priority {
+            return true;
+        }
+        return false;
+    }
+
     fn find_draft_index(self^, task_id: u64) -> i64 {
         let ds = self.drafts.as_slice();
         var i: i64 = 0;
@@ -813,6 +1520,8 @@ impl StarterAppPage {
                     title_sel_end: d.title_sel_end,
                     note_sel_start: d.note_sel_start,
                     note_sel_end: d.note_sel_end,
+                    title_undo: clone_edit_history(d.title_undo.as_slice()),
+                    note_undo: clone_edit_history(d.note_undo.as_slice()),
                 });
             }
             i += 1;
@@ -842,6 +1551,14 @@ impl StarterAppPage {
         );
     }
 
+    fn capture_editor_snapshot(ed: zui_controls.SharedTextEditor^) -> FieldEditSnapshot {
+        return FieldEditSnapshot {
+            text: clone_bytes(ed.committed_bytes()),
+            sel_anchor: ed.sel_anchor(),
+            caret_byte: ed.caret_byte(),
+        };
+    }
+
     fn persist_current_draft(self~) {
         if self.selected_task_id == 0u64 {
             return;
@@ -861,6 +1578,8 @@ impl StarterAppPage {
             title_sel_end: self.title_editor.caret_byte(),
             note_sel_start: self.note_editor.sel_anchor(),
             note_sel_end: self.note_editor.caret_byte(),
+            title_undo: clone_edit_history(self.title_undo.as_slice()),
+            note_undo: clone_edit_history(self.note_undo.as_slice()),
         };
         let didx = self.find_draft_index(self.selected_task_id);
         if didx >= 0 {
@@ -889,6 +1608,8 @@ impl StarterAppPage {
             let t_sel_e = self.drafts.as_slice()[didx].title_sel_end;
             let n_sel_s = self.drafts.as_slice()[didx].note_sel_start;
             let n_sel_e = self.drafts.as_slice()[didx].note_sel_end;
+            let t_hist = clone_edit_history(self.drafts.as_slice()[didx].title_undo.as_slice());
+            let n_hist = clone_edit_history(self.drafts.as_slice()[didx].note_undo.as_slice());
 
             let _ = self.title_editor.set_text(title_copy.as_slice(), ts_ns);
             StarterAppPage.restore_editor_selection(self.title_editor~, t_sel_s, t_sel_e);
@@ -897,6 +1618,8 @@ impl StarterAppPage {
             self.draft_completed = comp;
             self.draft_priority = prio;
             self.draft_dirty = dirty;
+            self.title_undo = t_hist;
+            self.note_undo = n_hist;
             return;
         }
 
@@ -905,11 +1628,14 @@ impl StarterAppPage {
         let comp = self.tasks.as_slice()[task_idx].completed;
         let prio = self.tasks.as_slice()[task_idx].priority;
 
+        // Programmatic task load NEVER records into per-field local edit undo stacks!
         let _ = self.title_editor.set_text(title_copy.as_slice(), ts_ns);
         let _ = self.note_editor.set_text(note_copy.as_slice(), ts_ns);
         self.draft_completed = comp;
         self.draft_priority = prio;
         self.draft_dirty = false;
+        self.title_undo = Vec.new();
+        self.note_undo = Vec.new();
     }
 
     pub fn recompute_filter_and_sync_ui(self~, ts_ns: u64) {
@@ -955,9 +1681,43 @@ impl StarterAppPage {
         );
     }
 
+    fn list_label_col_budget(self^) -> i64 {
+        // CJK-wide=2 / ASCII=1 column budget:
+        //   - 100% DPI (slot inner ~362px) -> 64 cols (all default titles show in full)
+        //   - 125% DPI (slot inner ~294px) -> 51 cols (all default titles show in full)
+        //   - 150% DPI (slot inner ~241px) -> 36 cols (long titles truncate cleanly with "...")
+        if self.list_slot_inner_w >= 285.0 {
+            return i64(zui_abi.f64_floor((self.list_slot_inner_w - 14.0) / 5.4));
+        }
+        return zui_abi.i64_max(18, i64(zui_abi.f64_floor((self.list_slot_inner_w - 14.0) / 6.2)));
+    }
+
+    fn sync_list_slot_labels(self~) {
+        let max_cols = self.list_label_col_budget();
+        let slots = self.list_slot_node_ids.as_slice();
+        var s: i64 = 0;
+        while s < slots.len() {
+            let nid = slots[s];
+            let fidx = self.scroll_offset + s;
+            if fidx >= 0 && fidx < self.filtered_indices.len() {
+                let tidx = self.filtered_indices.as_slice()[fidx];
+                let is_sel = (tidx == self.selected_task_idx);
+                let lbl = self.tasks.as_slice()[tidx].format_list_label_for_cols(is_sel, max_cols);
+                let _ = self.tree.set_node_hidden(nid, false);
+                let _ = self.tree.set_node_text(nid, lbl.as_slice());
+                let _ = self.tree.set_node_selected(nid, is_sel);
+            } else {
+                let _ = self.tree.set_node_hidden(nid, true);
+                let _ = self.tree.set_node_selected(nid, false);
+            }
+            s += 1;
+        }
+    }
+
     pub fn sync_ui_nodes(self~) {
-        // 1. Toolbar controls
-        let _ = self.tree.set_node_text(self.search_input_node_id, self.search_editor.committed_bytes());
+        // 1. Toolbar controls (use display_text_bytes so live IME preedit renders inline)
+        let search_disp = self.search_editor.display_text_bytes();
+        let _ = self.tree.set_node_text(self.search_input_node_id, search_disp.as_slice());
         self.tree.set_node_selection(
             self.search_input_node_id,
             self.search_editor.sel_anchor(),
@@ -973,7 +1733,7 @@ impl StarterAppPage {
         append_bytes(badge~, " 项");
         let _ = self.tree.set_node_text(self.count_badge_node_id, badge.as_slice());
 
-        // 2. List summary & visible item slots
+        // 2. List summary & visible item slots (with DPI-width-aware UTF-8 ellipsis truncation)
         var summary: Vec<u8> = Vec.new();
         let q = self.search_editor.committed_bytes();
         if q.len() == 0 {
@@ -988,27 +1748,9 @@ impl StarterAppPage {
             append_bytes(summary~, " 项");
         }
         let _ = self.tree.set_node_text(self.list_summary_node_id, summary.as_slice());
+        self.sync_list_slot_labels();
 
-        let slots = self.list_slot_node_ids.as_slice();
-        var s: i64 = 0;
-        while s < slots.len() {
-            let nid = slots[s];
-            let fidx = self.scroll_offset + s;
-            if fidx >= 0 && fidx < self.filtered_indices.len() {
-                let tidx = self.filtered_indices.as_slice()[fidx];
-                let is_sel = (tidx == self.selected_task_idx);
-                let lbl = self.tasks.as_slice()[tidx].format_list_label(is_sel);
-                let _ = self.tree.set_node_hidden(nid, false);
-                let _ = self.tree.set_node_text(nid, lbl.as_slice());
-                let _ = self.tree.set_node_selected(nid, is_sel);
-            } else {
-                let _ = self.tree.set_node_hidden(nid, true);
-                let _ = self.tree.set_node_selected(nid, false);
-            }
-            s += 1;
-        }
-
-        // 3. Detail form
+        // 3. Detail form (always shows full untruncated title & note!)
         var d_hdr: Vec<u8> = Vec.new();
         append_bytes(d_hdr~, "任务详情编辑 · ");
         if self.selected_task_idx >= 0 && self.selected_task_idx < self.tasks.len() {
@@ -1021,13 +1763,15 @@ impl StarterAppPage {
         }
         let _ = self.tree.set_node_text(self.detail_header_node_id, d_hdr.as_slice());
 
-        let _ = self.tree.set_node_text(self.title_input_node_id, self.title_editor.committed_bytes());
+        let title_disp = self.title_editor.display_text_bytes();
+        let _ = self.tree.set_node_text(self.title_input_node_id, title_disp.as_slice());
         self.tree.set_node_selection(
             self.title_input_node_id,
             self.title_editor.sel_anchor(),
             self.title_editor.caret_byte(),
         );
-        let _ = self.tree.set_node_text(self.note_input_node_id, self.note_editor.committed_bytes());
+        let note_disp = self.note_editor.display_text_bytes();
+        let _ = self.tree.set_node_text(self.note_input_node_id, note_disp.as_slice());
         self.tree.set_node_selection(
             self.note_input_node_id,
             self.note_editor.sel_anchor(),
@@ -1068,7 +1812,11 @@ impl StarterAppPage {
             var mbody: Vec<u8> = Vec.new();
             append_bytes(mbody~, "确认将任务 ");
             append_bytes(mbody~, self.tasks.as_slice()[self.selected_task_idx].code.as_slice());
-            append_bytes(mbody~, " 标记为已复核？（内存操作，按 Esc 或取消恢复焦点）");
+            if self.is_disk_persistence_enabled() {
+                append_bytes(mbody~, " 标记为已复核？（按 Esc 或取消恢复焦点）");
+            } else {
+                append_bytes(mbody~, " 标记为已复核？（内存操作，按 Esc 或取消恢复焦点）");
+            }
             let _ = self.tree.set_node_text(self.modal_body_node_id, mbody.as_slice());
         }
 
@@ -1077,8 +1825,16 @@ impl StarterAppPage {
     }
 
     // ========================================================================
-    // 6. Business Actions
+    // 6. Business Actions & Isolated Local Edit Undo
     // ========================================================================
+
+    fn append_persistence_mode_suffix(self^, msg: Vec<u8>~) {
+        if self.is_disk_persistence_enabled() {
+            append_bytes(msg, " · 磁盘持久化模式");
+        } else {
+            append_bytes(msg, " · 当前为内存事务保存，未写磁盘");
+        }
+    }
 
     pub fn select_task_index(self~, task_idx: i64, ts_ns: u64) -> bool {
         if task_idx < 0 || task_idx >= self.tasks.len() {
@@ -1090,7 +1846,7 @@ impl StarterAppPage {
             return false;
         }
 
-        // Switching to a different task: persist outgoing draft, then restore target draft (or committed item).
+        // Switching to a different task: persist outgoing draft & local undo stacks, then restore target.
         self.persist_current_draft();
         self.load_task_into_draft(task_idx, ts_ns);
 
@@ -1100,7 +1856,7 @@ impl StarterAppPage {
         if self.draft_dirty {
             append_bytes(msg~, "（已恢复未保存草稿）");
         }
-        append_bytes(msg~, " · 当前为内存事务保存，未写磁盘");
+        self.append_persistence_mode_suffix(msg~);
         self.set_status_banner(msg.as_slice());
         self.sync_ui_nodes();
         return true;
@@ -1131,11 +1887,14 @@ impl StarterAppPage {
 
     pub fn toggle_theme(self~) {
         self.dark_theme = !self.dark_theme;
+        var msg: Vec<u8> = Vec.new();
         if self.dark_theme {
-            self.set_status_banner("已切换为深色主题 · 当前为内存事务保存，未写磁盘");
+            append_bytes(msg~, "已切换为深色主题");
         } else {
-            self.set_status_banner("已切换为浅色主题 · 当前为内存事务保存，未写磁盘");
+            append_bytes(msg~, "已切换为浅色主题");
         }
+        self.append_persistence_mode_suffix(msg~);
+        self.set_status_banner(msg.as_slice());
         self.sync_ui_nodes();
     }
 
@@ -1156,7 +1915,7 @@ impl StarterAppPage {
             id,
             code.as_slice(),
             title.as_slice(),
-            "新建内存任务，可直接在右侧编辑并保存",
+            "新建任务，可直接在右侧编辑并保存",
             "P1",
             false,
             72,
@@ -1164,24 +1923,32 @@ impl StarterAppPage {
         self.tasks.push(item);
         // Clear search filter so the newly created item is immediately visible
         let _ = self.search_editor.set_text("", ts_ns);
+        self.search_undo.clear();
         let new_idx = self.tasks.len() - 1;
         self.load_task_into_draft(new_idx, ts_ns);
         self.recompute_filter_and_sync_ui(ts_ns);
         if self.filtered_indices.len() > visible_slot_count() {
             self.scroll_offset = self.filtered_indices.len() - visible_slot_count();
         }
-        self.set_status_banner("已新建任务（内存态）· 当前为内存事务保存，未写磁盘");
+        var msg: Vec<u8> = Vec.new();
+        append_bytes(msg~, "已新建任务");
+        self.append_persistence_mode_suffix(msg~);
+        self.set_status_banner(msg.as_slice());
         self.sync_ui_nodes();
     }
 
     pub fn toggle_draft_completed(self~) {
         self.draft_completed = !self.draft_completed;
-        self.draft_dirty = true;
+        self.draft_dirty = self.recompute_draft_dirty();
+        let save_hint = if self.is_disk_persistence_enabled() { "保存修改（磁盘）" } else { "保存修改（内存）" };
+        var msg: Vec<u8> = Vec.new();
         if self.draft_completed {
-            self.set_status_banner("状态草稿已改为「已完成」· 请点击保存修改（内存）");
+            append_bytes(msg~, "状态草稿已改为「已完成」· 请点击");
         } else {
-            self.set_status_banner("状态草稿已改为「进行中」· 请点击保存修改（内存）");
+            append_bytes(msg~, "状态草稿已改为「进行中」· 请点击");
         }
+        append_bytes(msg~, save_hint);
+        self.set_status_banner(msg.as_slice());
         self.sync_ui_nodes();
     }
 
@@ -1189,9 +1956,22 @@ impl StarterAppPage {
         let clamped = zui_abi.i64_clamp(prio, 0, 100);
         if clamped != self.draft_priority {
             self.draft_priority = clamped;
-            self.draft_dirty = true;
+            self.draft_dirty = self.recompute_draft_dirty();
             self.sync_ui_nodes();
         }
+    }
+
+    fn persist_tasks_to_disk_if_enabled(self~) -> bool {
+        if !self.is_disk_persistence_enabled() {
+            return true;
+        }
+        self.disk_write_nonce += 1u64;
+        let encoded = serialize_starter_tasks_v1(self.tasks.as_slice(), self.next_task_id);
+        return atomic_write_starter_file(
+            self.data_file_path.as_slice(),
+            encoded.as_slice(),
+            self.disk_write_nonce,
+        );
     }
 
     pub fn save_draft_in_memory(self~) -> bool {
@@ -1201,13 +1981,6 @@ impl StarterAppPage {
         let tidx = self.selected_task_idx;
         let saved_tid = u64(self.tasks.as_slice()[tidx].id);
         let prev = self.tasks.as_slice()[tidx].clone_item();
-        self.undo_stack.push(SavedTaskSnapshot {
-            task_index: tidx,
-            title: prev.title,
-            note: prev.note,
-            completed: prev.completed,
-            priority: prev.priority,
-        });
 
         let new_title = clone_bytes(self.title_editor.committed_bytes());
         let new_note = clone_bytes(self.note_editor.committed_bytes());
@@ -1224,10 +1997,42 @@ impl StarterAppPage {
         self.tasks.as_mut_slice()[tidx].completed = self.draft_completed;
         self.tasks.as_mut_slice()[tidx].priority = self.draft_priority;
         self.tasks.as_mut_slice()[tidx].tag = new_tag;
+
+        if self.is_disk_persistence_enabled() {
+            if !self.persist_tasks_to_disk_if_enabled() {
+                // Disk write failed: rollback in-memory task commit and preserve user's unsaved draft!
+                self.tasks.as_mut_slice()[tidx] = prev;
+                self.draft_dirty = self.recompute_draft_dirty();
+                var err_msg: Vec<u8> = Vec.new();
+                append_bytes(err_msg~, "原子保存失败（原文件未改动）：");
+                append_bytes(err_msg~, self.data_file_path.as_slice());
+                self.set_status_banner(err_msg.as_slice());
+                self.sync_ui_nodes();
+                return false;
+            }
+        }
+
+        self.undo_stack.push(SavedTaskSnapshot {
+            task_index: tidx,
+            title: prev.title,
+            note: prev.note,
+            completed: prev.completed,
+            priority: prev.priority,
+        });
         self.remove_draft_for_task(saved_tid);
+        self.title_undo.clear();
+        self.note_undo.clear();
         self.draft_dirty = false;
         self.save_count += 1u64;
-        self.set_status_banner("已保存修改 · 当前为内存事务保存，未写磁盘");
+
+        if self.is_disk_persistence_enabled() {
+            var ok_msg: Vec<u8> = Vec.new();
+            append_bytes(ok_msg~, "已原子保存到磁盘：");
+            append_bytes(ok_msg~, self.data_file_path.as_slice());
+            self.set_status_banner(ok_msg.as_slice());
+        } else {
+            self.set_status_banner("已保存修改 · 当前为内存事务保存，未写磁盘");
+        }
         // Re-sync filter results while keeping selected_task_id stable if visible
         // (and preserving any other tasks' pending drafts cleanly).
         self.recompute_filter_and_sync_ui(0u64);
@@ -1235,40 +2040,164 @@ impl StarterAppPage {
     }
 
     pub fn undo_last_memory_save(self~, ts_ns: u64) -> bool {
+        if self.undo_stack.len() == 0 {
+            var msg: Vec<u8> = Vec.new();
+            append_bytes(msg~, "无可撤销的保存快照");
+            self.append_persistence_mode_suffix(msg~);
+            self.set_status_banner(msg.as_slice());
+            self.sync_ui_nodes();
+            return false;
+        }
+
+        // Peek BEFORE popping: protect any newer unsaved draft on the target task!
+        let top_idx = self.undo_stack.len() - 1;
+        let target_task_idx = self.undo_stack.as_slice()[top_idx].task_index;
+        if target_task_idx < 0 || target_task_idx >= self.tasks.len() {
+            let _ = self.undo_stack.pop();
+            return false;
+        }
+        let target_tid = u64(self.tasks.as_slice()[target_task_idx].id);
+        let target_has_unsaved_draft = if target_tid == self.selected_task_id {
+            self.draft_dirty
+        } else {
+            self.has_pending_draft(target_tid)
+        };
+        if target_has_unsaved_draft {
+            var protect_msg: Vec<u8> = Vec.new();
+            append_bytes(protect_msg~, "任务 ");
+            append_bytes(protect_msg~, self.tasks.as_slice()[target_task_idx].code.as_slice());
+            append_bytes(protect_msg~, " 存在未保存草稿，已保护草稿未覆盖");
+            self.set_status_banner(protect_msg.as_slice());
+            self.sync_ui_nodes();
+            return false;
+        }
+
         self.undo_stack.pop() match {
             Option.None() => {
-                self.set_status_banner("无可撤销的内存快照 · 当前为内存事务保存，未写磁盘");
-                self.sync_ui_nodes();
                 return false;
             }
             Option.Some(snap) => {
-                if snap.task_index >= 0 && snap.task_index < self.tasks.len() {
-                    let snap_tid = u64(self.tasks.as_slice()[snap.task_index].id);
-                    if snap_tid != self.selected_task_id {
-                        self.persist_current_draft();
+                let prev_committed = self.tasks.as_slice()[snap.task_index].clone_item();
+                let restored_tag = if snap.priority >= 80 {
+                    clone_bytes("P0")
+                } else if snap.priority >= 60 {
+                    clone_bytes("P1")
+                } else {
+                    clone_bytes("P2")
+                };
+                self.tasks.as_mut_slice()[snap.task_index].title = clone_bytes(snap.title.as_slice());
+                self.tasks.as_mut_slice()[snap.task_index].note = clone_bytes(snap.note.as_slice());
+                self.tasks.as_mut_slice()[snap.task_index].completed = snap.completed;
+                self.tasks.as_mut_slice()[snap.task_index].priority = snap.priority;
+                self.tasks.as_mut_slice()[snap.task_index].tag = restored_tag;
+
+                if self.is_disk_persistence_enabled() {
+                    if !self.persist_tasks_to_disk_if_enabled() {
+                        // Rollback undo & restore undo_stack entry if atomic disk write fails!
+                        self.tasks.as_mut_slice()[snap.task_index] = prev_committed;
+                        self.undo_stack.push(snap);
+                        var err_msg: Vec<u8> = Vec.new();
+                        append_bytes(err_msg~, "撤销写盘失败（原文件未改动）：");
+                        append_bytes(err_msg~, self.data_file_path.as_slice());
+                        self.set_status_banner(err_msg.as_slice());
+                        self.sync_ui_nodes();
+                        return false;
                     }
-                    let restored_tag = if snap.priority >= 80 {
-                        clone_bytes("P0")
-                    } else if snap.priority >= 60 {
-                        clone_bytes("P1")
-                    } else {
-                        clone_bytes("P2")
-                    };
-                    self.tasks.as_mut_slice()[snap.task_index].title = snap.title;
-                    self.tasks.as_mut_slice()[snap.task_index].note = snap.note;
-                    self.tasks.as_mut_slice()[snap.task_index].completed = snap.completed;
-                    self.tasks.as_mut_slice()[snap.task_index].priority = snap.priority;
-                    self.tasks.as_mut_slice()[snap.task_index].tag = restored_tag;
-                    self.remove_draft_for_task(snap_tid);
-                    self.load_task_into_draft(snap.task_index, ts_ns);
-                    self.undo_count += 1u64;
+                }
+
+                if target_tid != self.selected_task_id {
+                    self.persist_current_draft();
+                }
+                self.remove_draft_for_task(target_tid);
+                self.load_task_into_draft(snap.task_index, ts_ns);
+                self.undo_count += 1u64;
+                if self.is_disk_persistence_enabled() {
+                    var ok_msg: Vec<u8> = Vec.new();
+                    append_bytes(ok_msg~, "已撤销至上一快照并原子保存到磁盘：");
+                    append_bytes(ok_msg~, self.data_file_path.as_slice());
+                    self.set_status_banner(ok_msg.as_slice());
+                } else {
                     self.set_status_banner("已撤销至上一内存快照 · 当前为内存事务保存，未写磁盘");
+                }
+                self.recompute_filter_and_sync_ui(ts_ns);
+                return true;
+            }
+        };
+    }
+
+    fn undo_focused_field_edit(self~, fnid: u64, ts_ns: u64) -> bool {
+        if fnid == self.search_input_node_id {
+            if self.search_editor.has_preedit() {
+                let _ = self.search_editor.cancel_ime_preedit();
+                self.sync_ui_nodes();
+                return true;
+            }
+            self.search_undo.pop() match {
+                Option.Some(snap) => {
+                    let _ = self.search_editor.set_text(snap.text.as_slice(), ts_ns);
+                    StarterAppPage.restore_editor_selection(self.search_editor~, snap.sel_anchor, snap.caret_byte);
+                    self.set_status_banner("已撤销搜索框本地编辑");
                     self.recompute_filter_and_sync_ui(ts_ns);
                     return true;
                 }
-                return false;
+                Option.None() => {
+                    self.set_status_banner("搜索框无可撤销编辑");
+                    self.sync_ui_nodes();
+                    return false;
+                }
+            };
+        }
+        if fnid == self.title_input_node_id {
+            if self.title_editor.has_preedit() {
+                let _ = self.title_editor.cancel_ime_preedit();
+                self.sync_ui_nodes();
+                return true;
             }
-        };
+            self.title_undo.pop() match {
+                Option.Some(snap) => {
+                    let _ = self.title_editor.set_text(snap.text.as_slice(), ts_ns);
+                    StarterAppPage.restore_editor_selection(self.title_editor~, snap.sel_anchor, snap.caret_byte);
+                    self.draft_dirty = self.recompute_draft_dirty();
+                    if !self.draft_dirty {
+                        self.remove_draft_for_task(self.selected_task_id);
+                    }
+                    self.set_status_banner("已撤销标题输入框本地编辑");
+                    self.sync_ui_nodes();
+                    return true;
+                }
+                Option.None() => {
+                    self.set_status_banner("标题输入框无可撤销编辑");
+                    self.sync_ui_nodes();
+                    return false;
+                }
+            };
+        }
+        if fnid == self.note_input_node_id {
+            if self.note_editor.has_preedit() {
+                let _ = self.note_editor.cancel_ime_preedit();
+                self.sync_ui_nodes();
+                return true;
+            }
+            self.note_undo.pop() match {
+                Option.Some(snap) => {
+                    let _ = self.note_editor.set_text(snap.text.as_slice(), ts_ns);
+                    StarterAppPage.restore_editor_selection(self.note_editor~, snap.sel_anchor, snap.caret_byte);
+                    self.draft_dirty = self.recompute_draft_dirty();
+                    if !self.draft_dirty {
+                        self.remove_draft_for_task(self.selected_task_id);
+                    }
+                    self.set_status_banner("已撤销备注输入框本地编辑");
+                    self.sync_ui_nodes();
+                    return true;
+                }
+                Option.None() => {
+                    self.set_status_banner("备注输入框无可撤销编辑");
+                    self.sync_ui_nodes();
+                    return false;
+                }
+            };
+        }
+        return false;
     }
 
     pub fn open_confirm_modal(self~) {
@@ -1291,9 +2220,22 @@ impl StarterAppPage {
         if confirmed {
             self.modal_confirm_count += 1u64;
             if self.selected_task_idx >= 0 && self.selected_task_idx < self.tasks.len() {
+                let prev_rev = self.tasks.as_slice()[self.selected_task_idx].reviewed;
                 self.tasks.as_mut_slice()[self.selected_task_idx].reviewed = true;
+                if self.is_disk_persistence_enabled() {
+                    if !self.persist_tasks_to_disk_if_enabled() {
+                        self.tasks.as_mut_slice()[self.selected_task_idx].reviewed = prev_rev;
+                        self.set_status_banner("确认复核写盘失败（原文件未改动）");
+                    } else {
+                        var ok_msg: Vec<u8> = Vec.new();
+                        append_bytes(ok_msg~, "确认弹层已执行 · 已原子保存到磁盘：");
+                        append_bytes(ok_msg~, self.data_file_path.as_slice());
+                        self.set_status_banner(ok_msg.as_slice());
+                    }
+                } else {
+                    self.set_status_banner("确认弹层已执行 · 焦点已返回触发按钮（当前为内存事务保存，未写磁盘）");
+                }
             }
-            self.set_status_banner("确认弹层已执行 · 焦点已返回触发按钮（当前为内存事务保存，未写磁盘）");
         } else {
             self.modal_cancel_count += 1u64;
             self.set_status_banner("已关闭确认弹层 · 焦点已返回触发按钮");
@@ -1319,6 +2261,7 @@ impl StarterAppPage {
         }
         if action_id == act_clear_filter() {
             let _ = self.search_editor.set_text("", ts_ns);
+            self.search_undo.clear();
             self.recompute_filter_and_sync_ui(ts_ns);
             self.set_status_banner("已清空搜索筛选条件");
             self.sync_ui_nodes();
@@ -1502,6 +2445,8 @@ impl StarterAppPage {
             let _ = self.tree.set_node_dynamic_style(slots[si], zui_style.DynamicStyleParams.with_size(lp_inner_w, slot_h));
             si += 1;
         }
+        self.list_slot_inner_w = lp_inner_w;
+        self.sync_list_slot_labels();
 
         // Right pane children
         let rp_inset = if compact { 14.0 } else { 26.0 };
@@ -1576,6 +2521,37 @@ impl StarterAppPage {
         let frac = zui_abi.f64_clamp((lx - self.slider_origin_x) / track_w, 0.0, 1.0);
         let prio = i64(zui_abi.f64_round(frac * 100.0));
         self.set_draft_priority(prio);
+    }
+
+    fn estimate_caret_logical_for_input(self^, node_id: u64, ed: zui_controls.SharedTextEditor^) -> Option<zui_abi.PointF> {
+        let nidx = self.tree.find_index_by_node_id(node_id);
+        if nidx < 0 {
+            return Option.<zui_abi.PointF>.None();
+        }
+        let nd = self.tree.nodes.as_slice()[nidx]^;
+        if nd.hidden || nd.rect.is_empty() {
+            return Option.<zui_abi.PointF>.None();
+        }
+        let font_sz = if self.layout_compact { 12.0 } else { 13.0 };
+        let disp = ed.display_text_bytes();
+        let dslice = disp.as_slice();
+        let limit = zui_abi.i64_clamp(ed.caret_byte(), 0, dslice.len());
+        var advance_x: f64 = 0.0;
+        var at: i64 = 0;
+        while at < limit {
+            let sc = utf8.decode(dslice, at);
+            if sc.status == 1 && sc.next > at {
+                advance_x += zui_text.FontRegistry.procedural_advance(u32(sc.value), font_sz);
+                at = sc.next;
+            } else {
+                advance_x += font_sz * 0.56;
+                at += 1;
+            }
+        }
+        let pad_x = if self.layout_compact { 6.0 } else { 8.0 };
+        let cx = zui_abi.f64_clamp(nd.rect.x + pad_x + advance_x, nd.rect.x + pad_x, nd.rect.right() - 4.0);
+        let cy = nd.rect.bottom();
+        return Option.<zui_abi.PointF>.Some(zui_abi.PointF.new(cx, cy));
     }
 
     pub fn handle_desktop_event(self~, ev: desktop.DesktopInputEvent) -> desktop.DesktopEventOutcome {
@@ -1696,6 +2672,10 @@ impl StarterAppPage {
 
                 // 2. If a TextInput is focused, handle cursor/editing keys on its SharedTextEditor!
                 let fnid = self.focus.focused_node_id;
+                let is_text_focused =
+                    fnid == self.search_input_node_id
+                    || fnid == self.title_input_node_id
+                    || fnid == self.note_input_node_id;
                 let is_backspace = ke.intent match { zui_abi.KeyIntent.Backspace => true, _ => false };
                 let is_delete = ke.intent match { zui_abi.KeyIntent.Delete => true, _ => false };
                 let is_left = ke.intent match { zui_abi.KeyIntent.ArrowLeft => true, _ => false };
@@ -1703,30 +2683,47 @@ impl StarterAppPage {
                 let is_home = ke.intent match { zui_abi.KeyIntent.Home => true, _ => false };
                 let is_end = ke.intent match { zui_abi.KeyIntent.End => true, _ => false };
 
-                if fnid == self.search_input_node_id || fnid == self.title_input_node_id || fnid == self.note_input_node_id {
+                if is_text_focused {
                     if is_backspace || is_delete || is_left || is_right || is_home || is_end {
                         if fnid == self.search_input_node_id {
-                            if is_backspace { let _ = self.search_editor.backspace_grapheme(self.unicode^, ke.timestamp_ns); }
-                            else if is_delete { let _ = self.search_editor.delete_grapheme_forward(self.unicode^, ke.timestamp_ns); }
-                            else if is_left { self.search_editor.move_caret(-1, ke.modifiers.shift, self.unicode^); }
+                            if is_backspace || is_delete {
+                                let before = StarterAppPage.capture_editor_snapshot(self.search_editor^);
+                                if is_backspace { let _ = self.search_editor.backspace_grapheme(self.unicode^, ke.timestamp_ns); }
+                                else { let _ = self.search_editor.delete_grapheme_forward(self.unicode^, ke.timestamp_ns); }
+                                if !bytes_eq(before.text.as_slice(), self.search_editor.committed_bytes()) {
+                                    push_edit_snapshot(self.search_undo~, before);
+                                }
+                            } else if is_left { self.search_editor.move_caret(-1, ke.modifiers.shift, self.unicode^); }
                             else if is_right { self.search_editor.move_caret(1, ke.modifiers.shift, self.unicode^); }
                             else if is_home { self.search_editor.move_caret_to_edge(false, ke.modifiers.shift); }
                             else if is_end { self.search_editor.move_caret_to_edge(true, ke.modifiers.shift); }
                             self.recompute_filter_and_sync_ui(ke.timestamp_ns);
                             return desktop.DesktopEventOutcome.redraw();
                         } else if fnid == self.title_input_node_id {
-                            if is_backspace { let _ = self.title_editor.backspace_grapheme(self.unicode^, ke.timestamp_ns); self.draft_dirty = true; }
-                            else if is_delete { let _ = self.title_editor.delete_grapheme_forward(self.unicode^, ke.timestamp_ns); self.draft_dirty = true; }
-                            else if is_left { self.title_editor.move_caret(-1, ke.modifiers.shift, self.unicode^); }
+                            if is_backspace || is_delete {
+                                let before = StarterAppPage.capture_editor_snapshot(self.title_editor^);
+                                if is_backspace { let _ = self.title_editor.backspace_grapheme(self.unicode^, ke.timestamp_ns); }
+                                else { let _ = self.title_editor.delete_grapheme_forward(self.unicode^, ke.timestamp_ns); }
+                                if !bytes_eq(before.text.as_slice(), self.title_editor.committed_bytes()) {
+                                    push_edit_snapshot(self.title_undo~, before);
+                                    self.draft_dirty = self.recompute_draft_dirty();
+                                }
+                            } else if is_left { self.title_editor.move_caret(-1, ke.modifiers.shift, self.unicode^); }
                             else if is_right { self.title_editor.move_caret(1, ke.modifiers.shift, self.unicode^); }
                             else if is_home { self.title_editor.move_caret_to_edge(false, ke.modifiers.shift); }
                             else if is_end { self.title_editor.move_caret_to_edge(true, ke.modifiers.shift); }
                             self.sync_ui_nodes();
                             return desktop.DesktopEventOutcome.redraw();
                         } else {
-                            if is_backspace { let _ = self.note_editor.backspace_grapheme(self.unicode^, ke.timestamp_ns); self.draft_dirty = true; }
-                            else if is_delete { let _ = self.note_editor.delete_grapheme_forward(self.unicode^, ke.timestamp_ns); self.draft_dirty = true; }
-                            else if is_left { self.note_editor.move_caret(-1, ke.modifiers.shift, self.unicode^); }
+                            if is_backspace || is_delete {
+                                let before = StarterAppPage.capture_editor_snapshot(self.note_editor^);
+                                if is_backspace { let _ = self.note_editor.backspace_grapheme(self.unicode^, ke.timestamp_ns); }
+                                else { let _ = self.note_editor.delete_grapheme_forward(self.unicode^, ke.timestamp_ns); }
+                                if !bytes_eq(before.text.as_slice(), self.note_editor.committed_bytes()) {
+                                    push_edit_snapshot(self.note_undo~, before);
+                                    self.draft_dirty = self.recompute_draft_dirty();
+                                }
+                            } else if is_left { self.note_editor.move_caret(-1, ke.modifiers.shift, self.unicode^); }
                             else if is_right { self.note_editor.move_caret(1, ke.modifiers.shift, self.unicode^); }
                             else if is_home { self.note_editor.move_caret_to_edge(false, ke.modifiers.shift); }
                             else if is_end { self.note_editor.move_caret_to_edge(true, ke.modifiers.shift); }
@@ -1746,10 +2743,18 @@ impl StarterAppPage {
                     }
                 }
 
-                // 4. Ctrl+Z undo shortcut
+                // 4. Ctrl+Z undo shortcut:
+                //    - When focus is inside ANY TextInput: STRICTLY isolated to that `(task_id, field)`
+                //      local edit history (NEVER pops global business `undo_stack`, NEVER switches tasks,
+                //      and NEVER deletes/overwrites another task's unsaved draft!).
+                //    - When NO TextInput is focused: invokes draft-protected business save undo.
                 let is_undo = ke.intent match { zui_abi.KeyIntent.Undo => true, _ => false };
                 if is_undo && !self.modal_open {
-                    let _ = self.undo_last_memory_save(ke.timestamp_ns);
+                    if is_text_focused {
+                        let _ = self.undo_focused_field_edit(fnid, ke.timestamp_ns);
+                    } else {
+                        let _ = self.undo_last_memory_save(ke.timestamp_ns);
+                    }
                     return desktop.DesktopEventOutcome.redraw();
                 }
 
@@ -1767,19 +2772,109 @@ impl StarterAppPage {
                 }
                 let fnid = self.focus.focused_node_id;
                 if fnid == self.search_input_node_id {
+                    let before = StarterAppPage.capture_editor_snapshot(self.search_editor^);
                     let _ = self.search_editor.insert_text(utf8_bytes.as_slice(), 0u64);
+                    if !bytes_eq(before.text.as_slice(), self.search_editor.committed_bytes()) {
+                        push_edit_snapshot(self.search_undo~, before);
+                    }
                     self.recompute_filter_and_sync_ui(0u64);
                     return desktop.DesktopEventOutcome.redraw();
                 }
                 if fnid == self.title_input_node_id {
+                    let before = StarterAppPage.capture_editor_snapshot(self.title_editor^);
                     let _ = self.title_editor.insert_text(utf8_bytes.as_slice(), 0u64);
-                    self.draft_dirty = true;
+                    if !bytes_eq(before.text.as_slice(), self.title_editor.committed_bytes()) {
+                        push_edit_snapshot(self.title_undo~, before);
+                    }
+                    self.draft_dirty = self.recompute_draft_dirty();
                     self.sync_ui_nodes();
                     return desktop.DesktopEventOutcome.redraw();
                 }
                 if fnid == self.note_input_node_id {
+                    let before = StarterAppPage.capture_editor_snapshot(self.note_editor^);
                     let _ = self.note_editor.insert_text(utf8_bytes.as_slice(), 0u64);
-                    self.draft_dirty = true;
+                    if !bytes_eq(before.text.as_slice(), self.note_editor.committed_bytes()) {
+                        push_edit_snapshot(self.note_undo~, before);
+                    }
+                    self.draft_dirty = self.recompute_draft_dirty();
+                    self.sync_ui_nodes();
+                    return desktop.DesktopEventOutcome.redraw();
+                }
+                return desktop.DesktopEventOutcome.ignored();
+            }
+            desktop.DesktopInputEvent.ImePreedit(preedit_utf8, cursor_byte) => {
+                if self.modal_open {
+                    return desktop.DesktopEventOutcome.ignored();
+                }
+                let fnid = self.focus.focused_node_id;
+                if fnid == self.search_input_node_id {
+                    let _ = self.search_editor.set_ime_preedit(preedit_utf8.as_slice(), cursor_byte);
+                    self.sync_ui_nodes();
+                    return desktop.DesktopEventOutcome.redraw();
+                }
+                if fnid == self.title_input_node_id {
+                    let _ = self.title_editor.set_ime_preedit(preedit_utf8.as_slice(), cursor_byte);
+                    self.sync_ui_nodes();
+                    return desktop.DesktopEventOutcome.redraw();
+                }
+                if fnid == self.note_input_node_id {
+                    let _ = self.note_editor.set_ime_preedit(preedit_utf8.as_slice(), cursor_byte);
+                    self.sync_ui_nodes();
+                    return desktop.DesktopEventOutcome.redraw();
+                }
+                return desktop.DesktopEventOutcome.ignored();
+            }
+            desktop.DesktopInputEvent.ImeCommit(commit_utf8) => {
+                if self.modal_open || commit_utf8.len() == 0 {
+                    return desktop.DesktopEventOutcome.ignored();
+                }
+                let fnid = self.focus.focused_node_id;
+                if fnid == self.search_input_node_id {
+                    let before = StarterAppPage.capture_editor_snapshot(self.search_editor^);
+                    let _ = self.search_editor.commit_ime_preedit(commit_utf8.as_slice(), 0u64);
+                    if !bytes_eq(before.text.as_slice(), self.search_editor.committed_bytes()) {
+                        push_edit_snapshot(self.search_undo~, before);
+                    }
+                    self.recompute_filter_and_sync_ui(0u64);
+                    return desktop.DesktopEventOutcome.redraw();
+                }
+                if fnid == self.title_input_node_id {
+                    let before = StarterAppPage.capture_editor_snapshot(self.title_editor^);
+                    let _ = self.title_editor.commit_ime_preedit(commit_utf8.as_slice(), 0u64);
+                    if !bytes_eq(before.text.as_slice(), self.title_editor.committed_bytes()) {
+                        push_edit_snapshot(self.title_undo~, before);
+                    }
+                    self.draft_dirty = self.recompute_draft_dirty();
+                    self.sync_ui_nodes();
+                    return desktop.DesktopEventOutcome.redraw();
+                }
+                if fnid == self.note_input_node_id {
+                    let before = StarterAppPage.capture_editor_snapshot(self.note_editor^);
+                    let _ = self.note_editor.commit_ime_preedit(commit_utf8.as_slice(), 0u64);
+                    if !bytes_eq(before.text.as_slice(), self.note_editor.committed_bytes()) {
+                        push_edit_snapshot(self.note_undo~, before);
+                    }
+                    self.draft_dirty = self.recompute_draft_dirty();
+                    self.sync_ui_nodes();
+                    return desktop.DesktopEventOutcome.redraw();
+                }
+                return desktop.DesktopEventOutcome.ignored();
+            }
+            desktop.DesktopInputEvent.ImeCancel => {
+                var changed = false;
+                if self.search_editor.has_preedit() {
+                    let _ = self.search_editor.cancel_ime_preedit();
+                    changed = true;
+                }
+                if self.title_editor.has_preedit() {
+                    let _ = self.title_editor.cancel_ime_preedit();
+                    changed = true;
+                }
+                if self.note_editor.has_preedit() {
+                    let _ = self.note_editor.cancel_ime_preedit();
+                    changed = true;
+                }
+                if changed {
                     self.sync_ui_nodes();
                     return desktop.DesktopEventOutcome.redraw();
                 }
@@ -1867,7 +2962,27 @@ impl StarterAppPage {
         self.paint_runs += 1u64;
         self.dirty_paint = false;
 
-        return desktop.DesktopRenderOutput.new(surf, self.layout_runs, self.style_evals);
+        var rout = desktop.DesktopRenderOutput.new(surf, self.layout_runs, self.style_evals);
+        if !self.modal_open {
+            let fnid = self.focus.focused_node_id;
+            if fnid == self.search_input_node_id {
+                self.estimate_caret_logical_for_input(fnid, self.search_editor^) match {
+                    Option.Some(pt) => { rout.set_ime_caret(true, pt.x, pt.y); }
+                    Option.None() => {}
+                };
+            } else if fnid == self.title_input_node_id {
+                self.estimate_caret_logical_for_input(fnid, self.title_editor^) match {
+                    Option.Some(pt) => { rout.set_ime_caret(true, pt.x, pt.y); }
+                    Option.None() => {}
+                };
+            } else if fnid == self.note_input_node_id {
+                self.estimate_caret_logical_for_input(fnid, self.note_editor^) match {
+                    Option.Some(pt) => { rout.set_ime_caret(true, pt.x, pt.y); }
+                    Option.None() => {}
+                };
+            }
+        }
+        return rout;
     }
 
     // ========================================================================
