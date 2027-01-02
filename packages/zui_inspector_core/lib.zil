@@ -5630,6 +5630,7 @@ impl InspectorCore {
             || bind_rep.needs_paint
             || bind_rep.semantics_updates > 0
             || self.pending_text_relayout_ids.len() > 0
+            || self.tree.dirty_style_count() > 0
         {
             self.focus.reconcile_after_rebuild(self.tree~);
             let parses_before = self.styles.zss_parse_count();

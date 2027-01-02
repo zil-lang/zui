@@ -259,6 +259,13 @@ pub struct ControlNode {
     pub mounted: bool,
     pub rect: zui_abi.RectF,
     pub resolved_style: zui_style.ResolvedStyle,
+    pub style_dirty: bool,
+    pub style_dirty_queued: bool,
+    pub resolved_style_theme_id: u64,
+    pub resolved_style_theme_rev: u64,
+    pub resolved_style_high_contrast: bool,
+    pub resolved_style_rules_rev: u64,
+    pub resolved_style_env_sig: u64,
     pub has_caret: bool,
     pub caret_rect: zui_abi.RectF,
     pub sel_start_byte: i64,
@@ -284,6 +291,19 @@ pub struct ControlTree {
     pub active_modal_idx: i64,
     pub env_rev: u64,
     pub binder: DeclarativeBinder,
+    // Fine-grained ZSS style dirty-tracking queue & global invalidation stamp (NO raw cache indices!)
+    pub dirty_style_nodes: Vec<i64>,
+    pub has_valid_style_pass: bool,
+    pub last_style_theme_id: u64,
+    pub last_style_theme_rev: u64,
+    pub last_style_high_contrast: bool,
+    pub last_style_rules_rev: u64,
+    pub last_style_env_sig: u64,
+    pub style_evals_total: u64,
+    pub last_style_evals: i64,
+    pub last_style_token_copies: i64,
+    pub layout_dirty: bool,
+    pub pending_text_relayout_ids: Vec<u64>,
 }
 
 impl ControlTree {
@@ -300,11 +320,121 @@ impl ControlTree {
             active_modal_idx: -1,
             env_rev: 0u64,
             binder: DeclarativeBinder.new(),
+            dirty_style_nodes: Vec.new(),
+            has_valid_style_pass: false,
+            last_style_theme_id: 0u64,
+            last_style_theme_rev: 0u64,
+            last_style_high_contrast: false,
+            last_style_rules_rev: 0u64,
+            last_style_env_sig: 0u64,
+            style_evals_total: 0u64,
+            last_style_evals: 0,
+            last_style_token_copies: 0,
+            layout_dirty: true,
+            pending_text_relayout_ids: Vec.new(),
         };
     }
 
     pub fn node_count(self^) -> i64 {
         return self.nodes.len();
+    }
+
+    pub fn dirty_style_count(self^) -> i64 {
+        return self.dirty_style_nodes.len();
+    }
+
+    pub fn mark_node_style_dirty(self~, idx: i64) {
+        if idx < 0 || idx >= self.nodes.len() { return; }
+        self.nodes.as_mut_slice()[idx].style_dirty = true;
+        if !self.nodes.as_slice()[idx].style_dirty_queued {
+            self.nodes.as_mut_slice()[idx].style_dirty_queued = true;
+            self.dirty_style_nodes.push(idx);
+        }
+    }
+
+    pub fn mark_node_style_dirty_by_id(self~, node_id: u64) {
+        let idx = self.find_index_by_node_id(node_id);
+        if idx >= 0 {
+            self.mark_node_style_dirty(idx);
+        }
+    }
+
+    pub fn mark_subtree_style_dirty(self~, root_idx: i64) {
+        if root_idx < 0 || root_idx >= self.nodes.len() { return; }
+        var stack: Vec<i64> = Vec.new();
+        stack.push(root_idx);
+        while stack.len() > 0 {
+            let cur = stack.pop() match {
+                Option.Some(v) => v,
+                Option.None() => { break; }
+            };
+            if cur < 0 || cur >= self.nodes.len() { continue; }
+            self.mark_node_style_dirty(cur);
+            let ccount = self.nodes.as_slice()[cur].children.len();
+            var ci: i64 = 0;
+            while ci < ccount {
+                stack.push(self.nodes.as_slice()[cur].children.as_slice()[ci]);
+                ci += 1;
+            }
+        }
+    }
+
+    pub fn mark_all_styles_dirty(self~) {
+        self.has_valid_style_pass = false;
+        self.dirty_style_nodes.clear();
+        var i: i64 = 0;
+        let n = self.nodes.len();
+        while i < n {
+            self.nodes.as_mut_slice()[i].style_dirty = true;
+            self.nodes.as_mut_slice()[i].style_dirty_queued = false;
+            i += 1;
+        }
+    }
+
+    pub fn mark_layout_dirty(self~) {
+        self.layout_dirty = true;
+    }
+
+    pub fn queue_text_relayout(self~, node_id: u64) {
+        if node_id == 0u64 { return; }
+        let s = self.pending_text_relayout_ids.as_slice();
+        var i: i64 = 0;
+        while i < s.len() {
+            if s[i] == node_id { return; }
+            i += 1;
+        }
+        self.pending_text_relayout_ids.push(node_id);
+    }
+
+    pub fn flush_pending_text_relayouts(
+        self~,
+        extra_node_ids: [u64]^,
+        env: zui_abi.LayoutEnv^,
+        fonts: zui_text.FontRegistry~,
+        provider: zui_text.UnicodeProvider^,
+    ) -> bool {
+        var needs_layout = false;
+        var ids: Vec<u64> = Vec.new();
+        let ps = self.pending_text_relayout_ids.as_slice();
+        var i: i64 = 0;
+        while i < ps.len() {
+            ids.push(ps[i]);
+            i += 1;
+        }
+        self.pending_text_relayout_ids.clear();
+        var j: i64 = 0;
+        while j < extra_node_ids.len() {
+            ids.push(extra_node_ids[j]);
+            j += 1;
+        }
+        var k: i64 = 0;
+        while k < ids.len() {
+            if relayout_node_paragraph(self, ids.as_slice()[k], env, fonts, provider) {
+                needs_layout = true;
+            }
+            k += 1;
+        }
+        return needs_layout;
     }
 
     pub fn binding_subscriptions(self^) -> i64 {
@@ -394,7 +524,10 @@ impl ControlTree {
         };
         let nb = zui_abi.BindingId.new(old_b.root, old_b.node_slot, old_b.node_gen, next_bgen);
         self.nodes.as_mut_slice()[idx].binding = nb;
-        self.nodes.as_mut_slice()[idx].pressed = false;
+        if self.nodes.as_slice()[idx].pressed {
+            self.nodes.as_mut_slice()[idx].pressed = false;
+            self.mark_node_style_dirty(idx);
+        }
         return nb;
     }
 
@@ -417,6 +550,9 @@ impl ControlTree {
             return false;
         }
         self.nodes.as_mut_slice()[idx].text = clone_bytes(text);
+        if control_kind_tag(self.nodes.as_slice()[idx].kind) == 7 {
+            self.mark_node_style_dirty(idx);
+        }
         return true;
     }
 
@@ -429,6 +565,9 @@ impl ControlTree {
             return false;
         }
         self.nodes.as_mut_slice()[idx].text = clone_bytes(new_text);
+        if control_kind_tag(self.nodes.as_slice()[idx].kind) == 7 {
+            self.mark_node_style_dirty(idx);
+        }
         return true;
     }
 
@@ -489,6 +628,7 @@ impl ControlTree {
             return false;
         }
         self.nodes.as_mut_slice()[idx].checked = checked;
+        self.mark_node_style_dirty(idx);
         if self.nodes.as_slice()[idx].is_controlled {
             self.binder.mark_controlled_switch_dirty_by_node_id(node_id);
         }
@@ -502,6 +642,40 @@ impl ControlTree {
             return false;
         }
         self.nodes.as_mut_slice()[idx].selected = selected;
+        self.mark_node_style_dirty(idx);
+        return true;
+    }
+
+    pub fn set_node_hovered(self~, node_id: u64, hovered: bool) -> bool {
+        let idx = self.find_index_by_node_id(node_id);
+        if idx < 0 { return false; }
+        if self.nodes.as_slice()[idx].hovered == hovered {
+            return false;
+        }
+        self.nodes.as_mut_slice()[idx].hovered = hovered;
+        self.mark_node_style_dirty(idx);
+        return true;
+    }
+
+    pub fn set_node_pressed(self~, node_id: u64, pressed: bool) -> bool {
+        let idx = self.find_index_by_node_id(node_id);
+        if idx < 0 { return false; }
+        if self.nodes.as_slice()[idx].pressed == pressed {
+            return false;
+        }
+        self.nodes.as_mut_slice()[idx].pressed = pressed;
+        self.mark_node_style_dirty(idx);
+        return true;
+    }
+
+    pub fn set_node_focused(self~, node_id: u64, focused: bool) -> bool {
+        let idx = self.find_index_by_node_id(node_id);
+        if idx < 0 { return false; }
+        if self.nodes.as_slice()[idx].focused == focused {
+            return false;
+        }
+        self.nodes.as_mut_slice()[idx].focused = focused;
+        self.mark_node_style_dirty(idx);
         return true;
     }
 
@@ -522,6 +696,13 @@ impl ControlTree {
             return false;
         }
         self.nodes.as_mut_slice()[idx].hidden = hidden;
+        self.layout_dirty = true;
+        if hidden {
+            self.nodes.as_mut_slice()[idx].has_caret = false;
+            self.mark_node_style_dirty(idx);
+        } else {
+            self.mark_subtree_style_dirty(idx);
+        }
         if control_kind_tag(self.nodes.as_slice()[idx].kind) == 10 {
             if !hidden {
                 self.active_popup_idx = idx;
@@ -558,6 +739,9 @@ impl ControlTree {
                 changed = true;
             }
         }
+        if changed {
+            self.mark_node_style_dirty(idx);
+        }
         return changed;
     }
 
@@ -568,6 +752,7 @@ impl ControlTree {
             return false;
         }
         self.nodes.as_mut_slice()[idx].style_tokens = clone_bytes(tokens);
+        self.mark_node_style_dirty(idx);
         return true;
     }
 
@@ -582,6 +767,7 @@ impl ControlTree {
             self.nodes.as_mut_slice()[idx].hovered = false;
             self.nodes.as_mut_slice()[idx].pressed = false;
         }
+        self.mark_node_style_dirty(idx);
         return true;
     }
 
@@ -598,10 +784,19 @@ impl ControlTree {
     pub fn set_node_dynamic_style(self~, node_id: u64, params: zui_style.DynamicStyleParams) -> bool {
         let idx = self.find_index_by_node_id(node_id);
         if idx < 0 { return false; }
-        if self.nodes.as_slice()[idx].dynamic_style.eq(params) {
+        let old_p = self.nodes.as_slice()[idx].dynamic_style;
+        if old_p.eq(params) {
             return false;
         }
         self.nodes.as_mut_slice()[idx].dynamic_style = params;
+        self.mark_node_style_dirty(idx);
+        let w_changed = old_p.has_width != params.has_width
+            || (params.has_width && zui_abi.f64_abs(old_p.width - params.width) > 1.0e-6);
+        let h_changed = old_p.has_height != params.has_height
+            || (params.has_height && zui_abi.f64_abs(old_p.height - params.height) > 1.0e-6);
+        if w_changed || h_changed {
+            self.layout_dirty = true;
+        }
         return true;
     }
 
@@ -669,12 +864,21 @@ impl ControlTree {
             mounted: true,
             rect: zui_abi.RectF.zero(),
             resolved_style: default_resolved_placeholder(),
+            style_dirty: true,
+            style_dirty_queued: false,
+            resolved_style_theme_id: 0u64,
+            resolved_style_theme_rev: 0u64,
+            resolved_style_high_contrast: false,
+            resolved_style_rules_rev: 0u64,
+            resolved_style_env_sig: 0u64,
             has_caret: false,
             caret_rect: zui_abi.RectF.zero(),
             sel_start_byte: 0,
             sel_end_byte: 0,
         });
         self.nodes.as_mut_slice()[pidx].children.push(idx);
+        self.mark_node_style_dirty(idx);
+        self.layout_dirty = true;
         return nid;
     }
 
@@ -686,14 +890,21 @@ impl ControlTree {
             return false;
         }
         self.nodes.as_mut_slice()[idx].split_ratio = ratio;
+        self.layout_dirty = true;
         return true;
     }
 
     pub fn set_node_selection(self~, node_id: u64, sel_start: i64, sel_end: i64) {
         let idx = self.find_index_by_node_id(node_id);
         if idx < 0 { return; }
+        if self.nodes.as_slice()[idx].sel_start_byte == sel_start
+            && self.nodes.as_slice()[idx].sel_end_byte == sel_end
+        {
+            return;
+        }
         self.nodes.as_mut_slice()[idx].sel_start_byte = sel_start;
         self.nodes.as_mut_slice()[idx].sel_end_byte = sel_end;
+        self.mark_node_style_dirty(idx);
     }
 
     // Recycled list row binding update (v0.6.2 §2.1):
@@ -748,6 +959,13 @@ impl ControlTree {
             if cidx >= 0 && cidx < self.nodes.len() {
                 if self.nodes.as_slice()[cidx].hidden != want_hidden {
                     self.nodes.as_mut_slice()[cidx].hidden = want_hidden;
+                    self.layout_dirty = true;
+                    if want_hidden {
+                        self.nodes.as_mut_slice()[cidx].has_caret = false;
+                        self.mark_node_style_dirty(cidx);
+                    } else {
+                        self.mark_subtree_style_dirty(cidx);
+                    }
                     changed = true;
                 }
             }
@@ -819,7 +1037,11 @@ impl ControlTree {
                         if desired_slot.as_slice()[k] < 0 && cur_inst.eq(desired_instances[k]) {
                             desired_slot.as_mut_slice()[k] = s;
                             slot_used.as_mut_slice()[s] = true;
-                            self.nodes.as_mut_slice()[sidx].hidden = false;
+                            if self.nodes.as_slice()[sidx].hidden {
+                                self.nodes.as_mut_slice()[sidx].hidden = false;
+                                self.mark_subtree_style_dirty(sidx);
+                                self.layout_dirty = true;
+                            }
                             res.reused_count += 1;
                             break;
                         }
@@ -867,8 +1089,16 @@ impl ControlTree {
                 }
                 self.nodes.as_mut_slice()[sidx].item_key = desired_instances[k].item;
                 self.nodes.as_mut_slice()[sidx].instance_key = desired_instances[k];
+                let was_hidden = self.nodes.as_slice()[sidx].hidden;
+                let was_selected = self.nodes.as_slice()[sidx].selected;
                 self.nodes.as_mut_slice()[sidx].hidden = false;
                 self.nodes.as_mut_slice()[sidx].selected = false;
+                if was_hidden {
+                    self.mark_subtree_style_dirty(sidx);
+                } else if was_selected {
+                    self.mark_node_style_dirty(sidx);
+                }
+                self.layout_dirty = true;
                 desired_slot.as_mut_slice()[k] = fs;
                 slot_used.as_mut_slice()[fs] = true;
                 res.rebound_count += 1;
@@ -881,9 +1111,17 @@ impl ControlTree {
             let fs = free_slots.as_slice()[free_cursor];
             free_cursor += 1;
             let sidx = slot_indices.as_slice()[fs];
+            let changed_vis = !self.nodes.as_slice()[sidx].hidden
+                || self.nodes.as_slice()[sidx].selected
+                || self.nodes.as_slice()[sidx].pressed;
             self.nodes.as_mut_slice()[sidx].hidden = true;
             self.nodes.as_mut_slice()[sidx].selected = false;
             self.nodes.as_mut_slice()[sidx].pressed = false;
+            self.nodes.as_mut_slice()[sidx].has_caret = false;
+            if changed_vis {
+                self.mark_node_style_dirty(sidx);
+                self.layout_dirty = true;
+            }
             self.nodes.as_mut_slice()[sidx].item_key = zui_abi.ItemKey.invalid();
             self.nodes.as_mut_slice()[sidx].instance_key = zui_abi.InstanceKey.invalid();
         }
@@ -1065,6 +1303,13 @@ impl UiBuilder {
             mounted: false,
             rect: zui_abi.RectF.zero(),
             resolved_style: default_resolved_placeholder(),
+            style_dirty: true,
+            style_dirty_queued: false,
+            resolved_style_theme_id: 0u64,
+            resolved_style_theme_rev: 0u64,
+            resolved_style_high_contrast: false,
+            resolved_style_rules_rev: 0u64,
+            resolved_style_env_sig: 0u64,
             has_caret: false,
             caret_rect: zui_abi.RectF.zero(),
             sel_start_byte: 0,
@@ -1606,6 +1851,18 @@ impl UiBuilder {
             active_modal_idx: modal_idx,
             env_rev: 0u64,
             binder: self.binder,
+            dirty_style_nodes: Vec.new(),
+            has_valid_style_pass: false,
+            last_style_theme_id: 0u64,
+            last_style_theme_rev: 0u64,
+            last_style_high_contrast: false,
+            last_style_rules_rev: 0u64,
+            last_style_env_sig: 0u64,
+            style_evals_total: 0u64,
+            last_style_evals: 0,
+            last_style_token_copies: 0,
+            layout_dirty: true,
+            pending_text_relayout_ids: Vec.new(),
         };
     }
 }
@@ -1734,7 +1991,10 @@ impl FocusManager {
         let n = tree.nodes.len();
         while i < n {
             let is_f = self.focused_node_id != 0u64 && tree.nodes.as_slice()[i].node_id == self.focused_node_id;
-            tree.nodes.as_mut_slice()[i].focused = is_f;
+            if tree.nodes.as_slice()[i].focused != is_f {
+                tree.nodes.as_mut_slice()[i].focused = is_f;
+                tree.mark_node_style_dirty(i);
+            }
             i += 1;
         }
     }
@@ -1860,7 +2120,11 @@ impl FocusManager {
         let midx = tree.find_index_by_node_id(modal_node_id);
         if midx >= 0 {
             tree.active_modal_idx = midx;
-            tree.nodes.as_mut_slice()[midx].hidden = false;
+            if tree.nodes.as_slice()[midx].hidden {
+                tree.nodes.as_mut_slice()[midx].hidden = false;
+                tree.mark_subtree_style_dirty(midx);
+                tree.layout_dirty = true;
+            }
         }
         // Move focus inside the modal immediately
         self.focused_node_id = 0u64;
@@ -1876,7 +2140,13 @@ impl FocusManager {
             Option.Some(e) => e,
             Option.None() => {
                 if tree.active_modal_idx >= 0 {
-                    tree.nodes.as_mut_slice()[tree.active_modal_idx].hidden = true;
+                    let am = tree.active_modal_idx;
+                    if !tree.nodes.as_slice()[am].hidden {
+                        tree.nodes.as_mut_slice()[am].hidden = true;
+                        tree.nodes.as_mut_slice()[am].has_caret = false;
+                        tree.mark_node_style_dirty(am);
+                        tree.layout_dirty = true;
+                    }
                     tree.active_modal_idx = -1;
                     let _ = self.move_focus(tree, true);
                     return true;
@@ -1886,8 +2156,11 @@ impl FocusManager {
         };
 
         let midx = tree.find_index_by_node_id(entry.modal_node_id);
-        if midx >= 0 {
+        if midx >= 0 && !tree.nodes.as_slice()[midx].hidden {
             tree.nodes.as_mut_slice()[midx].hidden = true;
+            tree.nodes.as_mut_slice()[midx].has_caret = false;
+            tree.mark_node_style_dirty(midx);
+            tree.layout_dirty = true;
         }
         if self.modal_stack.len() > 0 {
             tree.active_modal_idx = tree.find_index_by_node_id(self.active_modal_node_id());
@@ -2212,7 +2485,11 @@ impl ActionRouter {
             return EscLayer.ModalOrPopup;
         }
         if tree.active_popup_idx >= 0 && !tree.nodes.as_slice()[tree.active_popup_idx].hidden {
-            tree.nodes.as_mut_slice()[tree.active_popup_idx].hidden = true;
+            let pidx = tree.active_popup_idx;
+            tree.nodes.as_mut_slice()[pidx].hidden = true;
+            tree.nodes.as_mut_slice()[pidx].has_caret = false;
+            tree.mark_node_style_dirty(pidx);
+            tree.layout_dirty = true;
             tree.active_popup_idx = -1;
             self.last_esc_layer = EscLayer.ModalOrPopup;
             return EscLayer.ModalOrPopup;
@@ -2500,15 +2777,20 @@ impl GestureArena {
         while i < tree.nodes.len() {
             let nid = tree.nodes.as_slice()[i].node_id;
             let dis = tree.is_effectively_disabled(i);
-            tree.nodes.as_mut_slice()[i].hovered = (!dis && self.hovered_node_id != 0u64 && nid == self.hovered_node_id);
+            let want_hov = !dis && self.hovered_node_id != 0u64 && nid == self.hovered_node_id;
+            if tree.nodes.as_slice()[i].hovered != want_hov {
+                tree.nodes.as_mut_slice()[i].hovered = want_hov;
+                tree.mark_node_style_dirty(i);
+            }
             i += 1;
         }
     }
 
     fn clear_pressed_for(self^, tree: ControlTree~, node_id: u64) {
         let idx = tree.find_index_by_node_id(node_id);
-        if idx >= 0 {
+        if idx >= 0 && tree.nodes.as_slice()[idx].pressed {
             tree.nodes.as_mut_slice()[idx].pressed = false;
+            tree.mark_node_style_dirty(idx);
         }
     }
 
@@ -2518,8 +2800,11 @@ impl GestureArena {
         self.hovered_node_id = 0u64;
         var i: i64 = 0;
         while i < tree.nodes.len() {
-            tree.nodes.as_mut_slice()[i].hovered = false;
-            tree.nodes.as_mut_slice()[i].pressed = false;
+            if tree.nodes.as_slice()[i].hovered || tree.nodes.as_slice()[i].pressed {
+                tree.nodes.as_mut_slice()[i].hovered = false;
+                tree.nodes.as_mut_slice()[i].pressed = false;
+                tree.mark_node_style_dirty(i);
+            }
             i += 1;
         }
     }
@@ -2586,7 +2871,10 @@ impl GestureArena {
                 let is_dis = tree.is_effectively_disabled(hit);
 
                 if !is_dis {
-                    tree.nodes.as_mut_slice()[hit].pressed = true;
+                    if !tree.nodes.as_slice()[hit].pressed {
+                        tree.nodes.as_mut_slice()[hit].pressed = true;
+                        tree.mark_node_style_dirty(hit);
+                    }
                     if focus.can_focus(tree.*^, hit) {
                         let _ = focus.focus_node(tree, target_id);
                     }
@@ -2678,8 +2966,9 @@ impl GestureArena {
                 // Touch NEVER leaves sticky hover state!
                 if !ap.can_hover {
                     let tidx = tree.find_index_by_node_id(ap.target_node_id);
-                    if tidx >= 0 && self.hovered_node_id != ap.target_node_id {
+                    if tidx >= 0 && self.hovered_node_id != ap.target_node_id && tree.nodes.as_slice()[tidx].hovered {
                         tree.nodes.as_mut_slice()[tidx].hovered = false;
+                        tree.mark_node_style_dirty(tidx);
                     }
                 } else {
                     let hit = hit_test_tree(tree.*^, focus.*^, ev.pos);
@@ -2724,8 +3013,9 @@ impl GestureArena {
                     self.clear_pressed_for(tree, ap.target_node_id);
                     if !ap.can_hover {
                         let tidx = tree.find_index_by_node_id(ap.target_node_id);
-                        if tidx >= 0 && self.hovered_node_id != ap.target_node_id {
+                        if tidx >= 0 && self.hovered_node_id != ap.target_node_id && tree.nodes.as_slice()[tidx].hovered {
                             tree.nodes.as_mut_slice()[tidx].hovered = false;
+                            tree.mark_node_style_dirty(tidx);
                         }
                     }
                 }
@@ -3330,6 +3620,69 @@ fn node_text_left_inset(kind: ControlKind) -> f64 {
     return 0.0;
 }
 
+fn mix_u64(h: u64, v: u64) -> u64 {
+    return (h |^ v) *% 1099511628211u64;
+}
+
+fn compute_style_env_sig(env: zui_abi.LayoutEnv^, theme: zui_style.Theme^) -> u64 {
+    let eff_root = if env.root_font_px > 0.0 { env.root_font_px } else { theme.root_font_px };
+    let root_q = u64(i64(zui_abi.f64_round(zui_abi.f64_clamp(eff_root, 0.0, 100000.0) * 1000.0)));
+    let tscale_q = u64(i64(zui_abi.f64_round(zui_abi.f64_clamp(env.text_scale, 0.0, 100000.0) * 1000.0)));
+    let radius_q = u64(i64(zui_abi.f64_round(zui_abi.f64_clamp(theme.default_radius, 0.0, 100000.0) * 1000.0)));
+    let dark_bit: u64 = if theme.is_dark() { 1u64 } else { 0u64 };
+    let hc_bit: u64 = if zui_style.high_contrast_is_forced(theme.high_contrast)
+        || zui_style.high_contrast_is_forced(env.high_contrast)
+    {
+        2u64
+    } else {
+        0u64
+    };
+    let rm_bit: u64 = env.reduced_motion match {
+        zui_abi.ReducedMotion.Reduced => 4u64,
+        zui_abi.ReducedMotion.Standard => 0u64,
+    };
+    var h: u64 = 14695981039346656037u64;
+    h = mix_u64(h, root_q);
+    h = mix_u64(h, tscale_q);
+    h = mix_u64(h, radius_q);
+    h = mix_u64(h, dark_bit | hc_bit | rm_bit);
+    return h;
+}
+
+fn node_style_stamp_matches(
+    n: ControlNode^,
+    theme_id: u64,
+    theme_rev: u64,
+    eff_hc: bool,
+    rules_rev: u64,
+    env_sig: u64,
+) -> bool {
+    return n.resolved_style_theme_id == theme_id
+        && n.resolved_style_theme_rev == theme_rev
+        && n.resolved_style_high_contrast == eff_hc
+        && n.resolved_style_rules_rev == rules_rev
+        && n.resolved_style_env_sig == env_sig;
+}
+
+fn update_node_caret_from_paragraph(tree: ControlTree~, i: i64) {
+    let ktag = control_kind_tag(tree.nodes.as_slice()[i].kind);
+    if ktag == 7 && tree.nodes.as_slice()[i].focused {
+        let pidx = tree.find_paragraph_index(i);
+        if pidx >= 0 {
+            let has_val = tree.nodes.as_slice()[i].text.len() > 0;
+            let caret_off = if has_val { tree.nodes.as_slice()[i].sel_end_byte } else { 0 };
+            let np = tree.paragraphs.as_slice()[pidx]^;
+            let cr = zui_text.caret_rect(np.layout^, caret_off, false).translate(np.origin.x, np.origin.y);
+            tree.nodes.as_mut_slice()[i].caret_rect = cr;
+            tree.nodes.as_mut_slice()[i].has_caret = true;
+        } else {
+            tree.nodes.as_mut_slice()[i].has_caret = false;
+        }
+    } else {
+        tree.nodes.as_mut_slice()[i].has_caret = false;
+    }
+}
+
 fn resolve_node_style(
     tree: ControlTree^,
     ctrl_idx: i64,
@@ -3337,18 +3690,16 @@ fn resolve_node_style(
     styles: zui_style.StyleRegistry~,
     theme: zui_style.Theme^,
 ) -> zui_style.ResolvedStyle {
+    let n = tree.nodes.as_slice()[ctrl_idx]^;
     var state = zui_style.StyleState.from_env(theme, env);
-    state.hovered = tree.nodes.as_slice()[ctrl_idx].hovered;
-    state.active = tree.nodes.as_slice()[ctrl_idx].pressed;
-    state.focused = tree.nodes.as_slice()[ctrl_idx].focused;
-    state.disabled = tree.nodes.as_slice()[ctrl_idx].disabled;
+    state.hovered = n.hovered;
+    state.active = n.pressed;
+    state.focused = n.focused;
+    state.disabled = n.disabled;
 
-    let dyn_params = tree.nodes.as_slice()[ctrl_idx].dynamic_style;
-    let tok_bytes = clone_bytes(tree.nodes.as_slice()[ctrl_idx].style_tokens.as_slice());
-    let base_rs = styles.resolve_tokens_with_params(tok_bytes.as_slice(), theme, env.root_font_px, state, dyn_params^);
-    let kind = tree.nodes.as_slice()[ctrl_idx].kind;
-    let selected = tree.nodes.as_slice()[ctrl_idx].selected;
-    return apply_control_default_style(kind, base_rs, theme, state.hovered, state.active, selected, state.disabled);
+    let dyn_params = n.dynamic_style;
+    let base_rs = styles.resolve_tokens_with_params(n.style_tokens.as_slice(), theme, env.root_font_px, state, dyn_params^);
+    return apply_control_default_style(n.kind, base_rs, theme, state.hovered, state.active, n.selected, state.disabled);
 }
 
 fn build_layout_subtree(
@@ -3361,6 +3712,11 @@ fn build_layout_subtree(
     theme: zui_style.Theme^,
     fonts: zui_text.FontRegistry~,
     provider: zui_text.UnicodeProvider^,
+    global_changed: bool,
+    eff_hc: bool,
+    rules_rev: u64,
+    env_sig: u64,
+    evals: i64~,
 ) -> i64 {
     if ctrl_idx < 0 || ctrl_idx >= tree.nodes.len() { return -1; }
     let n_hidden = tree.nodes.as_slice()[ctrl_idx].hidden;
@@ -3369,8 +3725,28 @@ fn build_layout_subtree(
     }
 
     let kind = tree.nodes.as_slice()[ctrl_idx].kind;
-    let rs = resolve_node_style(tree.*^, ctrl_idx, env, styles, theme);
-    tree.nodes.as_mut_slice()[ctrl_idx].resolved_style = rs;
+    let need_resolve = global_changed
+        || tree.nodes.as_slice()[ctrl_idx].style_dirty
+        || !node_style_stamp_matches(
+            tree.nodes.as_slice()[ctrl_idx]^,
+            theme.id,
+            theme.rev,
+            eff_hc,
+            rules_rev,
+            env_sig,
+        );
+    var rs = tree.nodes.as_slice()[ctrl_idx].resolved_style;
+    if need_resolve {
+        rs = resolve_node_style(tree.*^, ctrl_idx, env, styles, theme);
+        tree.nodes.as_mut_slice()[ctrl_idx].resolved_style = rs;
+        tree.nodes.as_mut_slice()[ctrl_idx].style_dirty = false;
+        tree.nodes.as_mut_slice()[ctrl_idx].resolved_style_theme_id = theme.id;
+        tree.nodes.as_mut_slice()[ctrl_idx].resolved_style_theme_rev = theme.rev;
+        tree.nodes.as_mut_slice()[ctrl_idx].resolved_style_high_contrast = eff_hc;
+        tree.nodes.as_mut_slice()[ctrl_idx].resolved_style_rules_rev = rules_rev;
+        tree.nodes.as_mut_slice()[ctrl_idx].resolved_style_env_sig = env_sig;
+        evals.* += 1;
+    }
 
     let ktag = control_kind_tag(kind);
     var lt_id: i64 = -1;
@@ -3437,7 +3813,22 @@ fn build_layout_subtree(
 
     ci = 0;
     while ci < child_ids.len() {
-        let ch_lt = build_layout_subtree(tree, child_ids.as_slice()[ci], lt, ctrl_to_lt, env, styles, theme, fonts, provider);
+        let ch_lt = build_layout_subtree(
+            tree,
+            child_ids.as_slice()[ci],
+            lt,
+            ctrl_to_lt,
+            env,
+            styles,
+            theme,
+            fonts,
+            provider,
+            global_changed,
+            eff_hc,
+            rules_rev,
+            env_sig,
+            evals,
+        );
         if ch_lt >= 0 {
             lt.append_child(lt_id, ch_lt);
         }
@@ -3460,20 +3851,74 @@ pub fn layout_controls(
     tree.env_rev = env.rev;
 
     let ncount = tree.nodes.len();
-    if ncount == 0 || tree.root_idx < 0 { return; }
+    if ncount == 0 || tree.root_idx < 0 {
+        tree.layout_dirty = false;
+        tree.pending_text_relayout_ids.clear();
+        tree.last_style_evals = 0;
+        tree.last_style_token_copies = 0;
+        return;
+    }
 
+    let eff_hc = zui_style.high_contrast_is_forced(theme.high_contrast)
+        || zui_style.high_contrast_is_forced(env.high_contrast);
+    let rules_rev = styles.rules_rev();
+    let env_sig = compute_style_env_sig(env, theme);
+    let global_changed = !tree.has_valid_style_pass
+        || theme.id != tree.last_style_theme_id
+        || theme.rev != tree.last_style_theme_rev
+        || eff_hc != tree.last_style_high_contrast
+        || rules_rev != tree.last_style_rules_rev
+        || env_sig != tree.last_style_env_sig;
+
+    tree.dirty_style_nodes.clear();
     var ctrl_to_lt: Vec<i64> = Vec.new();
     var i: i64 = 0;
     while i < ncount {
         ctrl_to_lt.push(-1);
         tree.nodes.as_mut_slice()[i].rect = zui_abi.RectF.zero();
         tree.nodes.as_mut_slice()[i].has_caret = false;
+        tree.nodes.as_mut_slice()[i].style_dirty_queued = false;
+        if global_changed {
+            tree.nodes.as_mut_slice()[i].style_dirty = true;
+        }
         i += 1;
     }
 
+    var evals: i64 = 0;
     var lt = zui_style.LayoutTree.new();
-    let root_lt = build_layout_subtree(tree, tree.root_idx, lt~, ctrl_to_lt~, env, styles, theme, fonts, provider);
-    if root_lt < 0 { return; }
+    let root_lt = build_layout_subtree(
+        tree,
+        tree.root_idx,
+        lt~,
+        ctrl_to_lt~,
+        env,
+        styles,
+        theme,
+        fonts,
+        provider,
+        global_changed,
+        eff_hc,
+        rules_rev,
+        env_sig,
+        evals~,
+    );
+    if root_lt < 0 {
+        tree.last_style_evals = evals;
+        tree.last_style_token_copies = 0;
+        return;
+    }
+
+    tree.has_valid_style_pass = true;
+    tree.last_style_theme_id = theme.id;
+    tree.last_style_theme_rev = theme.rev;
+    tree.last_style_high_contrast = eff_hc;
+    tree.last_style_rules_rev = rules_rev;
+    tree.last_style_env_sig = env_sig;
+    tree.style_evals_total += u64(evals);
+    tree.last_style_evals = evals;
+    tree.last_style_token_copies = 0;
+    tree.layout_dirty = false;
+    tree.pending_text_relayout_ids.clear();
 
     let _ = zui_style.layout_tree(lt~, root_lt, env);
 
@@ -3635,8 +4080,11 @@ pub fn relayout_node_paragraph(
     return needs_parent_relayout;
 }
 
-// Re-resolve `resolved_style` on every visible node in-place for theme/hover/pressed/selected/focused changes
-// WITHOUT rebuilding `ControlTree` or re-running `LayoutTree`!
+// Fine-grained in-place style refresh WITHOUT rebuilding `ControlTree` or re-running `LayoutTree`:
+//   1. O(1) static fast-path (`!global_changed && dirty_style_nodes.len() == 0`): 0 nodes visited, 0 cache hits!
+//   2. O(dirty_nodes) incremental dirty path: re-evaluates ONLY nodes in `tree.dirty_style_nodes`!
+//   3. Global invalidation path (first pass or theme/HC/rules_rev/env_sig change): refreshes all visible nodes
+//      and keeps hidden nodes marked `style_dirty = true` until unhidden.
 // Also updates `caret_rect` / `has_caret` on focused `TextInput` nodes using existing `tree.paragraphs` if present.
 pub fn update_styles_for_paint(
     tree: ControlTree~,
@@ -3644,34 +4092,86 @@ pub fn update_styles_for_paint(
     styles: zui_style.StyleRegistry~,
     theme: zui_style.Theme^,
 ) {
-    let ncount = tree.nodes.len();
-    var i: i64 = 0;
-    while i < ncount {
-        if tree.is_effectively_hidden(i) {
-            tree.nodes.as_mut_slice()[i].has_caret = false;
-        } else {
-            let rs = resolve_node_style(tree.*^, i, env, styles, theme);
-            tree.nodes.as_mut_slice()[i].resolved_style = rs;
+    let eff_hc = zui_style.high_contrast_is_forced(theme.high_contrast)
+        || zui_style.high_contrast_is_forced(env.high_contrast);
+    let rules_rev = styles.rules_rev();
+    let env_sig = compute_style_env_sig(env, theme);
 
-            let ktag = control_kind_tag(tree.nodes.as_slice()[i].kind);
-            if ktag == 7 && tree.nodes.as_slice()[i].focused {
-                let pidx = tree.find_paragraph_index(i);
-                if pidx >= 0 {
-                    let has_val = tree.nodes.as_slice()[i].text.len() > 0;
-                    let caret_off = if has_val { tree.nodes.as_slice()[i].sel_end_byte } else { 0 };
-                    let np = tree.paragraphs.as_slice()[pidx]^;
-                    let cr = zui_text.caret_rect(np.layout^, caret_off, false).translate(np.origin.x, np.origin.y);
-                    tree.nodes.as_mut_slice()[i].caret_rect = cr;
-                    tree.nodes.as_mut_slice()[i].has_caret = true;
-                } else {
-                    tree.nodes.as_mut_slice()[i].has_caret = false;
-                }
-            } else {
-                tree.nodes.as_mut_slice()[i].has_caret = false;
-            }
-        }
-        i += 1;
+    let global_changed = !tree.has_valid_style_pass
+        || theme.id != tree.last_style_theme_id
+        || theme.rev != tree.last_style_theme_rev
+        || eff_hc != tree.last_style_high_contrast
+        || rules_rev != tree.last_style_rules_rev
+        || env_sig != tree.last_style_env_sig;
+
+    if !global_changed && tree.dirty_style_nodes.len() == 0 {
+        tree.last_style_evals = 0;
+        tree.last_style_token_copies = 0;
+        return;
     }
+
+    var evals: i64 = 0;
+    let ncount = tree.nodes.len();
+
+    if !global_changed {
+        let dcount = tree.dirty_style_nodes.len();
+        var di: i64 = 0;
+        while di < dcount {
+            let i = tree.dirty_style_nodes.as_slice()[di];
+            if i >= 0 && i < ncount {
+                tree.nodes.as_mut_slice()[i].style_dirty_queued = false;
+                if tree.is_effectively_hidden(i) {
+                    tree.nodes.as_mut_slice()[i].has_caret = false;
+                    tree.nodes.as_mut_slice()[i].style_dirty = true;
+                } else {
+                    let rs = resolve_node_style(tree.*^, i, env, styles, theme);
+                    tree.nodes.as_mut_slice()[i].resolved_style = rs;
+                    tree.nodes.as_mut_slice()[i].style_dirty = false;
+                    tree.nodes.as_mut_slice()[i].resolved_style_theme_id = theme.id;
+                    tree.nodes.as_mut_slice()[i].resolved_style_theme_rev = theme.rev;
+                    tree.nodes.as_mut_slice()[i].resolved_style_high_contrast = eff_hc;
+                    tree.nodes.as_mut_slice()[i].resolved_style_rules_rev = rules_rev;
+                    tree.nodes.as_mut_slice()[i].resolved_style_env_sig = env_sig;
+                    update_node_caret_from_paragraph(tree, i);
+                    evals += 1;
+                }
+            }
+            di += 1;
+        }
+        tree.dirty_style_nodes.clear();
+    } else {
+        tree.dirty_style_nodes.clear();
+        var i: i64 = 0;
+        while i < ncount {
+            tree.nodes.as_mut_slice()[i].style_dirty_queued = false;
+            if tree.is_effectively_hidden(i) {
+                tree.nodes.as_mut_slice()[i].has_caret = false;
+                tree.nodes.as_mut_slice()[i].style_dirty = true;
+            } else {
+                let rs = resolve_node_style(tree.*^, i, env, styles, theme);
+                tree.nodes.as_mut_slice()[i].resolved_style = rs;
+                tree.nodes.as_mut_slice()[i].style_dirty = false;
+                tree.nodes.as_mut_slice()[i].resolved_style_theme_id = theme.id;
+                tree.nodes.as_mut_slice()[i].resolved_style_theme_rev = theme.rev;
+                tree.nodes.as_mut_slice()[i].resolved_style_high_contrast = eff_hc;
+                tree.nodes.as_mut_slice()[i].resolved_style_rules_rev = rules_rev;
+                tree.nodes.as_mut_slice()[i].resolved_style_env_sig = env_sig;
+                update_node_caret_from_paragraph(tree, i);
+                evals += 1;
+            }
+            i += 1;
+        }
+        tree.has_valid_style_pass = true;
+        tree.last_style_theme_id = theme.id;
+        tree.last_style_theme_rev = theme.rev;
+        tree.last_style_high_contrast = eff_hc;
+        tree.last_style_rules_rev = rules_rev;
+        tree.last_style_env_sig = env_sig;
+    }
+
+    tree.style_evals_total += u64(evals);
+    tree.last_style_evals = evals;
+    tree.last_style_token_copies = 0;
 }
 
 fn should_clip_node(ktag: i32, style_tokens: [u8]^, rs: zui_style.ResolvedStyle) -> bool {
@@ -5262,6 +5762,7 @@ fn evaluate_dirty_bindings(
                 if control_kind_tag(tree.nodes.as_slice()[nidx].kind) == 7 {
                     tree.nodes.as_mut_slice()[nidx].sel_start_byte = new_len;
                     tree.nodes.as_mut_slice()[nidx].sel_end_byte = new_len;
+                    tree.mark_node_style_dirty(nidx);
                     sem_changed = true;
                 }
                 report.text_changed_node_ids.push(nid);
@@ -5295,6 +5796,7 @@ fn evaluate_dirty_bindings(
                     tree.nodes.as_mut_slice()[nidx].hovered = false;
                     tree.nodes.as_mut_slice()[nidx].pressed = false;
                 }
+                tree.mark_node_style_dirty(nidx);
                 paint_changed = true;
                 sem_changed = true;
             }
@@ -5307,6 +5809,7 @@ fn evaluate_dirty_bindings(
             tree.binder.bindings.as_mut_slice()[i].last_confirmed_checked = confirmed;
             if tree.nodes.as_slice()[nidx].checked != confirmed {
                 tree.nodes.as_mut_slice()[nidx].checked = confirmed;
+                tree.mark_node_style_dirty(nidx);
                 paint_changed = true;
                 sem_changed = true;
             }
@@ -5332,6 +5835,7 @@ fn evaluate_dirty_bindings(
             }
             if !old_p.eq(new_p) {
                 tree.nodes.as_mut_slice()[nidx].dynamic_style = new_p;
+                tree.mark_node_style_dirty(nidx);
                 if !w_changed && !h_changed {
                     paint_changed = true;
                 }
@@ -5339,6 +5843,7 @@ fn evaluate_dirty_bindings(
         }
 
         if layout_changed {
+            tree.layout_dirty = true;
             report.layout_updates += 1;
             report.paint_updates += 1;
             report.needs_layout = true;
@@ -5658,8 +6163,11 @@ pub fn unmount_scope(tree: ControlTree~, scope: zui_core.ScopeHandle) -> i64 {
             tree.nodes.as_mut_slice()[ni].hovered = false;
             tree.nodes.as_mut_slice()[ni].pressed = false;
             tree.nodes.as_mut_slice()[ni].focused = false;
+            tree.nodes.as_mut_slice()[ni].has_caret = false;
             tree.nodes.as_mut_slice()[ni].action_id = 0u32;
             tree.nodes.as_mut_slice()[ni].binding = zui_abi.BindingId.invalid();
+            tree.mark_node_style_dirty(ni);
+            tree.layout_dirty = true;
             revoked += 1;
         }
         ni += 1;

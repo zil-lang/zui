@@ -2030,6 +2030,7 @@ impl StyleRegistry {
     }
 
     pub fn version(self^) -> u64 { return self.rules_version; }
+    pub fn rules_rev(self^) -> u64 { return self.rules_version; }
     pub fn cache_len(self^) -> i64 { return self.cache.len(); }
     pub fn cache_hits(self^) -> u64 { return self.cache_hits; }
     pub fn cache_misses(self^) -> u64 { return self.cache_misses; }
