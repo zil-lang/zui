@@ -123,6 +123,15 @@ python3 "$ROOT/tools/verify_ci_tests.py" \
   apps/inspector_win32 \
   apps/ts_native_host
 
+# 2a. JL-03 P0 Workspace Components (packages/zui_workspace)
+if [[ -f "$ROOT/packages/zui_workspace/Zil.toml" ]]; then
+  python3 "$ROOT/tools/verify_ci_tests.py" \
+    --zil "$ZIL" \
+    --root "$ROOT" \
+    packages/zui_workspace
+  "$ZIL" check "$ROOT/packages/zui_workspace" --target win64
+fi
+
 # 2b. Workstream W5: Same-source TypeScript dual-target parity (In-memory DOM model + Real Chrome DOM + Zero-WebView Native ZUI)
 if [[ -f "$ROOT/tools/ts_dual_target/verify_dual_target.mjs" ]]; then
   echo "--- W5 Same-Source TypeScript Dual-Target Parity Check ---"
