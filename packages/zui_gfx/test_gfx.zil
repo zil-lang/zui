@@ -1228,4 +1228,169 @@ pub fn test_gpu_instance_align16_direct_memory_identity() -> i32 {
     return 0;
 }
 
+pub fn test_r22_world_panel_3d_raycast_front_back_and_uv_bounds() -> i32 {
+    // Upright panel centered at origin facing +Z, world size 2.4x1.8, logical 560x420
+    let panel = zui_gfx.WorldPanel3D.from_yaw(
+        zui_gfx.Vec3.new(0.0, 0.0, 0.0),
+        0.0,
+        2.4,
+        1.8,
+        560.0,
+        420.0,
+        false
+    );
+
+    // 1. Center front-face hit: ray from (0, 0, 3) toward -Z -> u=0.5, v=0.5, logical=(280, 210), t=3.0
+    let ray_center = zui_gfx.Ray3.new(zui_gfx.Vec3.new(0.0, 0.0, 3.0), zui_gfx.Vec3.new(0.0, 0.0, -1.0));
+    let hit_c = zui_gfx.ray_intersect_world_panel(ray_center, panel);
+    if !hit_c.hit_panel || hit_c.occluded { return 1; }
+    if zui_abi.f64_abs(hit_c.panel_t - 3.0) > 1.0e-6 { return 2; }
+    if zui_abi.f64_abs(hit_c.uv_x - 0.5) > 1.0e-6 || zui_abi.f64_abs(hit_c.uv_y - 0.5) > 1.0e-6 { return 3; }
+    if zui_abi.f64_abs(hit_c.logical_x - 280.0) > 1.0e-4 || zui_abi.f64_abs(hit_c.logical_y - 210.0) > 1.0e-4 { return 4; }
+
+    // 2. Top-left quadrant check (Vulkan top-left UI texture: v=0 at top +Y, v=1 at bottom -Y):
+    //    local_x = -0.6 -> u = 0.25 -> lx = 140; local_y = +0.45 -> v = 0.25 -> ly = 105
+    let ray_tl = zui_gfx.Ray3.new(zui_gfx.Vec3.new(-0.6, 0.45, 2.5), zui_gfx.Vec3.new(0.0, 0.0, -1.0));
+    let hit_tl = zui_gfx.ray_intersect_world_panel(ray_tl, panel);
+    if !hit_tl.hit_panel { return 5; }
+    if zui_abi.f64_abs(hit_tl.uv_x - 0.25) > 1.0e-6 || zui_abi.f64_abs(hit_tl.uv_y - 0.25) > 1.0e-6 { return 6; }
+    if zui_abi.f64_abs(hit_tl.logical_x - 140.0) > 1.0e-4 || zui_abi.f64_abs(hit_tl.logical_y - 105.0) > 1.0e-4 { return 7; }
+
+    // 3. Backface rejection when double_sided == false (ray from behind panel z=-3 toward +Z)
+    let ray_back = zui_gfx.Ray3.new(zui_gfx.Vec3.new(0.0, 0.0, -3.0), zui_gfx.Vec3.new(0.0, 0.0, 1.0));
+    let hit_back = zui_gfx.ray_intersect_world_panel(ray_back, panel);
+    if hit_back.hit_panel || hit_back.occluded { return 8; }
+
+    // 4. Double-sided panel accepts backface ray cleanly
+    var panel_ds = panel;
+    panel_ds.double_sided = true;
+    let hit_ds = zui_gfx.ray_intersect_world_panel(ray_back, panel_ds);
+    if !hit_ds.hit_panel || zui_abi.f64_abs(hit_ds.panel_t - 3.0) > 1.0e-6 { return 9; }
+
+    // 5. Out-of-bounds UV miss (outside right edge x=1.35 > 1.2, and above top edge y=1.05 > 0.9)
+    let ray_oob_x = zui_gfx.Ray3.new(zui_gfx.Vec3.new(1.35, 0.0, 3.0), zui_gfx.Vec3.new(0.0, 0.0, -1.0));
+    let ray_oob_y = zui_gfx.Ray3.new(zui_gfx.Vec3.new(0.0, 1.05, 3.0), zui_gfx.Vec3.new(0.0, 0.0, -1.0));
+    if zui_gfx.ray_intersect_world_panel(ray_oob_x, panel).hit_panel { return 10; }
+    if zui_gfx.ray_intersect_world_panel(ray_oob_y, panel).hit_panel { return 11; }
+
+    // 6. Panel behind ray origin (t < 0) MUST miss
+    let ray_away = zui_gfx.Ray3.new(zui_gfx.Vec3.new(0.0, 0.0, 3.0), zui_gfx.Vec3.new(0.0, 0.0, 1.0));
+    if zui_gfx.ray_intersect_world_panel(ray_away, panel_ds).hit_panel { return 12; }
+
+    return 0;
+}
+
+pub fn test_r22_world_panel_screen_ray_roundtrip_and_aabb_occlusion() -> i32 {
+    let vp_w: f64 = 768.0;
+    let vp_h: f64 = 480.0;
+    let panel = zui_gfx.WorldPanel3D.from_yaw(
+        zui_gfx.Vec3.new(0.0, 0.15, 0.0),
+        0.22,
+        2.4,
+        1.8,
+        560.0,
+        420.0,
+        false
+    );
+
+    // Camera 1: Front-ish perspective view
+    let proj = zui_gfx.Mat4.perspective_vk(0.7853981633974483, vp_w / vp_h, 0.1, 50.0);
+    let view1 = zui_gfx.Mat4.look_at(
+        zui_gfx.Vec3.new(0.0, 0.25, 3.15),
+        zui_gfx.Vec3.new(0.0, 0.12, 0.0),
+        zui_gfx.Vec3.new(0.0, 1.0, 0.0)
+    );
+    let vp1 = proj.mul(view1);
+    let inv_vp1 = vp1.invert() match {
+        Option.Some(m) => m,
+        Option.None() => { return 1; }
+    };
+
+    // 1. Roundtrip accuracy (< 0.5 px, expected < 1e-6 px) across 4 distinct logical points
+    let test_lx: [f64; 4] = [60.0, 162.0, 310.0, 495.0];
+    let test_ly: [f64; 4] = [40.0, 148.0, 260.0, 375.0];
+    var i: i64 = 0;
+    while i < 4 {
+        let wp = panel.logical_to_world(test_lx[i], test_ly[i]);
+        let sp = zui_gfx.project_world_point_to_screen(wp, vp1, vp_w, vp_h);
+        if !sp.visible { return 10 + i32(i); }
+        let ray = zui_gfx.screen_pixel_to_world_ray(sp.px, sp.py, vp_w, vp_h, inv_vp1);
+        let pick = zui_gfx.ray_intersect_world_panel(ray, panel);
+        if !pick.hit_panel || pick.occluded { return 20 + i32(i); }
+        if zui_abi.f64_abs(pick.logical_x - test_lx[i]) > 0.5
+            || zui_abi.f64_abs(pick.logical_y - test_ly[i]) > 0.5
+        {
+            return 30 + i32(i);
+        }
+        i += 1;
+    }
+
+    // 2. Orbited Camera 2: verify screen pixel moves AND roundtrip remains < 0.5 px accurate!
+    let view2 = zui_gfx.Mat4.look_at(
+        zui_gfx.Vec3.new(1.15, 0.42, 2.95),
+        zui_gfx.Vec3.new(0.0, 0.12, 0.0),
+        zui_gfx.Vec3.new(0.0, 1.0, 0.0)
+    );
+    let vp2 = proj.mul(view2);
+    let inv_vp2 = vp2.invert() match {
+        Option.Some(m) => m,
+        Option.None() => { return 40; }
+    };
+    let wp_btn = panel.logical_to_world(420.0, 28.0);
+    let sp1_btn = zui_gfx.project_world_point_to_screen(wp_btn, vp1, vp_w, vp_h);
+    let sp2_btn = zui_gfx.project_world_point_to_screen(wp_btn, vp2, vp_w, vp_h);
+    if !sp2_btn.visible { return 41; }
+    if zui_abi.f64_abs(sp2_btn.px - sp1_btn.px) + zui_abi.f64_abs(sp2_btn.py - sp1_btn.py) < 15.0 { return 42; }
+    let ray2 = zui_gfx.screen_pixel_to_world_ray(sp2_btn.px, sp2_btn.py, vp_w, vp_h, inv_vp2);
+    let pick2 = zui_gfx.ray_intersect_world_panel(ray2, panel);
+    if !pick2.hit_panel
+        || zui_abi.f64_abs(pick2.logical_x - 420.0) > 0.5
+        || zui_abi.f64_abs(pick2.logical_y - 28.0) > 0.5
+    {
+        return 43;
+    }
+
+    // 3. AABB Occluder Depth Test:
+    //    - Foreground pillar blocking left region (`lx=60, ly=77`): t_occ < t_panel -> MUST block!
+    //    - Background wall BEHIND panel (`z in [-2.0, -1.5]`): t_occ > t_panel -> MUST NOT block!
+    let fg_pillar = zui_gfx.Aabb3.new(
+        zui_gfx.Vec3.new(-0.88, -1.15, 0.85),
+        zui_gfx.Vec3.new(-0.46, 1.20, 1.25)
+    );
+    let bg_wall = zui_gfx.Aabb3.new(
+        zui_gfx.Vec3.new(-3.0, -2.0, -2.0),
+        zui_gfx.Vec3.new(3.0, 2.0, -1.5)
+    );
+    var occs: Vec<zui_gfx.Aabb3> = Vec.new();
+    occs.push(fg_pillar);
+    occs.push(bg_wall);
+
+    // 3a. Occluded left region (lx=60, ly=77) -> blocked by fg_pillar (`occluded=true, hit_panel=false, occluder_t < panel_t`)
+    let wp_occ = panel.logical_to_world(60.0, 77.0);
+    let sp_occ = zui_gfx.project_world_point_to_screen(wp_occ, vp1, vp_w, vp_h);
+    if !sp_occ.visible { return 50; }
+    let ray_occ = zui_gfx.screen_pixel_to_world_ray(sp_occ.px, sp_occ.py, vp_w, vp_h, inv_vp1);
+    let res_occ = zui_gfx.pick_world_panel_with_occluders(ray_occ, panel, occs.as_slice());
+    if res_occ.hit_panel || !res_occ.occluded { return 51; }
+    if res_occ.occluder_t <= 0.0 || res_occ.occluder_t >= res_occ.panel_t { return 52; }
+
+    // 3b. Unoccluded right/center region (lx=220, ly=148) -> hits panel even though bg_wall is behind it!
+    let wp_clear = panel.logical_to_world(220.0, 148.0);
+    let sp_clear = zui_gfx.project_world_point_to_screen(wp_clear, vp1, vp_w, vp_h);
+    if !sp_clear.visible { return 53; }
+    let ray_clear = zui_gfx.screen_pixel_to_world_ray(sp_clear.px, sp_clear.py, vp_w, vp_h, inv_vp1);
+    // Confirm bg_wall actually intersects this ray behind the panel!
+    let bg_hit = zui_gfx.ray_intersect_aabb(ray_clear, bg_wall);
+    let res_clear = zui_gfx.pick_world_panel_with_occluders(ray_clear, panel, occs.as_slice());
+    if !bg_hit.hit || !res_clear.hit_panel || res_clear.occluded { return 54; }
+    if bg_hit.t <= res_clear.panel_t { return 55; }
+    if zui_abi.f64_abs(res_clear.logical_x - 220.0) > 0.5
+        || zui_abi.f64_abs(res_clear.logical_y - 148.0) > 0.5
+    {
+        return 56;
+    }
+
+    return 0;
+}
+
 

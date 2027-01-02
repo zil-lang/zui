@@ -2767,4 +2767,581 @@ pub fn prepare_gpu_batches_from_draw_list(
     };
 }
 
+// ============================================================================
+// Part 6: Cross-Platform 3D World-Space UI Panel Math & Raycast Occlusion
+//   Engine-agnostic right-handed 3D math targeting Vulkan clip space
+//   (x in [-1, 1], y in [-1, 1] top-down, z in [0, 1] near-to-far) and
+//   top-left UI texture coordinates (u in [0, 1] left-to-right, v in [0, 1] top-to-bottom).
+// ============================================================================
 
+pub struct Vec3 {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+impl Vec3 {
+    pub fn zero() -> Vec3 {
+        return Vec3 { x: 0.0, y: 0.0, z: 0.0 };
+    }
+
+    pub fn new(x: f64, y: f64, z: f64) -> Vec3 {
+        return Vec3 { x: x, y: y, z: z };
+    }
+
+    pub fn add(self^, rhs: Vec3) -> Vec3 {
+        return Vec3 { x: self.x + rhs.x, y: self.y + rhs.y, z: self.z + rhs.z };
+    }
+
+    pub fn sub(self^, rhs: Vec3) -> Vec3 {
+        return Vec3 { x: self.x - rhs.x, y: self.y - rhs.y, z: self.z - rhs.z };
+    }
+
+    pub fn scale(self^, s: f64) -> Vec3 {
+        return Vec3 { x: self.x * s, y: self.y * s, z: self.z * s };
+    }
+
+    pub fn dot(self^, rhs: Vec3) -> f64 {
+        return self.x * rhs.x + self.y * rhs.y + self.z * rhs.z;
+    }
+
+    pub fn cross(self^, rhs: Vec3) -> Vec3 {
+        return Vec3 {
+            x: self.y * rhs.z - self.z * rhs.y,
+            y: self.z * rhs.x - self.x * rhs.z,
+            z: self.x * rhs.y - self.y * rhs.x,
+        };
+    }
+
+    pub fn length_sq(self^) -> f64 {
+        return self.x * self.x + self.y * self.y + self.z * self.z;
+    }
+
+    pub fn length(self^) -> f64 {
+        return zui_abi.f64_sqrt(self.length_sq());
+    }
+
+    pub fn normalize(self^) -> Vec3 {
+        let len = self.length();
+        if len <= 1.0e-12 {
+            return Vec3.zero();
+        }
+        let inv = 1.0 / len;
+        return Vec3 { x: self.x * inv, y: self.y * inv, z: self.z * inv };
+    }
+}
+
+pub struct Vec4 {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub w: f64,
+}
+
+impl Vec4 {
+    pub fn new(x: f64, y: f64, z: f64, w: f64) -> Vec4 {
+        return Vec4 { x: x, y: y, z: z, w: w };
+    }
+}
+
+// Column-major 4x4 matrix: element (row, col) is stored at `m[col * 4 + row]`.
+// Directly matches GLSL `mat4` column-major memory layout.
+pub struct Mat4 {
+    pub m: [f64; 16],
+}
+
+impl Mat4 {
+    pub fn identity() -> Mat4 {
+        return Mat4 {
+            m: [
+                1.0, 0.0, 0.0, 0.0,
+                0.0, 1.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+                0.0, 0.0, 0.0, 1.0,
+            ],
+        };
+    }
+
+    pub fn mul(self^, rhs: Mat4) -> Mat4 {
+        var out: [f64; 16] = [0.0; 16];
+        var col: i64 = 0;
+        while col < 4 {
+            var row: i64 = 0;
+            while row < 4 {
+                out[col * 4 + row] =
+                    self.m[0 * 4 + row] * rhs.m[col * 4 + 0]
+                    + self.m[1 * 4 + row] * rhs.m[col * 4 + 1]
+                    + self.m[2 * 4 + row] * rhs.m[col * 4 + 2]
+                    + self.m[3 * 4 + row] * rhs.m[col * 4 + 3];
+                row += 1;
+            }
+            col += 1;
+        }
+        return Mat4 { m: out };
+    }
+
+    pub fn mul_vec4(self^, v: Vec4) -> Vec4 {
+        return Vec4 {
+            x: self.m[0] * v.x + self.m[4] * v.y + self.m[8] * v.z + self.m[12] * v.w,
+            y: self.m[1] * v.x + self.m[5] * v.y + self.m[9] * v.z + self.m[13] * v.w,
+            z: self.m[2] * v.x + self.m[6] * v.y + self.m[10] * v.z + self.m[14] * v.w,
+            w: self.m[3] * v.x + self.m[7] * v.y + self.m[11] * v.z + self.m[15] * v.w,
+        };
+    }
+
+    // Right-handed Vulkan perspective projection:
+    //   - Y-down clip space (`y_ndc = -1` top, `+1` bottom)
+    //   - Depth `z_ndc in [0, 1]` (`near_z -> 0.0`, `far_z -> 1.0`, compatible with `VK_COMPARE_OP_LESS`)
+    pub fn perspective_vk(fov_y_rad: f64, aspect: f64, near_z: f64, far_z: f64) -> Mat4 {
+        let half_fov = fov_y_rad * 0.5;
+        let s = zui_abi.f64_sin(half_fov);
+        let c = zui_abi.f64_cos(half_fov);
+        if zui_abi.f64_abs(s) <= 1.0e-12 || aspect <= 1.0e-12 || far_z <= near_z {
+            return Mat4.identity();
+        }
+        let f = c / s; // 1 / tan(fov_y / 2)
+        let dz = far_z - near_z;
+        return Mat4 {
+            m: [
+                f / aspect, 0.0, 0.0, 0.0,
+                0.0, -f, 0.0, 0.0,
+                0.0, 0.0, -far_z / dz, -1.0,
+                0.0, 0.0, -(far_z * near_z) / dz, 0.0,
+            ],
+        };
+    }
+
+    // Right-handed look-at view matrix (camera looks down `-Z` in camera space).
+    pub fn look_at(eye: Vec3, target: Vec3, world_up: Vec3) -> Mat4 {
+        let fwd = target.sub(eye).normalize();
+        let r = fwd.cross(world_up).normalize();
+        let u = r.cross(fwd);
+        return Mat4 {
+            m: [
+                r.x, u.x, -fwd.x, 0.0,
+                r.y, u.y, -fwd.y, 0.0,
+                r.z, u.z, -fwd.z, 0.0,
+                -r.dot(eye), -u.dot(eye), fwd.dot(eye), 1.0,
+            ],
+        };
+    }
+
+    // Exact 4x4 cofactor/adjugate inversion in f64. Returns `None` if singular.
+    pub fn invert(self^) -> Option<Mat4> {
+        let m = self.m;
+        var inv: [f64; 16] = [0.0; 16];
+
+        inv[0] = m[5] * m[10] * m[15] - m[5] * m[11] * m[14] - m[9] * m[6] * m[15]
+               + m[9] * m[7] * m[14] + m[13] * m[6] * m[11] - m[13] * m[7] * m[10];
+        inv[4] = -m[4] * m[10] * m[15] + m[4] * m[11] * m[14] + m[8] * m[6] * m[15]
+               - m[8] * m[7] * m[14] - m[12] * m[6] * m[11] + m[12] * m[7] * m[10];
+        inv[8] = m[4] * m[9] * m[15] - m[4] * m[11] * m[13] - m[8] * m[5] * m[15]
+               + m[8] * m[7] * m[13] + m[12] * m[5] * m[11] - m[12] * m[7] * m[9];
+        inv[12] = -m[4] * m[9] * m[14] + m[4] * m[10] * m[13] + m[8] * m[5] * m[14]
+                - m[8] * m[6] * m[13] - m[12] * m[5] * m[10] + m[12] * m[6] * m[9];
+
+        inv[1] = -m[1] * m[10] * m[15] + m[1] * m[11] * m[14] + m[9] * m[2] * m[15]
+               - m[9] * m[3] * m[14] - m[13] * m[2] * m[11] + m[13] * m[3] * m[10];
+        inv[5] = m[0] * m[10] * m[15] - m[0] * m[11] * m[14] - m[8] * m[2] * m[15]
+               + m[8] * m[3] * m[14] + m[12] * m[2] * m[11] - m[12] * m[3] * m[10];
+        inv[9] = -m[0] * m[9] * m[15] + m[0] * m[11] * m[13] + m[8] * m[1] * m[15]
+               - m[8] * m[3] * m[13] - m[12] * m[1] * m[11] + m[12] * m[3] * m[9];
+        inv[13] = m[0] * m[9] * m[14] - m[0] * m[10] * m[13] - m[8] * m[1] * m[14]
+                + m[8] * m[2] * m[13] + m[12] * m[1] * m[10] - m[12] * m[2] * m[9];
+
+        inv[2] = m[1] * m[6] * m[15] - m[1] * m[7] * m[14] - m[5] * m[2] * m[15]
+               + m[5] * m[3] * m[14] + m[13] * m[2] * m[7] - m[13] * m[3] * m[6];
+        inv[6] = -m[0] * m[6] * m[15] + m[0] * m[7] * m[14] + m[4] * m[2] * m[15]
+               - m[4] * m[3] * m[14] - m[12] * m[2] * m[7] + m[12] * m[3] * m[6];
+        inv[10] = m[0] * m[5] * m[15] - m[0] * m[7] * m[13] - m[4] * m[1] * m[15]
+                + m[4] * m[3] * m[13] + m[12] * m[1] * m[7] - m[12] * m[3] * m[5];
+        inv[14] = -m[0] * m[5] * m[14] + m[0] * m[6] * m[13] + m[4] * m[1] * m[14]
+                - m[4] * m[2] * m[13] - m[12] * m[1] * m[6] + m[12] * m[2] * m[5];
+
+        inv[3] = -m[1] * m[6] * m[11] + m[1] * m[7] * m[10] + m[5] * m[2] * m[11]
+               - m[5] * m[3] * m[10] - m[9] * m[2] * m[7] + m[9] * m[3] * m[6];
+        inv[7] = m[0] * m[6] * m[11] - m[0] * m[7] * m[10] - m[4] * m[2] * m[11]
+               + m[4] * m[3] * m[10] + m[8] * m[2] * m[7] - m[8] * m[3] * m[6];
+        inv[11] = -m[0] * m[5] * m[11] + m[0] * m[7] * m[9] + m[4] * m[1] * m[11]
+                - m[4] * m[3] * m[9] - m[8] * m[1] * m[7] + m[8] * m[3] * m[5];
+        inv[15] = m[0] * m[5] * m[10] - m[0] * m[6] * m[9] - m[4] * m[1] * m[10]
+                + m[4] * m[2] * m[9] + m[8] * m[1] * m[6] - m[8] * m[2] * m[5];
+
+        let det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12];
+        if zui_abi.f64_abs(det) <= 1.0e-12 {
+            return Option.<Mat4>.None();
+        }
+        let inv_det = 1.0 / det;
+        var i: i64 = 0;
+        while i < 16 {
+            inv[i] = inv[i] * inv_det;
+            i += 1;
+        }
+        return Option.<Mat4>.Some(Mat4 { m: inv });
+    }
+
+    pub fn to_f32_array(self^) -> [f32; 16] {
+        var out: [f32; 16] = [0.0f32; 16];
+        var i: i64 = 0;
+        while i < 16 {
+            out[i] = f32(self.m[i]);
+            i += 1;
+        }
+        return out;
+    }
+}
+
+pub struct Ray3 {
+    pub origin: Vec3,
+    pub dir: Vec3,
+}
+
+impl Ray3 {
+    pub fn new(origin: Vec3, dir: Vec3) -> Ray3 {
+        return Ray3 { origin: origin, dir: dir.normalize() };
+    }
+
+    pub fn at(self^, t: f64) -> Vec3 {
+        return self.origin.add(self.dir.scale(t));
+    }
+}
+
+pub struct Aabb3 {
+    pub min: Vec3,
+    pub max: Vec3,
+}
+
+impl Aabb3 {
+    pub fn new(min: Vec3, max: Vec3) -> Aabb3 {
+        return Aabb3 {
+            min: Vec3.new(
+                zui_abi.f64_min(min.x, max.x),
+                zui_abi.f64_min(min.y, max.y),
+                zui_abi.f64_min(min.z, max.z)
+            ),
+            max: Vec3.new(
+                zui_abi.f64_max(min.x, max.x),
+                zui_abi.f64_max(min.y, max.y),
+                zui_abi.f64_max(min.z, max.z)
+            ),
+        };
+    }
+}
+
+pub struct WorldPanel3D {
+    pub center: Vec3,
+    pub right: Vec3,
+    pub up: Vec3,
+    pub normal: Vec3,
+    pub world_width: f64,
+    pub world_height: f64,
+    pub logical_width: f64,
+    pub logical_height: f64,
+    pub double_sided: bool,
+}
+
+impl WorldPanel3D {
+    pub fn new(
+        center: Vec3,
+        right: Vec3,
+        up: Vec3,
+        normal: Vec3,
+        world_width: f64,
+        world_height: f64,
+        logical_width: f64,
+        logical_height: f64,
+        double_sided: bool
+    ) -> WorldPanel3D {
+        return WorldPanel3D {
+            center: center,
+            right: right.normalize(),
+            up: up.normalize(),
+            normal: normal.normalize(),
+            world_width: world_width,
+            world_height: world_height,
+            logical_width: logical_width,
+            logical_height: logical_height,
+            double_sided: double_sided,
+        };
+    }
+
+    // Convenience builder for an upright world-space panel rotated around +Y by `yaw_rad`.
+    // At `yaw_rad == 0`, panel faces +Z (`right=(1,0,0), up=(0,1,0), normal=(0,0,1)`).
+    pub fn from_yaw(
+        center: Vec3,
+        yaw_rad: f64,
+        world_width: f64,
+        world_height: f64,
+        logical_width: f64,
+        logical_height: f64,
+        double_sided: bool
+    ) -> WorldPanel3D {
+        let c = zui_abi.f64_cos(yaw_rad);
+        let s = zui_abi.f64_sin(yaw_rad);
+        let right = Vec3.new(c, 0.0, -s).normalize();
+        let up = Vec3.new(0.0, 1.0, 0.0);
+        let normal = Vec3.new(s, 0.0, c).normalize();
+        return WorldPanel3D {
+            center: center,
+            right: right,
+            up: up,
+            normal: normal,
+            world_width: world_width,
+            world_height: world_height,
+            logical_width: logical_width,
+            logical_height: logical_height,
+            double_sided: double_sided,
+        };
+    }
+
+    // Maps panel texture UV `(u, v)` (`u=0..1` left-to-right, `v=0..1` top-to-bottom)
+    // to the exact 3D world-space point on the panel surface.
+    pub fn uv_to_world(self^, u: f64, v: f64) -> Vec3 {
+        let local_x = (u - 0.5) * self.world_width;
+        let local_y = (0.5 - v) * self.world_height;
+        return self.center.add(self.right.scale(local_x)).add(self.up.scale(local_y));
+    }
+
+    // Maps logical UI coordinates `(lx, ly)` in `[0, logical_width] x [0, logical_height]`
+    // to the exact 3D world-space point on the panel surface.
+    pub fn logical_to_world(self^, lx: f64, ly: f64) -> Vec3 {
+        let u = if self.logical_width > 1.0e-12 { lx / self.logical_width } else { 0.5 };
+        let v = if self.logical_height > 1.0e-12 { ly / self.logical_height } else { 0.5 };
+        return self.uv_to_world(u, v);
+    }
+}
+
+pub struct ScreenProjectResult {
+    pub visible: bool,
+    pub px: f64,
+    pub py: f64,
+    pub ndc_z: f64,
+}
+
+pub struct AabbHitResult {
+    pub hit: bool,
+    pub t: f64,
+}
+
+pub struct WorldPickResult {
+    pub hit_panel: bool,
+    pub occluded: bool,
+    pub panel_t: f64,
+    pub occluder_t: f64,
+    pub uv_x: f64,
+    pub uv_y: f64,
+    pub logical_x: f64,
+    pub logical_y: f64,
+}
+
+impl WorldPickResult {
+    pub fn miss() -> WorldPickResult {
+        return WorldPickResult {
+            hit_panel: false,
+            occluded: false,
+            panel_t: 0.0,
+            occluder_t: 0.0,
+            uv_x: 0.0,
+            uv_y: 0.0,
+            logical_x: 0.0,
+            logical_y: 0.0,
+        };
+    }
+}
+
+// Projects a 3D world point through a Vulkan `view_proj` matrix into screen pixel coordinates
+// `(px, py)` in `[0, vp_w] x [0, vp_h]` (`py = 0` at top, `py = vp_h` at bottom).
+pub fn project_world_point_to_screen(
+    p: Vec3,
+    view_proj: Mat4,
+    vp_w: f64,
+    vp_h: f64
+) -> ScreenProjectResult {
+    let clip = view_proj.mul_vec4(Vec4.new(p.x, p.y, p.z, 1.0));
+    if clip.w <= 1.0e-9 {
+        return ScreenProjectResult { visible: false, px: 0.0, py: 0.0, ndc_z: -1.0 };
+    }
+    let inv_w = 1.0 / clip.w;
+    let ndc_x = clip.x * inv_w;
+    let ndc_y = clip.y * inv_w;
+    let ndc_z = clip.z * inv_w;
+    let px = (ndc_x * 0.5 + 0.5) * vp_w;
+    let py = (ndc_y * 0.5 + 0.5) * vp_h;
+    let visible = ndc_z >= 0.0 && ndc_z <= 1.0
+        && ndc_x >= -1.0 && ndc_x <= 1.0
+        && ndc_y >= -1.0 && ndc_y <= 1.0;
+    return ScreenProjectResult { visible: visible, px: px, py: py, ndc_z: ndc_z };
+}
+
+// Unprojects a Vulkan screen pixel `(px, py)` (top-left origin) into a world-space ray
+// starting on the near clip plane (`z_ndc = 0.0`) and pointing toward the far clip plane (`z_ndc = 1.0`).
+pub fn screen_pixel_to_world_ray(
+    px: f64,
+    py: f64,
+    vp_w: f64,
+    vp_h: f64,
+    inv_view_proj: Mat4
+) -> Ray3 {
+    if vp_w <= 1.0e-12 || vp_h <= 1.0e-12 {
+        return Ray3 { origin: Vec3.zero(), dir: Vec3.new(0.0, 0.0, -1.0) };
+    }
+    let ndc_x = (px / vp_w) * 2.0 - 1.0;
+    let ndc_y = (py / vp_h) * 2.0 - 1.0;
+
+    let near_h = inv_view_proj.mul_vec4(Vec4.new(ndc_x, ndc_y, 0.0, 1.0));
+    let far_h = inv_view_proj.mul_vec4(Vec4.new(ndc_x, ndc_y, 1.0, 1.0));
+    if zui_abi.f64_abs(near_h.w) <= 1.0e-12 || zui_abi.f64_abs(far_h.w) <= 1.0e-12 {
+        return Ray3 { origin: Vec3.zero(), dir: Vec3.new(0.0, 0.0, -1.0) };
+    }
+    let p_near = Vec3.new(near_h.x / near_h.w, near_h.y / near_h.w, near_h.z / near_h.w);
+    let p_far = Vec3.new(far_h.x / far_h.w, far_h.y / far_h.w, far_h.z / far_h.w);
+    return Ray3.new(p_near, p_far.sub(p_near));
+}
+
+// Intersects a world-space ray against a bounded 3D UI panel quad.
+// Enforces front-face culling unless `panel.double_sided == true` and maps UV `(u, v) in [0, 1]^2`
+// to top-left logical UI coordinates `(logical_x, logical_y)`.
+pub fn ray_intersect_world_panel(ray: Ray3, panel: WorldPanel3D) -> WorldPickResult {
+    if panel.world_width <= 1.0e-12 || panel.world_height <= 1.0e-12 {
+        return WorldPickResult.miss();
+    }
+    let denom = ray.dir.dot(panel.normal);
+    if !panel.double_sided {
+        // Front-face hit requires ray travelling opposite to panel outward normal.
+        if denom >= -1.0e-9 {
+            return WorldPickResult.miss();
+        }
+    } else {
+        if zui_abi.f64_abs(denom) <= 1.0e-9 {
+            return WorldPickResult.miss();
+        }
+    }
+
+    let t = panel.center.sub(ray.origin).dot(panel.normal) / denom;
+    if t <= 1.0e-9 {
+        return WorldPickResult.miss();
+    }
+
+    let hit_pt = ray.at(t);
+    let rel = hit_pt.sub(panel.center);
+    let local_x = rel.dot(panel.right);
+    let local_y = rel.dot(panel.up);
+    let u = local_x / panel.world_width + 0.5;
+    let v = 0.5 - local_y / panel.world_height;
+
+    if u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0 {
+        return WorldPickResult.miss();
+    }
+
+    return WorldPickResult {
+        hit_panel: true,
+        occluded: false,
+        panel_t: t,
+        occluder_t: 0.0,
+        uv_x: u,
+        uv_y: v,
+        logical_x: u * panel.logical_width,
+        logical_y: v * panel.logical_height,
+    };
+}
+
+// Slab-method ray-AABB intersection returning the nearest positive hit distance `t > 0`.
+pub fn ray_intersect_aabb(ray: Ray3, box3: Aabb3) -> AabbHitResult {
+    var tmin: f64 = -1.0e30;
+    var tmax: f64 = 1.0e30;
+
+    // X slab
+    if zui_abi.f64_abs(ray.dir.x) < 1.0e-12 {
+        if ray.origin.x < box3.min.x || ray.origin.x > box3.max.x {
+            return AabbHitResult { hit: false, t: 0.0 };
+        }
+    } else {
+        let inv_x = 1.0 / ray.dir.x;
+        var tx0 = (box3.min.x - ray.origin.x) * inv_x;
+        var tx1 = (box3.max.x - ray.origin.x) * inv_x;
+        if tx0 > tx1 { let tmp = tx0; tx0 = tx1; tx1 = tmp; }
+        tmin = zui_abi.f64_max(tmin, tx0);
+        tmax = zui_abi.f64_min(tmax, tx1);
+        if tmax < tmin { return AabbHitResult { hit: false, t: 0.0 }; }
+    }
+
+    // Y slab
+    if zui_abi.f64_abs(ray.dir.y) < 1.0e-12 {
+        if ray.origin.y < box3.min.y || ray.origin.y > box3.max.y {
+            return AabbHitResult { hit: false, t: 0.0 };
+        }
+    } else {
+        let inv_y = 1.0 / ray.dir.y;
+        var ty0 = (box3.min.y - ray.origin.y) * inv_y;
+        var ty1 = (box3.max.y - ray.origin.y) * inv_y;
+        if ty0 > ty1 { let tmp = ty0; ty0 = ty1; ty1 = tmp; }
+        tmin = zui_abi.f64_max(tmin, ty0);
+        tmax = zui_abi.f64_min(tmax, ty1);
+        if tmax < tmin { return AabbHitResult { hit: false, t: 0.0 }; }
+    }
+
+    // Z slab
+    if zui_abi.f64_abs(ray.dir.z) < 1.0e-12 {
+        if ray.origin.z < box3.min.z || ray.origin.z > box3.max.z {
+            return AabbHitResult { hit: false, t: 0.0 };
+        }
+    } else {
+        let inv_z = 1.0 / ray.dir.z;
+        var tz0 = (box3.min.z - ray.origin.z) * inv_z;
+        var tz1 = (box3.max.z - ray.origin.z) * inv_z;
+        if tz0 > tz1 { let tmp = tz0; tz0 = tz1; tz1 = tmp; }
+        tmin = zui_abi.f64_max(tmin, tz0);
+        tmax = zui_abi.f64_min(tmax, tz1);
+        if tmax < tmin { return AabbHitResult { hit: false, t: 0.0 }; }
+    }
+
+    if tmax <= 1.0e-9 {
+        return AabbHitResult { hit: false, t: 0.0 };
+    }
+    let hit_t = if tmin > 1.0e-9 { tmin } else { 1.0e-9 };
+    return AabbHitResult { hit: true, t: hit_t };
+}
+
+// World-space 3D UI raycast with AABB depth occlusion test:
+//   - Returns `hit_panel == true` ONLY if the ray hits the panel AND no occluder has `0 < t_occ < t_panel`.
+//   - If an occluder sits strictly in front of the panel (`0 < t_occ < t_panel`), sets
+//     `hit_panel = false, occluded = true, occluder_t = nearest_occ, panel_t = t_panel`.
+//   - Occluders strictly BEHIND the panel (`t_occ > t_panel`) NEVER block the panel hit!
+pub fn pick_world_panel_with_occluders(
+    ray: Ray3,
+    panel: WorldPanel3D,
+    occluders: [Aabb3]^
+) -> WorldPickResult {
+    let base = ray_intersect_world_panel(ray, panel);
+    if !base.hit_panel {
+        return WorldPickResult.miss();
+    }
+
+    var found_blocking = false;
+    var nearest_occ_t: f64 = 1.0e30;
+    var i: i64 = 0;
+    while i < occluders.len() {
+        let oh = ray_intersect_aabb(ray, occluders[i]);
+        if oh.hit && oh.t > 0.0 && oh.t < base.panel_t - 1.0e-6 {
+            if !found_blocking || oh.t < nearest_occ_t {
+                found_blocking = true;
+                nearest_occ_t = oh.t;
+            }
+        }
+        i += 1;
+    }
+
+    if found_blocking {
+        return WorldPickResult {
+            hit_panel: false,
+            occluded: true,
+            panel_t: base.panel_t,
+            occluder_t: nearest_occ_t,
+            uv_x: base.uv_x,
+            uv_y: base.uv_y,
+            logical_x: base.logical_x,
+            logical_y: base.logical_y,
+        };
+    }
+    return base;
+}
