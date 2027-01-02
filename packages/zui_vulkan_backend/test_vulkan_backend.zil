@@ -24,8 +24,11 @@ pub fn test_vulkan_mode1_standalone_batch_draw_gpu_pixels() -> i32 {
     if res.adapter.device_name.len() == 0 {
         return 50;
     }
-    if res.target_format != zui_vk.vk_format_r8g8b8a8_unorm() {
+    if res.target_format != zui_vk.vk_format_r8g8b8a8_srgb() {
         return 51;
+    }
+    if !zui_vk.target_color_encoding_eq(res.target_encoding, zui_vk.TargetColorEncoding.Srgb8) {
+        return 52;
     }
     return 0;
 }
@@ -1511,6 +1514,223 @@ pub fn test_r18_direct_gpu_mapped_upload_byte_identity_and_abi() -> i32 {
     host.destroy();
     return 0;
 }
+
+fn r20_abs_diff_u8(a: u8, b: u8) -> i64 {
+    let d = i64(a) - i64(b);
+    return if d < 0 { -d } else { d };
+}
+
+fn r20_pixel_close(p: zui_vk.RgbaPixel, r: u8, g: u8, b: u8, tol: i64) -> bool {
+    return r20_abs_diff_u8(p.r, r) <= tol
+        && r20_abs_diff_u8(p.g, g) <= tol
+        && r20_abs_diff_u8(p.b, b) <= tol;
+}
+
+fn r20_sample_rgba(buf: [u8]^, w: i64, x: i64, y: i64) -> zui_vk.RgbaPixel {
+    let at = (y * w + x) * 4;
+    if at < 0 || at + 3 >= buf.len() {
+        return zui_vk.RgbaPixel { r: 0u8, g: 0u8, b: 0u8, a: 0u8 };
+    }
+    return zui_vk.RgbaPixel { r: buf[at], g: buf[at + 1], b: buf[at + 2], a: buf[at + 3] };
+}
+
+fn r20_ppm_payload_offset(ppm: [u8]^) -> i64 {
+    if ppm.len() < 11 || ppm[0] != 80u8 || ppm[1] != 54u8 || ppm[2] != 10u8 {
+        return -1;
+    }
+    var newlines: i64 = 0;
+    var i: i64 = 0;
+    while i < ppm.len() {
+        if ppm[i] == 10u8 {
+            newlines += 1;
+            if newlines == 3 {
+                return i + 1;
+            }
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn r20_sample_ppm_rgb(ppm: [u8]^, payload_off: i64, w: i64, x: i64, y: i64) -> zui_vk.RgbaPixel {
+    if payload_off < 0 {
+        return zui_vk.RgbaPixel { r: 0u8, g: 0u8, b: 0u8, a: 0u8 };
+    }
+    let at = payload_off + (y * w + x) * 3;
+    if at < payload_off || at + 2 >= ppm.len() {
+        return zui_vk.RgbaPixel { r: 0u8, g: 0u8, b: 0u8, a: 0u8 };
+    }
+    return zui_vk.RgbaPixel { r: ppm[at], g: ppm[at + 1], b: ppm[at + 2], a: 255u8 };
+}
+
+// Round-20 GPU Linear-to-sRGB Color Pipeline & Dark-Tone Precision Regression:
+//   Constructs the exact GPT-6 parity DrawList (opaque black + 50% white at (405,322,32,24),
+//   dark panel #151B24 (21,27,36), slider (0,105,205), and dark ramp sRGB 8,12,16,21,27,36),
+//   renders it into:
+//     1. `zui_2d.SoftwareSurface` (reference linear->sRGB8)
+//     2. `VulkanHostHarness` default `VK_FORMAT_R8G8B8A8_SRGB` (43, `TargetColorEncoding.Srgb8`)
+//     3. `VulkanHostHarness` borrowed `VK_FORMAT_R8G8B8A8_UNORM` (37, `TargetColorEncoding.LinearUnorm8`)
+//   Verifies:
+//     - Exact Software vs Vulkan Srgb8 parity (<= 1 LSB) for 50% white over black (188,188,188),
+//       dark panel #151B24 (21,27,36), slider (0,105,205), and strictly monotonic dark ramp 8<12<16<21<27<36.
+//     - `encode_display_srgb_ppm(..., Srgb8)` NEVER double-encodes ((188,188,188) stays 188, NOT 224!).
+//     - Borrowed `LinearUnorm8` preserves raw linear readback (128,128,128) for numeric checks,
+//       demonstrates UNORM8 dark quantization collapse ((2,3,4) & collapsed dark ramp), and
+//       `encode_display_srgb_ppm(..., LinearUnorm8)` converts ONCE to (188,188,188).
+pub fn test_r20_srgb_vs_software_color_parity_and_dark_quantization() -> i32 {
+    let w_i: i64 = 512;
+    let h_i: i64 = 384;
+    let w_u: u32 = 512u32;
+    let h_u: u32 = 384u32;
+
+    var dl = zui_2d.DrawList.new();
+    // 1. Dark panel background #151B24 = sRGB(21, 27, 36) covering full viewport -> sample (400, 305)
+    let panel_bg = zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(21u8, 27u8, 36u8));
+    dl.fill_rect(zui_abi.RectF.new(0.0, 0.0, 512.0, 384.0), zui_abi.CornerRadiiF.zero(), panel_bg);
+
+    // 2. Slider interior sRGB(0, 105, 205) covering (60..160, 120..146) -> sample (90, 133)
+    let slider_blue = zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(0u8, 105u8, 205u8));
+    dl.fill_rect(zui_abi.RectF.new(60.0, 120.0, 100.0, 26.0), zui_abi.CornerRadiiF.zero(), slider_blue);
+
+    // 3. Exact GPT-6 50% white over opaque black patch at (405, 322, 32, 24) -> sample (422, 333)
+    let black = zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgba(0u8, 0u8, 0u8, 255u8));
+    let white50 = zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgba(255u8, 255u8, 255u8, 128u8));
+    dl.fill_rect(zui_abi.RectF.new(405.0, 322.0, 32.0, 24.0), zui_abi.CornerRadiiF.zero(), black);
+    dl.fill_rect(zui_abi.RectF.new(405.0, 322.0, 32.0, 24.0), zui_abi.CornerRadiiF.zero(), white50);
+
+    // 4. Dark-tone precision ramp: sRGB levels 8, 12, 16, 21, 27, 36 at x = 20 + k*30, y = 20 (24x24 each)
+    let ramp: [u8; 6] = [8u8, 12u8, 16u8, 21u8, 27u8, 36u8];
+    var rk: i64 = 0;
+    while rk < 6 {
+        let lvl = ramp[rk];
+        let c = zui_abi.LinearRgba.from_srgb8_straight(zui_abi.Srgb8.rgb(lvl, lvl, lvl));
+        dl.fill_rect(zui_abi.RectF.new(f64(20 + rk * 30), 20.0, 24.0, 24.0), zui_abi.CornerRadiiF.zero(), c);
+        rk += 1;
+    }
+
+    // --- Reference 1: zui_2d.SoftwareSurface ---
+    var sw_surf = zui_2d.SoftwareSurface.new(w_i, h_i, 1.0, zui_abi.SurfaceId.new(20u64, 1u64));
+    sw_surf.clear(zui_abi.LinearRgba.from_straight(0.0f32, 0.0f32, 0.0f32, 1.0f32));
+    sw_surf.rasterize(dl^);
+    let sw_rgba = sw_surf.to_srgb8_rgba();
+
+    let sw_w50 = r20_sample_rgba(sw_rgba.as_slice(), w_i, 422, 333);
+    let sw_bg = r20_sample_rgba(sw_rgba.as_slice(), w_i, 400, 305);
+    let sw_sl = r20_sample_rgba(sw_rgba.as_slice(), w_i, 90, 133);
+    if !r20_pixel_close(sw_w50, 188u8, 188u8, 188u8, 0) { return 1; }
+    if !r20_pixel_close(sw_bg, 21u8, 27u8, 36u8, 0) { return 2; }
+    if !r20_pixel_close(sw_sl, 0u8, 105u8, 205u8, 0) { return 3; }
+
+    // --- Target 2: Vulkan default VK_FORMAT_R8G8B8A8_SRGB (43, TargetColorEncoding.Srgb8) ---
+    var host_srgb = zui_vk.VulkanHostHarness.create(w_u, h_u, "shaders/compiled");
+    if !host_srgb.ready { host_srgb.destroy(); return 10; }
+    if host_srgb.color_format != zui_vk.vk_format_r8g8b8a8_srgb()
+        || !zui_vk.target_color_encoding_eq(host_srgb.target_encoding(), zui_vk.TargetColorEncoding.Srgb8)
+    {
+        host_srgb.destroy();
+        return 11;
+    }
+    var zui_srgb = host_srgb.create_borrowed_zui_renderer("shaders/compiled");
+    if !zui_srgb.initialized { zui_srgb.destroy(); host_srgb.destroy(); return 12; }
+
+    var up_s: u64 = 0u64;
+    var rd_s: u32 = 0u32;
+    var dg_s: u64 = 0u64;
+    let r_srgb = render_live_ui_frame(host_srgb~, zui_srgb~, dl^, 1.0, 501u64, true, up_s~, rd_s~, dg_s~);
+    if !r_srgb.0 { zui_srgb.destroy(); host_srgb.destroy(); return 13; }
+    let vk_srgb_raw = r_srgb.1;
+
+    // Parity checks: Software vs Vulkan Srgb8 raw readback (tolerance <= 1 LSB)
+    let vk_srgb_w50 = r20_sample_rgba(vk_srgb_raw.as_slice(), w_i, 422, 333);
+    let vk_srgb_bg = r20_sample_rgba(vk_srgb_raw.as_slice(), w_i, 400, 305);
+    let vk_srgb_sl = r20_sample_rgba(vk_srgb_raw.as_slice(), w_i, 90, 133);
+    if !r20_pixel_close(vk_srgb_w50, 188u8, 188u8, 188u8, 1) { zui_srgb.destroy(); host_srgb.destroy(); return 14; }
+    if !r20_pixel_close(vk_srgb_bg, 21u8, 27u8, 36u8, 1) { zui_srgb.destroy(); host_srgb.destroy(); return 15; }
+    if !r20_pixel_close(vk_srgb_sl, 0u8, 105u8, 205u8, 1) { zui_srgb.destroy(); host_srgb.destroy(); return 16; }
+    if !r20_pixel_close(vk_srgb_w50, sw_w50.r, sw_w50.g, sw_w50.b, 1) { zui_srgb.destroy(); host_srgb.destroy(); return 17; }
+    if !r20_pixel_close(vk_srgb_bg, sw_bg.r, sw_bg.g, sw_bg.b, 1) { zui_srgb.destroy(); host_srgb.destroy(); return 18; }
+    if !r20_pixel_close(vk_srgb_sl, sw_sl.r, sw_sl.g, sw_sl.b, 1) { zui_srgb.destroy(); host_srgb.destroy(); return 19; }
+
+    // Display PPM export on Srgb8 MUST NOT double-encode ((188,188,188) stays 188, NOT 224!)
+    let srgb_ppm = zui_vk.encode_display_srgb_ppm(vk_srgb_raw.as_slice(), w_u, h_u, zui_vk.TargetColorEncoding.Srgb8);
+    let srgb_ppm_off = r20_ppm_payload_offset(srgb_ppm.as_slice());
+    if srgb_ppm_off < 0 { zui_srgb.destroy(); host_srgb.destroy(); return 20; }
+    let ppm_srgb_w50 = r20_sample_ppm_rgb(srgb_ppm.as_slice(), srgb_ppm_off, w_i, 422, 333);
+    let ppm_srgb_bg = r20_sample_ppm_rgb(srgb_ppm.as_slice(), srgb_ppm_off, w_i, 400, 305);
+    let ppm_srgb_sl = r20_sample_ppm_rgb(srgb_ppm.as_slice(), srgb_ppm_off, w_i, 90, 133);
+    if !r20_pixel_close(ppm_srgb_w50, 188u8, 188u8, 188u8, 1) { zui_srgb.destroy(); host_srgb.destroy(); return 21; }
+    if !r20_pixel_close(ppm_srgb_bg, 21u8, 27u8, 36u8, 1) { zui_srgb.destroy(); host_srgb.destroy(); return 22; }
+    if !r20_pixel_close(ppm_srgb_sl, 0u8, 105u8, 205u8, 1) { zui_srgb.destroy(); host_srgb.destroy(); return 23; }
+
+    // Dark ramp 8 < 12 < 16 < 21 < 27 < 36: strictly monotonic & <= 1 LSB error on Srgb8!
+    var prev_srgb: i64 = -1;
+    rk = 0;
+    while rk < 6 {
+        let sx = 32 + rk * 30;
+        let lvl = ramp[rk];
+        let sw_p = r20_sample_rgba(sw_rgba.as_slice(), w_i, sx, 32);
+        let vk_p = r20_sample_rgba(vk_srgb_raw.as_slice(), w_i, sx, 32);
+        let ppm_p = r20_sample_ppm_rgb(srgb_ppm.as_slice(), srgb_ppm_off, w_i, sx, 32);
+        if !r20_pixel_close(sw_p, lvl, lvl, lvl, 1) { zui_srgb.destroy(); host_srgb.destroy(); return 24; }
+        if !r20_pixel_close(vk_p, lvl, lvl, lvl, 1) { zui_srgb.destroy(); host_srgb.destroy(); return 25; }
+        if !r20_pixel_close(ppm_p, vk_p.r, vk_p.g, vk_p.b, 0) { zui_srgb.destroy(); host_srgb.destroy(); return 26; }
+        if i64(vk_p.r) <= prev_srgb { zui_srgb.destroy(); host_srgb.destroy(); return 27; }
+        prev_srgb = i64(vk_p.r);
+        rk += 1;
+    }
+
+    zui_srgb.destroy();
+    host_srgb.destroy();
+
+    // --- Target 3: Borrowed VK_FORMAT_R8G8B8A8_UNORM (37, TargetColorEncoding.LinearUnorm8) ---
+    var host_lin = zui_vk.VulkanHostHarness.create_with_format(
+        w_u, h_u, "shaders/compiled", zui_vk.vk_format_r8g8b8a8_unorm()
+    );
+    if !host_lin.ready { host_lin.destroy(); return 30; }
+    if host_lin.color_format != zui_vk.vk_format_r8g8b8a8_unorm()
+        || !zui_vk.target_color_encoding_eq(host_lin.target_encoding(), zui_vk.TargetColorEncoding.LinearUnorm8)
+    {
+        host_lin.destroy();
+        return 31;
+    }
+    var zui_lin = host_lin.create_borrowed_zui_renderer("shaders/compiled");
+    if !zui_lin.initialized { zui_lin.destroy(); host_lin.destroy(); return 32; }
+
+    var up_l: u64 = 0u64;
+    var rd_l: u32 = 0u32;
+    var dg_l: u64 = 0u64;
+    let r_lin = render_live_ui_frame(host_lin~, zui_lin~, dl^, 1.0, 601u64, true, up_l~, rd_l~, dg_l~);
+    if !r_lin.0 { zui_lin.destroy(); host_lin.destroy(); return 33; }
+    let vk_lin_raw = r_lin.1;
+
+    // Raw linear readback MUST stay untouched linear: 50% white = (128,128,128), dark #151B24 crushed to (2,3,4)!
+    let lin_raw_w50 = r20_sample_rgba(vk_lin_raw.as_slice(), w_i, 422, 333);
+    let lin_raw_bg = r20_sample_rgba(vk_lin_raw.as_slice(), w_i, 400, 305);
+    let lin_raw_sl = r20_sample_rgba(vk_lin_raw.as_slice(), w_i, 90, 133);
+    if !r20_pixel_close(lin_raw_w50, 128u8, 128u8, 128u8, 1) { zui_lin.destroy(); host_lin.destroy(); return 34; }
+    if !r20_pixel_close(lin_raw_bg, 2u8, 3u8, 4u8, 1) { zui_lin.destroy(); host_lin.destroy(); return 35; }
+    if !r20_pixel_close(lin_raw_sl, 0u8, 36u8, 156u8, 2) { zui_lin.destroy(); host_lin.destroy(); return 36; }
+
+    // Prove dark ramp collapses in 8-bit LinearUnorm8 (sRGB 8 & 12 both quantize to linear 1!)
+    let lin_r0 = r20_sample_rgba(vk_lin_raw.as_slice(), w_i, 32, 32);
+    let lin_r1 = r20_sample_rgba(vk_lin_raw.as_slice(), w_i, 62, 32);
+    let lin_r2 = r20_sample_rgba(vk_lin_raw.as_slice(), w_i, 92, 32);
+    if lin_r0.r != lin_r1.r || lin_r2.r > 2u8 { zui_lin.destroy(); host_lin.destroy(); return 37; }
+
+    // Display PPM export on LinearUnorm8 converts linear -> sRGB8 ONCE (128 -> 188)!
+    let lin_ppm = zui_vk.encode_display_srgb_ppm(vk_lin_raw.as_slice(), w_u, h_u, zui_vk.TargetColorEncoding.LinearUnorm8);
+    let lin_ppm_off = r20_ppm_payload_offset(lin_ppm.as_slice());
+    if lin_ppm_off < 0 { zui_lin.destroy(); host_lin.destroy(); return 38; }
+    let ppm_lin_w50 = r20_sample_ppm_rgb(lin_ppm.as_slice(), lin_ppm_off, w_i, 422, 333);
+    let ppm_lin_sl = r20_sample_ppm_rgb(lin_ppm.as_slice(), lin_ppm_off, w_i, 90, 133);
+    if !r20_pixel_close(ppm_lin_w50, 188u8, 188u8, 188u8, 1) { zui_lin.destroy(); host_lin.destroy(); return 39; }
+    if !r20_pixel_close(ppm_lin_sl, 0u8, 105u8, 205u8, 3) { zui_lin.destroy(); host_lin.destroy(); return 40; }
+
+    zui_lin.destroy();
+    host_lin.destroy();
+    return 0;
+}
+
 
 
 

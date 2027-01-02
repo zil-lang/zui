@@ -15,6 +15,7 @@
 import main as app;
 import vulkan_host_ctx as vctx;
 import zui_abi;
+import zui_2d;
 import zui_gfx;
 import zui_vulkan_backend as zui_vk;
 import std.fs as fs;
@@ -787,3 +788,137 @@ pub fn test_w2_fault_device_lost_and_device_idle_fallback() -> i32 {
     }
     return 0;
 }
+
+fn hud_abs_diff_u8(a: u8, b: u8) -> i64 {
+    let d = i64(a) - i64(b);
+    return if d < 0 { -d } else { d };
+}
+
+fn hud_sample_rgba(buf: [u8]^, w: i64, x: i64, y: i64) -> zui_vk.RgbaPixel {
+    let at = (y * w + x) * 4;
+    if at < 0 || at + 3 >= buf.len() {
+        return zui_vk.RgbaPixel { r: 0u8, g: 0u8, b: 0u8, a: 0u8 };
+    }
+    return zui_vk.RgbaPixel { r: buf[at], g: buf[at + 1], b: buf[at + 2], a: buf[at + 3] };
+}
+
+fn hud_pixel_near(p: zui_vk.RgbaPixel, r: u8, g: u8, b: u8, tol: i64) -> bool {
+    return hud_abs_diff_u8(p.r, r) <= tol
+        && hud_abs_diff_u8(p.g, g) <= tol
+        && hud_abs_diff_u8(p.b, b) <= tol;
+}
+
+fn hud_ppm_payload_offset(ppm: [u8]^) -> i64 {
+    if ppm.len() < 11 || ppm[0] != 80u8 || ppm[1] != 54u8 || ppm[2] != 10u8 {
+        return -1;
+    }
+    var nl: i64 = 0;
+    var i: i64 = 0;
+    while i < ppm.len() {
+        if ppm[i] == 10u8 {
+            nl += 1;
+            if nl == 3 { return i + 1; }
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn hud_sample_ppm_rgb(ppm: [u8]^, off: i64, w: i64, x: i64, y: i64) -> zui_vk.RgbaPixel {
+    if off < 0 {
+        return zui_vk.RgbaPixel { r: 0u8, g: 0u8, b: 0u8, a: 0u8 };
+    }
+    let at = off + (y * w + x) * 3;
+    if at < off || at + 2 >= ppm.len() {
+        return zui_vk.RgbaPixel { r: 0u8, g: 0u8, b: 0u8, a: 0u8 };
+    }
+    return zui_vk.RgbaPixel { r: ppm[at], g: ppm[at + 1], b: ppm[at + 2], a: 255u8 };
+}
+
+// Round-20 Interactive 3D HUD Color Parity Regression:
+// Verifies that real Mode 3 `Interactive3DHudSession` Frame 1 renders into `VK_FORMAT_R8G8B8A8_SRGB`
+// with exact SoftwareSurface parity for dark panel background #151B24 (21,27,36) ± 1 at (400,305)
+// and slider interior (0,105,205) ± 1 at (90,133), and that display PPM export does NOT double-encode.
+pub fn test_w2_r20_interactive_3d_hud_srgb_color_parity() -> i32 {
+    let hud_rect = zui_abi.RectF.new(24.0, 24.0, 480.0, 340.0);
+    var session = app.Interactive3DHudSession.create("", 768.0, 480.0, hud_rect);
+    if !session.initialized {
+        let _ = session.shutdown();
+        return 601;
+    }
+    if session.host.color_format != zui_vk.vk_format_r8g8b8a8_srgb()
+        || !zui_vk.target_color_encoding_eq(session.host.target_encoding(), zui_vk.TargetColorEncoding.Srgb8)
+    {
+        let _ = session.shutdown();
+        return 602;
+    }
+
+    let f1 = session.render_frame();
+    if !f1.ok || f1.target_format != zui_vk.vk_format_r8g8b8a8_srgb()
+        || !zui_vk.target_color_encoding_eq(f1.target_encoding, zui_vk.TargetColorEncoding.Srgb8)
+    {
+        let _ = session.shutdown();
+        return 603;
+    }
+
+    // Build exact reference SoftwareSurface from the SAME SettingsWorkbench DrawList
+    let env = session.current_layout_env();
+    let dl = session.workbench.build_draw_list(env^);
+    var sw = zui_2d.SoftwareSurface.new(768, 480, 1.0, zui_abi.SurfaceId.new(31u64, 1u64));
+    sw.clear(zui_abi.LinearRgba.from_straight(0.0f32, 0.0f32, 0.0f32, 1.0f32));
+    sw.rasterize(dl^);
+    let sw_rgba = sw.to_srgb8_rgba();
+
+    // 1. Dark panel background #151B24 = (21, 27, 36) at (400, 305)
+    let sw_bg = hud_sample_rgba(sw_rgba.as_slice(), 768, 400, 305);
+    let vk_bg = hud_sample_rgba(f1.rgba_pixels.as_slice(), 768, 400, 305);
+    if !hud_pixel_near(sw_bg, 21u8, 27u8, 36u8, 1) {
+        let _ = session.shutdown();
+        return 604;
+    }
+    if !hud_pixel_near(vk_bg, 21u8, 27u8, 36u8, 1) {
+        let _ = session.shutdown();
+        return 605;
+    }
+    if !hud_pixel_near(vk_bg, sw_bg.r, sw_bg.g, sw_bg.b, 1) {
+        let _ = session.shutdown();
+        return 606;
+    }
+
+    // 2. Slider interior blue (0, 105, 205) at (90, 133)
+    let sw_sl = hud_sample_rgba(sw_rgba.as_slice(), 768, 90, 133);
+    let vk_sl = hud_sample_rgba(f1.rgba_pixels.as_slice(), 768, 90, 133);
+    if !hud_pixel_near(sw_sl, 0u8, 105u8, 205u8, 1) {
+        let _ = session.shutdown();
+        return 607;
+    }
+    if !hud_pixel_near(vk_sl, 0u8, 105u8, 205u8, 1) {
+        let _ = session.shutdown();
+        return 608;
+    }
+    if !hud_pixel_near(vk_sl, sw_sl.r, sw_sl.g, sw_sl.b, 1) {
+        let _ = session.shutdown();
+        return 609;
+    }
+
+    // 3. Display PPM export on Srgb8 preserves exact (21,27,36) & (0,105,205) with ZERO double-encoding
+    let ppm = vctx.encode_display_srgb_ppm(f1.rgba_pixels.as_slice(), f1.phys_width, f1.phys_height, f1.target_encoding);
+    let off = hud_ppm_payload_offset(ppm.as_slice());
+    if off < 0 {
+        let _ = session.shutdown();
+        return 610;
+    }
+    let ppm_bg = hud_sample_ppm_rgb(ppm.as_slice(), off, 768, 400, 305);
+    let ppm_sl = hud_sample_ppm_rgb(ppm.as_slice(), off, 768, 90, 133);
+    if !hud_pixel_near(ppm_bg, 21u8, 27u8, 36u8, 1) || !hud_pixel_near(ppm_sl, 0u8, 105u8, 205u8, 1) {
+        let _ = session.shutdown();
+        return 611;
+    }
+
+    let st = session.shutdown();
+    if !zui_vk.renderer_destroy_status_eq(st, zui_vk.RendererDestroyStatus.Destroyed) {
+        return 612;
+    }
+    return 0;
+}
+
