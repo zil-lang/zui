@@ -2975,6 +2975,12 @@ impl StarterAppPage {
             desktop.DesktopInputEvent.CloseRequested => {
                 return desktop.DesktopEventOutcome.close();
             }
+            desktop.DesktopInputEvent.Wake => {
+                return desktop.DesktopEventOutcome.ignored();
+            }
+            desktop.DesktopInputEvent.DropFile(_) => {
+                return desktop.DesktopEventOutcome.ignored();
+            }
         };
     }
 

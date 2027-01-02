@@ -13,6 +13,8 @@ import std.utf8;
 import zui_abi;
 import zui_2d;
 import zui_text;
+import win32_wake;
+import win32_platform_services;
 
 pub fn package_version() -> u32 {
     return 100u32;
@@ -40,6 +42,9 @@ pub struct DesktopWindowConfig {
     pub initial_height: i64,
     pub min_width: i64,
     pub min_height: i64,
+    pub min_logical_width: i64,
+    pub min_logical_height: i64,
+    pub accept_drop_files: bool,
     pub smoke_hwnd: bool,
     pub out_ppm_path: Vec<u8>,
     pub dpi_scale_override: f64,
@@ -56,6 +61,9 @@ impl DesktopWindowConfig {
             initial_height: h,
             min_width: 640,
             min_height: 420,
+            min_logical_width: 0,
+            min_logical_height: 0,
+            accept_drop_files: false,
             smoke_hwnd: false,
             out_ppm_path: Vec.new(),
             dpi_scale_override: 0.0,
@@ -69,6 +77,17 @@ impl DesktopWindowConfig {
     pub fn set_min_size(self~, min_w: i64, min_h: i64) {
         self.min_width = if min_w >= 200 { min_w } else { 200 };
         self.min_height = if min_h >= 160 { min_h } else { 160 };
+    }
+
+    // Configure DPI-scaled WM_GETMINMAXINFO minimum logical window size (0 = unconstrained).
+    pub fn set_min_logical_size(self~, min_w: i64, min_h: i64) {
+        self.min_logical_width = if min_w > 0 { min_w } else { 0 };
+        self.min_logical_height = if min_h > 0 { min_h } else { 0 };
+    }
+
+    // Opt in to Win32 WM_DROPFILES delivery via dynamic shell32.dll DragAcceptFiles.
+    pub fn set_accept_drop_files(self~, enabled: bool) {
+        self.accept_drop_files = enabled;
     }
 
     pub fn set_class_name(self~, class_name: [u8]^) {
@@ -144,6 +163,8 @@ pub enum DesktopInputEvent {
     ImePreedit(Vec<u8>, i64),
     ImeCommit(Vec<u8>),
     ImeCancel,
+    Wake,
+    DropFile(Vec<u8>),
 }
 
 pub fn desktop_input_event_tag(ev: DesktopInputEvent^) -> i32 {
@@ -161,6 +182,8 @@ pub fn desktop_input_event_tag(ev: DesktopInputEvent^) -> i32 {
         DesktopInputEvent.ImePreedit(_, _) => { return 10; }
         DesktopInputEvent.ImeCommit(_) => { return 11; }
         DesktopInputEvent.ImeCancel => { return 12; }
+        DesktopInputEvent.Wake => { return 13; }
+        DesktopInputEvent.DropFile(_) => { return 14; }
     };
 }
 
@@ -576,6 +599,7 @@ pub fn wm_paint() -> i32 { return 15; }
 pub fn wm_close() -> i32 { return 16; }
 pub fn wm_quit() -> i32 { return 18; }
 pub fn wm_erasebkgnd() -> i32 { return 20; }
+pub fn wm_getminmaxinfo() -> i32 { return 36; } // 0x0024
 pub fn wm_keydown() -> i32 { return 256; }
 pub fn wm_keyup() -> i32 { return 257; }
 pub fn wm_char() -> i32 { return 258; }
@@ -589,7 +613,8 @@ pub fn wm_lbuttonup() -> i32 { return 514; }
 pub fn wm_rbuttondown() -> i32 { return 516; }
 pub fn wm_rbuttonup() -> i32 { return 517; }
 pub fn wm_mousewheel() -> i32 { return 522; }
-pub fn wm_dpichanged() -> i32 { return 736; } // 0x02E0
+pub fn wm_dropfiles() -> i32 { return 563; }    // 0x0233
+pub fn wm_dpichanged() -> i32 { return 736; }   // 0x02E0
 
 // Win32 IME & Window-Long constants
 pub fn gcs_compstr() -> u32 { return 8u32; }        // 0x0008
@@ -605,6 +630,8 @@ pub fn wm_app_close() -> i32 { return 32770; }      // WM_APP + 2
 pub fn wm_app_dpi() -> i32 { return 32771; }        // WM_APP + 3
 pub fn wm_app_focus() -> i32 { return 32772; }      // WM_APP + 4
 pub fn wm_app_ime_event() -> i32 { return 32773; }  // WM_APP + 5
+pub fn wm_app_wake() -> i32 { return 32774; }       // WM_APP + 6 (distinct from WM_APP_CLOSE!)
+pub fn wm_app_dropfiles() -> i32 { return 32775; }  // WM_APP + 7
 
 pub fn dib_rgb_colors() -> u32 { return 0u32; }
 pub fn srccopy_rop() -> u32 { return 13369376u32; } // 0x00CC0020
@@ -952,4 +979,41 @@ impl Win32ImeEventQueue {
 pub fn create_desktop_font_registry() -> zui_text.FontRegistry {
     return zui_text.FontRegistry.with_procedural_fallback();
 }
+
+// ============================================================================
+// 9. Re-Exported Wake & Platform Service Helpers (JL-04 & JL-01)
+// ============================================================================
+
+pub fn new_wake_state() -> win32_wake.WakeState {
+    return win32_wake.WakeState.new();
+}
+
+pub fn new_in_memory_clipboard() -> win32_platform_services.DesktopClipboard {
+    return win32_platform_services.DesktopClipboard.new_in_memory();
+}
+
+pub fn new_open_file_request(title_utf8: [u8]^) -> win32_platform_services.OpenFileRequest {
+    return win32_platform_services.OpenFileRequest.new(title_utf8);
+}
+
+pub fn compute_min_track_size_px(
+    min_logical_w: i64,
+    min_logical_h: i64,
+    dpi: u32,
+    nonclient_pad_w: i64,
+    nonclient_pad_h: i64,
+) -> (i32, i32) {
+    return win32_platform_services.compute_min_track_size_px(
+        min_logical_w,
+        min_logical_h,
+        dpi,
+        nonclient_pad_w,
+        nonclient_pad_h,
+    );
+}
+
+pub fn decode_dropped_file_utf16(utf16_le: [u8]^) -> Vec<u8> {
+    return win32_platform_services.decode_dropped_file_utf16(utf16_le);
+}
+
 

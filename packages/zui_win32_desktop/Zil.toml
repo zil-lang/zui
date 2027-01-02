@@ -1,6 +1,6 @@
 [package]
 root = "lib.zil"
-tests = ["test_win32_desktop.zil"]
+tests = ["test_win32_desktop.zil", "test_win32_services.zil"]
 
 [dependencies]
 zui_abi = { path = "../zui_abi" }
