@@ -4,7 +4,14 @@ tests = ["test_vulkan_hud.zil"]
 
 [dependencies]
 zui_abi = { path = "../../packages/zui_abi" }
+zui_core = { path = "../../packages/zui_core" }
 zui_2d = { path = "../../packages/zui_2d" }
 zui_text = { path = "../../packages/zui_text" }
 zui_gfx = { path = "../../packages/zui_gfx" }
+zui_style = { path = "../../packages/zui_style" }
+zui_host = { path = "../../packages/zui_host" }
+zui_controls = { path = "../../packages/zui_controls" }
+zui_settings_panel = { path = "../../packages/zui_settings_panel" }
+zui_platform_linux = { path = "../../packages/zui_platform_linux" }
 zui_vulkan_backend = { path = "../../packages/zui_vulkan_backend" }
+
